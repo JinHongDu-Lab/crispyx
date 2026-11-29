@@ -4,7 +4,7 @@ Changelog
 Version 0.2.14
 --------------
 
-*Unreleased.* A null for copy-number summaries: reference groups held out of their own reference; CopyKAT's method with known normal cells. Harmony batch correction of the stored PCA, with a second graph, UMAP and clusters beside the first. Freed memory goes back to the system during every streaming pass, so several calls in one process no longer add up on macOS.
+*Released 2026-11-30.* A null for copy-number summaries: reference groups held out of their own reference; CopyKAT's method with known normal cells. Harmony batch correction of the stored PCA, with a second graph, UMAP and clusters beside the first. Freed memory goes back to the system during every streaming pass, so several calls in one process no longer add up on macOS.
 
 **Added**
 
