@@ -44,7 +44,8 @@ without materializing the full matrix.
   KNN graph and Leiden clustering on backed AnnData
 - Gene-set and cell-cycle scores (cx.tl.score_genes, Scanpy's scores) and
   copy-number profiles along the genome (cx.tl.infercnv, infercnvpy's method,
-  per sample with batch_key; gene positions from a GTF with
+  per sample with batch_key, reference groups held out as a null with
+  holdout_key; gene positions from a GTF with
   cx.pp.genomic_position_from_gtf; per-group means with cx.tl.cnv_summary;
   cx.pl.chromosome_heatmap), streamed; dot and violin plots that read only
   the genes drawn

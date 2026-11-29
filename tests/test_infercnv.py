@@ -208,6 +208,102 @@ def test_profiles_do_not_change_with_the_chunk_size(tmp_path, monkeypatch):
     assert (runs[0] != capped).nnz == 0
 
 
+def _held_out(adata, cluster, **kwargs):
+    """The rows of ``cluster`` as infercnvpy gives them once its cells are
+    taken out of the reference (unthresholded)."""
+    rows = (adata.obs["cluster"] == cluster).to_numpy()
+    rest = adata.copy()
+    rest.obs["type"] = rest.obs["type"].astype(object).where(~rows, "held out")
+    kwargs = {"reference_key": "type", "reference_cat": ["T", "B"], **kwargs}
+    kwargs["reference_cat"] = [c for c in np.atleast_1d(kwargs["reference_cat"]) if (rest.obs["type"] == c).any()]
+    return rows, _reference_infercnv(rest, dynamic_threshold=None, **kwargs)[1][rows]
+
+
+def test_reference_groups_held_out_of_their_own_reference(tmp_path, monkeypatch):
+    """holdout_key: a reference cell is compared with the reference cells of
+    the other groups; the other cells with all of them, as without it."""
+    from crispyx import cnv
+
+    path, adata = _tumour(tmp_path)
+    rng = np.random.default_rng(2)
+    # T1 and T2 split the T cells, B1 is every B cell; the tumour's label is not used.
+    adata.obs["cluster"] = np.where(adata.obs["type"] == "T", rng.choice(["T1", "T2"], adata.n_obs),
+                                    np.where(adata.obs["type"] == "B", "B1", None))
+    adata.write_h5ad(path)
+    kwargs = {"reference_key": "type", "reference_cat": ["T", "B"], "min_reference_cells": 50, "inplace": False,
+              "verbose": False}
+    _, plain = cx.tl.infercnv(path, dynamic_threshold=None, **kwargs)
+    _, got = cx.tl.infercnv(path, holdout_key="cluster", dynamic_threshold=None, chunk_size=256, **kwargs)
+    expected = plain.toarray()
+    tumour = (adata.obs["type"] == "tumour").to_numpy()
+    assert (got[tumour] != plain[tumour]).nnz == 0
+    for cluster in ("T1", "T2", "B1"):  # without B1 no B cell is left: the range is the T cells' mean
+        rows, expected[rows] = _held_out(adata, cluster)
+        np.testing.assert_allclose(got[rows].toarray(), expected[rows], atol=1e-10)
+        assert (got[rows] != plain[rows]).nnz  # no longer in its own mean
+    # The threshold is taken over the profiles as held out.
+    _, thresholded = cx.tl.infercnv(path, holdout_key="cluster", **kwargs)
+    expected[np.abs(expected) < 1.5 * expected.std()] = 0
+    np.testing.assert_allclose(thresholded.toarray(), expected, atol=1e-6)
+    assert thresholded.nnz == np.count_nonzero(expected)
+    # Every cell as the reference: each group against the others' mean.
+    adata.obs["cluster"] = adata.obs["type"]
+    adata.write_h5ad(path)
+    _, got = cx.tl.infercnv(path, holdout_key="cluster", dynamic_threshold=None, inplace=False, verbose=False)
+    adata.obs["type"] = "T"
+    for cluster in ("T", "B", "tumour"):
+        rows, expected = _held_out(adata, cluster, reference_cat="T")
+        np.testing.assert_allclose(got[rows].toarray(), expected, atol=1e-10)
+    # Any chunk size gives the same profiles.
+    monkeypatch.setattr(cnv, "_SUM_ROWS", 25)
+    runs = [cx.tl.infercnv(path, holdout_key="cluster", chunk_size=size, inplace=False, verbose=False)[1]
+            for size in (25, 60, None)]
+    assert (runs[0] != runs[1]).nnz == 0 and (runs[0] != runs[2]).nnz == 0
+
+
+def test_groups_are_held_out_within_their_batch(tmp_path):
+    path, adata = _tumour(tmp_path)
+    batch = _batches(adata)
+    adata.obs["cluster"] = np.where(np.arange(adata.n_obs) % 2, "odd", "even")
+    adata.write_h5ad(path)
+    kwargs = {"reference_key": "type", "reference_cat": ["T", "B"], "holdout_key": "cluster", "inplace": False,
+              "verbose": False}
+    _, got = cx.tl.infercnv(path, batch_key="sample", min_reference_cells=30, **kwargs)
+    for name, cats in [("s1", ["T", "B"]), ("s2", "T")]:  # no B cell in s2
+        rows = batch == name
+        alone = tmp_path / f"{name}.h5ad"
+        adata[rows].write_h5ad(alone)
+        _, expected = cx.tl.infercnv(alone, min_reference_cells=30, **{**kwargs, "reference_cat": cats})
+        np.testing.assert_allclose(got[rows].toarray(), expected.toarray(), atol=1e-12)
+    with pytest.raises(ValueError, match=r"fewer than min_reference_cells=60 reference cells left by "
+                                         r"holdout_key='cluster' in s2 without even \(\d+\), s2 without odd \(\d+\)$"):
+        cx.tl.infercnv(path, batch_key="sample", min_reference_cells=60, **kwargs)  # s2 has 74
+
+
+def test_holdout_errors(tmp_path, monkeypatch):
+    from crispyx import cnv
+
+    path, adata = _tumour(tmp_path)
+    kwargs = {"reference_key": "type", "reference_cat": "T", "inplace": False, "verbose": False}
+    with pytest.raises(KeyError, match="obs has no column 'cluster'"):
+        cx.tl.infercnv(path, holdout_key="cluster", **kwargs)
+    with pytest.raises(ValueError, match=r"reference cells left by holdout_key='type' in all cells without T \(0\)$"):
+        cx.tl.infercnv(path, holdout_key="type", **kwargs)
+    with pytest.raises(ValueError, match="pass reference, or reference_key / batch_key / holdout_key, not both"):
+        cx.tl.infercnv(path, reference=np.zeros(adata.n_vars), holdout_key="type", inplace=False, verbose=False)
+    adata.obs["cluster"] = np.where(np.arange(adata.n_obs) % 7 == 0, None, "a")
+    adata.write_h5ad(path)
+    with pytest.raises(ValueError, match=r"obs\['cluster'\] has missing values among the reference cells"):
+        cx.tl.infercnv(path, holdout_key="cluster", **kwargs)
+    # The held-out groups' sums count against the memory limit.
+    genes = int(adata.var["chromosome"].isin(["chr1", "chr2", "chr3", "chr10"]).sum())
+    monkeypatch.setattr(cnv, "_resolve_memory_limit_bytes", lambda limit, name=None: 32 * genes * 256 + 8 * genes)
+    cx.tl.infercnv(path, memory_limit_gb=1, **kwargs)
+    with pytest.raises(MemoryError, match=r"need about 0.01 GB beside 0.00 GB of sums for the held-out groups, more"):
+        cx.tl.infercnv(path, memory_limit_gb=1, holdout_key="type", reference_key="type", reference_cat=["T", "B"],
+                       inplace=False, verbose=False)
+
+
 def _batches(adata):
     """Two batches: s1 holds every B cell and about half the rest, s2 the
     other half and no B cell."""
@@ -373,7 +469,7 @@ def test_missing_positions_and_reference_are_errors(tmp_path):
         cx.tl.infercnv(empty, verbose=False)
     with pytest.raises(ValueError, match="pass reference_key and reference_cat together"):
         cx.tl.infercnv(path, reference_key="type", verbose=False)
-    with pytest.raises(ValueError, match="pass reference, or reference_key / batch_key, not both"):
+    with pytest.raises(ValueError, match="pass reference, or reference_key / batch_key / holdout_key, not both"):
         cx.tl.infercnv(path, reference=np.zeros(adata.n_vars), batch_key="type", verbose=False)
     cx.write_var(path, cx.load_var(path).drop(columns="start"))
     with pytest.raises(ValueError, match=r"var has no \['start'\]: add the genes' positions"):

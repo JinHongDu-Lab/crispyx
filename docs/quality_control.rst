@@ -514,7 +514,8 @@ chr1-22, X and Y are left unplaced):
        and highest group means counts as no change. Every cell's mean
        without ``reference_key``. With ``batch_key``, each batch's own
        reference cells (at least ``min_reference_cells``, 100), as if the
-       batches were run one at a time.
+       batches were run one at a time. With ``holdout_key``, a reference
+       cell's own group is left out of what it is compared with (below).
    * - Profile
      - The difference, clipped at ``lfc_clip``, averaged over windows of
        ``window_size`` genes with pyramid weights (every ``step``-th window,
@@ -546,3 +547,27 @@ or gained an arm.
 group against windows by chromosome, reading only the rows it draws;
 ``max_cells`` subsamples each group, since Scanpy's heatmap holds them
 densely.
+
+How far may a group's mean stray before it counts as a change? The
+reference groups cannot say as they are: a reference cell is part of the
+mean it is compared with, so a cluster that makes up most of the reference
+barely differs from it, whatever its cell type. With ``holdout_key`` each
+reference cell is compared with its batch's reference cells of the other
+``holdout_key`` groups instead (at least ``min_reference_cells`` of them),
+and the reference groups' rows of the summary become a null: unchanged
+groups left out of the reference, cell-type differences included.
+
+.. code-block:: python
+
+   cx.tl.infercnv("lognorm.h5ad", reference_key="cell_type", reference_cat=["T cell", "B cell"],
+                  batch_key="sample_id", holdout_key="leiden")
+   table = cx.tl.cnv_summary("lognorm.h5ad", "leiden", batch_key="sample_id", min_cells=100)
+   chromosomes = table.columns[4:]
+   normal = table["leiden"].isin(normal_clusters)                     # the reference's clusters
+   limit = table.loc[normal, chromosomes].abs().quantile(0.99)        # per chromosome, over samples
+   changed = table[chromosomes].abs() > limit                         # among the normal rows: the false-positive rate
+
+The other cells are compared with the whole reference as before. In a
+screen whose reference is the non-targeting cells, ``holdout_key`` set to
+the guide column gives the same null per non-targeting guide. Memory also
+holds a row of gene sums per held-out group.
