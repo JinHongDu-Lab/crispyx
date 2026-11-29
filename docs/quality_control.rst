@@ -635,7 +635,13 @@ It is written from the publication, not from the R package (whose GPL-2
 licence does not allow its code in crispyx): where the paper gives no
 value (the smoothing variances, the Gamma prior, how groups for the
 breakpoints are formed), the docstring states crispyx's choice, and results
-agree with CopyKAT's in kind, not to the digit. Two differences are by
+agree with CopyKAT's in kind, not to the digit. On simulated counts (1,500
+cells, 12,000 genes; chromosomes and arms gained or lost in two subclones,
+40% normal cells) CopyKAT 1.2.5 and crispyx gave every cell the same call;
+the tumour groups' mean profiles correlate at 0.98 with a slope of 1.04 to
+1.07, a tumour cell's profile at 0.90 (median); CopyKAT took 238 s on four
+cores, crispyx 0.8 s. Real tumours have not been compared. Two differences
+are by
 design: the posterior is used in closed form, so there is no sampling noise;
 and the groups are yours (``groupby``) and the normal cells known, where
 CopyKAT clusters every pair of cells, which does not scale. As in CopyKAT
