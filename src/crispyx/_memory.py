@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import joblib
@@ -136,6 +137,35 @@ def release_freed_memory() -> None:
     release = _allocator_release()
     if release is not None:
         release()
+
+
+#: Seconds between two returns of freed memory during a streaming pass: the
+#: memory returned is paged in again by the next chunks, so the interval
+#: trades the kept memory against that time.
+_RELEASE_SECONDS = 5.0
+
+
+class _ReleaseEvery:
+    """Return the memory a streaming pass has freed to the system, at most
+    every ``_RELEASE_SECONDS``: the arrays of each chunk are freed before the
+    next chunk's are allocated, but the allocator keeps them (macOS most of
+    all) and the resident size grows chunk after chunk, past the pass's own
+    need. Only the allocator is asked (no garbage collection), so a call
+    costs little, and the interval bounds it for a pass of many small
+    chunks."""
+
+    def __init__(self) -> None:
+        self._release = _allocator_release()
+        self._last = -float("inf")
+
+    def __call__(self) -> None:
+        if time.monotonic() - self._last >= _RELEASE_SECONDS:
+            self.now()
+
+    def now(self) -> None:
+        if self._release is not None:
+            self._release()
+        self._last = time.monotonic()
 
 
 class _EvictEvery:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gc
 import dataclasses
 import logging
 import os
@@ -97,7 +96,7 @@ from ._disk import estimate_bytes, warn_if_disk_space_low
 from ._grouping import (
     REST, UNLABELLED, canonical_call_args, cell_labels, contiguous_ranges, label_strings, resolve_group_reference_aliases,
 )
-from ._memory import _resolve_memory_limit_bytes, _resolve_n_jobs, drop_file_cache
+from ._memory import _resolve_memory_limit_bytes, _resolve_n_jobs, drop_file_cache, release_freed_memory
 from ._irls import ETA_MAX, ETA_MIN
 from ._size_factors import (
     _validate_size_factors,
@@ -738,24 +737,6 @@ class _PhaseTimer:
 
     def summary(self) -> str:
         return ", ".join(f"{phase} {seconds:.1f} s" for phase, seconds in self.totals.items())
-
-
-def _release_chunk_memory() -> None:
-    """Force Python and glibc to return freed memory to the OS.
-
-    After large per-chunk arrays are deleted, glibc may hold freed pages in
-    thread-local arenas.  ``gc.collect()`` tears down Python reference cycles,
-    then ``malloc_trim(0)`` (Linux-only) asks glibc to return free heap pages
-    to the OS, shrinking virtual address space.  This prevents RLIMIT_AS
-    violations over many gene chunks.
-    """
-    gc.collect()
-    try:
-        import ctypes
-        libc = ctypes.CDLL(None)
-        libc.malloc_trim(0)
-    except (OSError, AttributeError):
-        pass  # Non-Linux or libc without malloc_trim
 
 
 def _resumable_result(
@@ -4002,7 +3983,7 @@ def _wilcoxon_test_stratified(
                     del ctrl_starts, ctrl_nnz, ctrl_nz, ctrl_tie
                     del all_pert_stacked, valid_u, valid_z, valid_p, valid_effect
                     del valid_masks_2d
-                _release_chunk_memory()
+                release_freed_memory()
 
                 n_chunks_processed += 1
                 pbar.update(1)
@@ -4856,7 +4837,7 @@ def _wilcoxon_test_standard(
                     del ctrl_sorted_flat, ctrl_offsets, ctrl_n_nz, ctrl_n_z, ctrl_tie_sums
                     del all_pert_stacked, valid_u, valid_z, valid_p, valid_effect
                     del valid_masks_2d
-                _release_chunk_memory()
+                release_freed_memory()
 
                 # Update progress and checkpoint
                 n_chunks_processed += 1

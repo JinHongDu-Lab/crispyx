@@ -4,15 +4,21 @@ Changelog
 Version 0.2.14
 --------------
 
-*Unreleased.* A null for copy-number summaries: reference groups held out of their own reference.
+*Unreleased.* A null for copy-number summaries: reference groups held out of their own reference. Freed memory goes back to the system during every streaming pass, so several calls in one process no longer add up on macOS.
 
 **Added**
 
 * ``holdout_key`` in ``cx.tl.infercnv``: an ``obs`` column grouping the reference cells (clusters, or the guides of non-targeting cells), each group compared with its batch's reference cells of the other groups rather than with a mean it is part of, in the same two passes. A reference group's rows of ``cx.tl.cnv_summary`` are then those of an unchanged group left out of the reference, cell-type differences included, so they give the limit beyond which another group's mean is a change and that limit's false-positive rate; without it a reference group is pulled towards 0 by its share of the reference (a group that is 80% of it keeps a fifth of its difference from the rest). The other cells are compared with the whole reference as before, and change only through the threshold, taken over the batch's profiles as held out. A group that leaves fewer than ``min_reference_cells`` reference cells in its batch, or a missing value among the reference cells, is an error; a reference category a group empties is left out of that group's range; the groups' gene sums (8 bytes per gene, group, batch and reference category) count against ``memory_limit_gb``; not with ``reference``.
 
+**Fixed**
+
+* Several calls in one process held far more memory on macOS than each needs: its allocator keeps the arrays every chunk frees, so a pass's resident size grew past what it held, and the next call started on top of what the last one had freed. Every pass through the chunk iterator (the streaming functions' common reader) now hands freed memory back to the system as it starts, every 5 seconds and as it ends. Pseudo-bulk means, ``infercnv``, ``cnv_summary`` and three heatmaps in one process at ``memory_limit_gb=4`` (150,000 cells, 400 million non-zeros) peaked at 4.9 GB resident on a Mac and now at 3.0 GB, holding 1.8 GB rather than 4.9 GB at the end, for 3-4 s more on 53 s; on a Linux server, where glibc already returned the chunks, peak (1.7-2.3 GB) and time (about 265 s) are unchanged. Nothing was leaked: the memory Python holds after a call is what it held before it.
+* The differential-expression gene-chunk loops hand freed memory back on macOS too; they asked glibc alone.
+
 **Documentation**
 
 * :doc:`quality_control`, "Copy-number profiles": the null from held-out reference groups, with the limit per chromosome taken over samples.
+* :ref:`memory-model`: what the allocator keeps, when crispyx hands it back, and the measured peaks on a Mac and a Linux server.
 
 Version 0.2.13
 --------------
