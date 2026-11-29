@@ -115,6 +115,12 @@ def test_aneuploid_cells_and_their_segments(tmp_path):
     np.testing.assert_allclose(values @ windows["genes"].to_numpy(), 0, atol=1e-2)
 
 
+def test_one_excluded_gene_as_a_string(tmp_path):
+    path, _, _ = _tumour(tmp_path)
+    assert _run(path, exclude_genes="g0").uns["copykat"]["windows"]["first_gene"].iloc[0] != "g0"
+    assert _run(path).uns["copykat"]["windows"]["first_gene"].iloc[0] == "g0"
+
+
 def test_cells_left_out_are_not_defined(tmp_path):
     path, obs, var = _tumour(tmp_path)
     adata = ad.read_h5ad(path)
@@ -202,6 +208,8 @@ def test_copykat_errors(tmp_path):
         cx.tl.copykat(path, layer="counts", **kwargs)
     with pytest.raises(ValueError, match="no cell has min_genes=5000 detected genes"):
         cx.tl.copykat(path, min_genes=5000, **kwargs)
+    with pytest.raises(ValueError, match="chunk_size must be positive"):
+        cx.tl.copykat(path, chunk_size=-3, **kwargs)
     cx.write_var(path, var.drop(columns="end"))
     with pytest.raises(ValueError, match=r"var has no \['end'\]: add the genes' positions"):
         cx.tl.copykat(path, **kwargs)

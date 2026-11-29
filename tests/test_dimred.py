@@ -691,16 +691,26 @@ def test_a_second_graph_embedding_and_clusters_beside_the_first(tmp_path):
     with pytest.raises(ValueError, match="X_umap_none not found"):
         cx.pl.umap(path, basis="X_umap_none", show=False)
     # The embedding's key is not the graph's: its parameters would replace the graph's record.
-    with pytest.raises(ValueError, match="key_added and neighbors_key are both 'alt'"):
+    with pytest.raises(ValueError, match="key_added='alt' is the key of a neighbour graph"):
         cx.tl.umap(path, neighbors_key="alt", key_added="alt")
     copied = neighbors(cx.read_h5ad_ondisk(path), n_neighbors=5, method="sklearn", use_rep="X_alt", key_added="five",
                        copy=True, show_progress=False)
     assert "five" in copied.uns and "five" not in ad.read_h5ad(path).uns
+    # Nor the key of another graph in the file.
+    with pytest.raises(ValueError, match="key_added='neighbors' is the key of a neighbour graph"):
+        cx.tl.umap(path, neighbors_key="alt", key_added="neighbors")
     # The graph's representation gone from the file: a random start, not Scanpy's lookup failing.
     with h5py.File(path, "a") as f:
         del f["obsm"]["X_alt"]
     cx.tl.umap(path, neighbors_key="alt", key_added="X_umap_random")
     assert ad.read_h5ad(path).obsm["X_umap_random"].shape == (len(pcs), 2)
+    in_memory = umap(cx.read_h5ad_ondisk(path), neighbors_key="alt", key_added="X_umap_random2", copy=True)
+    assert in_memory.obsm["X_umap_random2"].shape == (len(pcs), 2)
+    assert in_memory.uns["alt"]["params"]["use_rep"] == "X_alt"  # the graph's record is as it was
+    # A graph asked for more components than there are records those it used, so umap finds them.
+    cx.pp.neighbors(path, n_neighbors=10, n_pcs=20, method="sklearn", key_added="wide", show_progress=False)
+    assert ad.read_h5ad(path).uns["wide"]["params"]["n_pcs"] == pcs.shape[1]
+    cx.tl.umap(path, neighbors_key="wide", key_added="X_umap_wide")
 
 
 def test_harmony_integrate_matches_harmonypy(tmp_path):

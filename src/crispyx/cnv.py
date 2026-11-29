@@ -876,8 +876,9 @@ def _two_clusters(values: np.ndarray, random_state: int) -> np.ndarray:
         return labels
     if not labels.any():
         return np.zeros(n, dtype=np.int64)
-    centres = [values[sample][labels == k].mean(axis=0) for k in (0, 1)]
-    nearer = np.argmin([((values - centre) ** 2).sum(axis=1) for centre in centres], axis=0)
+    # The nearer centre: |v - c|^2 is smallest where |c|^2 - 2 v.c is.
+    centres = np.vstack([values[sample][labels == k].mean(axis=0) for k in (0, 1)]).astype(np.float64)
+    nearer = np.argmin((centres ** 2).sum(axis=1) - 2 * (values @ centres.T), axis=1)
     nearer[sample] = labels
     return nearer
 
@@ -1047,7 +1048,7 @@ def copykat(
     if exclude_chromosomes is not None:
         placed &= ~chromosome.isin(np.atleast_1d(np.asarray(exclude_chromosomes, dtype=object)))
     if exclude_genes is not None:
-        placed &= ~var.index.isin(list(exclude_genes))
+        placed &= ~var.index.isin(np.atleast_1d(np.asarray(exclude_genes, dtype=object)))
     if var.loc[placed, ["start", "end"]].isna().any(axis=None):
         raise ValueError(f"{name}: genes with a chromosome but no start or end in var")
 
@@ -1105,6 +1106,8 @@ def copykat(
             )
             n_kept, n_windows = len(window_of), len(windows)
 
+            if chunk_size is not None and chunk_size < 1:
+                raise ValueError(f"{name}: chunk_size must be positive")
             if chunk_size is None:
                 # The chunk densely over the smoothed genes, about five times
                 # (counts, transformed, smoothed, and the solver's copies).
@@ -1167,7 +1170,8 @@ def copykat(
             cells_in = np.bincount(consensus, minlength=len(pairs))
             consensus_of = np.full(n_obs, -1, dtype=np.int64)
             consensus_of[kept] = consensus
-            room = _resolve_memory_limit_bytes(memory_limit_gb, name) - values.nbytes - 8.0 * len(pairs) * n_kept
+            # Beside the result: one batch's rows of it for the clustering, and the groups' sums.
+            room = _resolve_memory_limit_bytes(memory_limit_gb, name) - 2 * values.nbytes - 8.0 * len(pairs) * n_kept
             if room < 0:
                 raise MemoryError(
                     f"{name}: the profiles of {len(pairs):,} groups over {n_kept:,} genes need "
@@ -1183,12 +1187,13 @@ def copykat(
                     f"{4.0 * largest * n_kept / 1e9:.2f} GB, more than the {room / 1e9:.2f} GB available: raise "
                     "memory_limit_gb, or mark fewer cells as the reference",
                 )
-            if 4.0 * sum(cells.size for cells in reference_cells) * n_kept <= room:
+            together = sum(cells.size for cells in reference_cells) + largest  # with one batch's copy
+            if n_batches > 1 and 4.0 * together * n_kept <= room:
                 # Every batch's reference cells in one read of the file, whatever the order of the batches in it.
-                together = np.sort(np.concatenate(reference_cells))
-                rows = rows_of(store, together)
+                every = np.sort(np.concatenate(reference_cells))
+                rows = rows_of(store, every)
                 for b, cells in enumerate(reference_cells):
-                    baseline[b] = np.median(rows[np.searchsorted(together, cells)], axis=0)
+                    baseline[b] = np.median(rows[np.searchsorted(every, cells)], axis=0, overwrite_input=True)
                 del rows
             else:
                 for b, cells in enumerate(reference_cells):

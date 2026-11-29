@@ -762,7 +762,7 @@ def neighbors(
             "method": method,
             "metric": metric,
             "use_rep": use_rep,
-            "n_pcs": n_pcs if n_pcs is not None else X.shape[1],
+            "n_pcs": X.shape[1],  # those used: a larger n_pcs takes them all
         },
     }
     
@@ -879,10 +879,13 @@ def umap(
     # Detect if this is a crispyx.AnnData wrapper (backed, with .path)
     is_crispyx_wrapper = isinstance(adata, CrispyxAnnData)
     
-    if key_added is not None and key_added == neighbors_key:
+    if key_added is not None and (
+        key_added == neighbors_key
+        or (key_added in adata.uns and "connectivities_key" in dict(adata.uns[key_added]))
+    ):
         raise ValueError(
-            f"key_added and neighbors_key are both {key_added!r}: the embedding's parameters would replace the "
-            f"graph's in uns. Give the embedding its own key (e.g. 'X_umap_{key_added}')."
+            f"key_added={key_added!r} is the key of a neighbour graph: the embedding's parameters would replace "
+            f"the graph's in uns. Give the embedding its own key (e.g. 'X_umap_{key_added}')."
         )
     # Check for neighbor graph
     if neighbors_key not in adata.uns:
@@ -999,16 +1002,30 @@ def umap(
             f"(min_dist={min_dist}, spread={spread})"
         )
         
-        # Run scanpy's UMAP
-        sc.tl.umap(
-            adata,
-            min_dist=min_dist,
-            spread=spread,
-            n_components=n_components,
-            neighbors_key=neighbors_key,
-            random_state=random_state,
-            key_added=key_added,
-        )
+        # Run scanpy's UMAP. As on a file, a graph whose representation is
+        # no longer in obsm starts from random positions: Scanpy is given
+        # the graph's parameters without it for the call.
+        graph = adata.uns[neighbors_key]
+        params = dict(dict(graph).get("params", {}))
+        found = params.get("use_rep", "X_pca") in adata.obsm
+        if not found:
+            logger.info(f"{params.get('use_rep', 'X_pca')} not found, using random initialization for UMAP")
+            adata.uns[neighbors_key] = {
+                **dict(graph), "params": {k: v for k, v in params.items() if k not in ("use_rep", "n_pcs")},
+            }
+        try:
+            sc.tl.umap(
+                adata,
+                min_dist=min_dist,
+                spread=spread,
+                n_components=n_components,
+                neighbors_key=neighbors_key,
+                random_state=random_state,
+                key_added=key_added,
+                **({} if found else {"init_pos": "random"}),
+            )
+        finally:
+            adata.uns[neighbors_key] = graph
         
         logger.info(f"UMAP complete: {n_components} components")
         
