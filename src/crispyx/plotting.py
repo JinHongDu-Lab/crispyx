@@ -1397,16 +1397,16 @@ def _plot_adata(
         for entry in [f"{k}_colors" for k in obs_keys] + [k for k in uns if k.startswith("dendrogram_")]:
             if entry in uns:
                 adata.uns[entry] = read_elem(uns[entry])
-        pca = np.asarray(read_elem(handle["obsm/X_pca"])) if dendrogram and "obsm/X_pca" in handle else None
     if dendrogram:
-        _file_dendrogram(path, adata, list(dendrogram), pca, name)
+        _file_dendrogram(path, adata, list(dendrogram), name)
     return adata
 
 
-def _file_dendrogram(path: Path, adata: ad.AnnData, groupby: list[str], pca, name: str) -> None:
+def _file_dendrogram(path: Path, adata: ad.AnnData, groupby: list[str], name: str) -> None:
     """``uns["dendrogram_<groupby>"]`` as :func:`scanpy.tl.dendrogram` with
     its defaults computes it on the file (as Scanpy's plots do when none is
-    stored): on ``X`` for up to 50 genes, else on ``X_pca``."""
+    stored): on ``X`` for up to 50 genes, else on ``X_pca``, each read only
+    then."""
     import scanpy as sc
 
     key = f"dendrogram_{'_'.join(groupby)}"
@@ -1417,12 +1417,14 @@ def _file_dendrogram(path: Path, adata: ad.AnnData, groupby: list[str], pca, nam
         with _open_matrix(path, "X") as matrix:
             helper = ad.AnnData(_selected_columns(matrix, np.arange(n_vars)).toarray(), obs=adata.obs[groupby])
         sc.tl.dendrogram(helper, groupby, key_added=key)
-    elif pca is not None:
+    else:
+        with h5py.File(path, "r") as handle:
+            if "obsm/X_pca" not in handle:
+                raise ValueError(f"{name}: dendrogram=True needs the file's obsm['X_pca'] (pp.pca) or a stored "
+                                 f"uns[{key!r}] (sc.tl.dendrogram)")
+            pca = np.asarray(read_elem(handle["obsm/X_pca"]))
         helper = ad.AnnData(obs=adata.obs[groupby], obsm={"X_pca": pca})
         sc.tl.dendrogram(helper, groupby, use_rep="X_pca", key_added=key)
-    else:
-        raise ValueError(f"{name}: dendrogram=True needs the file's obsm['X_pca'] (pp.pca) or a stored "
-                         f"uns[{key!r}] (sc.tl.dendrogram)")
     adata.uns[key] = helper.uns[key]
 
 

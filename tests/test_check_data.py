@@ -59,6 +59,9 @@ def test_missing_column_control_and_labels(tmp_path):
     issues = cx.pp.check_data(path, perturbation_column="perturbation", control_label="NTC", verbose=False)
     assert any("no cell carries the control label 'NTC'" in m for m in _messages(issues, "error"))
     assert any("6 cells have no perturbation label" in m for m in _messages(issues, "warning"))
+    # A control label with no column to check it in is an error, not skipped.
+    with pytest.raises(ValueError, match="control_label='NTC' needs perturbation_column"):
+        cx.pp.check_data(path, control_label="NTC", verbose=False)
 
 
 def test_ambiguous_control_inference_is_an_error(tmp_path):

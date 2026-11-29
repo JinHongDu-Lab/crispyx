@@ -569,6 +569,18 @@ def test_pca_refuses_what_does_not_fit_beside_the_footprint(monkeypatch):
     assert _pca_chunk_size(20_000, 50, method="covariance", memory_limit_gb=4)[1] == "covariance"
 
 
+def test_pca_scores_over_the_room_say_so(monkeypatch):
+    """When the returned scores alone exceed what is free, the advice is
+    about them, not about the method or the genes."""
+    from crispyx import _memory
+
+    monkeypatch.setattr(_memory, "_cgroup_limits", lambda: iter([]))
+    monkeypatch.setattr(_memory, "_baseline_bytes", lambda: int(0.4e9))
+    with pytest.raises(MemoryError, match=r"PCA's scores \(5,000,000 cells x 50 components, 1.0 GB\) exceed the "
+                                          r"0.8 GB .* without copy=True"):
+        _pca_chunk_size(2_000, 50, n_obs_in_memory=5_000_000, method="incremental", memory_limit_gb=1.2)
+
+
 def test_pca_method_and_chunk_take_the_limit_as_given(monkeypatch):
     """They identify the result, so crispyx's own footprint does not move
     them: the same file at the same limit gets the same PCA."""
@@ -612,5 +624,5 @@ def test_pca_method_and_chunk_take_the_limit_as_given(monkeypatch):
         assert _pca_chunk_size(20_000, 50, memory_limit_gb=12) == (256, "incremental")
     with pytest.raises(MemoryError, match=r"method='covariance' on 20000 genes needs 3.\d GB even in chunks of "
                                           r"256 cells \(a 3.2 GB gene x gene matrix\), over the 1.0 GB the process "
-                                          r"has free of memory_limit_gb=12. .* or free memory this session holds"):
+                                          r"has free of memory_limit_gb=12. .* or free memory the job holds"):
         _pca_chunk_size(20_000, 50, method="covariance", memory_limit_gb=12)

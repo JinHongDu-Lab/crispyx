@@ -307,13 +307,22 @@ def test_a_worker_is_sized_without_the_callers_data(monkeypatch):
     loaded before crispyx does not make each worker 20 GB. When no fresh
     interpreter can run, the footprint stands in."""
     monkeypatch.setattr(_memory, "_import_footprint", int(20e9))
-    assert 100 < _memory._worker_base_mb.__wrapped__() < 2000
+    monkeypatch.setattr(_memory, "_measured_worker_mb", None)
+    real_run = _memory.subprocess.run
 
     def no_interpreter(*args, **kwargs):
-        raise OSError("no interpreter")
+        raise _memory.subprocess.TimeoutExpired("python", 60)
 
+    # A failed measurement stands in for one call and is not kept ...
     monkeypatch.setattr(_memory.subprocess, "run", no_interpreter)
-    assert _memory._worker_base_mb.__wrapped__() == pytest.approx(20e3)
+    assert _memory._worker_base_mb() == pytest.approx(20e3)
+    assert _memory._measured_worker_mb is None
+    # ... so the next call measures, and that is kept.
+    monkeypatch.setattr(_memory.subprocess, "run", real_run)
+    measured = _memory._worker_base_mb()
+    assert 100 < measured < 2000 and _memory._measured_worker_mb == measured
+    monkeypatch.setattr(_memory.subprocess, "run", no_interpreter)
+    assert _memory._worker_base_mb() == measured
 
 
 def test_a_single_worker_does_not_probe_the_worker_size(monkeypatch):

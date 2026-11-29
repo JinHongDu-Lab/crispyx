@@ -466,7 +466,10 @@ def _record_import_footprint() -> None:
     _import_footprint = _resident_bytes()
 
 
-@functools.lru_cache(maxsize=None)
+#: A worker's size once measured (MB): kept only when the measurement ran.
+_measured_worker_mb: float | None = None
+
+
 def _worker_base_mb() -> float:
     """Resident size of one worker process before its tasks, in MB.
 
@@ -474,15 +477,20 @@ def _worker_base_mb() -> float:
     its function, and holds nothing of the caller's data. So it is measured
     once per session in a fresh interpreter that does the same, rather than
     taken from this process, whose size counts whatever the caller loaded
-    first. When that interpreter cannot run, this process's import footprint
-    stands in: never less, so it errs towards fewer workers.
+    first. When that interpreter cannot run within a minute, this process's
+    import footprint stands in (never less, so it errs towards fewer
+    workers) for this call only: the next call measures again.
     """
+    global _measured_worker_mb
+    if _measured_worker_mb is not None:
+        return _measured_worker_mb
     code = "import crispyx, psutil; print(psutil.Process().memory_info().rss)"
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry)}
     try:
         done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env,
-                              timeout=300, check=True)
-        return int(done.stdout.split()[-1]) / 1e6
+                              timeout=60, check=True)
+        _measured_worker_mb = int(done.stdout.split()[-1]) / 1e6
+        return _measured_worker_mb
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         return _import_footprint / 1e6
 

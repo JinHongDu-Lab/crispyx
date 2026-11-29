@@ -2778,7 +2778,8 @@ def check_perturbation_data(
         is not a screen) skips the label checks.
     control_label
         The control label; inferred as in :func:`crispyx.data.resolve_control_label`
-        when omitted (an ambiguous inference is itself an error).
+        when omitted (an ambiguous inference is itself an error). Given
+        without ``perturbation_column``, a ``ValueError``.
     gene_name_column
         ``var`` column with gene symbols, if ``var_names`` are not symbols;
         detected (:func:`crispyx.data.detect_gene_symbol_column`) for the
@@ -2801,6 +2802,9 @@ def check_perturbation_data(
     from .data import load_obs, load_var, resolve_control_label
 
     name = "pp.check_data"
+    if control_label is not None and perturbation_column is None:
+        raise ValueError(f"{name}: control_label={control_label!r} needs perturbation_column, the obs column "
+                         "it labels; without one the label checks are skipped")
     path = resolve_data_path(data)
     errors: list[str] = []
     warnings_: list[str] = []

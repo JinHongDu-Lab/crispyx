@@ -105,7 +105,8 @@ def _pca_chunk_size(
     same file gets the same chunk, and so the same IncrementalPCA result.
     crispyx's own footprint changes neither. When an explicit limit leaves
     less free now (:func:`_resolve_memory_limit_bytes`: less the footprint,
-    and the job's headroom) because the session holds data, the choice is
+    and the job's headroom) because the job holds more (this session's
+    data, or other processes in it), the choice is
     made again in half the budget less what is held: a lower chunk, and
     ``auto`` turns to IncrementalPCA when the covariance matrix no longer
     fits -- with a warning, as IncrementalPCA's result changes with its
@@ -140,7 +141,8 @@ def _pca_chunk_size(
         return largest_chunk(room, chosen), chosen
 
     # Chosen from the limit as given, so the same file gets the same PCA.
-    # When data the session holds leaves less free now, the choice is made
+    # When what the job holds (this session's data, or other processes in
+    # the job) leaves less free now, the choice is made
     # again with the same headroom (the room less what is held): a smaller
     # chunk (the same covariance PCA, another IncrementalPCA result) and,
     # for auto, IncrementalPCA when the covariance matrix no longer fits.
@@ -152,17 +154,25 @@ def _pca_chunk_size(
     chunk, method = choose(usable - held)
     if peak(min_chunk, method) > free:
         of = "" if memory_limit_gb is None else f" of memory_limit_gb={memory_limit_gb:g}"
+        # Held by this session, or by other processes in the job.
+        elsewhere = ", or free memory the job holds" if held > 0 else ""
+        scores = 4.0 * n_obs_in_memory * n_comps
+        if scores > free:  # neither method nor the genes shrink them
+            raise MemoryError(
+                f"PCA's scores ({n_obs_in_memory:,} cells x {n_comps} components, {scores / 1e9:.1f} GB) "
+                f"exceed the {free / 1e9:.1f} GB the process has free{of}. Run PCA on the file without "
+                f"copy=True, which writes them there, ask for fewer n_comps{elsewhere}, or raise the limit."
+            )
         matrix = f" (a {covariance_bytes / 1e9:.1f} GB gene x gene matrix)" if method == "covariance" else ""
         raise MemoryError(
             f"PCA with method={method!r} on {n_vars} genes needs {peak(min_chunk, method) / 1e9:.1f} GB even in "
             f"chunks of {min_chunk} cells{matrix}, over the {free / 1e9:.1f} GB the process has free{of}. "
             + ("Use method='incremental', or restrict" if method == "covariance" else "Restrict")
-            + " PCA to highly variable genes (cx.pp.highly_variable_genes, use_highly_variable=True)"
-            + (", or free memory this session holds." if held > 0 else ".")
+            + f" PCA to highly variable genes (cx.pp.highly_variable_genes, use_highly_variable=True){elsewhere}."
         )
     if (chunk, method) != given:
         message = (f"method={method!r} in chunks of {chunk} cells rather than method={given[1]!r} in chunks of "
-                   f"{given[0]} that memory_limit_gb={memory_limit_gb:g} gives, as the process has "
+                   f"{given[0]} that memory_limit_gb={memory_limit_gb:g} gives, as the job has only "
                    f"{free / 1e9:.1f} GB free")
         if method == "incremental":
             _messages.warn("pp.pca", message + ": IncrementalPCA's result differs from a run with the room")

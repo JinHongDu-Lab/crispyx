@@ -261,7 +261,7 @@ def test_plots_read_raw_and_the_files_colours_as_scanpy(tmp_path):
     plt.close("all")
 
 
-def test_dendrogram_from_the_files_pca_above_50_genes(tmp_path):
+def test_dendrogram_from_the_files_pca_above_50_genes(tmp_path, monkeypatch):
     rng = np.random.default_rng(1)
     n, g = 300, 80
     X = np.log1p(rng.poisson(rng.gamma(0.5, 1.0, g), (n, g)) * rng.uniform(0.5, 1.5, (n, 1)))
@@ -277,3 +277,15 @@ def test_dendrogram_from_the_files_pca_above_50_genes(tmp_path):
     got = cx.pl.dotplot(path, ["g1", "g2"], "cluster", dendrogram=True, return_fig=True, show=False)
     assert got.categories_order == expected.categories_order
     plt.close("all")
+    # With a stored dendrogram, X_pca is not read.
+    from crispyx import plotting
+    from crispyx.plotting import _plot_adata
+
+    sc.tl.dendrogram(adata, "cluster")
+    adata.write_h5ad(path)
+    real = plotting.read_elem
+    read = []
+    monkeypatch.setattr(plotting, "read_elem", lambda node: read.append(node.name) or real(node))
+    _plot_adata(path, ["g1"], ["cluster"], gene_symbols=None, use_raw=None, layer=None, dendrogram=["cluster"],
+                name="pl.test")
+    assert "/obsm/X_pca" not in read
