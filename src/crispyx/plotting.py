@@ -1308,30 +1308,36 @@ def plot_umap(
         raise ImportError("scanpy is required for UMAP plotting") from exc
 
     # Handle both backed and in-memory AnnData
+    opened = None
     if isinstance(data, ad.AnnData) and not hasattr(data, 'path'):
         # In-memory AnnData: use directly
         adata = data
     else:
         # Backed data: resolve path and load
         path = _resolve_path(data)
-        adata = read_backed(path)
-    
-    if basis not in adata.obsm:
-        raise ValueError(
-            f"{basis} not found in adata.obsm. Run cx.tl.umap() first."
+        adata = opened = read_backed(path)
+    try:
+        if basis not in adata.obsm:
+            raise ValueError(
+                f"{basis} not found in adata.obsm. Run cx.tl.umap() first."
+            )
+
+        # Load into memory for plotting (just embeddings + obs)
+        adata_plot = ad.AnnData(
+            X=sp.csr_matrix((adata.n_obs, adata.n_vars), dtype=np.float32),
+            obs=adata.obs.copy() if hasattr(adata.obs, 'copy') else pd.DataFrame(adata.obs),
         )
-    
-    # Load into memory for plotting (just embeddings + obs)
-    adata_plot = ad.AnnData(
-        X=sp.csr_matrix((adata.n_obs, adata.n_vars), dtype=np.float32),
-        obs=adata.obs.copy() if hasattr(adata.obs, 'copy') else pd.DataFrame(adata.obs),
-    )
-    adata_plot.obsm["X_umap"] = np.asarray(adata.obsm[basis])
-    
-    # Copy uns['umap'] if present
-    if "umap" in adata.uns:
-        adata_plot.uns["umap"] = dict(adata.uns["umap"])
-    
+        adata_plot.obsm["X_umap"] = np.asarray(adata.obsm[basis])
+
+        # Copy uns['umap'] if present
+        if "umap" in adata.uns:
+            adata_plot.uns["umap"] = dict(adata.uns["umap"])
+    finally:
+        # The file is not left open, least of all by a call that failed:
+        # the next write to it would be refused.
+        if opened is not None:
+            opened.file.close()
+
     return sc.pl.umap(
         adata_plot,
         color=color,

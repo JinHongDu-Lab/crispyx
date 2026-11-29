@@ -1117,14 +1117,37 @@ def copykat(
             )
             n_kept, n_windows = len(window_of), len(windows)
 
-            # Before the second pass, not after it: the result, with one
-            # batch's rows of it for the clustering, has to fit.
+            # Before the second pass, not after it: what the steps after it
+            # hold has to fit. The cells kept so far bound those kept at the
+            # end. Throughout: the result with one batch's rows of it for the
+            # clustering, and a row of gene sums per group of a batch. On top,
+            # one step at a time: the largest batch's reference cells for
+            # their median, a block of the smoothed values read back, or
+            # Ward's distances.
             limit = _resolve_memory_limit_bytes(memory_limit_gb, name)
             result_bytes = 8.0 * n_obs * n_windows
             if result_bytes > limit:
                 raise MemoryError(
                     f"{name}: the values of {n_obs:,} cells on {n_windows:,} windows need "
                     f"{result_bytes / 1e9:.2f} GB, more than the {limit / 1e9:.2f} GB available: raise memory_limit_gb",
+                )
+            n_pairs = len(np.unique((batch * (n_groups + 1) + np.where(group < 0, n_groups, group))[kept]))
+            most_reference = np.bincount(batch[is_reference & kept], minlength=n_batches).max()
+            clustered = min(np.bincount(batch[kept], minlength=n_batches).max(), _WARD_CELLS)
+            steps = {
+                f"the median of a batch's {most_reference:,} reference cells (mark fewer cells as the reference)":
+                    4.0 * most_reference * n_kept,
+                f"a block of {_COPYKAT_ROWS:,} cells read back": 28.0 * _COPYKAT_ROWS * n_kept,
+                f"the distances between {clustered:,} cells for the clustering": 4.0 * clustered ** 2,
+            }
+            step = max(steps, key=steps.get)
+            held = result_bytes + 8.0 * n_pairs * n_kept
+            if held + steps[step] > limit:
+                raise MemoryError(
+                    f"{name}: beside {result_bytes / 1e9:.2f} GB for the result and "
+                    f"{8.0 * n_pairs * n_kept / 1e9:.2f} GB for the profiles of {n_pairs:,} groups (a groupby with "
+                    f"fewer groups takes less), {step} needs {steps[step] / 1e9:.2f} GB over {n_kept:,} genes, more "
+                    f"than the {limit / 1e9:.2f} GB available: raise memory_limit_gb",
                 )
             if chunk_size is None:
                 # The chunk densely over the smoothed genes, about five times
@@ -1201,23 +1224,11 @@ def copykat(
             cells_in = np.bincount(consensus, minlength=len(pairs))
             consensus_of = np.full(n_obs, -1, dtype=np.int64)
             consensus_of[kept] = consensus
-            # Beside the result: one batch's rows of it for the clustering, and the groups' sums.
-            room = _resolve_memory_limit_bytes(memory_limit_gb, name) - 2 * values.nbytes - 8.0 * len(pairs) * n_kept
-            if room < 0:
-                raise MemoryError(
-                    f"{name}: the profiles of {len(pairs):,} groups over {n_kept:,} genes need "
-                    f"{8.0 * len(pairs) * n_kept / 1e9:.2f} GB beside the result, more than memory_limit_gb leaves: "
-                    "raise it, or pass a groupby with fewer groups",
-                )
+            # What is left beside the result and the groups' sums (checked before the smoothing pass).
+            room = limit - 2 * values.nbytes - 8.0 * len(pairs) * n_kept
             baseline = np.empty((n_batches, n_kept))
             reference_cells = [np.flatnonzero((batch == b) & is_reference & kept) for b in range(n_batches)]
             largest = max(cells.size for cells in reference_cells)
-            if 4.0 * largest * n_kept > room:
-                raise MemoryError(
-                    f"{name}: the median of the {largest:,} reference cells of a batch over {n_kept:,} genes needs "
-                    f"{4.0 * largest * n_kept / 1e9:.2f} GB, more than the {room / 1e9:.2f} GB available: raise "
-                    "memory_limit_gb, or mark fewer cells as the reference",
-                )
             together = sum(cells.size for cells in reference_cells) + largest  # with one batch's copy
             if n_batches > 1 and 4.0 * together * n_kept <= room:
                 # Every batch's reference cells in one read of the file, whatever the order of the batches in it.

@@ -194,7 +194,8 @@ def test_arguments_and_memory_are_checked_before_the_passes(tmp_path, monkeypatc
     monkeypatch.setattr(cnv, "_dlm_smooth", lambda *a: pytest.fail("the smoothing pass ran"))
     for limit, message in [
         (1_000, rf"the values of 700 cells on {windows} windows need 0.00 GB, more than the 0.00 GB available"),
-        (8 * 700 * windows + 1_000, r"256 cells over [\d,]+ genes need about 0.0\d GB beside 0.00 GB for the result"),
+        (8 * 700 * windows + 1_000, r"beside 0.00 GB for the result and 0.00 GB for the profiles of 1 groups .*, "
+                                     r"a block of 2,048 cells read back needs 0.\d+ GB over [\d,]+ genes"),
     ]:
         monkeypatch.setattr(cnv, "_resolve_memory_limit_bytes", lambda *a, limit=limit: limit)
         with pytest.warns(UserWarning, match="CopyKAT asks for 7,000"), pytest.raises(MemoryError, match=message):

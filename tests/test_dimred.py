@@ -691,14 +691,23 @@ def test_a_second_graph_embedding_and_clusters_beside_the_first(tmp_path):
     with pytest.raises(ValueError, match="X_umap_none not found"):
         cx.pl.umap(path, basis="X_umap_none", show=False)
     # The embedding's key is not the graph's: its parameters would replace the graph's record.
-    with pytest.raises(ValueError, match="key_added='alt' is the key of a neighbour graph"):
+    with pytest.raises(ValueError, match="'alt' is the key of a neighbour graph"):
         cx.tl.umap(path, neighbors_key="alt", key_added="alt")
     copied = neighbors(cx.read_h5ad_ondisk(path), n_neighbors=5, method="sklearn", use_rep="X_alt", key_added="five",
                        copy=True, show_progress=False)
     assert "five" in copied.uns and "five" not in ad.read_h5ad(path).uns
     # Nor the key of another graph in the file.
-    with pytest.raises(ValueError, match="key_added='neighbors' is the key of a neighbour graph"):
+    with pytest.raises(ValueError, match="'neighbors' is the key of a neighbour graph"):
         cx.tl.umap(path, neighbors_key="alt", key_added="neighbors")
+    with pytest.raises(ValueError, match="key_added='X_alt' is the representation the graph was built on"):
+        cx.tl.umap(path, neighbors_key="alt", key_added="X_alt")
+    with pytest.raises(ValueError, match="key_added='alt' is the key of a neighbour graph: the clusters'"):
+        cx.tl.leiden(path, neighbors_key="alt", key_added="alt")
+    # A failed plot does not keep the file open: the next write goes through.
+    with pytest.raises(ValueError, match="X_umap_none not found") as failed:
+        cx.pl.umap(path, basis="X_umap_none", show=False)
+    cx.pp.neighbors(path, n_neighbors=10, method="sklearn", use_rep="X_alt", key_added="alt", show_progress=False)
+    del failed
     # The graph's representation gone from the file: a random start, not Scanpy's lookup failing.
     with h5py.File(path, "a") as f:
         del f["obsm"]["X_alt"]
@@ -808,6 +817,18 @@ def test_keys_already_in_uns(tmp_path):
     cx.tl.umap(path, neighbors_key="alt", key_added="X_umap_alt")
     with pytest.raises(ValueError, match="key_added='X_umap_alt' is taken in uns by something that is not a neighbour"):
         cx.pp.neighbors(path, n_neighbors=5, method="sklearn", key_added="X_umap_alt", show_progress=False)
+    # "neighbors" is the default key: plain obsp names, which the default umap and leiden read.
+    cx.pp.neighbors(path, n_neighbors=10, method="sklearn", key_added="neighbors", show_progress=False)
+    stored = ad.read_h5ad(path)
+    assert stored.uns["neighbors"]["connectivities_key"] == "connectivities" and "neighbors_distances" not in stored.obsp
+    cx.tl.leiden(path)
+    # A graph under the embedding's default key: the default umap would replace its record.
+    cx.pp.neighbors(path, n_neighbors=10, method="sklearn", key_added="umap", show_progress=False)
+    with pytest.raises(ValueError, match="'umap' is the key of a neighbour graph"):
+        cx.tl.umap(path, neighbors_key="umap")
+    with pytest.raises(ValueError, match="'umap' is the key of a neighbour graph"):
+        cx.tl.umap(path)
+    cx.tl.umap(path, neighbors_key="umap", key_added="X_umap_own")
     memory = ad.AnnData(sparse.csr_matrix((len(pcs), 5)), obsm={"X_pca": pcs}, uns={"note": "hello"})
     neighbors(memory, n_neighbors=10, method="sklearn", show_progress=False)
     umap(memory, key_added="note")  # a string entry is not a graph: no error from looking inside it

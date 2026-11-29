@@ -694,6 +694,8 @@ def neighbors(
             f"Available keys: {list(adata.obsm.keys())}"
         )
     
+    if key_added == "neighbors":  # the default key, whose obsp entries have no prefix (as Scanpy reads them)
+        key_added = None
     if key_added is not None and key_added in adata.uns and not _is_graph(adata.uns[key_added]):
         raise ValueError(
             f"key_added={key_added!r} is taken in uns by something that is not a neighbour graph, which the "
@@ -888,19 +890,23 @@ def umap(
     # Detect if this is a crispyx.AnnData wrapper (backed, with .path)
     is_crispyx_wrapper = isinstance(adata, CrispyxAnnData)
     
-    if key_added is not None and (
-        key_added == neighbors_key
-        or (key_added in adata.uns and _is_graph(adata.uns[key_added]))
-    ):
+    parameters_key = "umap" if key_added is None else key_added
+    if parameters_key == neighbors_key or (parameters_key in adata.uns and _is_graph(adata.uns[parameters_key])):
         raise ValueError(
-            f"key_added={key_added!r} is the key of a neighbour graph: the embedding's parameters would replace "
-            f"the graph's in uns. Give the embedding its own key (e.g. 'X_umap_{key_added}')."
+            f"{parameters_key!r} is the key of a neighbour graph: the embedding's parameters, stored under "
+            f"key_added ('umap' by default), would replace the graph's in uns. Give the embedding its own key "
+            f"(e.g. key_added='X_umap_{parameters_key}')."
         )
     # Check for neighbor graph
     if neighbors_key not in adata.uns:
         raise ValueError(
             f"'{neighbors_key}' not found in adata.uns. "
             f"Run cx.pp.neighbors() first."
+        )
+    if key_added is not None and key_added == dict(dict(adata.uns[neighbors_key]).get("params", {})).get("use_rep"):
+        raise ValueError(
+            f"key_added={key_added!r} is the representation the graph was built on: the embedding would replace "
+            "it in obsm. Give the embedding its own key."
         )
     
     # For backed data, we need to load neighbors into memory
@@ -1182,6 +1188,12 @@ def leiden(
     with h5py.File(path, "r") as f:
         if neighbors_key not in f.get("uns", {}):
             raise ValueError(f"uns[{neighbors_key!r}] not found; run cx.pp.neighbors first")
+        taken = f["uns"].get(key_added)
+        if key_added == neighbors_key or (isinstance(taken, h5py.Group) and "connectivities_key" in taken):
+            raise ValueError(
+                f"key_added={key_added!r} is the key of a neighbour graph: the clusters' parameters would replace "
+                "the graph's in uns. Give the clusters their own key."
+            )
         neighbors = read_elem(f["uns"][neighbors_key])
         graph_key = neighbors.get("connectivities_key", "connectivities")
         graph = read_elem(f["obsp"][graph_key])
