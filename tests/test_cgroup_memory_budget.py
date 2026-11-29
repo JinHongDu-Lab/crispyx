@@ -297,7 +297,7 @@ def test_a_small_limit_runs_with_the_real_footprint(tmp_path, monkeypatch):
                           verbose=False)
     back.close()
     assert (ad.read_h5ad(tmp_path / "csr.h5ad").X != x).nnz == 0
-    with pytest.raises(MemoryError, match="leaves nothing to work with"):
+    with pytest.raises(MemoryError, match="^convert_to_csc: memory_limit_gb=.* leaves nothing to work with"):
         convert_to_csc(path, output_path=tmp_path / "refused.h5ad", memory_limit_gb=footprint / 1e9 * 0.9,
                        verbose=False)
 
@@ -314,6 +314,18 @@ def test_a_worker_is_sized_without_the_callers_data(monkeypatch):
 
     monkeypatch.setattr(_memory.subprocess, "run", no_interpreter)
     assert _memory._worker_base_mb.__wrapped__() == pytest.approx(20e3)
+
+
+def test_a_single_worker_does_not_probe_the_worker_size(monkeypatch):
+    """The probe is a process of its own, inside the job's memory: none
+    when no worker runs."""
+    from crispyx.de import _apeglm_worker_count
+
+    def probe():
+        raise AssertionError("probed")
+
+    monkeypatch.setattr("crispyx.de._worker_base_mb", probe)
+    assert _apeglm_worker_count(1, 10_000, 64, None) == 1
 
 
 def test_no_cgroup_leaves_every_budget_untouched(monkeypatch):

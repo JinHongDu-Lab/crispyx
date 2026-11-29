@@ -2275,6 +2275,10 @@ def nb_glm_test(
         control_expr_counts = control_summary.nnz
         control_total = control_summary.total
     else:
+        # Each worker's own imports, measured by a probe process: only when
+        # workers can run, and before the controls are loaded, so the probe
+        # does not add to the job at its fullest.
+        worker_base_mb = _worker_base_mb() if _resolve_n_jobs(n_jobs) > 1 else 0.0
         # CSC, so that a fit takes a block of genes without copying the rest;
         # in the file's dtype (a fit densifies its gene blocks to float64).
         control_matrix = read_rows_csc(path, np.flatnonzero(control_mask))
@@ -2426,8 +2430,6 @@ def nb_glm_test(
         largest_fit_cells = control_n + max_group_size * targets_per_fit
         block_cell_bytes = largest_fit_cells * 8 * _DENSE_ARRAYS_PER_FIT
         min_block_mb = block_cell_bytes * _MIN_BLOCK_GENES / 1e6
-
-        worker_base_mb = _worker_base_mb()  # each worker's own imports
 
         def block_genes_for(workers: int) -> int:
             share_mb = usable_mb / workers - fit_sparse_mb - worker_base_mb
@@ -4900,9 +4902,12 @@ def _apeglm_worker_count(
     the parent (its default ``pre_dispatch="2*n_jobs"``), so each worker
     accounts for three batches in all.
     """
+    requested = _resolve_n_jobs(n_jobs)
+    if requested <= 1:
+        return 1  # no workers, so no probe of their size (_worker_base_mb)
     per_worker_mb = _worker_base_mb() + (3 * 4 * batch_size + 8) * n_cells * 8 / 1e6
     return min(
-        _resolve_n_jobs(n_jobs),
+        requested,
         _estimate_max_workers(
             n_cells,
             1,
@@ -5235,17 +5240,19 @@ def shrink_lfc(
         if len(control_idx) == 0:
             backed.file.close()
             raise ValueError(f"No control cells found with label '{control_label}'")
-        # Load control cells once (they're reused for all perturbations)
-        control_counts = backed.X[control_idx, :]
-        control_counts = control_counts.toarray() if sp.issparse(control_counts) else np.asarray(control_counts)
-        control_size_factors = size_factors_all[control_idx]
         pert_rows = _group_row_indices(labels, candidates)
         # Workers sized once, for the largest comparison: probing free
-        # memory per perturbation would cost thousands of probes.
+        # memory per perturbation would cost thousands of probes. Sized
+        # before the controls are loaded, as the size probe is a process of
+        # its own.
         largest_pert = max((len(rows) for rows in pert_rows.values()), default=0)
         apeglm_jobs = _apeglm_worker_count(
             n_jobs, len(control_idx) + largest_pert, batch_size, memory_limit_gb,
         )
+        # Load control cells once (they're reused for all perturbations)
+        control_counts = backed.X[control_idx, :]
+        control_counts = control_counts.toarray() if sp.issparse(control_counts) else np.asarray(control_counts)
+        control_size_factors = size_factors_all[control_idx]
         n_control = len(control_idx)
 
         def shrink_rows(rows: dict[str, np.ndarray], first: int) -> tuple[np.ndarray, np.ndarray]:

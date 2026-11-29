@@ -2017,6 +2017,8 @@ def _selected_columns(matrix, columns: np.ndarray) -> sp.csr_matrix:
     one. Memory: the result and one chunk."""
     columns = np.asarray(columns, dtype=np.int64)
     n_obs, n_vars = matrix.shape
+    if n_obs == 0:  # no chunks to stack
+        return sp.csr_matrix((0, columns.size), dtype=matrix.dtype)
     if _detect_backed_sparse_format(matrix) != "csc":
         chunks = iter_matrix_chunks(
             None, axis=0, matrix=matrix, chunk_size=calculate_optimal_chunk_size(n_obs, n_vars), convert_to_dense=False,
@@ -4041,14 +4043,14 @@ def collapse_genes(
     return AnnData(output_path)
 
 
-def _conversion_buffer_budget_bytes(memory_limit_gb: float | None) -> float:
+def _conversion_buffer_budget_bytes(memory_limit_gb: float | None, name: str | None = None) -> float:
     """Bytes the CSR<->CSC converters may hold in their output buffers.
 
     Half of the call's budget (:func:`_resolve_memory_limit_bytes`: the
     limit less what the process held once crispyx was imported, capped by what the job will grant);
     the other half is headroom for the per-chunk working set.
     """
-    return 0.5 * _resolve_memory_limit_bytes(memory_limit_gb)
+    return 0.5 * _resolve_memory_limit_bytes(memory_limit_gb, name)
 
 
 def _contiguous_bands(
@@ -4717,7 +4719,7 @@ def convert_to_csc(
     bands = _contiguous_bands(
         col_nnz,
         per_item_bytes=value_dtype.itemsize + np.dtype(row_dtype).itemsize,
-        budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb),
+        budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb, "convert_to_csc"),
     )
     with _replace_on_success(output_path) as partial:
         _write_sparse_skeleton(
@@ -5638,7 +5640,7 @@ def convert_to_csr(
             bands = _contiguous_bands(
                 row_nnz,
                 per_item_bytes=value_dtype.itemsize + np.dtype(col_dtype).itemsize,
-                budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb),
+                budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb, "convert_to_csr"),
             )
             _transpose_in_bands(
                 partial, output_path,

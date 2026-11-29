@@ -704,7 +704,7 @@ def scrublet(
             rows = np.flatnonzero(selected)
             # Taken before the cells are loaded: the detected headroom would
             # already leave them out, and the estimate counts them.
-            budget = _scrublet_budget(memory_limit_gb) if check else None
+            budget = _resolve_memory_limit_bytes(memory_limit_gb, "pp.scrublet") if check else None
             cells = ad.AnnData(_selected_rows(matrix, selected), obs=pd.DataFrame(index=obs.index[rows]))
             if check:
                 _check_scrublet_memory(
@@ -747,7 +747,7 @@ def _check_scrublet_counts(matrix, used: np.ndarray, batches: np.ndarray, memory
     selection on the loaded batch, is checked as each batch is loaded."""
     row_nnz = np.diff(matrix.group["indptr"][:])
     per_count = matrix.group["data"].dtype.itemsize + matrix.group["indices"].dtype.itemsize
-    budget = _scrublet_budget(memory_limit_gb)
+    budget = _resolve_memory_limit_bytes(memory_limit_gb, "pp.scrublet")
     for batch in pd.unique(batches[used]):
         cells = used & (batches == batch)
         nnz = int(row_nnz[cells].sum())
@@ -761,13 +761,6 @@ def _check_scrublet_counts(matrix, used: np.ndarray, batches: np.ndarray, memory
                 "scored). Raise memory_limit_gb, or score fewer cells at a time (a finer batch_key, such as the "
                 "capture lane, since doublets form within one)."
             )
-
-
-def _scrublet_budget(memory_limit_gb) -> float:
-    try:
-        return _resolve_memory_limit_bytes(memory_limit_gb)
-    except MemoryError as err:
-        raise MemoryError(f"pp.scrublet: {err}") from None
 
 
 def _check_scrublet_memory(cells: ad.AnnData, scrublet_kwargs: dict, budget: float, where: str) -> None:

@@ -8,7 +8,7 @@ import csv
 import os
 import re
 import tempfile
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import Iterator, Literal, Sequence
 
@@ -420,7 +420,7 @@ def infercnv(
                 # (the values, their differences, clipped, and the indexing),
                 # in a quarter of the budget; the 256 cells the sums need in
                 # all of it.
-                budget = _resolve_memory_limit_bytes(memory_limit_gb)
+                budget = _resolve_memory_limit_bytes(memory_limit_gb, name)
                 per_cell = 32 * len(columns)
                 if per_cell * _SUM_ROWS > budget:
                     raise MemoryError(
@@ -553,8 +553,10 @@ def infercnv(
                 finished = read_back()
 
             # Profiles go to a scratch file beside the input, copied in once
-            # complete: a run killed part way leaves the file as it was.
-            with h5py.File(scratch, "w") if inplace else nullcontext() as out:
+            # complete: a run killed part way leaves the file as it was. The
+            # reader is closed on an error too, so its scratch file can be
+            # deleted (Windows refuses an open one).
+            with closing(finished), (h5py.File(scratch, "w") if inplace else nullcontext()) as out:
                 for values in finished:
                     block = sp.csr_matrix(values.astype(np.float32, copy=False))
                     if inplace:

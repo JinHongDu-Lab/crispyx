@@ -48,10 +48,13 @@ def _control_genes(
     if len(outside):
         raise ValueError(f"{name}: listed genes must be in gene_pool; not there: {', '.join(map(str, outside[:5]))}"
                          + (", ..." if len(outside) > 5 else ""))
-    keep_ctrl_in_obs_cut = False if ctrl_as_ref else obs_cut.index.isin(gene_list)
+    # Scanpy writes this as ``~False`` for ctrl_as_ref, a bitwise not on a
+    # bool that Python 3.12 deprecates; the listed genes are left out here
+    # only without ctrl_as_ref.
+    candidates = obs_cut if ctrl_as_ref else obs_cut[~obs_cut.index.isin(gene_list)]
     control = pd.Index([], dtype="string")
     for cut in np.unique(obs_cut.loc[gene_list]):
-        r_genes = obs_cut[(obs_cut == cut) & ~keep_ctrl_in_obs_cut].index
+        r_genes = candidates[candidates == cut].index
         if len(r_genes) == 0:
             _messages.warn(name, f"no control genes for bin {cut}: the gene pool ({len(gene_pool)} genes) is too small")
         if ctrl_size < len(r_genes):

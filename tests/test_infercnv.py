@@ -144,7 +144,7 @@ def test_a_memory_limit_too_small_for_a_block_is_an_error(tmp_path, monkeypatch)
     from crispyx import cnv
 
     path, _ = _tumour(tmp_path)
-    monkeypatch.setattr(cnv, "_resolve_memory_limit_bytes", lambda limit: 1e6)
+    monkeypatch.setattr(cnv, "_resolve_memory_limit_bytes", lambda limit, name=None: 1e6)
     with pytest.raises(MemoryError, match=r"256 cells over [\d,]+ genes need about 0.01 GB, more than the 0.00 GB"):
         cx.tl.infercnv(path, memory_limit_gb=1, inplace=False, verbose=False)
     cx.tl.infercnv(path, chunk_size=256, inplace=False, verbose=False)
@@ -335,8 +335,11 @@ def test_chromosome_heatmap(tmp_path):
     lines = [sorted(seg[0][1] for seg in c.get_segments()) for c in axes["heatmap_ax"].collections]
     assert sorted(dict(ad.read_h5ad(path).uns["cnv"]["chr_pos"]).values())[1:] in lines
     plt.close("all")
-    with pytest.raises(ValueError, match="batch needs batch_key"):
-        cx.pl.chromosome_heatmap(path, "type", batch="s2")
+    for kwargs in ({"batch": "s2"}, {"batch_key": "sample"}):
+        with pytest.raises(ValueError, match="pass batch and batch_key together"):
+            cx.pl.chromosome_heatmap(path, "type", **kwargs)
+    with pytest.raises(KeyError, match="obs has no column 'sampel'"):
+        cx.pl.chromosome_heatmap(path, "type", batch="s2", batch_key="sampel")
 
 
 def test_a_reference_array_and_a_layer(tmp_path):

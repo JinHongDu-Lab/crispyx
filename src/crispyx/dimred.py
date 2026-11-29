@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 from . import _messages
 from ._checkpoint import _create_progress_context
+from . import _memory
 from ._memory import _given_limit_bytes, _resolve_memory_limit_bytes
 from .data import (
     _check_results_writable,
@@ -106,9 +107,13 @@ def _pca_chunk_size(
     exceeds the whole budget raises :class:`MemoryError` rather than being
     killed partway. When an explicit limit leaves less free now
     (:func:`_resolve_memory_limit_bytes`: less what the process holds, and
-    the job's headroom), the chunk is lowered to fit -- with a warning for
-    IncrementalPCA, whose result changes with it -- and only a method that
-    does not fit at ``min_chunk`` raises :class:`MemoryError`.
+    the job's headroom) because the session holds data, the choice is made
+    again with the same headroom, in half the budget less what is held: a
+    lower chunk, and ``auto`` turns to IncrementalPCA when the covariance
+    matrix no longer fits -- with a warning, as IncrementalPCA's result
+    changes with its chunk -- and only a method whose peak at ``min_chunk``
+    exceeds all that is free raises :class:`MemoryError`. crispyx's own
+    footprint changes neither.
     """
     if method not in ("auto", *PCA_METHODS):
         raise ValueError(f"method must be 'auto', 'covariance' or 'incremental', got {method!r}")
@@ -122,7 +127,8 @@ def _pca_chunk_size(
         return _pca_peak_bytes(method, n_vars, n_comps, chunk, scores, read_row_bytes)
 
     # Returned scores cost both methods the same, so they choose neither.
-    if method == "auto":
+    auto = method == "auto"
+    if auto:
         method = "covariance" if peak(min_chunk, "covariance", 0) <= usable else "incremental"
 
     if method == "covariance" and peak(min_chunk, method, 0) > budget:
@@ -142,10 +148,19 @@ def _pca_chunk_size(
 
     chunk = largest_chunk(usable)
     # Chosen from the limit as given, so the same file gets the same PCA.
-    # When the job has less free now, a smaller chunk: the same covariance
-    # PCA, but another IncrementalPCA result; refused only when even the
-    # smallest chunk does not fit, rather than killed partway.
-    if memory_limit_gb is not None and peak(chunk, method) > (free := _resolve_memory_limit_bytes(memory_limit_gb)):
+    # When data the session holds leaves less free now, the choice is made
+    # again with the same headroom (the room less what is held): a smaller
+    # chunk (the same covariance PCA, another IncrementalPCA result) and,
+    # for auto, IncrementalPCA when the covariance matrix no longer fits;
+    # refused only when even the smallest chunk exceeds all that is free,
+    # rather than killed partway.
+    free = None if memory_limit_gb is None else _resolve_memory_limit_bytes(memory_limit_gb, "pp.pca")
+    held = 0.0 if free is None else budget - _memory._baseline_bytes() - free
+    room = usable - held
+    if held > 0 and peak(chunk, method) > room:
+        given = (chunk, method)
+        if auto and method == "covariance" and peak(min_chunk, method, 0) > room:
+            method = "incremental"
         if peak(min_chunk, method) > free:
             raise MemoryError(
                 f"PCA with method={method!r} needs {peak(min_chunk, method) / 1e9:.1f} GB even in chunks of "
@@ -153,9 +168,10 @@ def _pca_chunk_size(
                 f"memory_limit_gb={memory_limit_gb:g}: free memory (data this session holds) or run PCA in a "
                 "fresh process."
             )
-        given, chunk = chunk, largest_chunk(free)
-        message = (f"chunks of {chunk} cells rather than the {given} memory_limit_gb={memory_limit_gb:g} gives, "
-                   f"as the process has {free / 1e9:.1f} GB free")
+        chunk = largest_chunk(room)
+        message = (f"method={method!r} in chunks of {chunk} cells rather than method={given[1]!r} in chunks of "
+                   f"{given[0]} that memory_limit_gb={memory_limit_gb:g} gives, as the process has "
+                   f"{free / 1e9:.1f} GB free")
         if method == "incremental":
             _messages.warn("pp.pca", message + ": IncrementalPCA's result differs from a run with the room")
         else:

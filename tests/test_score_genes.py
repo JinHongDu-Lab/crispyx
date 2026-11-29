@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import anndata as ad
 import h5py
 import numpy as np
@@ -42,7 +44,10 @@ def test_score_genes_matches_scanpy(tmp_path, fmt, ctrl_as_ref):
     genes = S_GENES + ["absent"]
     expected = adata.copy()
     sc.tl.score_genes(expected, genes, ctrl_size=30, ctrl_as_ref=ctrl_as_ref, random_state=3)
-    with pytest.warns(UserWarning, match="1 genes of 'score' are not in var_names"):
+    # Scanpy's ``~False`` (a bitwise not on a bool, deprecated from Python
+    # 3.12) is not copied.
+    with pytest.warns(UserWarning, match="1 genes of 'score' are not in var_names"), warnings.catch_warnings():
+        warnings.filterwarnings("error", message="Bitwise inversion")
         cx.tl.score_genes(path, genes, ctrl_size=30, ctrl_as_ref=ctrl_as_ref, random_state=3, chunk_size=97,
                           verbose=False)
     np.testing.assert_allclose(cx.load_obs(path)["score"], expected.obs["score"], rtol=1e-12, atol=1e-12)

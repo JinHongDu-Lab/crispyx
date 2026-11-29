@@ -503,7 +503,7 @@ def _given_limit_bytes(memory_limit_gb: float | None) -> float:
     return memory_limit_gb * 1e9 if ceiling is None else min(memory_limit_gb * 1e9, ceiling)
 
 
-def _resolve_memory_limit_bytes(memory_limit_gb: float | None) -> float:
+def _resolve_memory_limit_bytes(memory_limit_gb: float | None, name: str | None = None) -> float:
     """The bytes a call may allocate, in bytes.
 
     *memory_limit_gb* is the limit on the whole process, as a job's
@@ -519,6 +519,8 @@ def _resolve_memory_limit_bytes(memory_limit_gb: float | None) -> float:
     ----------
     memory_limit_gb
         Memory limit of the process in gigabytes, or ``None`` for auto-detect.
+    name
+        The function asking, named in the :class:`MemoryError`.
 
     Returns
     -------
@@ -538,7 +540,8 @@ def _resolve_memory_limit_bytes(memory_limit_gb: float | None) -> float:
     baseline = _baseline_bytes()
     if baseline >= memory_limit_gb * 1e9:
         raise MemoryError(
-            f"memory_limit_gb={memory_limit_gb:g} leaves nothing to work with: the process held "
+            ("" if name is None else f"{name}: ")
+            + f"memory_limit_gb={memory_limit_gb:g} leaves nothing to work with: the process held "
             f"{baseline / 1e9:.2f} GB of it once crispyx was imported. The limit is the whole process's; raise it."
         )
     granted = _granted_bytes()

@@ -1611,9 +1611,11 @@ def plot_chromosome_heatmap(
         if groupby not in obs.columns:
             raise KeyError(f"pl.chromosome_heatmap: obs has no column {groupby!r}")
         rows = np.arange(len(obs))
+        if (batch is None) != (batch_key is None):
+            raise ValueError("pl.chromosome_heatmap: pass batch and batch_key together")
         if batch is not None:
-            if batch_key is None:
-                raise ValueError("pl.chromosome_heatmap: batch needs batch_key")
+            if batch_key not in obs.columns:
+                raise KeyError(f"pl.chromosome_heatmap: obs has no column {batch_key!r}")
             rows = rows[(obs[batch_key] == batch).to_numpy()]
             if not len(rows):
                 raise ValueError(f"pl.chromosome_heatmap: obs[{batch_key!r}] has no {batch!r}")

@@ -263,7 +263,7 @@ def test_scrublet_takes_each_budget_before_loading_the_sample(tmp_path, monkeypa
 
     path, _ = _doublet_data(tmp_path, "csc")
     order, load = [], qc._selected_rows
-    monkeypatch.setattr(qc, "_scrublet_budget", lambda limit: order.append("budget") or 1e12)
+    monkeypatch.setattr(qc, "_resolve_memory_limit_bytes", lambda limit, name=None: order.append("budget") or 1e12)
     monkeypatch.setattr(qc, "_selected_rows", lambda *a: order.append("load") or load(*a))
     cx.pp.scrublet(path, batch_key="sample", memory_limit_gb=8, inplace=False, verbose=False, **EXACT)
     assert order == ["budget", "load"] * 2

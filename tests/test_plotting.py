@@ -201,6 +201,12 @@ def test_plot_data_holds_only_the_listed_genes(tmp_path, fmt):
     np.testing.assert_allclose(by_symbol.X.toarray(), adata[:, ["g30"]].X.toarray())
     with pytest.raises(KeyError, match="not in var_names: nope"):
         _plot_adata(path, ["g1", "nope"], [], gene_symbols=None, **kw)
+    # A file with no cells gives no rows, not an error from stacking none.
+    empty = tmp_path / f"empty_{fmt}.h5ad"
+    adata[:0].copy().write_h5ad(empty) if fmt == "csr" else ad.AnnData(
+        np.zeros((0, adata.n_vars), np.float32) if fmt == "dense" else sp.csc_matrix((0, adata.n_vars)),
+        obs=adata.obs.iloc[:0], var=adata.var).write_h5ad(empty)
+    assert _plot_adata(empty, ["g7", "g2"], ["cluster"], gene_symbols=None, **kw).shape == (0, 2)
 
 
 def test_dotplot_matches_scanpy(tmp_path):
