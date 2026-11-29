@@ -33,6 +33,7 @@ from . import _memory
 from ._memory import _given_limit_bytes, _resolve_memory_limit_bytes
 from .data import (
     _check_results_writable,
+    _close_wrappers_on,
     _results_open_elsewhere,
     iter_matrix_chunks,
     load_obs,
@@ -921,7 +922,12 @@ def umap(
         if rep in adata.obsm:
             obsm_dict[rep] = np.asarray(adata.obsm[rep])
         else:
+            # Scanpy would look the representation up by the graph's
+            # parameters and fail: without them it takes the placeholder X.
             init_pos = "random"
+            neighbors_uns["params"] = {
+                k: v for k, v in dict(neighbors_uns.get("params", {})).items() if k not in ("use_rep", "n_pcs")
+            }
             logger.info(f"{rep} not found, using random initialization for UMAP")
         
         adata_mem = anndata.AnnData(
@@ -1065,6 +1071,9 @@ def harmony_integrate(
     name = "pp.harmony_integrate"
     path = resolve_path_to_update(data, "obsm", has_inplace=False)
     keys = [key] if isinstance(key, str) else list(key)
+    # Before the run, not after it: a file that could not take the result.
+    _close_wrappers_on(path)
+    _check_results_writable(path, None, name, "work on a copy of the file")
     obs = load_obs(path)
     absent = [k for k in keys if k not in obs.columns]
     if absent:
@@ -1085,8 +1094,7 @@ def harmony_integrate(
         corrected = corrected.T
     if corrected.shape != components.shape:
         raise RuntimeError(f"{name}: harmonypy returned {result.Z_corr.shape} components for {components.shape}")
-    if isinstance(data, CrispyxAnnData):
-        data.close()
+    _close_wrappers_on(path)
     write_obsm_to_h5ad(path, adjusted_basis, corrected.astype(components.dtype, copy=False))
 
 

@@ -149,9 +149,51 @@ def test_batches_are_run_apart_and_chunks_do_not_matter(tmp_path, monkeypatch):
     assert (sampled.obs["copykat_pred"].to_numpy() == np.where(kind == "normal", "diploid", "aneuploid")).all()
 
 
+def test_groups_that_occur_and_cells_without_one(tmp_path):
+    """The consensus profiles are those of the batch and group pairs that
+    occur; a cell without a group still gets its values and call."""
+    path, obs, _ = _tumour(tmp_path)
+    plain = _run(path, batch_key="sample", groupby="kind")
+    # Each sample its own group labels: 6 pairs of 2 x 6, none shared.
+    cx.write_obs(path, obs.assign(own=obs["sample"] + "_" + obs["kind"]))
+    own = _run(path, batch_key="sample", groupby="own")
+    np.testing.assert_array_equal(own.obsm["X_copykat"], plain.obsm["X_copykat"])
+    unlabelled = obs.assign(own=(obs["sample"] + "_" + obs["kind"]).where(np.arange(len(obs)) % 5 > 0))
+    cx.write_obs(path, unlabelled)
+    some = _run(path, batch_key="sample", groupby="own")
+    assert (some.obs["copykat_pred"] != "not defined").all()
+    assert (some.obs["copykat_pred"].to_numpy() == plain.obs["copykat_pred"].to_numpy()).mean() > 0.99
+    cx.write_obs(path, obs.assign(own=np.nan))  # no group at all: each batch as one
+    assert (_run(path, batch_key="sample", groupby="own").obs["copykat_pred"] != "not defined").all()
+
+
+def test_a_chromosome_with_too_few_genes_is_left_out(tmp_path):
+    """Fewer genes than a cell must detect there would leave every cell out."""
+    path, _, var = _tumour(tmp_path)
+    var = var.copy()
+    var.loc[var.index[:3], "chromosome"] = "chr7"
+    cx.write_var(path, var)
+    with pytest.warns(UserWarning, match="chr7 left out: fewer than n_gene_chr=5 genes"):
+        cx.tl.copykat(path, reference_key="known", reference_cat="normal", min_reference_cells=50, verbose=False)
+    stored = ad.read_h5ad(path)
+    assert "chr7" not in stored.uns["copykat"]["chr_pos"] and (stored.obs["copykat_pred"] != "not defined").all()
+
+
 def test_copykat_errors(tmp_path):
     path, _, var = _tumour(tmp_path)
     kwargs = {"reference_key": "known", "reference_cat": "normal", "verbose": False}
+    with pytest.raises(ValueError, match=r"obs\['known'\] has no \['nromal'\]"):
+        cx.tl.copykat(path, reference_key="known", reference_cat=["normal", "nromal"], verbose=False)
+    normalised = tmp_path / "lognorm.h5ad"
+    adata = ad.read_h5ad(path)
+    adata.X = adata.X.log1p()
+    adata.write_h5ad(normalised)
+    with pytest.raises(ValueError, match="the matrix holds values that are not counts"):
+        cx.tl.copykat(normalised, **kwargs)
+    adata.var_names = ["g0", *adata.var_names[:-1]]
+    adata.write_h5ad(normalised)
+    with pytest.raises(ValueError, match="var_names are not unique"):
+        cx.tl.copykat(normalised, **kwargs)
     with pytest.raises(KeyError, match="obs has no column 'cluster'"):
         cx.tl.copykat(path, groupby="cluster", **kwargs)
     with pytest.raises(ValueError, match=r"fewer than min_reference_cells=1000 reference cells in all cells \(\d+\)"):

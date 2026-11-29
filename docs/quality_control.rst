@@ -612,8 +612,9 @@ profiles that are constant between breakpoints, and calls each cell
      - What crispyx does
    * - Cells and genes
      - Cells with fewer than 200 detected genes, or fewer than 5 on a
-       chromosome, are ``not defined``; genes detected in under 5% of the
-       cells are left out (under 10% after smoothing).
+       chromosome, are ``not defined``, with values of 0 (take them out of
+       a grouping before ``cnv_summary``); genes detected in under 5% of
+       the cells are left out (under 10% after smoothing).
    * - Transform and smooth
      - ``log(sqrt(x) + sqrt(x + 1))``, each cell centred on its mean, then
        smoothed along each chromosome by a first-order dynamic linear model.

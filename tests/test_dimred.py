@@ -696,6 +696,11 @@ def test_a_second_graph_embedding_and_clusters_beside_the_first(tmp_path):
     copied = neighbors(cx.read_h5ad_ondisk(path), n_neighbors=5, method="sklearn", use_rep="X_alt", key_added="five",
                        copy=True, show_progress=False)
     assert "five" in copied.uns and "five" not in ad.read_h5ad(path).uns
+    # The graph's representation gone from the file: a random start, not Scanpy's lookup failing.
+    with h5py.File(path, "a") as f:
+        del f["obsm"]["X_alt"]
+    cx.tl.umap(path, neighbors_key="alt", key_added="X_umap_random")
+    assert ad.read_h5ad(path).obsm["X_umap_random"].shape == (len(pcs), 2)
 
 
 def test_harmony_integrate_matches_harmonypy(tmp_path):
@@ -718,6 +723,11 @@ def test_harmony_integrate_matches_harmonypy(tmp_path):
     cx.pp.harmony_integrate(cx.read_h5ad_ondisk(path), ("batch", "lane"), adjusted_basis="X_h2", max_iter_harmony=2,
                             sigma=0.2, verbose=False)
     assert ad.read_h5ad(path).obsm["X_h2"].shape == pcs.shape
+    # Another crispyx AnnData on the file is closed for the write, not left to fail it after the run.
+    other = cx.read_h5ad_ondisk(path)
+    assert len(other.obs) == len(pcs)
+    cx.pp.harmony_integrate(str(path), "batch", adjusted_basis="X_h3", max_iter_harmony=1, verbose=False)
+    assert ad.read_h5ad(path).obsm["X_h3"].shape == pcs.shape
     with pytest.raises(KeyError, match="obs has no column 'sample'"):
         cx.pp.harmony_integrate(path, "sample", verbose=False)
     with pytest.raises(KeyError, match="obsm has no 'X_none'; run cx.pp.pca first"):
