@@ -214,6 +214,12 @@ B batches or strata, k principal components.
        ``holdout_key``, 8 bytes per gene for each held-out group. On disk,
        the profiles before the threshold (4 bytes per cell and window).
      - Chunk size
+   * - ``copykat``
+     - A chunk of cells dense over the kept genes (about 40 bytes per cell
+       and gene); one batch's reference cells over them (4 bytes each) for
+       the median; the cells x windows result. On disk, the smoothed values
+       (4 bytes per cell and kept gene).
+     - Chunk size
    * - ``pl.dotplot``, ``pl.violin``
      - The plotted genes for every cell, sparse; the ``obs`` columns drawn.
      - No

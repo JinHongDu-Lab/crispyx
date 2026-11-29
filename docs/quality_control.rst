@@ -589,3 +589,57 @@ The other cells are compared with the whole reference as before. In a
 screen whose reference is the non-targeting cells, ``holdout_key`` set to
 the guide column gives the same null per non-targeting guide. Memory also
 holds a row of gene sums per held-out group.
+
+A second method on the same file, from raw counts: :func:`crispyx.tl.copykat`
+follows CopyKAT (Gao et al., 2021) with known normal cells. It gives
+profiles that are constant between breakpoints, and calls each cell
+``aneuploid`` or ``diploid``:
+
+.. code-block:: python
+
+   cx.tl.copykat("counts.h5ad", reference_key="cell_type", reference_cat=["T cell", "B cell"],
+                 batch_key="sample_id", groupby="leiden")
+   # obs["copykat_pred"]; obsm["X_copykat"]: cells x windows of 25 genes;
+   # uns["copykat"]: windows, each sample's segments, the two clusters and their shares of reference cells
+   cx.tl.cnv_summary("counts.h5ad", "leiden", batch_key="sample_id", use_rep="copykat")
+   cx.pl.chromosome_heatmap("counts.h5ad", "leiden", batch="S1", batch_key="sample_id", use_rep="copykat")
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Step
+     - What crispyx does
+   * - Cells and genes
+     - Cells with fewer than 200 detected genes, or fewer than 5 on a
+       chromosome, are ``not defined``; genes detected in under 5% of the
+       cells are left out (under 10% after smoothing).
+   * - Transform and smooth
+     - ``log(sqrt(x) + sqrt(x + 1))``, each cell centred on its mean, then
+       smoothed along each chromosome by a first-order dynamic linear model.
+   * - Baseline
+     - The median of a batch's reference cells, gene by gene.
+   * - Breakpoints
+     - On the mean profile of each ``groupby`` group of a batch: adjacent
+       windows of 25 genes whose Gamma posteriors (a Poisson-Gamma model of
+       the window's mean ratio) are more than ``ks_cut`` apart in
+       Kolmogorov-Smirnov distance.
+   * - Values
+     - Per cell and segment, the log posterior mean of the segment's genes,
+       centred on the cell.
+   * - Call
+     - A batch's cells cut in two clusters (Ward linkage, Euclidean
+       distance); the one richer in reference cells is ``diploid``.
+
+It is written from the publication, not from the R package (whose GPL-2
+licence does not allow its code in crispyx): where the paper gives no
+value (the smoothing variances, the Gamma prior, how groups for the
+breakpoints are formed), the docstring states crispyx's choice, and results
+agree with CopyKAT's in kind, not to the digit. Two differences are by
+design: the posterior is used in closed form, so there is no sampling noise;
+and the groups are yours (``groupby``) and the normal cells known, where
+CopyKAT clusters every pair of cells, which does not scale. As in CopyKAT
+there is one cut in two: a subclone far from the rest of a tumour can fall
+on the diploid side, which a summary by cluster shows. The counts are read
+twice; the smoothed values go to a scratch file (4 bytes per cell and kept
+gene).

@@ -1,0 +1,165 @@
+"""tl.copykat: CopyKAT's method with known normal cells, streamed."""
+
+from __future__ import annotations
+
+import anndata as ad
+import numpy as np
+import pandas as pd
+import pytest
+import scipy.sparse as sp
+
+import crispyx as cx
+from crispyx import cnv
+
+
+def _tumour(tmp_path, n: int = 700, per_chromosome: int = 400, seed: int = 0):
+    """Counts of 300 normal cells, 250 with chr3 gained and the first half of
+    chr5 lost, 150 with chr6 gained as well; six chromosomes; some of the
+    normal cells marked as the known reference."""
+    rng = np.random.default_rng(seed)
+    names = [f"chr{k}" for k in range(1, 7)]
+    g = per_chromosome * len(names)
+    chromosome = np.repeat(names, per_chromosome)
+    start = np.concatenate([np.sort(rng.choice(100_000_000, per_chromosome, replace=False)) for _ in names])
+    var = pd.DataFrame({"chromosome": chromosome, "start": start, "end": start + 5_000}, index=[f"g{j}" for j in range(g)])
+    kind = np.repeat(["normal", "a", "b"], [300, 250, 150])[:n]
+    ratio = {"normal": np.ones(g), "a": np.ones(g), "b": np.ones(g)}
+    for k in ("a", "b"):
+        ratio[k][chromosome == "chr3"] = 1.5
+        ratio[k][(chromosome == "chr5") & (np.arange(g) % per_chromosome < per_chromosome // 2)] = 0.5
+    ratio["b"][chromosome == "chr6"] = 1.5
+    counts = rng.poisson(rng.gamma(0.8, 1.5, g) * np.vstack([ratio[k] for k in kind]) * rng.uniform(0.6, 1.6, (n, 1)))
+    obs = pd.DataFrame({
+        "kind": kind,
+        "known": np.where((kind == "normal") & (rng.random(n) < 0.7), "normal", "other"),
+        "sample": np.where(rng.random(n) < 0.5, "s1", "s2"),
+    }, index=[f"c{i}" for i in range(n)])
+    path = tmp_path / "tumour.h5ad"
+    ad.AnnData(sp.csr_matrix(counts.astype(np.float32)), obs=obs, var=var).write_h5ad(path)
+    return path, obs, var
+
+
+def _run(path, **kwargs):
+    kwargs = {"reference_key": "known", "reference_cat": "normal", "min_reference_cells": 50, "verbose": False, **kwargs}
+    with pytest.warns(UserWarning, match="CopyKAT asks for 7,000"):
+        cx.tl.copykat(path, **kwargs)
+    return ad.read_h5ad(path)
+
+
+def test_smoothing_is_the_local_level_smoother():
+    """The banded solve gives the smoothed state of a random walk observed
+    with noise, as statsmodels' Kalman smoother does."""
+    sm = pytest.importorskip("statsmodels.api")
+    rng = np.random.default_rng(0)
+    y = np.cumsum(rng.normal(0, 0.1, 120)) + rng.normal(0, 1, 120)
+    model = sm.tsa.UnobservedComponents(y, "local level")
+    expected = model.smooth([1.0, 0.01]).smoothed_state[0]  # irregular and level variances
+    got = cnv._dlm_smooth(y[None, :], [0, 120], 0.01)[0]
+    np.testing.assert_allclose(got, expected, atol=1e-4)
+    # Stretches are smoothed apart; a single gene is left as it is.
+    apart = cnv._dlm_smooth(np.vstack([y, 2 * y]), [0, 50, 51, 120], 0.01)
+    np.testing.assert_allclose(apart[0, :50], cnv._dlm_smooth(y[None, :50], [0, 50], 0.01)[0])
+    assert apart[0, 50] == y[50] and np.allclose(apart[1], 2 * apart[0])
+
+
+def test_gamma_ks_distance():
+    from scipy.stats import gamma, ks_2samp
+
+    shape, rate = np.array([26.0, 30.0, 26.0]), np.array([26.0, 26.0, 26.0])
+    other_shape, other_rate = np.array([26.0, 26.0, 40.0]), np.array([26.0, 26.0, 26.0])
+    got = cnv._gamma_ks(shape, rate, other_shape, other_rate)
+    assert got[0] == 0
+    for k in (1, 2):
+        draws = [gamma(a[k], scale=1 / b[k]).rvs(200_000, random_state=k) for a, b in ((shape, rate), (other_shape, other_rate))]
+        assert abs(got[k] - ks_2samp(*draws).statistic) < 0.01
+
+
+def test_windows_are_blocks_of_genes():
+    var = pd.DataFrame({
+        "chromosome": ["chr2"] * 7 + ["chr1"] * 3 + ["chrM"],
+        "start": [70, 10, 30, 20, 60, 50, 40, 5, 3, 4, 1], "end": [75, 15, 35, 25, 65, 55, 45, 9, 9, 9, 2],
+    }, index=[f"g{j}" for j in range(11)])
+    order, window_of, chr_pos, windows = cnv._gene_blocks(var, 3)
+    assert var.index[order].tolist() == ["g8", "g9", "g7", "g1", "g3", "g2", "g6", "g5", "g4", "g0"]  # chr1, then chr2
+    assert window_of.tolist() == [0, 0, 0, 1, 1, 1, 2, 2, 2, 2] and chr_pos == {"chr1": 0, "chr2": 1}  # the tail joins
+    assert windows["genes"].tolist() == [3, 3, 4] and windows["first_gene"].tolist() == ["g8", "g1", "g6"]
+    assert windows["start"].tolist() == [3, 10, 40] and windows["end"].tolist() == [9, 35, 75]
+    assert cnv._gene_blocks(var, 100)[3]["genes"].tolist() == [3, 7]  # fewer genes than a window: one block
+
+
+def test_aneuploid_cells_and_their_segments(tmp_path):
+    path, obs, _ = _tumour(tmp_path)
+    stored = _run(path, groupby="kind")
+    calls = stored.obs["copykat_pred"]
+    assert calls.cat.categories.tolist() == ["aneuploid", "diploid", "not defined"]
+    assert (calls[obs["kind"] == "normal"] == "diploid").all() and (calls[obs["kind"] != "normal"] == "aneuploid").all()
+    uns = stored.uns["copykat"]
+    values, windows = stored.obsm["X_copykat"], uns["windows"]
+    assert values.shape == (700, len(windows)) and values.dtype == np.float32 and windows["genes"].sum() <= 2400
+    clusters = uns["clusters"].iloc[0]
+    assert (clusters["diploid"], clusters["aneuploid"]) == (300, 400) and clusters["reference_in_aneuploid"] == 0
+    assert clusters["pvalue"] < 1e-10
+    # Gains and losses show on their chromosomes alone; the half of chr5 lost ends at a breakpoint.
+    table = cx.tl.cnv_summary(path, "kind", use_rep="copykat").set_index("kind")
+    assert table.loc["a", "chr3"] > 0.08 and table.loc["a", "chr5"] < -0.04 and table.loc["b", "chr6"] > 0.08
+    assert table.loc["normal"].drop(["cells", "score"]).abs().max() < 0.02 and abs(table.loc["a", "chr1"]) < 0.03
+    chr5 = windows.index[windows["chromosome"] == "chr5"]
+    lost = values[(obs["kind"] != "normal").to_numpy()][:, chr5].mean(axis=0)
+    half = len(chr5) // 2
+    assert lost[:half - 1].max() < -0.1 < lost[half + 1:].min()
+    segments = uns["segments"]
+    middle = chr5[half]
+    assert ((segments["first_window"] - middle).abs() <= 1).any()
+    assert segments["genes"].sum() == windows["genes"].sum() and (segments["batch"] == "all cells").all()
+    # Each cell is centred over its genes.
+    np.testing.assert_allclose(values @ windows["genes"].to_numpy(), 0, atol=1e-2)
+
+
+def test_cells_left_out_are_not_defined(tmp_path):
+    path, obs, var = _tumour(tmp_path)
+    adata = ad.read_h5ad(path)
+    X = adata.X.toarray()
+    X[5, 30:] = 0                                           # fewer than min_genes genes
+    X[9, (var["chromosome"] == "chr2").to_numpy()] = 0      # no gene on one chromosome
+    adata.X = sp.csr_matrix(X)
+    adata.write_h5ad(path)
+    stored = _run(path)
+    assert stored.obs["copykat_pred"].iloc[[5, 9]].tolist() == ["not defined", "not defined"]
+    assert not stored.obsm["X_copykat"][[5, 9]].any() and (stored.obs["copykat_pred"] == "not defined").sum() == 2
+
+
+def test_batches_are_run_apart_and_chunks_do_not_matter(tmp_path, monkeypatch):
+    path, obs, _ = _tumour(tmp_path)
+    together = _run(path, batch_key="sample", groupby="kind", chunk_size=90)
+    assert sorted(together.uns["copykat"]["clusters"]["batch"]) == ["s1", "s2"]
+    for sample in ("s1", "s2"):
+        rows = (obs["sample"] == sample).to_numpy()
+        alone = tmp_path / f"{sample}.h5ad"
+        ad.read_h5ad(path)[rows].write_h5ad(alone)
+        expected = _run(alone, groupby="kind")
+        # The genes kept follow the detection rate over the cells of the file.
+        if expected.obsm["X_copykat"].shape[1] == together.obsm["X_copykat"].shape[1]:
+            assert (together.obs["copykat_pred"][rows].to_numpy() == expected.obs["copykat_pred"].to_numpy()).all()
+    other = _run(path, batch_key="sample", groupby="kind", chunk_size=700)
+    np.testing.assert_allclose(other.obsm["X_copykat"], together.obsm["X_copykat"], atol=1e-5)
+    # More cells than Ward's method takes: the others join the nearer cluster.
+    monkeypatch.setattr(cnv, "_WARD_CELLS", 120)
+    sampled = _run(path, groupby="kind")
+    kind = obs["kind"].to_numpy()
+    assert (sampled.obs["copykat_pred"].to_numpy() == np.where(kind == "normal", "diploid", "aneuploid")).all()
+
+
+def test_copykat_errors(tmp_path):
+    path, _, var = _tumour(tmp_path)
+    kwargs = {"reference_key": "known", "reference_cat": "normal", "verbose": False}
+    with pytest.raises(KeyError, match="obs has no column 'cluster'"):
+        cx.tl.copykat(path, groupby="cluster", **kwargs)
+    with pytest.raises(ValueError, match=r"fewer than min_reference_cells=1000 reference cells in all cells \(\d+\)"):
+        cx.tl.copykat(path, min_reference_cells=1000, **kwargs)
+    with pytest.raises(KeyError, match="the file has no layer 'counts'"):
+        cx.tl.copykat(path, layer="counts", **kwargs)
+    with pytest.raises(ValueError, match="no cell has min_genes=5000 detected genes"):
+        cx.tl.copykat(path, min_genes=5000, **kwargs)
+    cx.write_var(path, var.drop(columns="end"))
+    with pytest.raises(ValueError, match=r"var has no \['end'\]: add the genes' positions"):
+        cx.tl.copykat(path, **kwargs)

@@ -49,7 +49,9 @@ without materializing the full matrix.
   per sample with batch_key, reference groups held out as a null with
   holdout_key; gene positions from a GTF with
   cx.pp.genomic_position_from_gtf; per-group means with cx.tl.cnv_summary;
-  cx.pl.chromosome_heatmap), streamed; dot and violin plots that read only
+  cx.pl.chromosome_heatmap), streamed; CopyKAT's method with known normal
+  cells from raw counts (cx.tl.copykat: segmented profiles, aneuploid or
+  diploid per cell), written from the publication; dot and violin plots that read only
   the genes drawn
 - Scanpy-compatible API: cx.pp, cx.pb, cx.tl, cx.pl namespaces
 - HPC support: resume/checkpoint, configurable memory_limit_gb, Docker and

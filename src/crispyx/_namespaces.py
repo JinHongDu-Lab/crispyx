@@ -958,6 +958,15 @@ class _ToolsNamespace:
 
         return _infercnv(data, **kwargs)
 
+    def copykat(self, data, **kwargs):
+        """Segmented copy-number profiles and aneuploid cells, by CopyKAT's method.
+
+        See :func:`crispyx.cnv.copykat`.
+        """
+        from .cnv import copykat as _copykat
+
+        return _copykat(data, **kwargs)
+
     def cnv_summary(self, data, groupby, **kwargs):
         """Each group's mean copy-number profile per chromosome and its CNV score.
 
