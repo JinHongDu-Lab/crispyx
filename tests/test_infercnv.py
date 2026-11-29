@@ -438,6 +438,23 @@ def test_chromosome_heatmap(tmp_path):
         cx.pl.chromosome_heatmap(path, "type", batch="s2", batch_key="sampel")
 
 
+def test_a_heatmap_first_returns_what_closed_figures_freed(tmp_path, monkeypatch):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from crispyx import _memory
+
+    path, _ = _tumour(tmp_path)
+    cx.tl.infercnv(path, verbose=False)
+    calls = []
+    monkeypatch.setattr(_memory, "release_freed_memory", lambda: calls.append(None))
+    cx.pl.chromosome_heatmap(path, "type", max_cells=20)
+    plt.close("all")
+    assert len(calls) == 1
+
+
 def test_a_reference_array_and_a_layer(tmp_path):
     """reference= gives the groups' means directly; layer= reads another matrix."""
     import h5py

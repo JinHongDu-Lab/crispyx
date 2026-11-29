@@ -65,6 +65,7 @@ from .de import (
 )
 from .hvg import highly_variable_genes
 from ._preflight import estimate_disk_usage
+from ._memory import release_freed_memory
 from .profiling import (
     Profiler,
     MemoryProfiler,
@@ -209,6 +210,8 @@ __all__ = [
     "compute_overlap",
     # Disk-usage estimation
     "estimate_disk_usage",
+    # Memory
+    "release_freed_memory",
     # Profiling
     "Profiler",
     "MemoryProfiler",

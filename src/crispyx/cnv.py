@@ -22,7 +22,7 @@ from anndata.io import read_elem, sparse_dataset, write_elem
 from . import _messages
 from ._checkpoint import _create_progress_context
 from ._disk import warn_if_disk_space_low
-from ._memory import _EvictEvery, _resolve_memory_limit_bytes
+from ._memory import _EvictEvery, _releasing, _resolve_memory_limit_bytes
 from .data import (
     AnnData,
     _append_sparse_block,
@@ -618,7 +618,7 @@ def infercnv(
                 def read_back():
                     with h5py.File(unthresholded, "r") as store, \
                             _create_progress_context(n_chunks, "threshold", verbose, unit="chunk") as bar:
-                        for start in range(0, n_obs, chunk_size):
+                        for start in _releasing(range(0, n_obs, chunk_size)):
                             slc = slice(start, min(start + chunk_size, n_obs))
                             values = store["profiles"][slc]
                             evict(values.nbytes)
@@ -734,7 +734,7 @@ def cnv_summary(
         codes, sizes = grouped.ngroup().fillna(-1).to_numpy(dtype=np.int64), grouped.size()  # -1: no label
         n_obs, n_windows = matrix.shape
         sums, magnitude = np.zeros((len(sizes), n_windows)), np.zeros(len(sizes))
-        for start in range(0, n_obs, _SUMMARY_ROWS):
+        for start in _releasing(range(0, n_obs, _SUMMARY_ROWS)):
             block = matrix[start:start + _SUMMARY_ROWS]
             block = block.tocsr() if sp.issparse(block) else sp.csr_matrix(np.asarray(block))
             member = _members(codes[start:start + block.shape[0]], len(sizes))

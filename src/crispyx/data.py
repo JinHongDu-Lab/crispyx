@@ -28,8 +28,8 @@ import scipy.sparse as sp
 
 from . import _messages
 from ._memory import (
-    _EvictEvery, _ReleaseEvery, _detected_available_bytes, _is_ram_backed, _page_cache_is_charged,
-    _resolve_memory_limit_bytes, _resolve_n_jobs, release_freed_memory,
+    _EvictEvery, _detected_available_bytes, _is_ram_backed, _page_cache_is_charged,
+    _releasing, _resolve_memory_limit_bytes, _resolve_n_jobs, release_freed_memory,
 )
 from ._checkpoint import _create_progress_context, run_fingerprint
 from ._grouping import contiguous_ranges, label_strings
@@ -1725,8 +1725,8 @@ def iter_matrix_chunks(
     (:class:`~crispyx._memory._EvictEvery`), so a pass over a file larger
     than the job's memory does not fill its cgroup with cache. The memory
     the caller frees from one chunk to the next is returned to the system as
-    the pass starts, about every second of it and as it ends
-    (:class:`~crispyx._memory._ReleaseEvery`), so the resident size follows
+    the pass starts, every few seconds of it and as it ends
+    (:func:`~crispyx._memory._releasing`), so the resident size follows
     what the pass holds rather than what it has allocated, and what an
     earlier call freed is not carried into this one.
     """
@@ -1762,22 +1762,16 @@ def iter_matrix_chunks(
         return slice(start, end), block
 
     starts = chunk_starts(length, chunk_size, start_chunk=start_chunk, selected=selected)
-    release = _ReleaseEvery()
-    try:
-        if not read_ahead:
-            for start in starts:
-                release()
-                yield read(start)
-            return
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cx_read_ahead") as pool:
-            pending = pool.submit(read, starts[0]) if starts else None
-            for i in range(len(starts)):
-                release()
-                chunk = pending.result()
-                pending = pool.submit(read, starts[i + 1]) if i + 1 < len(starts) else None
-                yield chunk
-    finally:
-        release.now()
+    if not read_ahead:
+        for start in _releasing(starts):
+            yield read(start)
+        return
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cx_read_ahead") as pool:
+        pending = pool.submit(read, starts[0]) if starts else None
+        for i in _releasing(range(len(starts))):
+            chunk = pending.result()
+            pending = pool.submit(read, starts[i + 1]) if i + 1 < len(starts) else None
+            yield chunk
 
 
 def chunk_starts(
@@ -6872,7 +6866,7 @@ def _write_sorted_dense(
         with _create_progress_context(n_chunks * len(bands), fn_name, verbose, unit="chunk") as pbar:
             for lo, hi in bands:
                 band = np.empty((hi - lo, n_genes), dtype=dtype)
-                for start in range(0, n_cells, chunk_size):
+                for start in _releasing(range(0, n_cells, chunk_size)):
                     rows = dest[start:start + chunk_size]
                     inside = (rows >= lo) & (rows < hi)
                     if inside.any():

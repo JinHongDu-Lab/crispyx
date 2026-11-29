@@ -96,7 +96,9 @@ from ._disk import estimate_bytes, warn_if_disk_space_low
 from ._grouping import (
     REST, UNLABELLED, canonical_call_args, cell_labels, contiguous_ranges, label_strings, resolve_group_reference_aliases,
 )
-from ._memory import _resolve_memory_limit_bytes, _resolve_n_jobs, drop_file_cache, release_freed_memory
+from ._memory import (
+    _releasing, _resolve_memory_limit_bytes, _resolve_n_jobs, drop_file_cache, release_freed_memory,
+)
 from ._irls import ETA_MAX, ETA_MIN
 from ._size_factors import (
     _validate_size_factors,
@@ -2245,7 +2247,7 @@ def nb_glm_test(
         backed = read_backed(path)
         try:
             def _control_blocks():
-                for start in range(0, control_rows.size, 4096):
+                for start in _releasing(range(0, control_rows.size, 4096)):
                     rows = control_rows[start:start + 4096]
                     yield np.arange(start, start + rows.size), backed.X[_rows_as_slice(rows), :]
 
@@ -3282,7 +3284,7 @@ def nb_offset_test(
         backed = read_backed(path)
         try:
             def control_blocks():
-                for start in range(0, control_rows.size, 4096):
+                for start in _releasing(range(0, control_rows.size, 4096)):
                     rows = control_rows[start:start + 4096]
                     yield rows, backed.X[_rows_as_slice(rows), :]
 

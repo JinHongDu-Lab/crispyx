@@ -410,7 +410,15 @@ memory of the whole process:
      - 263-264 s
 
 Each hand-back takes about 35 ms, and the memory returned is paged in again
-by the next chunks, hence an interval rather than every chunk. On macOS
+by the next chunks, hence an interval rather than every chunk.
+
+Memory freed outside crispyx's passes stays with the allocator in the same
+way: figures closed in a loop over samples, or data another library loaded
+and dropped. Call :func:`crispyx.release_freed_memory` after each round
+(after ``plt.close(fig)``); :func:`crispyx.pl.chromosome_heatmap` does so
+before it reads, so a loop of heatmaps needs nothing more than closing each
+figure. Twenty heatmaps saved and closed in a loop took the Mac process
+above from 1.1 to 5.1 GB, and take it to 2.0 GB now. On macOS
 about 0.4 GB of small freed blocks stays resident after a large pass (the
 allocator does not return them), and pandas' parser buffers (about 0.2 GB)
 stay resident until the system is short of memory, so a run there can

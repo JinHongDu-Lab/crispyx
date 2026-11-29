@@ -1563,7 +1563,10 @@ def plot_chromosome_heatmap(
     bounded by a line. Cells without a group (NA) are left out. Only ``obsm["X_<use_rep>"]`` (the rows plotted),
     ``uns`` and ``obs`` are read from the file. Scanpy's heatmap holds the
     plotted rows densely: plot one batch, or pass ``max_cells``, for a large
-    cohort.
+    cohort. In a loop over samples, close each figure once saved: a call
+    first returns to the system what closed figures have freed
+    (:func:`crispyx.release_freed_memory`), which the allocator otherwise
+    keeps, figure after figure.
 
     Parameters
     ----------
@@ -1607,8 +1610,10 @@ def plot_chromosome_heatmap(
     import scanpy as sc
     from matplotlib.colors import Normalize, TwoSlopeNorm
 
+    from ._memory import release_freed_memory
     from .cnv import _stored_profiles
 
+    release_freed_memory()
     with _stored_profiles(data, use_rep) as (obs, uns, matrix):
         if groupby not in obs.columns:
             raise KeyError(f"pl.chromosome_heatmap: obs has no column {groupby!r}")

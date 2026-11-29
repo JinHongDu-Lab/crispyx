@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import anndata as ad
 import numpy as np
+import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx as cx
 from crispyx import _memory
 from crispyx.data import iter_matrix_chunks
 
@@ -48,3 +50,35 @@ def test_a_pass_releases_as_it_starts_and_ends(monkeypatch, read_ahead):
     assert len(calls) == 4
     monkeypatch.setattr(_memory, "_RELEASE_SECONDS", 0.0)
     assert len(list(iter_matrix_chunks(adata, chunk_size=4, read_ahead=read_ahead))) == 3 and len(calls) == 8
+
+
+def test_a_loop_outside_the_iterator_releases_too(monkeypatch):
+    calls = _count_releases(monkeypatch)
+    assert list(_memory._releasing(range(3))) == [0, 1, 2] and len(calls) == 2  # as it starts and ends
+    stopped = _memory._releasing(range(3))
+    next(stopped)
+    stopped.close()
+    assert len(calls) == 4
+    assert list(_memory._releasing([])) == [] and len(calls) == 5
+
+
+def test_pseudobulk_passes_release(tmp_path, monkeypatch):
+    """aggregate_pseudobulk reads its chunks itself: both its passes hand
+    freed memory back, and no dense block outlives its chunk."""
+    rng = np.random.default_rng(0)
+    adata = ad.AnnData(sp.csr_matrix(rng.poisson(1.0, (40, 8)).astype(np.float32)),
+                       obs=pd.DataFrame({"group": np.repeat(["a", "b"], 20)}, index=[f"c{i}" for i in range(40)]))
+    path = tmp_path / "counts.h5ad"
+    adata.write_h5ad(path)
+    calls = _count_releases(monkeypatch)
+    cx.aggregate_pseudobulk(path, groupby="group", method="sum", min_cells=1, chunk_size=10,
+                            output_path=tmp_path / "pb.h5ad", verbose=False)
+    assert len(calls) >= 4  # the start and end of the validation and of the sums pass
+    pb = ad.read_h5ad(tmp_path / "pb.h5ad")
+    np.testing.assert_array_equal(np.asarray(pb.X.todense() if sp.issparse(pb.X) else pb.X),
+                                  np.vstack([adata.X[:20].sum(axis=0), adata.X[20:].sum(axis=0)]))
+
+
+def test_release_freed_memory_is_public():
+    assert cx.release_freed_memory is _memory.release_freed_memory and "release_freed_memory" in cx.__all__
+    assert cx.release_freed_memory() is None
