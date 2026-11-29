@@ -15,6 +15,8 @@ from . import _messages
 from ._checkpoint import _create_progress_context
 from .data import (
     AnnData,
+    _check_results_writable,
+    _close_wrappers_on,
     _detect_backed_sparse_format,
     _expression_source,
     _open_matrix,
@@ -73,6 +75,9 @@ def _gene_set_scores(
     cell's mean over every set's genes and reference genes."""
     path = resolve_path_to_update(data, "obs") if inplace else resolve_data_path(data)
     _messages.print_reading(verbose, name, path)
+    if inplace:  # before the passes, not after them
+        _close_wrappers_on(path)
+        _check_results_writable(path, None, name, "pass inplace=False to get the scores")
     key, var = _expression_source(path, use_raw=use_raw, layer=layer, name=name)
     var_names = pd.Index(var.index.astype(str))
     if var_names.has_duplicates:
@@ -108,12 +113,26 @@ def _gene_set_scores(
                     bar.update(1)
                     yield ((slice(None), slc) if by_gene else (slc, slice(None))), sp.csr_matrix(block, dtype=np.float64)
 
-        totals = np.zeros(n_vars)
-        for (_, genes), block in blocks("gene means"):
-            totals[genes] += np.asarray(block.sum(axis=0)).ravel()
-        means = pd.Series(totals / n_obs, index=var_names.astype("string"))
+        def without_nan(block):
+            """The block with NaN set to 0, and where they were (``None``
+            when there are none): means leave NaN out, as Scanpy's do."""
+            nan = np.isnan(block.data)
+            if not nan.any():
+                return block, None
+            pattern = sp.csr_matrix((nan.astype(np.float64), block.indices, block.indptr), shape=block.shape)
+            block.data[nan] = 0
+            return block, pattern
 
-        # One column per set and per reference: each holds 1/size on its genes.
+        totals, missing = np.zeros(n_vars), np.zeros(n_vars)
+        for (_, genes), block in blocks("gene means"):
+            block, nan = without_nan(block)
+            totals[genes] += np.asarray(block.sum(axis=0)).ravel()
+            if nan is not None:
+                missing[genes] += np.asarray(nan.sum(axis=0)).ravel()
+        with np.errstate(invalid="ignore", divide="ignore"):
+            means = pd.Series(totals / (n_obs - missing), index=var_names.astype("string"))
+
+        # One column per set and per reference: each marks its genes.
         columns, weights = [], []
         for score_name, (_, ctrl_size) in sets.items():
             control = _control_genes(
@@ -122,15 +141,20 @@ def _gene_set_scores(
             )
             for genes in (lists[score_name], control):
                 column = np.zeros(n_vars)
-                column[var_names.get_indexer(genes)] = 1.0 / len(genes)
+                column[var_names.get_indexer(genes)] = 1.0
                 weights.append(column)
             columns.append(score_name)
         weights = np.column_stack(weights)
         # On CSC, only the gene blocks that hold a scored gene are read.
         selected = (weights != 0).any(axis=1) if by_gene else None
-        cell_means = np.zeros((n_obs, weights.shape[1]))
+        sums, present = np.zeros((n_obs, weights.shape[1])), np.tile(weights.sum(axis=0), (n_obs, 1))
         for (cells, genes), block in blocks("cell means", selected):
-            cell_means[cells] += block @ weights[genes]
+            block, nan = without_nan(block)
+            sums[cells] += block @ weights[genes]
+            if nan is not None:
+                present[cells] -= nan @ weights[genes]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        cell_means = sums / present
     scores = pd.DataFrame(cell_means[:, 0::2] - cell_means[:, 1::2], columns=columns, index=load_obs(path).index)
     return path, scores
 
@@ -160,7 +184,8 @@ def score_genes(
     gene. Same arguments, defaults and scores as Scanpy's, read in two passes
     over the matrix in its stored layout: the genes' means, then each cell's
     mean over the listed and reference genes (on CSC, only the gene blocks
-    that hold them). Memory holds a chunk and O(cells + genes) arrays.
+    that hold them), leaving NaN values out of both as Scanpy does. Memory
+    holds a chunk and O(cells + genes) arrays.
 
     The bins come from a ranking of the genes' means, which crispyx sums in
     float64 chunk by chunk. Scanpy sums float32 data in float32, in one pass,

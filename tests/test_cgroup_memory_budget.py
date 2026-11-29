@@ -232,8 +232,8 @@ def test_conversion_buffer_budget_is_capped_by_the_cgroup(monkeypatch):
 
 
 def test_explicit_limit_leaves_out_what_the_process_holds(monkeypatch):
-    """memory_limit_gb is the process's limit (a job's --mem): what importing
-    crispyx added is not budget, and the budget does not move with what the
+    """memory_limit_gb is the process's limit (a job's --mem): what the
+    process held once crispyx was imported is not budget, and the budget does not move with what the
     session holds later (data, or memory a call freed that the allocator
     keeps)."""
     monkeypatch.undo()  # conftest sets crispyx's footprint to 0
@@ -246,38 +246,36 @@ def test_explicit_limit_leaves_out_what_the_process_holds(monkeypatch):
     assert _memory._given_limit_bytes(1) == pytest.approx(1e9)
     # A limit within crispyx's own footprint is an error, not a budget of 0
     # that would size a conversion to one gene per pass.
-    with pytest.raises(MemoryError, match=r"memory_limit_gb=0.1 leaves nothing to work with: importing crispyx "
-                                          r"and its libraries took 0.40 GB of it"):
+    with pytest.raises(MemoryError, match=r"memory_limit_gb=0.1 leaves nothing to work with: the process held "
+                                          r"0.40 GB of it once crispyx was imported"):
         _memory._resolve_memory_limit_bytes(0.1)
 
 
-def test_the_import_footprint_leaves_out_what_was_loaded_before(monkeypatch):
-    """Only the growth across crispyx's import is its footprint: data the
-    caller loaded before importing it is not."""
-    monkeypatch.undo()
-    monkeypatch.setattr(_memory, "_import_footprint", _memory._import_footprint)  # restored after the test
-    monkeypatch.setattr(_memory, "_resident_bytes", lambda: int(12.4e9))
-    _memory._record_import_footprint(int(12e9))  # 12 GB loaded, then crispyx imported
-    assert _memory._baseline_bytes() == pytest.approx(0.4e9)
-
-
-def test_a_library_imported_on_first_use_is_counted(monkeypatch):
-    """Scanpy, imported when a function first needs it, joins the footprint
-    as if crispyx had imported it; a library the caller imported does not."""
+def test_the_import_footprint_does_not_depend_on_the_import_order():
+    """The footprint is what the process holds once crispyx is imported, so
+    libraries the caller imported first (Scanpy) are in it all the same."""
+    import subprocess
     import sys
 
-    monkeypatch.setattr(_memory, "_import_footprint", int(0.4e9))
-    resident = iter([int(1e9), int(1.3e9)])
-    monkeypatch.setattr(_memory, "_resident_bytes", lambda: next(resident))
-    module = object()
-    monkeypatch.setattr(_memory.importlib, "import_module",
-                        lambda name: sys.modules.setdefault(name, module))
-    monkeypatch.delitem(sys.modules, "a_heavy_library", raising=False)
-    assert _memory._import_counted("a_heavy_library") is module
-    assert _memory._import_footprint == pytest.approx(0.7e9)
-    assert _memory._import_counted("a_heavy_library") is module  # imported now: not counted again
-    assert _memory._import_footprint == pytest.approx(0.7e9)
-    monkeypatch.delitem(sys.modules, "a_heavy_library")
+    def footprint(first):
+        code = f"{first}\nimport crispyx\nfrom crispyx import _memory\nprint(_memory._baseline_bytes())"
+        return int(subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                                  cwd=Path(_memory.__file__).parents[1]).stdout.split()[-1])
+
+    alone, after = footprint(""), footprint("import numpy, pandas, scipy, anndata, scanpy")
+    assert alone > 0.1e9 and abs(after - alone) < 0.1e9
+
+
+def test_a_limit_as_given_is_capped_by_the_cgroup_ceiling_not_its_headroom(monkeypatch):
+    """PCA's method and chunk take the limit as given: under a 16 GB cgroup,
+    12 GB stays 12 GB however much the job holds, while a call's budget is
+    still capped by what is free."""
+    for working_set, budget in ((0.4e9, 12e9), (8.4e9, 7.6e9)):
+        monkeypatch.setattr(_memory, "_cgroup_limits", lambda w=working_set: iter([(16e9, w)]))
+        assert _memory._given_limit_bytes(12) == pytest.approx(12e9)
+        assert _memory._resolve_memory_limit_bytes(12) == pytest.approx(budget)
+    # A limit over the ceiling is capped by it.
+    assert _memory._given_limit_bytes(20) == pytest.approx(16e9)
 
 
 def test_no_cgroup_leaves_every_budget_untouched(monkeypatch):

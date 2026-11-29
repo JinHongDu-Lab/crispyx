@@ -287,6 +287,13 @@ def test_chromosome_heatmap(tmp_path):
     groups = axes["groupby_ax"].images[0].cmap.colors
     assert [matplotlib.colors.to_hex(c) for c in groups] == ["#00ff00", "#0000ff"]
     plt.close("all")
+    # A column of strings keeps its stored colours when a batch lacks a group.
+    strings = ad.read_h5ad(path)
+    strings.obs["type"] = strings.obs["type"].astype(str)
+    axes = cx.pl.chromosome_heatmap(strings, "type", batch="s2", batch_key="sample")
+    groups = axes["groupby_ax"].images[0].cmap.colors
+    assert [matplotlib.colors.to_hex(c) for c in groups] == ["#00ff00", "#0000ff"]
+    plt.close("all")
     # Saved with the chromosome lines; cells without a group are left out,
     # with or without max_cells.
     stored = ad.read_h5ad(path)
@@ -346,6 +353,8 @@ def test_missing_positions_and_reference_are_errors(tmp_path):
     adata[:50].write_h5ad(few)
     with pytest.raises(ValueError, match=r"fewer than min_reference_cells=100 reference cells in all cells \(50\)"):
         cx.tl.infercnv(few, verbose=False)
+    with pytest.raises(ValueError, match="pass reference_key and reference_cat together"):
+        cx.tl.infercnv(path, reference_key="type", verbose=False)
     with pytest.raises(ValueError, match="pass reference, or reference_key / batch_key, not both"):
         cx.tl.infercnv(path, reference=np.zeros(adata.n_vars), batch_key="type", verbose=False)
     cx.write_var(path, cx.load_var(path).drop(columns="start"))

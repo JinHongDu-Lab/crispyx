@@ -17,7 +17,6 @@ import pandas as pd
 import scipy.sparse as sp
 from anndata.io import read_elem
 
-from ._memory import _import_counted
 from .data import (
     AnnData,
     OverlapResult,
@@ -410,7 +409,7 @@ def rank_genes_groups(
 ):
     """Scanpy-style rank_genes_groups plot from on-disk crispyx results."""
     try:
-        sc = _import_counted("scanpy")
+        import scanpy as sc
     except ImportError as exc:  # pragma: no cover - depends on optional dependency
         raise ImportError("scanpy is required for rank_genes_groups plotting") from exc
 
@@ -542,7 +541,7 @@ def rank_genes_groups_df(
 
 def _require_matplotlib():
     try:
-        plt = _import_counted("matplotlib.pyplot")
+        import matplotlib.pyplot as plt
     except ImportError:
         logger.warning("matplotlib not installed; cannot create plot")
         return None
@@ -1039,7 +1038,7 @@ def plot_pca(
     matplotlib.axes.Axes or list of Axes, or None if show=True.
     """
     try:
-        sc = _import_counted("scanpy")
+        import scanpy as sc
     except ImportError as exc:
         raise ImportError("scanpy is required for PCA plotting") from exc
 
@@ -1130,7 +1129,7 @@ def plot_pca_variance_ratio(
     matplotlib.axes.Axes or None if show=True.
     """
     try:
-        sc = _import_counted("scanpy")
+        import scanpy as sc
     except ImportError as exc:
         raise ImportError("scanpy is required for PCA plotting") from exc
 
@@ -1191,7 +1190,7 @@ def plot_pca_loadings(
     matplotlib.axes.Axes or None if show=True.
     """
     try:
-        sc = _import_counted("scanpy")
+        import scanpy as sc
     except ImportError as exc:
         raise ImportError("scanpy is required for PCA plotting") from exc
 
@@ -1300,7 +1299,7 @@ def plot_umap(
     cx.pp.neighbors : Compute neighbor graph (required for UMAP).
     """
     try:
-        sc = _import_counted("scanpy")
+        import scanpy as sc
     except ImportError as exc:
         raise ImportError("scanpy is required for UMAP plotting") from exc
 
@@ -1408,7 +1407,7 @@ def _file_dendrogram(path: Path, adata: ad.AnnData, groupby: list[str], pca, nam
     """``uns["dendrogram_<groupby>"]`` as :func:`scanpy.tl.dendrogram` with
     its defaults computes it on the file (as Scanpy's plots do when none is
     stored): on ``X`` for up to 50 genes, else on ``X_pca``."""
-    sc = _import_counted("scanpy")
+    import scanpy as sc
 
     key = f"dendrogram_{'_'.join(groupby)}"
     if key in adata.uns:
@@ -1473,7 +1472,7 @@ def plot_dotplot(
     -------
     What :func:`scanpy.pl.dotplot` returns.
     """
-    sc = _import_counted("scanpy")
+    import scanpy as sc
 
     if _in_memory(data):
         return sc.pl.dotplot(data, var_names, groupby, use_raw=use_raw, layer=layer, gene_symbols=gene_symbols,
@@ -1524,7 +1523,7 @@ def plot_violin(
     -------
     What :func:`scanpy.pl.violin` returns.
     """
-    sc = _import_counted("scanpy")
+    import scanpy as sc
 
     if _in_memory(data):
         return sc.pl.violin(data, keys, groupby, use_raw=use_raw, layer=layer, **kwargs)
@@ -1602,8 +1601,8 @@ def plot_chromosome_heatmap(
         What :func:`scanpy.pl.heatmap` returns (``"heatmap_ax"`` ...), unless
         ``show``.
     """
-    plt = _import_counted("matplotlib.pyplot")
-    sc = _import_counted("scanpy")
+    import matplotlib.pyplot as plt
+    import scanpy as sc
     from matplotlib.colors import Normalize, TwoSlopeNorm
 
     from .cnv import _stored_profiles
@@ -1627,7 +1626,7 @@ def plot_chromosome_heatmap(
             ]))]
         X = matrix[rows] if len(rows) < matrix.shape[0] else matrix[:]
     X = sp.csr_matrix(X) if sp.issparse(X) else np.asarray(X)
-    labels = obs[groupby].iloc[rows].astype("category")
+    labels = obs[groupby].astype("category").iloc[rows]  # the categories the stored colours follow
     adata = ad.AnnData(X, obs=pd.DataFrame({groupby: labels.cat.remove_unused_categories()}))
     colors = _group_colors(data, groupby)
     if colors is not None and len(colors) == len(labels.cat.categories):

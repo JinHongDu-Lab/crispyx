@@ -305,8 +305,8 @@ def infercnv(
         (:func:`genomic_position_from_gtf`), or a crispyx AnnData /
         backed anndata.AnnData (``inplace=False`` only).
     reference_key, reference_cat
-        ``obs`` column and its value(s) of the normal cells; every cell's
-        mean (of its batch) when ``None``.
+        ``obs`` column and its value(s) of the normal cells, given together;
+        every cell's mean (of its batch) when both are ``None``.
     reference
         Reference expression instead, ``(n_vars,)`` or ``(groups, n_vars)``;
         not with ``batch_key``.
@@ -366,6 +366,8 @@ def infercnv(
                          "(pp.genomic_position_from_gtf)")
     if reference is not None and (batch_key is not None or reference_key is not None):
         raise ValueError(f"{name}: pass reference, or reference_key / batch_key, not both")
+    if (reference_key is None) != (reference_cat is None):
+        raise ValueError(f"{name}: pass reference_key and reference_cat together (neither uses every cell's mean)")
     unplaced = var["chromosome"].isna()
     if unplaced.any():
         _messages.vprint(verbose, name, f"{int(unplaced.sum()):,} genes without a position are left out")
@@ -438,7 +440,7 @@ def infercnv(
                 return [slice(a, min(a + _SUM_ROWS, length)) for a in range(0, length, _SUM_ROWS)]
 
             if reference is None:
-                if reference_key is None or reference_cat is None:
+                if reference_key is None:
                     _messages.vprint(verbose, name, "reference: the mean of every cell (pass reference_key and "
                                                     "reference_cat to use normal cells)")
                     category, n_categories = np.zeros(n_obs, dtype=np.int64), 1

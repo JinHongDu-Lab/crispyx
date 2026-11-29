@@ -893,18 +893,20 @@ def resolve_data_path(
     return result
 
 
-def _check_results_writable(path: Path, scratch: Path, name: str, alternative: str) -> None:
+def _check_results_writable(path: Path, scratch: Path | None, name: str, alternative: str) -> None:
     """Fail before a call's passes, not after them, when its results could
     not be written to ``path``: HDF5 opens a file for writing only if no
     other handle has it open -- in this process, or, with file locking on
-    (HDF5's default), another -- and the results' ``scratch`` file goes
-    beside it. ``alternative`` says how to get the results in memory."""
+    (HDF5's default), another -- and the results' ``scratch`` file, if any,
+    goes beside it. ``alternative`` says how to get the results in memory."""
     if not _os.access(path, _os.W_OK):
         raise PermissionError(f"{path} is not writable, so {name} could not store its results; {alternative}.")
     try:
         h5py.File(path, "r+").close()
     except OSError as err:
         raise _results_open_elsewhere(path, err, name, alternative) from err
+    if scratch is None:
+        return
     try:
         scratch.touch()
         scratch.unlink()
@@ -4043,7 +4045,7 @@ def _conversion_buffer_budget_bytes(memory_limit_gb: float | None) -> float:
     """Bytes the CSR<->CSC converters may hold in their output buffers.
 
     Half of the call's budget (:func:`_resolve_memory_limit_bytes`: the
-    limit less crispyx's import footprint, capped by what the job will grant);
+    limit less what the process held once crispyx was imported, capped by what the job will grant);
     the other half is headroom for the per-chunk working set.
     """
     return 0.5 * _resolve_memory_limit_bytes(memory_limit_gb)

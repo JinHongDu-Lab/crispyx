@@ -20,7 +20,7 @@ from anndata.io import write_elem
 
 from . import _messages
 from ._memory import (
-    _EvictEvery, _granted_bytes, _import_counted, _resolve_memory_limit_bytes, drop_file_cache, release_freed_memory,
+    _EvictEvery, _granted_bytes, _resolve_memory_limit_bytes, drop_file_cache, release_freed_memory,
 )
 from ._checkpoint import _create_progress_context
 from ._disk import estimate_bytes, warn_if_disk_space_low
@@ -681,7 +681,7 @@ def scrublet(
     pd.DataFrame or None
         ``doublet_score`` and ``predicted_doublet``, indexed like ``obs``.
     """
-    sc = _import_counted("scanpy")
+    import scanpy as sc
 
     path = resolve_path_to_update(data, "obs") if inplace else resolve_data_path(data)
     _messages.print_reading(verbose, "pp.scrublet", path)
@@ -795,7 +795,7 @@ def _scrublet_peak_bytes(cells: ad.AnnData, scrublet_kwargs: dict) -> tuple[floa
     ``scrublet_kwargs``, and the number of genes it selects: Scrublet's own
     gene selection (its first steps, run on a copy), since its dense matrices
     are cells x selected genes."""
-    sc = _import_counted("scanpy")
+    import scanpy as sc
 
     probe = cells.copy()
     sc.pp.filter_genes(probe, min_cells=3)

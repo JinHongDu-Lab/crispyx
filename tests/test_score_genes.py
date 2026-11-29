@@ -92,6 +92,35 @@ def test_csc_reads_only_the_gene_blocks_with_scored_genes(tmp_path, monkeypatch)
     assert len(first) == 80 and 0 < len(second) < 80
 
 
+@pytest.mark.parametrize("fmt", ["csr", "dense"])
+def test_nan_values_are_left_out_of_the_means(tmp_path, fmt):
+    """As Scanpy's nanmeans: a NaN neither drops its gene from the bins nor
+    makes its cell's score NaN."""
+    path, adata = _lognorm(tmp_path, fmt)
+    X = adata.X.toarray()
+    X[5, 3], X[7, 40], X[:, 200] = np.nan, np.nan, np.where(np.arange(adata.n_obs) % 2, np.nan, X[:, 200])
+    adata.X = X if fmt == "dense" else sp.csr_matrix(X)
+    adata.write_h5ad(path)
+    expected = adata.copy()
+    sc.tl.score_genes(expected, S_GENES, ctrl_size=30, random_state=3)
+    got = cx.tl.score_genes(path, S_GENES, ctrl_size=30, random_state=3, chunk_size=97, inplace=False,
+                            verbose=False)
+    assert np.isfinite(got).all()
+    np.testing.assert_allclose(got.to_numpy(), expected.obs["score"].to_numpy(), rtol=1e-12, atol=1e-12)
+
+
+def test_a_file_that_cannot_be_written_fails_before_the_passes(tmp_path, monkeypatch):
+    from crispyx import score
+
+    path, _ = _lognorm(tmp_path)
+    monkeypatch.setattr(score, "_open_matrix", lambda *a: pytest.fail("a pass ran"))
+    with h5py.File(path, "r"):
+        with pytest.raises(OSError, match="open elsewhere.*inplace=False"):
+            cx.tl.score_genes(path, S_GENES, verbose=False)
+        with pytest.raises(OSError, match="open elsewhere.*inplace=False"):
+            cx.tl.score_genes_cell_cycle(path, s_genes=S_GENES, g2m_genes=G2M_GENES, verbose=False)
+
+
 def test_no_listed_gene_is_an_error(tmp_path):
     path, _ = _lognorm(tmp_path)
     with pytest.raises(ValueError, match="no gene of 'score' is in var_names"), pytest.warns(UserWarning):
