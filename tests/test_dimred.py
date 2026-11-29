@@ -778,3 +778,39 @@ def test_umap_takes_the_graph_as_scanpy_would(tmp_path):
     umap(gone)
     assert list(gone.obsm) == ["X_umap"] and "pca" not in gone.uns  # no PCA of X on the way
     assert gone.uns["neighbors"]["params"]["use_rep"] == "X_alt"
+
+
+def test_graph_and_embedding_are_written_with_the_file_open_in_another_object(tmp_path):
+    """Another crispyx AnnData on the file is closed for the write, and the
+    file is checked before the search or the embedding, not after it."""
+    path, pcs, _ = _two_batches(tmp_path)
+    other = cx.read_h5ad_ondisk(path)
+    assert other.n_obs == len(pcs)
+    cx.pp.neighbors(str(path), n_neighbors=10, method="sklearn", show_progress=False)
+    assert other.n_obs == len(pcs)  # reopened
+    cx.tl.umap(str(path))
+    stored = ad.read_h5ad(path)
+    assert "connectivities" in stored.obsp and stored.obsm["X_umap"].shape == (len(pcs), 2)
+    with h5py.File(path, "r"):  # a handle that is not crispyx's stays the caller's to close
+        with pytest.raises(OSError, match="open elsewhere.*copy=True"):
+            cx.pp.neighbors(str(path), n_neighbors=10, method="sklearn", show_progress=False)
+        with pytest.raises(OSError, match="open elsewhere.*copy=True"):
+            cx.tl.umap(str(path))
+
+
+def test_keys_already_in_uns(tmp_path):
+    """A graph may be computed again under its key, but does not replace
+    another kind of entry; an embedding's key may name any entry but a graph."""
+    path, pcs, _ = _two_batches(tmp_path)
+    cx.pp.neighbors(path, n_neighbors=10, method="sklearn", key_added="alt", show_progress=False)
+    cx.pp.neighbors(path, n_neighbors=5, method="sklearn", key_added="alt", show_progress=False)
+    assert ad.read_h5ad(path).uns["alt"]["params"]["n_neighbors"] == 5
+    cx.tl.umap(path, neighbors_key="alt", key_added="X_umap_alt")
+    with pytest.raises(ValueError, match="key_added='X_umap_alt' is taken in uns by something that is not a neighbour"):
+        cx.pp.neighbors(path, n_neighbors=5, method="sklearn", key_added="X_umap_alt", show_progress=False)
+    memory = ad.AnnData(sparse.csr_matrix((len(pcs), 5)), obsm={"X_pca": pcs}, uns={"note": "hello"})
+    neighbors(memory, n_neighbors=10, method="sklearn", show_progress=False)
+    umap(memory, key_added="note")  # a string entry is not a graph: no error from looking inside it
+    assert memory.obsm["note"].shape == (len(pcs), 2)
+    with pytest.raises(ValueError, match="key_added='note' is taken in uns"):
+        neighbors(memory, n_neighbors=10, method="sklearn", key_added="note", show_progress=False)

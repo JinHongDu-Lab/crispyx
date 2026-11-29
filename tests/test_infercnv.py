@@ -443,6 +443,12 @@ def test_chromosome_heatmap(tmp_path):
         cx.pl.chromosome_heatmap(path, "type", batch="s2", batch_key="sampel")
 
 
+def test_missing_profiles_name_both_functions(tmp_path):
+    path, _ = _tumour(tmp_path)
+    with pytest.raises(KeyError, match=r"no obsm\['X_copykat'\] / uns\['copykat'\]: run tl.infercnv or tl.copykat first"):
+        cx.tl.cnv_summary(path, "type", use_rep="copykat")
+
+
 def test_a_heatmap_first_returns_what_closed_figures_freed(tmp_path, monkeypatch):
     import matplotlib
 

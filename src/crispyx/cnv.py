@@ -677,14 +677,14 @@ def _stored_profiles(data, use_rep: str) -> Iterator[tuple[pd.DataFrame, dict, o
     key = f"X_{use_rep}"
     if isinstance(data, ad.AnnData) and not data.isbacked:
         if key not in data.obsm or use_rep not in data.uns:
-            raise KeyError(f"no obsm[{key!r}] / uns[{use_rep!r}]: run tl.infercnv first")
+            raise KeyError(f"no obsm[{key!r}] / uns[{use_rep!r}]: run tl.infercnv or tl.copykat first")
         yield data.obs, data.uns[use_rep], data.obsm[key]
         return
     path = resolve_data_path(data)
     obs = load_obs(path)
     with h5py.File(path, "r") as h5:
         if f"obsm/{key}" not in h5 or f"uns/{use_rep}" not in h5:
-            raise KeyError(f"{path} has no obsm[{key!r}] / uns[{use_rep!r}]: run tl.infercnv first")
+            raise KeyError(f"{path} has no obsm[{key!r}] / uns[{use_rep!r}]: run tl.infercnv or tl.copykat first")
         elem = h5["obsm"][key]
         yield obs, read_elem(h5["uns"][use_rep]), sparse_dataset(elem) if isinstance(elem, h5py.Group) else elem
 
@@ -882,7 +882,8 @@ def _two_clusters(values: np.ndarray, random_state: int) -> np.ndarray:
     if not labels.any():
         return np.zeros(n, dtype=np.int64)
     # The nearer centre: |v - c|^2 is smallest where |c|^2 - 2 v.c is.
-    centres = np.vstack([values[sample][labels == k].mean(axis=0) for k in (0, 1)]).astype(np.float64)
+    # In the rows' own precision: a float64 centre would make the product copy every row as float64.
+    centres = np.vstack([values[sample][labels == k].mean(axis=0) for k in (0, 1)]).astype(values.dtype)
     nearer = np.argmin((centres ** 2).sum(axis=1) - 2 * (values @ centres.T), axis=1)
     nearer[sample] = labels
     return nearer

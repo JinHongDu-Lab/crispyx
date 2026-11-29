@@ -694,12 +694,22 @@ def neighbors(
             f"Available keys: {list(adata.obsm.keys())}"
         )
     
+    if key_added is not None and key_added in adata.uns and not _is_graph(adata.uns[key_added]):
+        raise ValueError(
+            f"key_added={key_added!r} is taken in uns by something that is not a neighbour graph, which the "
+            "graph's record would replace. Give the graph its own key."
+        )
     X = adata.obsm[use_rep]
     
     # Load to memory if needed (backed obsm)
     if hasattr(X, 'to_memory'):
         X = X.to_memory()
     X = np.asarray(X)
+    if is_crispyx_wrapper and not copy:
+        # Before the search, not after it: every crispyx AnnData on the file
+        # closed (each reopens on its next access), and the file writable.
+        _close_wrappers_on(adata.path)
+        _check_results_writable(adata.path, None, "pp.neighbors", "pass copy=True to get them in memory")
     
     # Subset PCs if requested
     if n_pcs is not None and n_pcs < X.shape[1]:
@@ -768,9 +778,8 @@ def neighbors(
     
     # Store results: use close-write-reopen for crispyx wrapper, direct for in-memory
     if is_crispyx_wrapper and not copy:
-        # Close file handle
         path = adata.path
-        adata.close()
+        _close_wrappers_on(path)
         
         # Write results to h5ad file
         write_obsp_to_h5ad(path, distances_key, distances)
@@ -881,7 +890,7 @@ def umap(
     
     if key_added is not None and (
         key_added == neighbors_key
-        or (key_added in adata.uns and "connectivities_key" in dict(adata.uns[key_added]))
+        or (key_added in adata.uns and _is_graph(adata.uns[key_added]))
     ):
         raise ValueError(
             f"key_added={key_added!r} is the key of a neighbour graph: the embedding's parameters would replace "
@@ -931,6 +940,10 @@ def umap(
             init_pos = "random"
             neighbors_uns["params"] = _params_on_x(neighbors_uns.get("params", {}))
             logger.info(f"{rep} not read, using random initialization for UMAP")
+        # Before the embedding, not after it: every crispyx AnnData on the
+        # file closed (each reopens on its next access), and the file writable.
+        _close_wrappers_on(path)
+        _check_results_writable(path, None, "tl.umap", "pass copy=True to get them in memory")
         
         adata_mem = anndata.AnnData(
             X=sparse.csr_matrix((n_obs, 1)),  # Minimal X (not used)
@@ -974,9 +987,7 @@ def umap(
             }
         })
         
-        # Close crispyx wrapper and write results
-        adata.close()
-        
+        _close_wrappers_on(path)
         write_obsm_to_h5ad(path, obsm_key, X_umap)
         write_uns_dict_to_h5ad(path, uns_key, umap_uns)
         
@@ -1029,6 +1040,12 @@ def umap(
         if copy:
             return adata
         return None
+
+
+def _is_graph(entry) -> bool:
+    """Whether a ``uns`` entry is a neighbour graph's record (a mapping with
+    ``connectivities_key``; a string or an array is not)."""
+    return hasattr(entry, "keys") and "connectivities_key" in entry.keys()
 
 
 def _params_on_x(params) -> dict:
