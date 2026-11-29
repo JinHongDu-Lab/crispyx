@@ -25,6 +25,7 @@ Version 0.2.14
 * The differential-expression gene-chunk loops hand freed memory back on macOS too; they asked glibc alone.
 * ``cx.tl.umap`` on a graph whose representation is no longer in ``obsm`` starts from random positions, on a file as its log line said and in memory; it failed in Scanpy's lookup of that representation.
 * ``cx.pp.neighbors`` and ``cx.tl.umap`` close every crispyx AnnData on the file for the write and check that the file can be written before the search or the embedding: with the file open in another object, the result was computed and then lost to an ``OSError``. A ``key_added`` of ``cx.pp.neighbors`` whose ``uns`` entry is not a neighbour graph is an error (the graph's record would replace it); computing a graph again under its own key is not.
+* ``cx.pp.neighbors``, ``cx.tl.umap`` and ``cx.pp.harmony_integrate`` take a sparse ``obsm`` entry (the profiles ``cx.tl.infercnv`` stores, say): they failed on its conversion to an array.
 * ``cx.pl.umap`` closes the file it read: a call that failed (an embedding not there yet) kept it open, and the next write to it was refused.
 * ``cx.pp.pca``, ``cx.pp.neighbors`` and ``cx.tl.umap`` called on a path close the file when they end: a call that raised (no graph yet, a wrong key) left it open read-only, and the next write to it failed until the object was collected.
 * ``cx.pp.neighbors`` records the number of components it used: an ``n_pcs`` above the representation's width took them all but was stored as asked, and ``cx.tl.umap`` then failed on it.

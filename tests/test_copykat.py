@@ -136,17 +136,23 @@ def test_cells_left_out_are_not_defined(tmp_path):
 
 def test_batches_are_run_apart_and_chunks_do_not_matter(tmp_path, monkeypatch):
     path, obs, _ = _tumour(tmp_path)
-    together = _run(path, batch_key="sample", groupby="kind", chunk_size=90)
+    # Every placed gene kept, so that a sample alone keeps the same ones.
+    genes = {"low_dr": 0, "up_dr": 0}
+    together = _run(path, batch_key="sample", groupby="kind", chunk_size=90, **genes)
     assert sorted(together.uns["copykat"]["clusters"]["batch"]) == ["s1", "s2"]
     for sample in ("s1", "s2"):
         rows = (obs["sample"] == sample).to_numpy()
         alone = tmp_path / f"{sample}.h5ad"
         ad.read_h5ad(path)[rows].write_h5ad(alone)
-        expected = _run(alone, groupby="kind")
-        # The genes kept follow the detection rate over the cells of the file.
-        if expected.obsm["X_copykat"].shape[1] == together.obsm["X_copykat"].shape[1]:
-            assert (together.obs["copykat_pred"][rows].to_numpy() == expected.obs["copykat_pred"].to_numpy()).all()
-    other = _run(path, batch_key="sample", groupby="kind", chunk_size=700)
+        expected = _run(alone, groupby="kind", **genes)
+        np.testing.assert_allclose(together.obsm["X_copykat"][rows], expected.obsm["X_copykat"], atol=1e-5)
+        assert (together.obs["copykat_pred"][rows].to_numpy() == expected.obs["copykat_pred"].to_numpy()).all()
+    # Nor does the memory limit, which decides how many batches' reference cells are read at a time.
+    monkeypatch.setattr(cnv, "_resolve_memory_limit_bytes", lambda *a: 1e12)
+    one_read = _run(path, batch_key="sample", groupby="kind", chunk_size=90, **genes)
+    np.testing.assert_array_equal(one_read.obsm["X_copykat"], together.obsm["X_copykat"])
+    monkeypatch.undo()
+    other = _run(path, batch_key="sample", groupby="kind", chunk_size=700, **genes)
     np.testing.assert_allclose(other.obsm["X_copykat"], together.obsm["X_copykat"], atol=1e-5)
     # More cells than Ward's method takes: the others join the nearer cluster.
     monkeypatch.setattr(cnv, "_WARD_CELLS", 120)
@@ -228,6 +234,9 @@ def test_copykat_errors(tmp_path):
         cx.tl.copykat(path, layer="counts", **kwargs)
     with pytest.raises(ValueError, match="no cell has min_genes=5000 detected genes"):
         cx.tl.copykat(path, min_genes=5000, **kwargs)
+    for bad in ({"dlm_ratio": 0}, {"win_size": 0}):
+        with pytest.raises(ValueError, match="win_size must be at least 1 and dlm_ratio positive"):
+            cx.tl.copykat(path, **bad, **kwargs)
     names = var["chromosome"].str.removeprefix("chr")
     cx.write_var(path, var.assign(chromosome=names))
     with pytest.raises(ValueError, match="no gene is left on a chromosome named 'chr\\*'"):

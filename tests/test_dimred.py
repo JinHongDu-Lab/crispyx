@@ -835,3 +835,22 @@ def test_keys_already_in_uns(tmp_path):
     assert memory.obsm["note"].shape == (len(pcs), 2)
     with pytest.raises(ValueError, match="key_added='note' is taken in uns"):
         neighbors(memory, n_neighbors=10, method="sklearn", key_added="note", show_progress=False)
+
+
+def test_a_sparse_representation(tmp_path):
+    """A graph on a sparse obsm entry (copy-number profiles, say), its
+    embedding from the file, and Harmony on it."""
+    pytest.importorskip("harmonypy")
+    path, pcs, batch = _two_batches(tmp_path)
+    adata = ad.read_h5ad(path)
+    adata.obsm["X_sparse"] = sparse.csr_matrix(np.where(np.abs(pcs) > 0.5, pcs, 0))
+    adata.write_h5ad(path)
+    cx.pp.neighbors(path, n_neighbors=10, method="sklearn", use_rep="X_sparse", key_added="sparse", show_progress=False)
+    cx.tl.umap(path, neighbors_key="sparse", key_added="X_umap_sparse")
+    cx.pp.harmony_integrate(path, "batch", basis="X_sparse", adjusted_basis="X_sparse_harmony", max_iter_harmony=1,
+                            verbose=False)
+    stored = ad.read_h5ad(path)
+    assert stored.obsm["X_umap_sparse"].shape == (len(pcs), 2) and stored.obsm["X_sparse_harmony"].shape == pcs.shape
+    dense = ad.AnnData(sparse.csr_matrix((len(pcs), 5)), obsm={"X_sparse": adata.obsm["X_sparse"].toarray()})
+    neighbors(dense, n_neighbors=10, method="sklearn", use_rep="X_sparse", show_progress=False)
+    np.testing.assert_allclose(dense.obsp["distances"].toarray(), stored.obsp["sparse_distances"].toarray(), atol=1e-4)

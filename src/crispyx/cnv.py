@@ -1062,6 +1062,8 @@ def copykat(
                          "names them so)")
     if chunk_size is not None and chunk_size < 1:
         raise ValueError(f"{name}: chunk_size must be positive")
+    if win_size < 1 or not dlm_ratio > 0:
+        raise ValueError(f"{name}: win_size must be at least 1 and dlm_ratio positive")
 
     key = "X" if layer is None else f"layers/{layer}"
     with h5py.File(path, "r") as handle:
@@ -1229,17 +1231,26 @@ def copykat(
             baseline = np.empty((n_batches, n_kept))
             reference_cells = [np.flatnonzero((batch == b) & is_reference & kept) for b in range(n_batches)]
             largest = max(cells.size for cells in reference_cells)
-            together = sum(cells.size for cells in reference_cells) + largest  # with one batch's copy
-            if n_batches > 1 and 4.0 * together * n_kept <= room:
-                # Every batch's reference cells in one read of the file, whatever the order of the batches in it.
-                every = np.sort(np.concatenate(reference_cells))
+            # As many batches' reference cells per read of the file as fit
+            # (with one batch's copy for its median): batches interleaved in
+            # the file would otherwise each read nearly all of it.
+            waiting = list(range(n_batches))
+            while waiting:
+                taken = [waiting.pop(0)]
+                held = reference_cells[taken[0]].size + largest
+                while waiting and 4.0 * (held + reference_cells[waiting[0]].size) * n_kept <= room:
+                    held += reference_cells[waiting[0]].size
+                    taken.append(waiting.pop(0))
+                if len(taken) == 1:
+                    baseline[taken[0]] = np.median(rows_of(store, reference_cells[taken[0]]), axis=0,
+                                                   overwrite_input=True)
+                    continue
+                every = np.sort(np.concatenate([reference_cells[b] for b in taken]))
                 rows = rows_of(store, every)
-                for b, cells in enumerate(reference_cells):
-                    baseline[b] = np.median(rows[np.searchsorted(every, cells)], axis=0, overwrite_input=True)
+                for b in taken:
+                    baseline[b] = np.median(rows[np.searchsorted(every, reference_cells[b])], axis=0,
+                                            overwrite_input=True)
                 del rows
-            else:
-                for b, cells in enumerate(reference_cells):
-                    baseline[b] = np.median(rows_of(store, cells), axis=0, overwrite_input=True)
             sums = np.zeros((len(pairs), n_kept))
             for slc, r in relative(store):
                 inside = consensus_of[slc] >= 0

@@ -706,7 +706,7 @@ def neighbors(
     # Load to memory if needed (backed obsm)
     if hasattr(X, 'to_memory'):
         X = X.to_memory()
-    X = np.asarray(X)
+    X = _in_memory(X)
     if is_crispyx_wrapper and not copy:
         # Before the search, not after it: every crispyx AnnData on the file
         # closed (each reopens on its next access), and the file writable.
@@ -938,7 +938,7 @@ def umap(
         init_pos = "spectral"
         rep = dict(neighbors_uns.get("params", {})).get("use_rep", "X_pca")
         if rep in adata.obsm:
-            obsm_dict[rep] = np.asarray(adata.obsm[rep])
+            obsm_dict[rep] = _in_memory(adata.obsm[rep])
         else:
             # The representation is not in obsm (or is X, which is not read):
             # Scanpy would look it up by the graph's parameters and fail, so
@@ -1048,6 +1048,13 @@ def umap(
         return None
 
 
+def _in_memory(representation):
+    """An ``obsm`` entry as the neighbour search and Scanpy take it: CSR when
+    sparse (the profiles of :func:`crispyx.tl.infercnv`, say), else a dense
+    array. ``np.asarray`` of a sparse matrix is a 0-d object array."""
+    return sparse.csr_matrix(representation) if sparse.issparse(representation) else np.asarray(representation)
+
+
 def _is_graph(entry) -> bool:
     """Whether a ``uns`` entry is a neighbour graph's record (a mapping with
     ``connectivities_key``; a string or an array is not)."""
@@ -1128,7 +1135,8 @@ def harmony_integrate(
     with h5py.File(path, "r") as f:
         if basis not in f.get("obsm", {}):
             raise KeyError(f"{name}: obsm has no {basis!r}; run cx.pp.pca first")
-        components = np.asarray(read_elem(f["obsm"][basis]))
+        components = read_elem(f["obsm"][basis])
+        components = components.toarray() if sparse.issparse(components) else np.asarray(components)
     result = harmonypy.run_harmony(
         components.astype(np.float64), obs[keys], keys, max_iter_harmony=max_iter_harmony,
         random_state=random_state, verbose=bool(verbose), **kwargs,
