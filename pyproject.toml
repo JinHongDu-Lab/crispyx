@@ -52,10 +52,12 @@ dependencies = [
 
 [project.optional-dependencies]
 leiden = ["igraph>=0.10"]
+harmony = ["harmonypy"]
 scrublet = ["scikit-image"]
 test = [
     "filelock",
     "igraph>=0.10",
+    "harmonypy",
     "scikit-image",
     "pytest",
     "statsmodels>=0.14",

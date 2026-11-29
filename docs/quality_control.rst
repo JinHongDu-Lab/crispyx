@@ -364,6 +364,24 @@ Scanpy does; ``use_raw=False`` for ``X``):
 
    cx.pl.dotplot(adata_norm, {"T cells": ["CD3E", "IL7R"], "B cells": ["MS4A1"]}, "leiden")
 
+When samples or batches dominate the components, correct them with Harmony
+and build a second graph on the result. ``key_added`` (Scanpy's names) keeps
+the first graph, embedding and clusters in the file beside the new ones:
+
+.. code-block:: python
+
+   cx.pp.harmony_integrate(adata_norm, "sample_id")           # obsm["X_pca_harmony"]
+   cx.pp.neighbors(adata_norm, use_rep="X_pca_harmony", key_added="harmony")
+   cx.tl.umap(adata_norm, neighbors_key="harmony", key_added="X_umap_harmony")
+   cx.tl.leiden(adata_norm, neighbors_key="harmony", key_added="leiden_harmony")
+   cx.pl.umap(adata_norm, basis="X_umap_harmony", color="leiden_harmony")
+
+:func:`crispyx.pp.harmony_integrate` reads only the stored components and
+``obs`` and runs harmonypy on them (``pip install 'crispyx[harmony]'``), with
+the arguments of :func:`scanpy.external.pp.harmony_integrate`. The graph is
+stored as ``uns["harmony"]``, ``obsp["harmony_distances"]`` and
+``obsp["harmony_connectivities"]``.
+
 Plot the embedding:
 
 .. code-block:: python

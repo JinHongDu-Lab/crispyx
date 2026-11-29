@@ -654,6 +654,7 @@ class _PreprocessingNamespace:
         random_state: int = 0,
         copy: bool = False,
         show_progress: bool = True,
+        key_added: str | None = None,
     ) -> ad.AnnData | None:
         """Compute k-nearest neighbors graph from embeddings.
 
@@ -677,6 +678,12 @@ class _PreprocessingNamespace:
             If True, return copy with results.
         show_progress
             Show progress.
+        key_added
+            Store the graph as ``uns[key_added]``,
+            ``obsp["<key_added>_distances"]`` and
+            ``obsp["<key_added>_connectivities"]`` (Scanpy's names), beside
+            any other graph in the file; ``None`` uses ``"neighbors"``,
+            ``"distances"`` and ``"connectivities"``.
 
         Returns
         -------
@@ -700,7 +707,17 @@ class _PreprocessingNamespace:
             random_state=random_state,
             copy=copy,
             show_progress=show_progress,
+            key_added=key_added,
         )
+
+    def harmony_integrate(self, data, key, **kwargs) -> None:
+        """Harmony's batch-corrected components from the stored PCA, written to ``obsm``.
+
+        See :func:`crispyx.dimred.harmony_integrate`.
+        """
+        from .dimred import harmony_integrate as _harmony_integrate
+
+        return _harmony_integrate(data, key, **kwargs)
 
 
 class _PseudobulkNamespace:
@@ -858,6 +875,7 @@ class _ToolsNamespace:
         neighbors_key: str = "neighbors",
         random_state: int = 0,
         copy: bool = False,
+        key_added: str | None = None,
     ) -> ad.AnnData | None:
         """Compute UMAP embedding from pre-computed neighbor graph.
 
@@ -877,6 +895,9 @@ class _ToolsNamespace:
             Random seed.
         copy
             Return copy with results instead of in-place.
+        key_added
+            Store the embedding in ``obsm[key_added]`` and its parameters in
+            ``uns[key_added]``; ``None`` uses ``"X_umap"`` and ``"umap"``.
 
         Returns
         -------
@@ -898,6 +919,7 @@ class _ToolsNamespace:
             neighbors_key=neighbors_key,
             random_state=random_state,
             copy=copy,
+            key_added=key_added,
         )
 
     def leiden(self, data, resolution: float = 1.0, **kwargs) -> None:

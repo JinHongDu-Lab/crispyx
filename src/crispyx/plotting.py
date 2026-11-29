@@ -1257,6 +1257,7 @@ def plot_umap(
     save: str | bool | None = None,
     ax=None,
     return_fig: bool | None = None,
+    basis: str = "X_umap",
     **kwargs,
 ):
     """Plot UMAP embedding from on-disk crispyx/backed AnnData or in-memory AnnData.
@@ -1268,6 +1269,9 @@ def plot_umap(
     ----------
     data
         Path to h5ad, crispyx.AnnData, or backed anndata.AnnData with X_umap computed.
+    basis
+        ``obsm`` key of the embedding to plot (``key_added`` of
+        :func:`crispyx.tl.umap`, e.g. one on batch-corrected components).
     color
         Keys for annotations of observations in .obs or variables in .var.
     components
@@ -1312,10 +1316,9 @@ def plot_umap(
         path = _resolve_path(data)
         adata = read_backed(path)
     
-    # Check X_umap exists
-    if "X_umap" not in adata.obsm:
+    if basis not in adata.obsm:
         raise ValueError(
-            "X_umap not found in adata.obsm. Run cx.tl.umap() first."
+            f"{basis} not found in adata.obsm. Run cx.tl.umap() first."
         )
     
     # Load into memory for plotting (just embeddings + obs)
@@ -1323,7 +1326,7 @@ def plot_umap(
         X=sp.csr_matrix((adata.n_obs, adata.n_vars), dtype=np.float32),
         obs=adata.obs.copy() if hasattr(adata.obs, 'copy') else pd.DataFrame(adata.obs),
     )
-    adata_plot.obsm["X_umap"] = np.asarray(adata.obsm["X_umap"])
+    adata_plot.obsm["X_umap"] = np.asarray(adata.obsm[basis])
     
     # Copy uns['umap'] if present
     if "umap" in adata.uns:

@@ -4,11 +4,13 @@ Changelog
 Version 0.2.14
 --------------
 
-*Unreleased.* A null for copy-number summaries: reference groups held out of their own reference. Freed memory goes back to the system during every streaming pass, so several calls in one process no longer add up on macOS.
+*Unreleased.* A null for copy-number summaries: reference groups held out of their own reference. Harmony batch correction of the stored PCA, with a second graph, UMAP and clusters beside the first. Freed memory goes back to the system during every streaming pass, so several calls in one process no longer add up on macOS.
 
 **Added**
 
 * ``holdout_key`` in ``cx.tl.infercnv``: an ``obs`` column grouping the reference cells (clusters, or the guides of non-targeting cells), each group compared with its batch's reference cells of the other groups rather than with a mean it is part of, in the same two passes. A reference group's rows of ``cx.tl.cnv_summary`` are then those of an unchanged group left out of the reference, cell-type differences included, so they give the limit beyond which another group's mean is a change and that limit's false-positive rate; without it a reference group is pulled towards 0 by its share of the reference (a group that is 80% of it keeps a fifth of its difference from the rest). The other cells are compared with the whole reference as before, and change only through the threshold, taken over the batch's profiles as held out. A group that leaves fewer than ``min_reference_cells`` reference cells in its batch, or a missing value among the reference cells, is an error; a reference category a group empties is left out of that group's range; the groups' gene sums (8 bytes per gene, group, batch and reference category) count against ``memory_limit_gb``; not with ``reference``.
+* ``cx.pp.harmony_integrate``: Harmony's batch-corrected components from the stored PCA, with the arguments of :func:`scanpy.external.pp.harmony_integrate` (``key``, ``basis``, ``adjusted_basis``, and harmonypy's own). Only ``obsm[basis]`` and ``obs`` are read, never ``X``; the result goes to ``obsm["X_pca_harmony"]`` at the precision of the stored components. It calls harmonypy itself (``pip install 'crispyx[harmony]'``) and accepts the result in either orientation: harmonypy now returns cells x components, which Scanpy's wrapper still transposes.
+* ``key_added`` in ``cx.pp.neighbors`` and ``cx.tl.umap``, with Scanpy's names: a graph in ``uns[key_added]``, ``obsp["<key_added>_distances"]`` and ``obsp["<key_added>_connectivities"]``, an embedding in ``obsm[key_added]`` with its parameters in ``uns[key_added]``, so a graph, embedding and clusters on corrected components sit beside the uncorrected ones in one file. ``cx.tl.umap`` reads the graph its ``neighbors_key`` names (it read ``obsp["connectivities"]`` whatever the key) and initialises from the representation that graph was built on; ``cx.pl.umap`` takes ``basis`` to draw another stored embedding.
 * ``cx.release_freed_memory()``: collect garbage and hand the memory freed so far back to the system, for memory freed outside crispyx's passes (figures closed in a loop over samples, data another library loaded and dropped). ``cx.pl.chromosome_heatmap`` calls it before it reads: twenty heatmaps saved and closed in a loop took a process on a Mac from 1.1 to 5.1 GB, and take it to 2.0 GB now.
 
 **Fixed**
@@ -19,6 +21,7 @@ Version 0.2.14
 
 **Documentation**
 
+* :doc:`quality_control`, "Dimension reduction": Harmony and a second graph beside the first.
 * :doc:`quality_control`, "Copy-number profiles": the null from held-out reference groups, with the limit per chromosome taken over samples.
 * :ref:`memory-model`: what the allocator keeps, when crispyx hands it back, and the measured peaks on a Mac and a Linux server.
 

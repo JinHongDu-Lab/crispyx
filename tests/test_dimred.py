@@ -626,3 +626,105 @@ def test_pca_method_and_chunk_take_the_limit_as_given(monkeypatch):
                                           r"256 cells \(a 3.2 GB gene x gene matrix\), over the 1.0 GB the process "
                                           r"has free of memory_limit_gb=12. .* or free memory the job holds"):
         _pca_chunk_size(20_000, 50, method="covariance", memory_limit_gb=12)
+
+
+# ---------------------------------------------------------------------------
+# A second graph and embedding beside the first; Harmony
+# ---------------------------------------------------------------------------
+
+def _two_batches(tmp_path, n_obs: int = 300):
+    """A file whose stored components differ between two batches by a shift
+    on the first one."""
+    import pandas as pd
+
+    rng = np.random.default_rng(0)
+    batch = np.repeat(["a", "b"], n_obs // 2)
+    pcs = rng.normal(size=(n_obs, 8)).astype(np.float32)
+    pcs[batch == "b", 0] += 10
+    adata = ad.AnnData(sparse.csr_matrix((n_obs, 5), dtype=np.float32),
+                       obs=pd.DataFrame({"batch": batch}, index=[f"c{i}" for i in range(n_obs)]),
+                       obsm={"X_pca": pcs})
+    path = tmp_path / "batches.h5ad"
+    adata.write_h5ad(path)
+    return path, pcs, batch
+
+
+def test_a_second_graph_embedding_and_clusters_beside_the_first(tmp_path):
+    """key_added (Scanpy's names) keeps the first graph, embedding and
+    clusters in the file; umap and leiden read the graph a key names."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    path, pcs, batch = _two_batches(tmp_path)
+    cx.pp.neighbors(path, n_neighbors=10, method="sklearn", show_progress=False)
+    cx.tl.umap(path)
+    cx.tl.leiden(path)
+    first = ad.read_h5ad(path)
+    unshifted = pcs.copy()
+    unshifted[batch == "b", 0] -= 10
+    write_obsm_to_h5ad(path, "X_alt", unshifted)
+    cx.pp.neighbors(path, n_neighbors=10, method="sklearn", use_rep="X_alt", key_added="alt", show_progress=False)
+    cx.tl.umap(path, neighbors_key="alt", key_added="X_umap_alt")
+    cx.tl.leiden(path, neighbors_key="alt", key_added="leiden_alt")
+    stored = ad.read_h5ad(path)
+    assert stored.uns["alt"]["connectivities_key"] == "alt_connectivities"
+    assert stored.uns["alt"]["distances_key"] == "alt_distances" and stored.uns["alt"]["params"]["use_rep"] == "X_alt"
+    for key in ("distances", "connectivities"):
+        assert (stored.obsp[key] != first.obsp[key]).nnz == 0
+    np.testing.assert_array_equal(stored.obsm["X_umap"], first.obsm["X_umap"])
+    assert (stored.obs["leiden"] == first.obs["leiden"]).all()
+    # The second graph is the one an in-memory run builds on that representation.
+    memory = ad.AnnData(sparse.csr_matrix((len(pcs), 5)), obsm={"X_alt": unshifted})
+    neighbors(memory, n_neighbors=10, method="sklearn", use_rep="X_alt", key_added="alt", show_progress=False)
+    assert "neighbors" not in memory.uns and (memory.obsp["alt_distances"] != stored.obsp["alt_distances"]).nnz == 0
+    umap(memory, neighbors_key="alt", key_added="X_umap_alt")
+    assert "X_umap" not in memory.obsm and memory.obsm["X_umap_alt"].shape == (len(pcs), 2)
+    assert stored.obsm["X_umap_alt"].shape == (len(pcs), 2) and np.isfinite(stored.obsm["X_umap_alt"]).all()
+    assert "X_umap_alt" in stored.uns and "leiden_alt" in stored.obs
+    # The shift splits the first graph's clusters by batch, not the second's.
+    purity = lambda key: stored.obs.groupby(key, observed=True)["batch"].agg(lambda b: b.value_counts(normalize=True).iloc[0]).min()
+    assert purity("leiden") == 1.0 and purity("leiden_alt") < 0.9
+    cx.pl.umap(path, basis="X_umap_alt", color="batch", show=False)
+    plt.close("all")
+    with pytest.raises(ValueError, match="X_umap_none not found"):
+        cx.pl.umap(path, basis="X_umap_none", show=False)
+
+
+def test_harmony_integrate_matches_harmonypy(tmp_path):
+    harmonypy = pytest.importorskip("harmonypy")
+    path, pcs, batch = _two_batches(tmp_path)
+    cx.pp.harmony_integrate(path, "batch", verbose=False)
+    stored = ad.read_h5ad(path)
+    expected = np.asarray(harmonypy.run_harmony(pcs.astype(np.float64), stored.obs[["batch"]], ["batch"],
+                                                verbose=False).Z_corr)
+    expected = expected if expected.shape == pcs.shape else expected.T
+    corrected = stored.obsm["X_pca_harmony"]
+    assert corrected.dtype == np.float32
+    np.testing.assert_allclose(corrected, expected, atol=1e-5)
+    np.testing.assert_array_equal(stored.obsm["X_pca"], pcs)
+    gap = lambda x: abs(x[batch == "b", 0].mean() - x[batch == "a", 0].mean())
+    assert gap(corrected) < gap(pcs)
+    # Another key, from a crispyx AnnData, with harmonypy's own arguments.
+    cx.pp.harmony_integrate(cx.read_h5ad_ondisk(path), ["batch"], adjusted_basis="X_h2", max_iter_harmony=2, sigma=0.2,
+                            verbose=False)
+    assert ad.read_h5ad(path).obsm["X_h2"].shape == pcs.shape
+    with pytest.raises(KeyError, match="obs has no column 'sample'"):
+        cx.pp.harmony_integrate(path, "sample", verbose=False)
+    with pytest.raises(KeyError, match="obsm has no 'X_none'; run cx.pp.pca first"):
+        cx.pp.harmony_integrate(path, "batch", basis="X_none", verbose=False)
+    obs = cx.load_obs(path)
+    obs["batch"] = obs["batch"].astype(object).where(np.arange(len(obs)) > 3)
+    cx.write_obs(path, obs)
+    with pytest.raises(ValueError, match="has missing values"):
+        cx.pp.harmony_integrate(path, "batch", verbose=False)
+
+
+def test_harmony_without_harmonypy_says_how_to_install(tmp_path, monkeypatch):
+    import sys
+
+    path, _, _ = _two_batches(tmp_path)
+    monkeypatch.setitem(sys.modules, "harmonypy", None)
+    with pytest.raises(ImportError, match=r"pip install 'crispyx\[harmony\]'"):
+        cx.pp.harmony_integrate(path, "batch")
