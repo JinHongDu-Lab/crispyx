@@ -150,8 +150,8 @@ before) is taken off it, measured once so that a budget moves neither with the
 session nor with the order of the imports. Data you load after importing
 crispyx is not counted: leave room for it. Sizes that identify a result take
 the limit as given: PCA's method and chunk, capped by the job's whole
-allocation (a choice that does not fit what is free now raises
-``MemoryError``), and a resumable run's chunks. Some terms still
+allocation (with less free now the chunk is lowered to fit, and
+IncrementalPCA warns that its result changes), and a resumable run's chunks. Some terms still
 grow with the screen. The table says, for each streaming function, what its
 peak grows with beyond the chunk, so a run can be sized from the file's shape.
 

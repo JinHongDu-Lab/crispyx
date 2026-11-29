@@ -201,6 +201,11 @@ def test_profiles_do_not_change_with_the_chunk_size(tmp_path, monkeypatch):
                            verbose=False)[1] for size in (25, 60, 150, None)]
     for other in runs[1:]:
         assert (runs[0] != other).nnz == 0
+    # The scratch file's HDF5 chunks are capped apart from the cells per chunk.
+    monkeypatch.setattr(cnv, "_STORE_CHUNK_BYTES", 4 * 7 * 30)  # 7 rows of 30 windows
+    capped = cx.tl.infercnv(path, reference_key="type", reference_cat=["T", "B"], chunk_size=150, inplace=False,
+                            verbose=False)[1]
+    assert (runs[0] != capped).nnz == 0
 
 
 def _batches(adata):
@@ -267,6 +272,12 @@ def test_a_group_summary_per_chromosome(tmp_path):
     pd.testing.assert_frame_equal(by_type, cx.tl.cnv_summary(path, "type", min_cells=120))
     assert by_type.set_index("type").loc["T", "chr2"] < 0.1 < cx.tl.cnv_summary(path, "type").set_index("type").loc[
         "tumour", "chr2"]
+    # Keys that would collide with each other or with the table's columns.
+    with pytest.raises(ValueError, match="batch_key and groupby are both 'type'"):
+        cx.tl.cnv_summary(path, "type", batch_key="type")
+    stored.obs["score"] = stored.obs["type"]
+    with pytest.raises(ValueError, match="'score' would collide with the table's own columns"):
+        cx.tl.cnv_summary(stored, "score")
 
 
 def test_chromosome_heatmap(tmp_path):
@@ -353,6 +364,10 @@ def test_missing_positions_and_reference_are_errors(tmp_path):
     adata[:50].write_h5ad(few)
     with pytest.raises(ValueError, match=r"fewer than min_reference_cells=100 reference cells in all cells \(50\)"):
         cx.tl.infercnv(few, verbose=False)
+    empty = tmp_path / "empty.h5ad"
+    adata[:0].write_h5ad(empty)
+    with pytest.raises(ValueError, match="the file has no cells"):
+        cx.tl.infercnv(empty, verbose=False)
     with pytest.raises(ValueError, match="pass reference_key and reference_cat together"):
         cx.tl.infercnv(path, reference_key="type", verbose=False)
     with pytest.raises(ValueError, match="pass reference, or reference_key / batch_key, not both"):

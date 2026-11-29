@@ -740,15 +740,19 @@ _SCRUBLET_BYTES_PER_DENSE = 40
 
 
 def _check_scrublet_counts(matrix, used: np.ndarray, batches: np.ndarray, memory_limit_gb, batch_key) -> None:
-    """Before any batch is scored, so a late one does not discard the
-    earlier ones' runs: each batch's stored counts, from a CSR matrix's
-    ``indptr``, against the budget, as the counts' part of its peak plus
-    the batch's cells loaded (about 12 bytes per stored count)."""
+    """Before any batch is scored: each batch's stored counts, from a CSR
+    matrix's ``indptr``, against the budget, as the counts' part of its peak
+    plus the batch's cells loaded (each stored count's value and index at
+    the file's dtypes). The dense part, which needs Scrublet's gene
+    selection on the loaded batch, is checked as each batch is loaded."""
     row_nnz = np.diff(matrix.group["indptr"][:])
+    per_count = matrix.group["data"].dtype.itemsize + matrix.group["indices"].dtype.itemsize
     budget = _scrublet_budget(memory_limit_gb)
     for batch in pd.unique(batches[used]):
-        nnz = int(row_nnz[used & (batches == batch)].sum())
-        needed = _SCRUBLET_FIXED_BYTES + (_SCRUBLET_BYTES_PER_NONZERO + 12) * nnz
+        cells = used & (batches == batch)
+        nnz = int(row_nnz[cells].sum())
+        needed = (_SCRUBLET_FIXED_BYTES + (_SCRUBLET_BYTES_PER_NONZERO + per_count) * nnz
+                  + matrix.group["indptr"].dtype.itemsize * (int(cells.sum()) + 1))
         if needed > budget:
             where = "" if batch_key is None else f"{batch_key} {batch!r}: "
             raise MemoryError(

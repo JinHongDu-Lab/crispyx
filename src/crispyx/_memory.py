@@ -11,6 +11,8 @@ import gc
 import logging
 import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import joblib
@@ -460,13 +462,25 @@ def _record_import_footprint() -> None:
     _import_footprint = _resident_bytes()
 
 
+@functools.lru_cache(maxsize=None)
 def _worker_base_mb() -> float:
-    """Resident size of one worker process before its tasks, in MB: a joblib
-    (loky) worker imports crispyx, and Scanpy with it, to unpickle its
-    function, so it holds what this process held once crispyx was imported
-    -- less, when the caller had loaded data first, which errs towards
-    fewer workers."""
-    return _import_footprint / 1e6
+    """Resident size of one worker process before its tasks, in MB.
+
+    A joblib (loky) worker imports crispyx, and Scanpy with it, to unpickle
+    its function, and holds nothing of the caller's data. So it is measured
+    once per session in a fresh interpreter that does the same, rather than
+    taken from this process, whose size counts whatever the caller loaded
+    first. When that interpreter cannot run, this process's import footprint
+    stands in: never less, so it errs towards fewer workers.
+    """
+    code = "import crispyx, psutil; print(psutil.Process().memory_info().rss)"
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry)}
+    try:
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env,
+                              timeout=300, check=True)
+        return int(done.stdout.split()[-1]) / 1e6
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return _import_footprint / 1e6
 
 
 def _baseline_bytes() -> int:

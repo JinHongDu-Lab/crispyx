@@ -302,6 +302,20 @@ def test_a_small_limit_runs_with_the_real_footprint(tmp_path, monkeypatch):
                        verbose=False)
 
 
+def test_a_worker_is_sized_without_the_callers_data(monkeypatch):
+    """A worker imports crispyx and holds none of the caller's data: 20 GB
+    loaded before crispyx does not make each worker 20 GB. When no fresh
+    interpreter can run, the footprint stands in."""
+    monkeypatch.setattr(_memory, "_import_footprint", int(20e9))
+    assert 100 < _memory._worker_base_mb.__wrapped__() < 2000
+
+    def no_interpreter(*args, **kwargs):
+        raise OSError("no interpreter")
+
+    monkeypatch.setattr(_memory.subprocess, "run", no_interpreter)
+    assert _memory._worker_base_mb.__wrapped__() == pytest.approx(20e3)
+
+
 def test_no_cgroup_leaves_every_budget_untouched(monkeypatch):
     monkeypatch.setattr(_memory, "_cgroup_available_bytes", lambda: None)
     assert _memory._resolve_memory_limit_bytes(170) == pytest.approx(170e9)

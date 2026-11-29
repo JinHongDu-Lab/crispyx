@@ -27,6 +27,7 @@ from sklearn.utils.extmath import svd_flip
 if TYPE_CHECKING:
     import anndata as AnnData
 
+from . import _messages
 from ._checkpoint import _create_progress_context
 from ._memory import _given_limit_bytes, _resolve_memory_limit_bytes
 from .data import (
@@ -103,9 +104,11 @@ def _pca_chunk_size(
     same file gets the same chunk, and so the same IncrementalPCA result. A forced
     ``method="covariance"`` whose peak at ``min_chunk`` (chiefly the matrix)
     exceeds the whole budget raises :class:`MemoryError` rather than being
-    killed partway, as does a choice whose peak exceeds what an explicit
-    limit leaves free now (:func:`_resolve_memory_limit_bytes`: less what the
-    process holds, and the job's headroom).
+    killed partway. When an explicit limit leaves less free now
+    (:func:`_resolve_memory_limit_bytes`: less what the process holds, and
+    the job's headroom), the chunk is lowered to fit -- with a warning for
+    IncrementalPCA, whose result changes with it -- and only a method that
+    does not fit at ``min_chunk`` raises :class:`MemoryError`.
     """
     if method not in ("auto", *PCA_METHODS):
         raise ValueError(f"method must be 'auto', 'covariance' or 'incremental', got {method!r}")
@@ -129,20 +132,34 @@ def _pca_chunk_size(
             f"{budget / 1e9:.1f} GB memory budget. Use method='incremental', or restrict PCA to "
             "highly variable genes (cx.pp.highly_variable_genes, use_highly_variable=True)."
         )
-    # The peak grows monotonically with the chunk: bisect for the largest that fits.
-    lo, hi = min_chunk, max_chunk
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        lo, hi = (mid, hi) if peak(mid, method) <= usable else (lo, mid - 1)
-    chunk = lo
-    # Chosen from the limit as given, so the same file gets the same PCA;
-    # refused, rather than killed partway, when the job has less free now.
+    def largest_chunk(room: float) -> int:
+        # The peak grows monotonically with the chunk: bisect for the largest that fits.
+        lo, hi = min_chunk, max_chunk
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            lo, hi = (mid, hi) if peak(mid, method) <= room else (lo, mid - 1)
+        return lo
+
+    chunk = largest_chunk(usable)
+    # Chosen from the limit as given, so the same file gets the same PCA.
+    # When the job has less free now, a smaller chunk: the same covariance
+    # PCA, but another IncrementalPCA result; refused only when even the
+    # smallest chunk does not fit, rather than killed partway.
     if memory_limit_gb is not None and peak(chunk, method) > (free := _resolve_memory_limit_bytes(memory_limit_gb)):
-        raise MemoryError(
-            f"PCA with method={method!r} and chunks of {chunk} cells needs {peak(chunk, method) / 1e9:.1f} GB, "
-            f"over the {free / 1e9:.1f} GB the process has free of memory_limit_gb={memory_limit_gb:g}: free "
-            "memory (data this session holds) or run PCA in a fresh process."
-        )
+        if peak(min_chunk, method) > free:
+            raise MemoryError(
+                f"PCA with method={method!r} needs {peak(min_chunk, method) / 1e9:.1f} GB even in chunks of "
+                f"{min_chunk} cells, over the {free / 1e9:.1f} GB the process has free of "
+                f"memory_limit_gb={memory_limit_gb:g}: free memory (data this session holds) or run PCA in a "
+                "fresh process."
+            )
+        given, chunk = chunk, largest_chunk(free)
+        message = (f"chunks of {chunk} cells rather than the {given} memory_limit_gb={memory_limit_gb:g} gives, "
+                   f"as the process has {free / 1e9:.1f} GB free")
+        if method == "incremental":
+            _messages.warn("pp.pca", message + ": IncrementalPCA's result differs from a run with the room")
+        else:
+            logger.info(f"PCA: {message}")
     if chunk < max_chunk:
         logger.info(f"PCA: chunk lowered to {chunk} to fit the memory budget")
     logger.info(

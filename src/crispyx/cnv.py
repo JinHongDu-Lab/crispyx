@@ -191,6 +191,10 @@ def _natural_sort(values) -> list[str]:
 #: same order whatever ``chunk_size``: the profiles do not change with it.
 _SUM_ROWS = 256
 
+#: The most bytes of profiles in one HDF5 chunk of the scratch file, whatever
+#: the cells per chunk: HDF5 refuses a chunk of 4 GiB or more.
+_STORE_CHUNK_BYTES = 2**30
+
 #: Cells of the profiles read at a time by :func:`cnv_summary`.
 _SUMMARY_ROWS = 2048
 
@@ -385,6 +389,8 @@ def infercnv(
 
     obs = load_obs(path)
     n_obs = len(obs)
+    if n_obs == 0:
+        raise ValueError(f"{name}: the file has no cells")
     if batch_key is None:
         batch, batches = np.zeros(n_obs, dtype=np.int64), pd.Index(["all cells"])
     else:
@@ -515,7 +521,8 @@ def infercnv(
                 with h5py.File(unthresholded, "w") as store:
                     stored = store.create_dataset(
                         "profiles", shape=(n_obs, len(windows)), dtype=np.float32,
-                        chunks=(min(chunk_size, n_obs), len(windows)),
+                        chunks=(max(1, min(chunk_size, n_obs, _STORE_CHUNK_BYTES // (4 * len(windows)))),
+                                len(windows)),
                     )
                     for slc, x in blocks("profiles"):
                         codes = batch[slc]
@@ -634,11 +641,17 @@ def cnv_summary(
         and all windows; and per chromosome, the mean value over the group's
         cells and that chromosome's windows.
     """
+    if batch_key == groupby:
+        raise ValueError(f"tl.cnv_summary: batch_key and groupby are both {groupby!r}; pass groupby alone")
     keys = [batch_key, groupby] if batch_key is not None else [groupby]
     with _stored_profiles(data, use_rep) as (obs, uns, matrix):
         absent = [key for key in keys if key not in obs.columns]
         if absent:
             raise KeyError(f"tl.cnv_summary: obs has no column {', '.join(map(repr, absent))}")
+        clash = [key for key in keys if key in {"cells", "score", *uns["chr_pos"]}]
+        if clash:
+            raise ValueError(f"tl.cnv_summary: {', '.join(map(repr, clash))} would collide with the table's own "
+                             "columns (cells, score and the chromosomes): copy it to another obs column first")
         grouped = obs[keys].groupby(keys, observed=True, sort=True)
         codes, sizes = grouped.ngroup().fillna(-1).to_numpy(dtype=np.int64), grouped.size()  # -1: no label
         n_obs, n_windows = matrix.shape

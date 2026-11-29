@@ -223,10 +223,15 @@ def test_scrublet_refuses_a_sample_over_the_memory_limit(tmp_path, monkeypatch):
 
     path, adata = _doublet_data(tmp_path)
     # A late sample over the budget on its counts alone is refused before
-    # any sample is scored (CSR: counted from indptr).
-    nnz = {k: int(adata[(adata.obs["sample"] == k).to_numpy()].X.nnz) for k in adata.obs["sample"].unique()}
+    # any sample is scored (CSR: counted from indptr), at the estimate the
+    # sample would get once loaded (its counts at the file's dtypes).
+    X = ad.read_h5ad(path).X
+    stored = {k: X[(adata.obs["sample"] == k).to_numpy()] for k in adata.obs["sample"].unique()}
+    nnz = {k: x.nnz for k, x in stored.items()}
     largest = max(nnz, key=nnz.get)
-    limit = qc._SCRUBLET_FIXED_BYTES + (qc._SCRUBLET_BYTES_PER_NONZERO + 12) * (nnz[largest] - 1)
+    x = stored[largest]
+    limit = (qc._SCRUBLET_FIXED_BYTES + qc._SCRUBLET_BYTES_PER_NONZERO * x.nnz
+             + x.data.nbytes + x.indices.nbytes + x.indptr.nbytes - 1)
     monkeypatch.setattr(sc.pp, "scrublet", lambda *a, **k: pytest.fail("Scanpy ran"))
     with pytest.raises(MemoryError, match=rf"sample '{largest}': {nnz[largest]:,} stored counts .*checked before any"):
         cx.pp.scrublet(path, batch_key="sample", memory_limit_gb=limit / 1e9, verbose=False)

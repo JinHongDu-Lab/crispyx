@@ -573,7 +573,16 @@ def test_pca_method_and_chunk_take_the_limit_as_given(monkeypatch):
     for working_set in (0.4e9, 8.4e9):
         monkeypatch.setattr(_memory, "_cgroup_limits", lambda w=working_set: iter([(16e9, w)]))
         assert _pca_chunk_size(20_000, 50, memory_limit_gb=12) == ("covariance", 4096)[::-1]
-    monkeypatch.setattr(_memory, "_cgroup_limits", lambda: iter([(16e9, 13e9)]))
-    with pytest.raises(MemoryError, match=r"method='covariance' and chunks of 4096 cells needs 4.6 GB, over the "
-                                          r"3.0 GB the process has free"):
+    # Less free now: a smaller chunk (the same covariance PCA; a warning for
+    # IncrementalPCA, whose result changes), and an error only when even the
+    # smallest chunk does not fit.
+    monkeypatch.setattr(_memory, "_cgroup_limits", lambda: iter([(16e9, 12e9)]))
+    chunk, method = _pca_chunk_size(20_000, 50, memory_limit_gb=12)
+    assert method == "covariance" and 256 <= chunk < 4096
+    with pytest.warns(UserWarning, match=r"chunks of \d+ cells rather than the 4096 .* IncrementalPCA's result"):
+        chunk, method = _pca_chunk_size(20_000, 50, method="incremental", memory_limit_gb=12)
+    assert chunk < 4096
+    monkeypatch.setattr(_memory, "_cgroup_limits", lambda: iter([(16e9, 15e9)]))
+    with pytest.raises(MemoryError, match=r"method='covariance' needs 3.\d GB even in chunks of 256 cells, over "
+                                          r"the 1.0 GB the process has free"):
         _pca_chunk_size(20_000, 50, memory_limit_gb=12)
