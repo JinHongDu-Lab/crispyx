@@ -878,6 +878,11 @@ def umap(
     # Detect if this is a crispyx.AnnData wrapper (backed, with .path)
     is_crispyx_wrapper = isinstance(adata, CrispyxAnnData)
     
+    if key_added is not None and key_added == neighbors_key:
+        raise ValueError(
+            f"key_added and neighbors_key are both {key_added!r}: the embedding's parameters would replace the "
+            f"graph's in uns. Give the embedding its own key (e.g. 'X_umap_{key_added}')."
+        )
     # Check for neighbor graph
     if neighbors_key not in adata.uns:
         raise ValueError(

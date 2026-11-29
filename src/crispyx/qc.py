@@ -1535,7 +1535,7 @@ def _qc_column_oriented(
     backed = read_backed(path)
     try:
         with _create_progress_context(n_col_chunks, "pp.qc_summary (pass 1)", verbose, unit="chunk") as pbar:
-            for col_start in range(0, n_vars, chunk_size):
+            for col_start in _releasing(range(0, n_vars, chunk_size)):
                 col_end = min(col_start + chunk_size, n_vars)
                 # Column slice is O(1) for CSC
                 block = backed.X[:, col_start:col_end]
@@ -1573,7 +1573,7 @@ def _qc_column_oriented(
         backed = read_backed(path)
         try:
             with _create_progress_context(n_col_chunks, "pp.qc_summary (pass 2)", verbose, unit="chunk") as pbar:
-                for col_start in range(0, n_vars, chunk_size):
+                for col_start in _releasing(range(0, n_vars, chunk_size)):
                     col_end = min(col_start + chunk_size, n_vars)
                     block = backed.X[:, col_start:col_end]
                     selected = block[removed_cells]
@@ -1874,7 +1874,7 @@ def _qc_masks_only_column_oriented(
 
     backed = read_backed(path)
     try:
-        for col_start in range(0, n_vars, chunk_size):
+        for col_start in _releasing(range(0, n_vars, chunk_size)):
             col_end = min(col_start + chunk_size, n_vars)
             # Column slice is O(1) for CSC.
             block = backed.X[:, col_start:col_end]
@@ -1906,7 +1906,7 @@ def _qc_masks_only_column_oriented(
     if removed_cells.any():
         backed = read_backed(path)
         try:
-            for col_start in range(0, n_vars, chunk_size):
+            for col_start in _releasing(range(0, n_vars, chunk_size)):
                 col_end = min(col_start + chunk_size, n_vars)
                 block = backed.X[:, col_start:col_end]
                 selected = block[removed_cells]

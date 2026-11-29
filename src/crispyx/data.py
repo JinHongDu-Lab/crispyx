@@ -480,7 +480,7 @@ def read_rows_csc(path: str | Path, rows: np.ndarray, chunk_rows: int = 4096) ->
         n_cols = backed.n_vars
 
         def chunks():
-            for start in starts:
+            for start in _releasing(starts):
                 chunk = sp.csr_matrix(backed.X[_rows_as_slice(rows[start:start + chunk_rows]), :])
                 chunk.eliminate_zeros()
                 yield start, chunk

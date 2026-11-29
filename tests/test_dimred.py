@@ -690,6 +690,12 @@ def test_a_second_graph_embedding_and_clusters_beside_the_first(tmp_path):
     plt.close("all")
     with pytest.raises(ValueError, match="X_umap_none not found"):
         cx.pl.umap(path, basis="X_umap_none", show=False)
+    # The embedding's key is not the graph's: its parameters would replace the graph's record.
+    with pytest.raises(ValueError, match="key_added and neighbors_key are both 'alt'"):
+        cx.tl.umap(path, neighbors_key="alt", key_added="alt")
+    copied = neighbors(cx.read_h5ad_ondisk(path), n_neighbors=5, method="sklearn", use_rep="X_alt", key_added="five",
+                       copy=True, show_progress=False)
+    assert "five" in copied.uns and "five" not in ad.read_h5ad(path).uns
 
 
 def test_harmony_integrate_matches_harmonypy(tmp_path):
@@ -707,8 +713,10 @@ def test_harmony_integrate_matches_harmonypy(tmp_path):
     gap = lambda x: abs(x[batch == "b", 0].mean() - x[batch == "a", 0].mean())
     assert gap(corrected) < gap(pcs)
     # Another key, from a crispyx AnnData, with harmonypy's own arguments.
-    cx.pp.harmony_integrate(cx.read_h5ad_ondisk(path), ["batch"], adjusted_basis="X_h2", max_iter_harmony=2, sigma=0.2,
-                            verbose=False)
+    obs = cx.load_obs(path)
+    cx.write_obs(path, obs.assign(lane=np.tile(["x", "y", "z"], len(obs) // 3)))
+    cx.pp.harmony_integrate(cx.read_h5ad_ondisk(path), ("batch", "lane"), adjusted_basis="X_h2", max_iter_harmony=2,
+                            sigma=0.2, verbose=False)
     assert ad.read_h5ad(path).obsm["X_h2"].shape == pcs.shape
     with pytest.raises(KeyError, match="obs has no column 'sample'"):
         cx.pp.harmony_integrate(path, "sample", verbose=False)

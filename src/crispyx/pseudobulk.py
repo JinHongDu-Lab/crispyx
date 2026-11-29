@@ -942,15 +942,15 @@ def aggregate_pseudobulk(
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
 
-        all_integer = True
         context = "X" if layer is None else f"layer '{layer}'"
-        for start in _releasing(range(0, backed.n_obs, chunk_size)):
+
+        def chunk_is_integer(start: int) -> bool:
+            # In a function, as add_chunk below: no block outlives its chunk.
             end = min(start + chunk_size, backed.n_obs)
             local = multiplicity[start:end] > 0
-            if not local.any():
-                continue
-            block = _matrix_block(matrix, start, end)[local]
-            all_integer &= _validate_expression_block(block, context=context)
+            return not local.any() or _validate_expression_block(_matrix_block(matrix, start, end)[local], context=context)
+
+        all_integer = all([chunk_is_integer(start) for start in _releasing(range(0, backed.n_obs, chunk_size))])
         if method == "sum" and not all_integer:
             raise ValueError(
                 "method='sum' requires raw non-negative integer counts; the selected "

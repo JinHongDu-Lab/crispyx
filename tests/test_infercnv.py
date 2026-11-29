@@ -254,6 +254,11 @@ def test_reference_groups_held_out_of_their_own_reference(tmp_path, monkeypatch)
     for cluster in ("T", "B", "tumour"):
         rows, expected = _held_out(adata, cluster, reference_cat="T")
         np.testing.assert_allclose(got[rows].toarray(), expected, atol=1e-10)
+    # A numeric column, written to the file: the same profiles as returned.
+    adata.obs["cluster"] = adata.obs["cluster"].cat.codes.to_numpy()
+    adata.write_h5ad(path)
+    cx.tl.infercnv(path, holdout_key="cluster", dynamic_threshold=None, verbose=False)
+    np.testing.assert_array_equal(ad.read_h5ad(path).obsm["X_cnv"].toarray(), got.toarray())
     # Any chunk size gives the same profiles.
     monkeypatch.setattr(cnv, "_SUM_ROWS", 25)
     runs = [cx.tl.infercnv(path, holdout_key="cluster", chunk_size=size, inplace=False, verbose=False)[1]

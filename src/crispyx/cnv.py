@@ -543,8 +543,10 @@ def infercnv(
                 for slc, x in blocks("reference"):
                     for rows in sum_blocks(slc):
                         sums += _members(group[slc][rows], len(sums)) @ x[rows]
-                        if n_pieces:
-                            piece_sums += _members(piece[slc][rows], len(piece_sums)) @ x[rows]
+                        held = piece[slc][rows] >= 0 if n_pieces else np.zeros(0, dtype=bool)
+                        if held.any():  # the groups in the block alone, not a row of sums for each
+                            present, code = np.unique(piece[slc][rows][held], return_inverse=True)
+                            piece_sums[present] += _members(code, len(present)) @ x[rows][held]
                 sums = sums.reshape(n_batches, n_categories, -1)
                 means = group_means(sums, counts)
                 low, high = np.nanmin(means, axis=1), np.nanmax(means, axis=1)
