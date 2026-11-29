@@ -132,7 +132,7 @@ def test_a_band_over_budget_is_split_by_its_cells(tmp_path, monkeypatch):
     blocks = []
     append = cx_data._append_sparse_block
     monkeypatch.setattr(cx_data, "_append_sparse_block", lambda h5, block: blocks.append(block.shape[0]) or append(h5, block))
-    monkeypatch.setattr(cx_data, "_conversion_buffer_budget_bytes", lambda limit: 40 * 2 * 12)  # 40 non-zeros a band
+    monkeypatch.setattr(cx_data, "_conversion_buffer_budget_bytes", lambda limit, name=None: 40 * 2 * 12)  # 40 non-zeros a band
     cx.read_mtx(tmp_path / "m.mtx", output_path=tmp_path / "m.h5ad", transpose=True, verbose=False)
     np.testing.assert_array_equal(_x(tmp_path / "m.h5ad"), counts.T)
     # four bands of ten cells; the first is built in parts of at most 40 non-zeros (a full cell has 30)

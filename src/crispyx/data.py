@@ -2273,7 +2273,7 @@ def _place_rows_in_order(
     minor_dtype = np.dtype(np.int32)
     bands = _contiguous_bands(
         row_nnz[row_order], per_item_bytes=np.dtype(data_dtype).itemsize + minor_dtype.itemsize,
-        budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb),
+        budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb, context),
     )
     _transpose_in_bands(
         output_path, output_path, source_path=segments[0].source_path,
@@ -4887,7 +4887,7 @@ def _read_table(
     # A block of non-zeros is held about three times over while it is written
     # (the lines' arrays, their concatenation, the sparse block): a tenth of
     # the budget for it.
-    budget = _resolve_memory_limit_bytes(memory_limit_gb)
+    budget = _resolve_memory_limit_bytes(memory_limit_gb, name)
     block_nnz = int(np.clip(budget * 0.1 / (3 * (dtype.itemsize + 4)), 1e5, 1 << 26))
     scratch = None
     if transpose:
@@ -5179,7 +5179,7 @@ def _read_mtx(
     except ValueError:
         raise ValueError(f"{name}: dtype {dtype} is not one scipy.sparse stores; use float32, float64 or an integer type") from None
     # A tenth of the budget for a parsed block, half of it for a band.
-    budget = _resolve_memory_limit_bytes(memory_limit_gb)
+    budget = _resolve_memory_limit_bytes(memory_limit_gb, name)
     block_entries = min(_MTX_BLOCK_ENTRIES, max(100_000, int(budget * 0.1 / _MTX_ENTRY_BYTES)))
 
     scratch = None
@@ -5211,7 +5211,7 @@ def _read_mtx(
                 # (as read, then field by field). Cells go in contiguous
                 # bands of one width: with the non-zeros spread evenly, each
                 # band's fit band_items.
-                band_items = max(1, int(_conversion_buffer_budget_bytes(memory_limit_gb) // (2 * record_dtype.itemsize)))
+                band_items = max(1, int(_conversion_buffer_budget_bytes(memory_limit_gb, name) // (2 * record_dtype.itemsize)))
                 n_bands = max(1, min(n_cells, -(-n_entries // band_items)))
                 width = max(1, -(-n_cells // n_bands))
                 root = _scratch_root(n_entries * record_dtype.itemsize, output_path.parent)
@@ -6841,7 +6841,7 @@ def _write_sorted_dense(
     dest[sort_indices] = np.arange(n_cells)
     bands = _contiguous_bands(
         np.full(n_cells, n_genes, dtype=np.int64), per_item_bytes=dtype.itemsize,
-        budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb),
+        budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb, fn_name),
     )
     if len(bands) > 1:
         _messages.vprint(
@@ -6934,7 +6934,7 @@ def _write_sorted_sparse(
     minor_dtype = np.dtype(np.int32)
     bands = _contiguous_bands(
         out_nnz, per_item_bytes=value_dtype.itemsize + minor_dtype.itemsize,
-        budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb),
+        budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb, fn_name),
     )
     _write_sparse_skeleton(
         output_path, obs_sorted, var, encoding="csr_matrix", shape=(n_cells, n_genes), indptr=indptr,

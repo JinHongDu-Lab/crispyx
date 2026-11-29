@@ -328,6 +328,20 @@ def test_a_single_worker_does_not_probe_the_worker_size(monkeypatch):
     assert _apeglm_worker_count(1, 10_000, 64, None) == 1
 
 
+def test_apeglm_workers_leave_room_for_the_controls_loaded_after(monkeypatch):
+    """Counted before the dense controls load, so their size is reserved."""
+    from crispyx.de import _apeglm_worker_count
+
+    monkeypatch.setattr("crispyx.de._worker_base_mb", lambda: 100.0)
+    monkeypatch.setattr(_memory, "_resolve_n_jobs", lambda n_jobs: 64)
+    monkeypatch.setattr("crispyx.de._resolve_n_jobs", lambda n_jobs: 64)
+    monkeypatch.setattr(_memory, "_cgroup_available_bytes", lambda: None)
+    # 10 GB, 80% usable: 79 workers of just over 100 MB, capped at 64; 6 GB
+    # of controls leave 2 GB, 19 workers.
+    assert _apeglm_worker_count(64, 10, 1, 10, control_bytes=0) == 64
+    assert _apeglm_worker_count(64, 10, 1, 10, control_bytes=6e9) == 19
+
+
 def test_no_cgroup_leaves_every_budget_untouched(monkeypatch):
     monkeypatch.setattr(_memory, "_cgroup_available_bytes", lambda: None)
     assert _memory._resolve_memory_limit_bytes(170) == pytest.approx(170e9)
@@ -358,9 +372,24 @@ def test_slurm_allocation_stands_in_for_an_invisible_cgroup(no_slurm, env, expec
     no_slurm.setenv("SLURM_JOB_ID", "42")
     for name, value in env.items():
         no_slurm.setenv(name, value)
-    assert _memory._granted_bytes() == pytest.approx(expected)
-    assert _memory._resolve_memory_limit_bytes(400) == pytest.approx(expected)
+    # What is left of it: the allocation less what the process holds.
+    no_slurm.setattr(_memory, "_resident_bytes", lambda: int(0.5e9))
+    assert _memory._granted_bytes() == pytest.approx(expected - 0.5e9)
+    assert _memory._resolve_memory_limit_bytes(400) == pytest.approx(expected - 0.5e9)
     assert _memory._resolve_memory_limit_bytes(100) == pytest.approx(100e9)
+
+
+def test_a_limit_over_the_slurm_allocation_gives_no_more_than_the_allocation(no_slurm):
+    """--mem=16G, 0.4 GB footprint: overstating the limit as 20 GB gives what
+    16 GB gives, the allocation less the footprint, not the whole allocation."""
+    no_slurm.setenv("SLURM_JOB_ID", "42")
+    no_slurm.setenv("SLURM_MEM_PER_NODE", str(16 * 1024))
+    no_slurm.setattr(_memory, "_cgroup_limits", lambda: iter([]))
+    no_slurm.setattr(_memory, "_import_footprint", int(0.4e9))
+    no_slurm.setattr(_memory, "_resident_bytes", lambda: int(0.4e9))
+    exact = _memory._resolve_memory_limit_bytes(16 * GIB / 1e9)
+    assert exact == pytest.approx(16 * GIB - 0.4e9)
+    assert _memory._resolve_memory_limit_bytes(20) == pytest.approx(exact)
 
 
 def test_unknown_slurm_allocation_asks_for_memory_limit_gb(no_slurm):

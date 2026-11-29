@@ -2197,7 +2197,7 @@ def quality_control_summary(
     
     # The memory this call may use: memory_limit_gb, capped by what the
     # process's cgroup will still grant (detected when None).
-    budget_gb = _resolve_memory_limit_bytes(memory_limit_gb) / 1e9
+    budget_gb = _resolve_memory_limit_bytes(memory_limit_gb, "pp.qc_summary") / 1e9
     
     # Estimate memory needed for in-memory processing.
     # For dense arrays, the compressed file size can be much smaller than the

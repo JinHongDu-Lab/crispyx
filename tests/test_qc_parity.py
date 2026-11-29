@@ -360,7 +360,7 @@ def test_sort_by_perturbation_writes_the_kept_cells_in_perturbation_order(tmp_pa
         result = _qc_in_memory(path, output_path=out, **kw)
     else:
         if strategy == "row-disk-banded":  # several row bands, one pass over the source each
-            monkeypatch.setattr(crispyx.data, "_conversion_buffer_budget_bytes", lambda _limit: 4_000)
+            monkeypatch.setattr(crispyx.data, "_conversion_buffer_budget_bytes", lambda _limit, _name=None: 4_000)
             strategy = "row-disk-delta"
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)

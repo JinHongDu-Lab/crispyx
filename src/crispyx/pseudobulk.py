@@ -213,7 +213,7 @@ def _streaming_batch_corrected(
 
     n_accumulators = 2 if standard_errors else 1
     on_disk = (
-        n_accumulators * max(n_pairs, 1) * n_genes * 8 > 0.5 * _resolve_memory_limit_bytes(memory_limit_gb)
+        n_accumulators * max(n_pairs, 1) * n_genes * 8 > 0.5 * _resolve_memory_limit_bytes(memory_limit_gb, "pb.normalized_effects")
     )
     pair_sums, sums_file = _pair_accumulator(n_pairs, n_genes, "cx_pb_pairsums_", on_disk=on_disk)
     pair_sqsums, sqsums_file = (
@@ -1082,7 +1082,7 @@ def _profiles_by_column(bulk: ad.AnnData, path: Path, memory_limit_gb: float | N
         return
     with h5py.File(path, "r") as handle:
         nnz = int(handle["X/data"].shape[0])
-    if nnz * 12 <= 0.5 * _resolve_memory_limit_bytes(memory_limit_gb):
+    if nnz * 12 <= 0.5 * _resolve_memory_limit_bytes(memory_limit_gb, "pb.effects"):
         _messages.vprint(verbose, "pb.effects", f"reading the {bulk.n_obs} CSR profiles into memory by column")
         yield read_rows_csc(path, np.arange(bulk.n_obs))
         return

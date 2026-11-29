@@ -2255,7 +2255,7 @@ def nb_glm_test(
     # The memory this call may use: memory_limit_gb, capped by what the
     # process's cgroup will still grant (detected when None). Every size
     # chosen below is a share of it.
-    budget_gb = _resolve_memory_limit_bytes(memory_limit_gb) / 1e9
+    budget_gb = _resolve_memory_limit_bytes(memory_limit_gb, "nb_glm_test") / 1e9
     control_summary = None
     control_matrix = None
     if two_group:
@@ -2276,9 +2276,14 @@ def nb_glm_test(
         control_total = control_summary.total
     else:
         # Each worker's own imports, measured by a probe process: only when
-        # workers can run, and before the controls are loaded, so the probe
-        # does not add to the job at its fullest.
-        worker_base_mb = _worker_base_mb() if _resolve_n_jobs(n_jobs) > 1 else 0.0
+        # fits could run in parallel (as below, before a resume drops any),
+        # and before the controls are loaded, so the probe does not add to
+        # the job at its fullest.
+        could_run_parallel = (
+            _resolve_n_jobs(n_jobs) > 1 and len(candidates) > targets_per_fit
+            and (len(candidates) >= 4 or targets_per_fit > 1)
+        )
+        worker_base_mb = _worker_base_mb() if could_run_parallel else 0.0
         # CSC, so that a fit takes a block of genes without copying the rest;
         # in the file's dtype (a fit densifies its gene blocks to float64).
         control_matrix = read_rows_csc(path, np.flatnonzero(control_mask))
@@ -2432,7 +2437,8 @@ def nb_glm_test(
         min_block_mb = block_cell_bytes * _MIN_BLOCK_GENES / 1e6
 
         def block_genes_for(workers: int) -> int:
-            share_mb = usable_mb / workers - fit_sparse_mb - worker_base_mb
+            # A fit in the parent has no worker of its own to pay for.
+            share_mb = usable_mb / workers - fit_sparse_mb - (worker_base_mb if workers > 1 else 0.0)
             return int(min(n_genes, max(_MIN_BLOCK_GENES, share_mb * 1e6 * 0.5 / block_cell_bytes)))
 
         # The reason named is the cap that binds: the fits or the dataset
@@ -3289,7 +3295,7 @@ def nb_offset_test(
         size_factors = _global_size_factors(path, size_factor_method, chunk_size, labels, control_label)
     size_factors = np.asarray(size_factors, dtype=np.float64)
 
-    budget = _resolve_memory_limit_bytes(memory_limit_gb)
+    budget = _resolve_memory_limit_bytes(memory_limit_gb, name)
     # One pass over the controls: the baseline, the dispersion, the filters' counts.
     if design_all is None:
         backed = read_backed(path)
@@ -4890,10 +4896,13 @@ def _wilcoxon_test_standard(
 
 
 def _apeglm_worker_count(
-    n_jobs: int, n_cells: int, batch_size: int, memory_limit_gb: float | None
+    n_jobs: int, n_cells: int, batch_size: int, memory_limit_gb: float | None, control_bytes: float = 0.0
 ) -> int:
     """Workers for apeGLM shrinkage: ``n_jobs``, capped so the workers fit in
-    ``memory_limit_gb`` (or the memory available, when ``None``).
+    ``memory_limit_gb`` (or the memory available, when ``None``) beside the
+    dense controls the parent loads next (``control_bytes``): counted before
+    they load, so the probe of a worker's size (:func:`_worker_base_mb`, a
+    process of its own) runs while the job has the room.
 
     Each task carries one gene's counts, the two-column design and the log
     size factors (4 float64 vectors of ``n_cells``); a worker holds a batch
@@ -4913,6 +4922,7 @@ def _apeglm_worker_count(
             1,
             memory_per_worker_mb=per_worker_mb,
             memory_limit_gb=memory_limit_gb,
+            reserved_mb=control_bytes / 1e6,
         ),
     )
 
@@ -5146,7 +5156,7 @@ def shrink_lfc(
         profiler.reset_peak()
         profiler.start("shrinkage")
 
-    budget = _resolve_memory_limit_bytes(memory_limit_gb)
+    budget = _resolve_memory_limit_bytes(memory_limit_gb, "shrink_lfc")
 
     def read_rows(handle: h5py.File, sl: slice) -> dict[str, np.ndarray]:
         rows = {"mle": handle[mle_key][sl], "raw": handle[raw_key][sl], "se": handle[se_key][sl]}
@@ -5243,11 +5253,12 @@ def shrink_lfc(
         pert_rows = _group_row_indices(labels, candidates)
         # Workers sized once, for the largest comparison: probing free
         # memory per perturbation would cost thousands of probes. Sized
-        # before the controls are loaded, as the size probe is a process of
-        # its own.
+        # before the controls load, with their dense float64 (at most) size
+        # reserved.
         largest_pert = max((len(rows) for rows in pert_rows.values()), default=0)
         apeglm_jobs = _apeglm_worker_count(
             n_jobs, len(control_idx) + largest_pert, batch_size, memory_limit_gb,
+            control_bytes=8.0 * len(control_idx) * backed.n_vars,
         )
         # Load control cells once (they're reused for all perturbations)
         control_counts = backed.X[control_idx, :]

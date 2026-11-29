@@ -199,6 +199,7 @@ def _estimate_max_workers(
     n_genes: int,
     memory_per_worker_mb: float | None = None,
     memory_limit_gb: float | None = None,
+    reserved_mb: float = 0.0,
 ) -> int:
     """Estimate maximum number of parallel workers based on memory constraints.
 
@@ -217,13 +218,15 @@ def _estimate_max_workers(
         Estimated memory per worker in MB. If None, calculated from data size.
     memory_limit_gb
         Explicit memory budget in GB; ``None`` uses the memory available.
+    reserved_mb
+        What the parent will load after this call, taken off the budget.
 
     Returns
     -------
     int
         Recommended maximum number of workers.
     """
-    effective_mb = _resolve_memory_limit_bytes(memory_limit_gb) / 1e6 * 0.8
+    effective_mb = _resolve_memory_limit_bytes(memory_limit_gb) / 1e6 * 0.8 - reserved_mb
     if memory_per_worker_mb is None:
         # Estimate: 4 work arrays + Y subset + overhead
         n_work_arrays = 5
@@ -402,13 +405,14 @@ _warned_unknown_slurm_limit = False
 
 
 def _granted_bytes() -> float | None:
-    """The most memory this process's job will grant it, when that is known.
+    """The most memory this process's job will still grant it, when that is
+    known: its headroom, the allocation less what is held now.
 
     The cgroup's headroom when its limit is visible
     (:func:`_cgroup_available_bytes`). Some clusters give a job a cgroup
     namespace whose limit the job cannot see from inside; Slurm's own
-    record of the allocation (:func:`_slurm_allocation_bytes`) stands in
-    then. In a Slurm job where neither is available the allocation is
+    record of the allocation (:func:`_slurm_allocation_bytes`), less what
+    this process holds, stands in then. In a Slurm job where neither is available the allocation is
     unknown: crispyx warns once and asks for ``memory_limit_gb``, since
     sizing from the host's memory is how a run outgrows its job.
     """
@@ -426,7 +430,7 @@ def _granted_bytes() -> float | None:
             "pass memory_limit_gb set to the job's --mem so crispyx does not size "
             "itself from the whole node's memory.",
         )
-    return allocation
+    return None if allocation is None else max(0.0, allocation - _resident_bytes())
 
 
 def _detected_available_bytes() -> float:
@@ -507,8 +511,9 @@ def _resolve_memory_limit_bytes(memory_limit_gb: float | None, name: str | None 
     """The bytes a call may allocate, in bytes.
 
     *memory_limit_gb* is the limit on the whole process, as a job's
-    ``--mem`` is: what the process held once crispyx was imported
-    (:func:`_baseline_bytes`) is taken off it, as the detected memory
+    ``--mem`` is: capped by the job's whole allocation
+    (:func:`_given_limit_bytes`), what the process held once crispyx was
+    imported (:func:`_baseline_bytes`) is taken off it, as the detected memory
     (``None``) already leaves out what the process holds. Data the caller
     loads afterwards is not counted. Either way the result
     is capped by what the job will grant when that is known, so a budget can
@@ -537,13 +542,15 @@ def _resolve_memory_limit_bytes(memory_limit_gb: float | None, name: str | None 
     """
     if memory_limit_gb is None:
         return _detected_available_bytes()
-    baseline = _baseline_bytes()
-    if baseline >= memory_limit_gb * 1e9:
+    # The limit, capped by the job's whole allocation, less the footprint;
+    # then capped by the job's headroom, which leaves out all it holds.
+    limit, baseline = _given_limit_bytes(memory_limit_gb), _baseline_bytes()
+    if baseline >= limit:
+        capped = "" if limit >= memory_limit_gb * 1e9 else f" (the job's allocation, {limit / 1e9:.2f} GB)"
         raise MemoryError(
             ("" if name is None else f"{name}: ")
-            + f"memory_limit_gb={memory_limit_gb:g} leaves nothing to work with: the process held "
+            + f"memory_limit_gb={memory_limit_gb:g}{capped} leaves nothing to work with: the process held "
             f"{baseline / 1e9:.2f} GB of it once crispyx was imported. The limit is the whole process's; raise it."
         )
     granted = _granted_bytes()
-    budget = memory_limit_gb * 1e9 - baseline
-    return budget if granted is None else min(budget, granted)
+    return limit - baseline if granted is None else min(limit - baseline, granted)

@@ -102,18 +102,16 @@ def _pca_chunk_size(
     and slower) only when it does not. The chunk is
     ``max_chunk`` unless its peak (:func:`_pca_peak_bytes`) exceeds half the
     budget, then the largest that fits: on any machine with the memory, the
-    same file gets the same chunk, and so the same IncrementalPCA result. A forced
-    ``method="covariance"`` whose peak at ``min_chunk`` (chiefly the matrix)
-    exceeds the whole budget raises :class:`MemoryError` rather than being
-    killed partway. When an explicit limit leaves less free now
-    (:func:`_resolve_memory_limit_bytes`: less what the process holds, and
-    the job's headroom) because the session holds data, the choice is made
-    again with the same headroom, in half the budget less what is held: a
-    lower chunk, and ``auto`` turns to IncrementalPCA when the covariance
-    matrix no longer fits -- with a warning, as IncrementalPCA's result
-    changes with its chunk -- and only a method whose peak at ``min_chunk``
-    exceeds all that is free raises :class:`MemoryError`. crispyx's own
-    footprint changes neither.
+    same file gets the same chunk, and so the same IncrementalPCA result.
+    crispyx's own footprint changes neither. When an explicit limit leaves
+    less free now (:func:`_resolve_memory_limit_bytes`: less the footprint,
+    and the job's headroom) because the session holds data, the choice is
+    made again in half the budget less what is held: a lower chunk, and
+    ``auto`` turns to IncrementalPCA when the covariance matrix no longer
+    fits -- with a warning, as IncrementalPCA's result changes with its
+    chunk. A method whose peak at ``min_chunk`` (for covariance, chiefly the
+    matrix) exceeds all that is free raises :class:`MemoryError` rather than
+    being killed partway.
     """
     if method not in ("auto", *PCA_METHODS):
         raise ValueError(f"method must be 'auto', 'covariance' or 'incremental', got {method!r}")
@@ -126,19 +124,7 @@ def _pca_chunk_size(
     def peak(chunk: int, method: str, scores: int = n_obs_in_memory) -> float:
         return _pca_peak_bytes(method, n_vars, n_comps, chunk, scores, read_row_bytes)
 
-    # Returned scores cost both methods the same, so they choose neither.
-    auto = method == "auto"
-    if auto:
-        method = "covariance" if peak(min_chunk, "covariance", 0) <= usable else "incremental"
-
-    if method == "covariance" and peak(min_chunk, method, 0) > budget:
-        raise MemoryError(
-            f"PCA with method='covariance' on {n_vars} genes needs {peak(min_chunk, method, 0) / 1e9:.1f} GB "
-            f"(a {covariance_bytes / 1e9:.1f} GB gene x gene matrix), over the "
-            f"{budget / 1e9:.1f} GB memory budget. Use method='incremental', or restrict PCA to "
-            "highly variable genes (cx.pp.highly_variable_genes, use_highly_variable=True)."
-        )
-    def largest_chunk(room: float) -> int:
+    def largest_chunk(room: float, method: str) -> int:
         # The peak grows monotonically with the chunk: bisect for the largest that fits.
         lo, hi = min_chunk, max_chunk
         while lo < hi:
@@ -146,29 +132,35 @@ def _pca_chunk_size(
             lo, hi = (mid, hi) if peak(mid, method) <= room else (lo, mid - 1)
         return lo
 
-    chunk = largest_chunk(usable)
+    def choose(room: float) -> tuple[int, str]:
+        # Returned scores cost both methods the same, so they choose neither.
+        chosen = method
+        if method == "auto":
+            chosen = "covariance" if peak(min_chunk, "covariance", 0) <= room else "incremental"
+        return largest_chunk(room, chosen), chosen
+
     # Chosen from the limit as given, so the same file gets the same PCA.
     # When data the session holds leaves less free now, the choice is made
     # again with the same headroom (the room less what is held): a smaller
     # chunk (the same covariance PCA, another IncrementalPCA result) and,
-    # for auto, IncrementalPCA when the covariance matrix no longer fits;
-    # refused only when even the smallest chunk exceeds all that is free,
-    # rather than killed partway.
-    free = None if memory_limit_gb is None else _resolve_memory_limit_bytes(memory_limit_gb, "pp.pca")
-    held = 0.0 if free is None else budget - _memory._baseline_bytes() - free
-    room = usable - held
-    if held > 0 and peak(chunk, method) > room:
-        given = (chunk, method)
-        if auto and method == "covariance" and peak(min_chunk, method, 0) > room:
-            method = "incremental"
-        if peak(min_chunk, method) > free:
-            raise MemoryError(
-                f"PCA with method={method!r} needs {peak(min_chunk, method) / 1e9:.1f} GB even in chunks of "
-                f"{min_chunk} cells, over the {free / 1e9:.1f} GB the process has free of "
-                f"memory_limit_gb={memory_limit_gb:g}: free memory (data this session holds) or run PCA in a "
-                "fresh process."
-            )
-        chunk = largest_chunk(room)
+    # for auto, IncrementalPCA when the covariance matrix no longer fits.
+    # Refused, rather than killed partway, when even the smallest chunk
+    # exceeds all that is free.
+    free = budget if memory_limit_gb is None else _resolve_memory_limit_bytes(memory_limit_gb, "pp.pca")
+    held = 0.0 if memory_limit_gb is None else max(0.0, budget - _memory._baseline_bytes() - free)
+    given = choose(usable)
+    chunk, method = choose(usable - held)
+    if peak(min_chunk, method) > free:
+        of = "" if memory_limit_gb is None else f" of memory_limit_gb={memory_limit_gb:g}"
+        matrix = f" (a {covariance_bytes / 1e9:.1f} GB gene x gene matrix)" if method == "covariance" else ""
+        raise MemoryError(
+            f"PCA with method={method!r} on {n_vars} genes needs {peak(min_chunk, method) / 1e9:.1f} GB even in "
+            f"chunks of {min_chunk} cells{matrix}, over the {free / 1e9:.1f} GB the process has free{of}. "
+            + ("Use method='incremental', or restrict" if method == "covariance" else "Restrict")
+            + " PCA to highly variable genes (cx.pp.highly_variable_genes, use_highly_variable=True)"
+            + (", or free memory this session holds." if held > 0 else ".")
+        )
+    if (chunk, method) != given:
         message = (f"method={method!r} in chunks of {chunk} cells rather than method={given[1]!r} in chunks of "
                    f"{given[0]} that memory_limit_gb={memory_limit_gb:g} gives, as the process has "
                    f"{free / 1e9:.1f} GB free")
