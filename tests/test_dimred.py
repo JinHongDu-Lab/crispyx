@@ -756,3 +756,25 @@ def test_harmony_without_harmonypy_says_how_to_install(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "harmonypy", None)
     with pytest.raises(ImportError, match=r"pip install 'crispyx\[harmony\]'"):
         cx.pp.harmony_integrate(path, "batch")
+
+
+def test_umap_takes_the_graph_as_scanpy_would(tmp_path):
+    """In memory: a graph Scanpy built on X is embedded as Scanpy embeds it;
+    one whose obsm representation is gone starts at random, adding nothing
+    to the object but the embedding."""
+    import scanpy as sc
+
+    rng = np.random.default_rng(0)
+    on_x = ad.AnnData(rng.normal(size=(200, 30)).astype(np.float32))
+    sc.pp.neighbors(on_x, n_neighbors=10)  # 30 genes: Scanpy takes X, and records no representation
+    expected = on_x.copy()
+    sc.tl.umap(expected, random_state=0)
+    umap(on_x)
+    np.testing.assert_allclose(on_x.obsm["X_umap"], expected.obsm["X_umap"], atol=1e-5)
+    gone = ad.AnnData(rng.normal(size=(200, 80)).astype(np.float32),
+                      obsm={"X_alt": rng.normal(size=(200, 6)).astype(np.float32)})
+    neighbors(gone, n_neighbors=10, method="sklearn", use_rep="X_alt", show_progress=False)
+    del gone.obsm["X_alt"]
+    umap(gone)
+    assert list(gone.obsm) == ["X_umap"] and "pca" not in gone.uns  # no PCA of X on the way
+    assert gone.uns["neighbors"]["params"]["use_rep"] == "X_alt"

@@ -925,13 +925,12 @@ def umap(
         if rep in adata.obsm:
             obsm_dict[rep] = np.asarray(adata.obsm[rep])
         else:
-            # Scanpy would look the representation up by the graph's
-            # parameters and fail: without them it takes the placeholder X.
+            # The representation is not in obsm (or is X, which is not read):
+            # Scanpy would look it up by the graph's parameters and fail, so
+            # they name the placeholder X for the call, and the start is random.
             init_pos = "random"
-            neighbors_uns["params"] = {
-                k: v for k, v in dict(neighbors_uns.get("params", {})).items() if k not in ("use_rep", "n_pcs")
-            }
-            logger.info(f"{rep} not found, using random initialization for UMAP")
+            neighbors_uns["params"] = _params_on_x(neighbors_uns.get("params", {}))
+            logger.info(f"{rep} not read, using random initialization for UMAP")
         
         adata_mem = anndata.AnnData(
             X=sparse.csr_matrix((n_obs, 1)),  # Minimal X (not used)
@@ -1006,13 +1005,11 @@ def umap(
         # no longer in obsm starts from random positions: Scanpy is given
         # the graph's parameters without it for the call.
         graph = adata.uns[neighbors_key]
-        params = dict(dict(graph).get("params", {}))
-        found = params.get("use_rep", "X_pca") in adata.obsm
+        rep = dict(dict(graph).get("params", {})).get("use_rep")
+        found = rep is None or rep == "X" or rep in adata.obsm  # Scanpy's own choice, X, or an obsm key
         if not found:
-            logger.info(f"{params.get('use_rep', 'X_pca')} not found, using random initialization for UMAP")
-            adata.uns[neighbors_key] = {
-                **dict(graph), "params": {k: v for k, v in params.items() if k not in ("use_rep", "n_pcs")},
-            }
+            logger.info(f"{rep} not found, using random initialization for UMAP")
+            adata.uns[neighbors_key] = {**dict(graph), "params": _params_on_x(dict(graph).get("params", {}))}
         try:
             sc.tl.umap(
                 adata,
@@ -1032,6 +1029,14 @@ def umap(
         if copy:
             return adata
         return None
+
+
+def _params_on_x(params) -> dict:
+    """A graph's parameters with ``X`` named as its representation, for a
+    Scanpy call that should take ``X`` as it is: without ``use_rep`` Scanpy
+    would compute a PCA of ``X`` and store it, and with a key that is not in
+    ``obsm`` it fails."""
+    return {**{k: v for k, v in dict(params).items() if k != "n_pcs"}, "use_rep": "X"}
 
 
 def harmony_integrate(

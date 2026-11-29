@@ -760,6 +760,11 @@ def cnv_summary(
 #: so that its sums do not change with ``chunk_size``.
 _COPYKAT_ROWS = 2048
 
+#: The fewest cells in a chunk :func:`copykat` sizes from the memory limit: a
+#: limit that cannot hold them beside the result is an error, not a pass of
+#: one cell at a time.
+_COPYKAT_MIN_CHUNK = 256
+
 #: Most cells of a batch clustered by Ward's method, whose distances take
 #: 4 n^2 bytes; the others join the nearer of the two clusters.
 _WARD_CELLS = 10_000
@@ -1051,6 +1056,11 @@ def copykat(
         placed &= ~var.index.isin(np.atleast_1d(np.asarray(exclude_genes, dtype=object)))
     if var.loc[placed, ["start", "end"]].isna().any(axis=None):
         raise ValueError(f"{name}: genes with a chromosome but no start or end in var")
+    if not placed.any():
+        raise ValueError(f"{name}: no gene is left on a chromosome named 'chr*' (pp.genomic_position_from_gtf "
+                         "names them so)")
+    if chunk_size is not None and chunk_size < 1:
+        raise ValueError(f"{name}: chunk_size must be positive")
 
     key = "X" if layer is None else f"layers/{layer}"
     with h5py.File(path, "r") as handle:
@@ -1106,13 +1116,29 @@ def copykat(
             )
             n_kept, n_windows = len(window_of), len(windows)
 
-            if chunk_size is not None and chunk_size < 1:
-                raise ValueError(f"{name}: chunk_size must be positive")
+            # Before the second pass, not after it: the result, with one
+            # batch's rows of it for the clustering, has to fit.
+            limit = _resolve_memory_limit_bytes(memory_limit_gb, name)
+            result_bytes = 8.0 * n_obs * n_windows
+            if result_bytes > limit:
+                raise MemoryError(
+                    f"{name}: the values of {n_obs:,} cells on {n_windows:,} windows need "
+                    f"{result_bytes / 1e9:.2f} GB, more than the {limit / 1e9:.2f} GB available: raise memory_limit_gb",
+                )
             if chunk_size is None:
                 # The chunk densely over the smoothed genes, about five times
-                # (counts, transformed, smoothed, and the solver's copies).
-                budget = _resolve_memory_limit_bytes(memory_limit_gb, name) - 4.0 * n_obs * n_windows
-                chunk_size = int(min(n_obs, 4096, max(1, 0.25 * budget // (40 * len(columns)))))
+                # (counts, transformed, smoothed, and the solver's copies),
+                # in a quarter of what the result leaves; the fewest cells of
+                # a chunk in all of it.
+                per_cell = 40 * len(columns)
+                if per_cell * _COPYKAT_MIN_CHUNK > limit - result_bytes:
+                    raise MemoryError(
+                        f"{name}: {_COPYKAT_MIN_CHUNK} cells over {len(columns):,} genes need about "
+                        f"{per_cell * _COPYKAT_MIN_CHUNK / 1e9:.2f} GB beside {result_bytes / 1e9:.2f} GB for the "
+                        f"result, more than the {limit / 1e9:.2f} GB available: raise memory_limit_gb, or pass "
+                        "chunk_size to run anyway",
+                    )
+                chunk_size = int(min(n_obs, 4096, max(_COPYKAT_MIN_CHUNK, 0.25 * (limit - result_bytes) // per_cell)))
             size = 4.0 * n_obs * n_kept
             where = _scratch_root(size, path.parent)
             warn_if_disk_space_low(size, where, context=f"{name} smoothed values")
@@ -1147,14 +1173,18 @@ def copykat(
             for start in _releasing(range(cells[0] // _COPYKAT_ROWS * _COPYKAT_ROWS, cells[-1] + 1, _COPYKAT_ROWS)):
                 a, b = np.searchsorted(cells, start), np.searchsorted(cells, start + _COPYKAT_ROWS)
                 if b > a:
-                    rows[a:b] = store["smoothed"][start:start + _COPYKAT_ROWS][cells[a:b] - start]
+                    block = store["smoothed"][start:start + _COPYKAT_ROWS]
+                    evict(block.nbytes)
+                    rows[a:b] = block[cells[a:b] - start]
             return rows
 
         def relative(store):
             """Each block of cells' smoothed values less their batch's baseline."""
             for start in _releasing(range(0, n_obs, _COPYKAT_ROWS)):
                 slc = slice(start, min(start + _COPYKAT_ROWS, n_obs))
-                yield slc, store["smoothed"][slc].astype(np.float64) - baseline[batch[slc]]
+                block = store["smoothed"][slc]
+                evict(block.nbytes)
+                yield slc, block.astype(np.float64) - baseline[batch[slc]]
 
         alpha, beta = _COPYKAT_PRIOR
         same_chromosome = windows["chromosome"].to_numpy()[1:] == windows["chromosome"].to_numpy()[:-1]

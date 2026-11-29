@@ -185,6 +185,25 @@ def test_a_chromosome_with_too_few_genes_is_left_out(tmp_path):
     assert "chr7" not in stored.uns["copykat"]["chr_pos"] and (stored.obs["copykat_pred"] != "not defined").all()
 
 
+def test_arguments_and_memory_are_checked_before_the_passes(tmp_path, monkeypatch):
+    """A wrong chunk_size before any read; a limit the result, or the result
+    and the fewest cells of a chunk, do not fit in before the smoothing."""
+    path, _, _ = _tumour(tmp_path)
+    kwargs = {"reference_key": "known", "reference_cat": "normal", "min_reference_cells": 50, "verbose": False}
+    windows = len(_run(path).uns["copykat"]["windows"])
+    monkeypatch.setattr(cnv, "_dlm_smooth", lambda *a: pytest.fail("the smoothing pass ran"))
+    for limit, message in [
+        (1_000, rf"the values of 700 cells on {windows} windows need 0.00 GB, more than the 0.00 GB available"),
+        (8 * 700 * windows + 1_000, r"256 cells over [\d,]+ genes need about 0.0\d GB beside 0.00 GB for the result"),
+    ]:
+        monkeypatch.setattr(cnv, "_resolve_memory_limit_bytes", lambda *a, limit=limit: limit)
+        with pytest.warns(UserWarning, match="CopyKAT asks for 7,000"), pytest.raises(MemoryError, match=message):
+            cx.tl.copykat(path, **kwargs)
+    monkeypatch.setattr(cnv, "_open_matrix", lambda *a: pytest.fail("a pass ran"))
+    with pytest.raises(ValueError, match="chunk_size must be positive"):
+        cx.tl.copykat(path, chunk_size=-3, **kwargs)
+
+
 def test_copykat_errors(tmp_path):
     path, _, var = _tumour(tmp_path)
     kwargs = {"reference_key": "known", "reference_cat": "normal", "verbose": False}
@@ -208,8 +227,11 @@ def test_copykat_errors(tmp_path):
         cx.tl.copykat(path, layer="counts", **kwargs)
     with pytest.raises(ValueError, match="no cell has min_genes=5000 detected genes"):
         cx.tl.copykat(path, min_genes=5000, **kwargs)
-    with pytest.raises(ValueError, match="chunk_size must be positive"):
-        cx.tl.copykat(path, chunk_size=-3, **kwargs)
+    names = var["chromosome"].str.removeprefix("chr")
+    cx.write_var(path, var.assign(chromosome=names))
+    with pytest.raises(ValueError, match="no gene is left on a chromosome named 'chr\\*'"):
+        cx.tl.copykat(path, **kwargs)
+    cx.write_var(path, var)
     cx.write_var(path, var.drop(columns="end"))
     with pytest.raises(ValueError, match=r"var has no \['end'\]: add the genes' positions"):
         cx.tl.copykat(path, **kwargs)
