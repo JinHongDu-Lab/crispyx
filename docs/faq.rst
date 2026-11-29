@@ -7,7 +7,9 @@ Common issues
 ``MemoryError`` or out-of-memory kills
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Set ``memory_limit_gb`` to match your available RAM:
+Set ``memory_limit_gb`` to match your available RAM. It is the whole
+process's limit, as ``--mem`` is, so crispyx takes off what the process held
+once crispyx was imported (:ref:`memory-model`):
 
 .. code-block:: python
 

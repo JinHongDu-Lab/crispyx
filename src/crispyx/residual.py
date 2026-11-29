@@ -250,7 +250,7 @@ def residual_effects(
         # design columns cross-products and sums of squares plus two edge rows
         # (and one more cross-product array when the threads' are summed)
         needed = 8 * n_vars * (3 * (len(targets) + 1) + (workers + 1) * (p + 1) + 2 * workers)
-        budget = _resolve_memory_limit_bytes(memory_limit_gb)
+        budget = _resolve_memory_limit_bytes(memory_limit_gb, "residual_effects")
         if needed > budget:
             raise MemoryError(
                 f"{_NAME}: {len(targets):,} perturbations x {n_vars:,} genes with {p} design "

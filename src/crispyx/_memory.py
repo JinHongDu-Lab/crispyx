@@ -11,6 +11,8 @@ import gc
 import logging
 import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import joblib
@@ -197,6 +199,7 @@ def _estimate_max_workers(
     n_genes: int,
     memory_per_worker_mb: float | None = None,
     memory_limit_gb: float | None = None,
+    reserved_mb: float = 0.0,
 ) -> int:
     """Estimate maximum number of parallel workers based on memory constraints.
 
@@ -215,13 +218,15 @@ def _estimate_max_workers(
         Estimated memory per worker in MB. If None, calculated from data size.
     memory_limit_gb
         Explicit memory budget in GB; ``None`` uses the memory available.
+    reserved_mb
+        What the parent will load after this call, taken off the budget.
 
     Returns
     -------
     int
         Recommended maximum number of workers.
     """
-    effective_mb = _resolve_memory_limit_bytes(memory_limit_gb) / 1e6 * 0.8
+    effective_mb = _resolve_memory_limit_bytes(memory_limit_gb) / 1e6 * 0.8 - reserved_mb
     if memory_per_worker_mb is None:
         # Estimate: 4 work arrays + Y subset + overhead
         n_work_arrays = 5
@@ -348,7 +353,20 @@ def _cgroup_available_bytes() -> float | None:
     pressure rather than causing it -- subtracting it whole would collapse
     every chunk size as soon as a large file had been read once.
     """
-    headroom: float | None = None
+    frees = [max(0.0, limit - working_set) for limit, working_set in _cgroup_limits()]
+    return min(frees) if frees else None
+
+
+def _cgroup_limit_bytes() -> float | None:
+    """The tightest memory ceiling on this process's cgroup chain (what the
+    job was granted in total, whatever it holds now), or ``None``."""
+    limits = [limit for limit, _ in _cgroup_limits()]
+    return min(limits) if limits else None
+
+
+def _cgroup_limits():
+    """``(ceiling, working set)`` of each cgroup on this process's chain
+    that sets a memory ceiling."""
     for directory in _cgroup_memory_dirs():
         limit = _read_cgroup_int(directory / "memory.max")
         if limit is not None:  # cgroup v2
@@ -362,10 +380,7 @@ def _cgroup_available_bytes() -> float | None:
             )
         if limit is None or not 0 < limit < _CGROUP_UNLIMITED:
             continue
-        working_set = max(0.0, float(usage or 0) - float(reclaimable or 0))
-        free = max(0.0, float(limit) - working_set)
-        headroom = free if headroom is None else min(headroom, free)
-    return headroom
+        yield float(limit), max(0.0, float(usage or 0) - float(reclaimable or 0))
 
 
 def _slurm_allocation_bytes() -> float | None:
@@ -390,13 +405,14 @@ _warned_unknown_slurm_limit = False
 
 
 def _granted_bytes() -> float | None:
-    """The most memory this process's job will grant it, when that is known.
+    """The most memory this process's job will still grant it, when that is
+    known: its headroom, the allocation less what is held now.
 
     The cgroup's headroom when its limit is visible
     (:func:`_cgroup_available_bytes`). Some clusters give a job a cgroup
     namespace whose limit the job cannot see from inside; Slurm's own
-    record of the allocation (:func:`_slurm_allocation_bytes`) stands in
-    then. In a Slurm job where neither is available the allocation is
+    record of the allocation (:func:`_slurm_allocation_bytes`), less what
+    this process holds, stands in then. In a Slurm job where neither is available the allocation is
     unknown: crispyx warns once and asks for ``memory_limit_gb``, since
     sizing from the host's memory is how a run outgrows its job.
     """
@@ -414,7 +430,7 @@ def _granted_bytes() -> float | None:
             "pass memory_limit_gb set to the job's --mem so crispyx does not size "
             "itself from the whole node's memory.",
         )
-    return allocation
+    return None if allocation is None else max(0.0, allocation - _resident_bytes())
 
 
 def _detected_available_bytes() -> float:
@@ -432,11 +448,82 @@ def _detected_available_bytes() -> float:
     return available
 
 
-def _resolve_memory_limit_bytes(memory_limit_gb: float | None) -> float:
-    """Resolve the effective memory limit in bytes.
+def _resident_bytes() -> int:
+    """The resident memory of this process, in bytes."""
+    return psutil.Process().memory_info().rss
 
-    If *memory_limit_gb* is provided, convert it to bytes. Otherwise query
-    the system with ``psutil``. Either way the result
+
+#: What the process held once crispyx was imported (crispyx, the libraries it
+#: imports, Scanpy among them, and whatever the caller loaded first): what an
+#: explicit limit leaves out. Recorded once, so a budget does not change with
+#: what the session holds later -- data loaded, or memory a call freed that
+#: the allocator keeps -- nor with the order the libraries were imported in.
+_import_footprint: int = 0
+
+
+def _record_import_footprint() -> None:
+    global _import_footprint
+    _import_footprint = _resident_bytes()
+
+
+#: A worker's size once measured (MB): kept only when the measurement ran.
+_measured_worker_mb: float | None = None
+
+
+def _worker_base_mb() -> float:
+    """Resident size of one worker process before its tasks, in MB.
+
+    A joblib (loky) worker imports crispyx, and Scanpy with it, to unpickle
+    its function, and holds nothing of the caller's data. So it is measured
+    once per session in a fresh interpreter that does the same, rather than
+    taken from this process, whose size counts whatever the caller loaded
+    first. When that interpreter cannot run within a minute, this process's
+    import footprint stands in (never less, so it errs towards fewer
+    workers) for this call only: the next call measures again.
+    """
+    global _measured_worker_mb
+    if _measured_worker_mb is not None:
+        return _measured_worker_mb
+    code = "import crispyx, psutil; print(psutil.Process().memory_info().rss)"
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry)}
+    try:
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env,
+                              timeout=60, check=True)
+        _measured_worker_mb = int(done.stdout.split()[-1]) / 1e6
+        return _measured_worker_mb
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return _import_footprint / 1e6
+
+
+def _baseline_bytes() -> int:
+    """What an explicit limit leaves out: what the process held once
+    crispyx was imported."""
+    return _import_footprint
+
+
+def _given_limit_bytes(memory_limit_gb: float | None) -> float:
+    """*memory_limit_gb* in bytes as given, capped by the job's whole
+    allocation (its cgroup ceiling, else Slurm's record), not by what it has
+    free now (the detected memory when ``None``): for a size that identifies
+    a result (PCA's method and chunk), which must not move with crispyx's
+    footprint or with what the session holds."""
+    if memory_limit_gb is None:
+        return _detected_available_bytes()
+    ceiling = _cgroup_limit_bytes()
+    if ceiling is None:
+        ceiling = _slurm_allocation_bytes()
+    return memory_limit_gb * 1e9 if ceiling is None else min(memory_limit_gb * 1e9, ceiling)
+
+
+def _resolve_memory_limit_bytes(memory_limit_gb: float | None, name: str | None = None) -> float:
+    """The bytes a call may allocate, in bytes.
+
+    *memory_limit_gb* is the limit on the whole process, as a job's
+    ``--mem`` is: capped by the job's whole allocation
+    (:func:`_given_limit_bytes`), what the process held once crispyx was
+    imported (:func:`_baseline_bytes`) is taken off it, as the detected memory
+    (``None``) already leaves out what the process holds. Data the caller
+    loads afterwards is not counted. Either way the result
     is capped by what the job will grant when that is known, so a budget can
     never exceed what the job may actually allocate -- see
     :func:`_granted_bytes`.
@@ -444,17 +531,34 @@ def _resolve_memory_limit_bytes(memory_limit_gb: float | None) -> float:
     Parameters
     ----------
     memory_limit_gb
-        Explicit memory limit in gigabytes, or ``None`` for auto-detect.
+        Memory limit of the process in gigabytes, or ``None`` for auto-detect.
+    name
+        The function asking, named in the :class:`MemoryError`.
 
     Returns
     -------
     float
         Memory budget in bytes.
+
+    Raises
+    ------
+    MemoryError
+        When *memory_limit_gb* is no more than the process held once crispyx
+        was imported: no
+        budget is left, and a call sized from none would read its input once
+        per row or gene.
     """
     if memory_limit_gb is None:
         return _detected_available_bytes()
-    budget = memory_limit_gb * 1e9
+    # The limit, capped by the job's whole allocation, less the footprint;
+    # then capped by the job's headroom, which leaves out all it holds.
+    limit, baseline = _given_limit_bytes(memory_limit_gb), _baseline_bytes()
+    if baseline >= limit:
+        capped = "" if limit >= memory_limit_gb * 1e9 else f" (the job's allocation, {limit / 1e9:.2f} GB)"
+        raise MemoryError(
+            ("" if name is None else f"{name}: ")
+            + f"memory_limit_gb={memory_limit_gb:g}{capped} leaves nothing to work with: the process held "
+            f"{baseline / 1e9:.2f} GB of it once crispyx was imported. The limit is the whole process's; raise it."
+        )
     granted = _granted_bytes()
-    if granted is not None:
-        budget = min(budget, granted)
-    return budget
+    return limit - baseline if granted is None else min(limit - baseline, granted)

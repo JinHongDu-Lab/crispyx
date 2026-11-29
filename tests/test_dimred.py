@@ -499,7 +499,7 @@ def test_recorded_chunk_is_capped_by_the_cells():
     assert adata.uns["pca"]["chunk_size"] == adata.n_obs
 
 
-def test_returned_scores_do_not_steer_the_method():
+def test_returned_scores_do_not_steer_the_method(monkeypatch):
     """Both methods hold the same scores, so they must not tip auto to the
     slower, approximate one."""
     assert _pca_chunk_size(2_000, 50, n_obs_in_memory=2_000_000, memory_limit_gb=1)[1] == "covariance"
@@ -555,3 +555,74 @@ def test_show_progress_none_means_no_bar(tmp_path):
     path = _write(tmp_path / "quiet.h5ad", _counts())
     cx.pp.pca(path, n_comps=5, show_progress=None)
     assert ad.read_h5ad(path).obsm["X_pca"].shape == (400, 5)
+
+
+def test_pca_refuses_what_does_not_fit_beside_the_footprint(monkeypatch):
+    """Nothing held after the import: a forced method that fits the limit but
+    not the limit less crispyx's footprint is refused, not run past it."""
+    from crispyx import _memory
+
+    monkeypatch.setattr(_memory, "_cgroup_limits", lambda: iter([]))
+    monkeypatch.setattr(_memory, "_baseline_bytes", lambda: int(0.4e9))
+    with pytest.raises(MemoryError, match=r"over the 3.2 GB the process has free of memory_limit_gb=3.6\. Use"):
+        _pca_chunk_size(20_000, 50, method="covariance", memory_limit_gb=3.6)
+    assert _pca_chunk_size(20_000, 50, method="covariance", memory_limit_gb=4)[1] == "covariance"
+
+
+def test_pca_scores_over_the_room_say_so(monkeypatch):
+    """When the returned scores alone exceed what is free, the advice is
+    about them, not about the method or the genes."""
+    from crispyx import _memory
+
+    monkeypatch.setattr(_memory, "_cgroup_limits", lambda: iter([]))
+    monkeypatch.setattr(_memory, "_baseline_bytes", lambda: int(0.4e9))
+    with pytest.raises(MemoryError, match=r"PCA's scores \(5,000,000 cells x 50 components, 1.0 GB\) exceed the "
+                                          r"0.8 GB .* without copy=True"):
+        _pca_chunk_size(2_000, 50, n_obs_in_memory=5_000_000, method="incremental", memory_limit_gb=1.2)
+
+
+def test_pca_method_and_chunk_take_the_limit_as_given(monkeypatch):
+    """They identify the result, so crispyx's own footprint does not move
+    them: the same file at the same limit gets the same PCA."""
+    from crispyx import _memory
+
+    sizes = []
+    for footprint in (0, int(0.4e9)):
+        monkeypatch.setattr(_memory, "_baseline_bytes", lambda f=footprint: f)
+        sizes.append(_pca_chunk_size(20_000, 50, n_obs_in_memory=0, memory_limit_gb=1))
+    assert sizes[0] == sizes[1]
+    # Under a cgroup the size is the same while the data the job holds fits
+    # in the limit's spare room (covariance at 4,096 cells: 4.6 GB of the
+    # 6 GB usable of 12 GB).
+    monkeypatch.setattr(_memory, "_baseline_bytes", lambda: 0)
+    def held(working_set):
+        monkeypatch.setattr(_memory, "_cgroup_limits", lambda: iter([(16e9, working_set)]))
+    for working_set in (0.4e9, 4e9):
+        held(working_set)
+        assert _pca_chunk_size(20_000, 50, memory_limit_gb=12) == (4096, "covariance")
+    # Holding more, the choice is made again with the same headroom: 2 GB
+    # past the spare room leaves 4 GB, so covariance's chunk is lowered (the
+    # same PCA) ...
+    held(6e9)
+    chunk, method = _pca_chunk_size(20_000, 50, memory_limit_gb=12)
+    assert method == "covariance" and 256 <= chunk < 4096
+    assert _pca_peak_bytes(method, 20_000, 50, chunk) <= 4e9
+    # ... and IncrementalPCA's with a warning, as its result changes.
+    with pytest.warns(UserWarning, match=r"method='incremental' in chunks of \d+ cells rather than "
+                                         r"method='incremental' in chunks of 4096 .* IncrementalPCA's result"):
+        chunk, method = _pca_chunk_size(20_000, 50, method="incremental", memory_limit_gb=12)
+    assert chunk < 4096
+    # 1.6 GB left: auto turns to IncrementalPCA, as the 3.4 GB covariance
+    # PCA no longer fits; a forced covariance still runs, within the 7.6 GB free.
+    held(8.4e9)
+    with pytest.warns(UserWarning, match=r"method='incremental' .* rather than method='covariance'"):
+        assert _pca_chunk_size(20_000, 50, memory_limit_gb=12)[1] == "incremental"
+    assert _pca_chunk_size(20_000, 50, method="covariance", memory_limit_gb=12) == (256, "covariance")
+    # 1 GB free: refused only when even the smallest chunk does not fit.
+    held(15e9)
+    with pytest.warns(UserWarning):
+        assert _pca_chunk_size(20_000, 50, memory_limit_gb=12) == (256, "incremental")
+    with pytest.raises(MemoryError, match=r"method='covariance' on 20000 genes needs 3.\d GB even in chunks of "
+                                          r"256 cells \(a 3.2 GB gene x gene matrix\), over the 1.0 GB the process "
+                                          r"has free of memory_limit_gb=12. .* or free memory the job holds"):
+        _pca_chunk_size(20_000, 50, method="covariance", memory_limit_gb=12)

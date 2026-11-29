@@ -33,7 +33,7 @@ def _screen(tmp_path, fmt: str):
 def test_sorted_rows_match_the_reference(tmp_path, monkeypatch, fmt, bands):
     path, counts, labels = _screen(tmp_path, fmt)
     if bands != "one":  # several row bands: one pass over the source each, or one pass spilling the rest
-        monkeypatch.setattr(crispyx.data, "_conversion_buffer_budget_bytes", lambda _limit: 2_000)
+        monkeypatch.setattr(crispyx.data, "_conversion_buffer_budget_bytes", lambda _limit, _name=None: 2_000)
     if bands == "spilled":
         monkeypatch.setattr(crispyx.data, "_page_cache_is_charged", lambda: True)  # as in a Slurm job
         monkeypatch.setattr(crispyx.data, "_spill_dir", lambda *args: tmp_path)

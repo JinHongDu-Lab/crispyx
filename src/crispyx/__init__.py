@@ -83,6 +83,9 @@ from .plotting import (
     plot_qc_summary,
     plot_top_genes_bar,
     plot_umap,
+    plot_dotplot,
+    plot_violin,
+    plot_chromosome_heatmap,
     plot_volcano,
     rank_genes_groups_df,
 )
@@ -218,6 +221,9 @@ __all__ = [
     "plot_pca_variance_ratio",
     "plot_pca_loadings",
     "plot_umap",
+    "plot_dotplot",
+    "plot_violin",
+    "plot_chromosome_heatmap",
     "plot_volcano",
     "plot_ma",
     "plot_top_genes_bar",
@@ -225,3 +231,14 @@ __all__ = [
     "plot_qc_summary",
     "plot_overlap_heatmap",
 ]
+
+# What an explicit memory_limit_gb leaves out: everything the process holds
+# once crispyx is imported, recorded once (see
+# _memory._resolve_memory_limit_bytes). Scanpy (and Matplotlib with it),
+# which the plots, scrublet and the graph steps use, is imported here so that
+# it is counted whether or not the caller imported it first.
+import scanpy as _scanpy  # noqa: E402, F401
+
+from . import _memory  # noqa: E402
+
+_memory._record_import_footprint()

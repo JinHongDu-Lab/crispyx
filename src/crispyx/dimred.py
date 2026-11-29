@@ -27,9 +27,13 @@ from sklearn.utils.extmath import svd_flip
 if TYPE_CHECKING:
     import anndata as AnnData
 
+from . import _messages
 from ._checkpoint import _create_progress_context
-from ._memory import _resolve_memory_limit_bytes
+from . import _memory
+from ._memory import _given_limit_bytes, _resolve_memory_limit_bytes
 from .data import (
+    _check_results_writable,
+    _results_open_elsewhere,
     iter_matrix_chunks,
     load_obs,
     resolve_path_to_update,
@@ -98,37 +102,82 @@ def _pca_chunk_size(
     and slower) only when it does not. The chunk is
     ``max_chunk`` unless its peak (:func:`_pca_peak_bytes`) exceeds half the
     budget, then the largest that fits: on any machine with the memory, the
-    same file gets the same chunk, and so the same IncrementalPCA result. A forced
-    ``method="covariance"`` whose peak at ``min_chunk`` (chiefly the matrix)
-    exceeds the whole budget raises :class:`MemoryError` rather than being
-    killed partway.
+    same file gets the same chunk, and so the same IncrementalPCA result.
+    crispyx's own footprint changes neither. When an explicit limit leaves
+    less free now (:func:`_resolve_memory_limit_bytes`: less the footprint,
+    and the job's headroom) because the job holds more (this session's
+    data, or other processes in it), the choice is
+    made again in half the budget less what is held: a lower chunk, and
+    ``auto`` turns to IncrementalPCA when the covariance matrix no longer
+    fits -- with a warning, as IncrementalPCA's result changes with its
+    chunk. A method whose peak at ``min_chunk`` (for covariance, chiefly the
+    matrix) exceeds all that is free raises :class:`MemoryError` rather than
+    being killed partway.
     """
     if method not in ("auto", *PCA_METHODS):
         raise ValueError(f"method must be 'auto', 'covariance' or 'incremental', got {method!r}")
-    budget = _resolve_memory_limit_bytes(memory_limit_gb)
+    # The limit as given, not less crispyx's footprint: the method and chunk
+    # identify the result (the same wherever the job has the limit free).
+    budget = _given_limit_bytes(memory_limit_gb)
     usable = _PCA_BUDGET_FRACTION * budget
     covariance_bytes = 8.0 * n_vars * n_vars
 
     def peak(chunk: int, method: str, scores: int = n_obs_in_memory) -> float:
         return _pca_peak_bytes(method, n_vars, n_comps, chunk, scores, read_row_bytes)
 
-    # Returned scores cost both methods the same, so they choose neither.
-    if method == "auto":
-        method = "covariance" if peak(min_chunk, "covariance", 0) <= usable else "incremental"
+    def largest_chunk(room: float, method: str) -> int:
+        # The peak grows monotonically with the chunk: bisect for the largest that fits.
+        lo, hi = min_chunk, max_chunk
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            lo, hi = (mid, hi) if peak(mid, method) <= room else (lo, mid - 1)
+        return lo
 
-    if method == "covariance" and peak(min_chunk, method, 0) > budget:
+    def choose(room: float) -> tuple[int, str]:
+        # Returned scores cost both methods the same, so they choose neither.
+        chosen = method
+        if method == "auto":
+            chosen = "covariance" if peak(min_chunk, "covariance", 0) <= room else "incremental"
+        return largest_chunk(room, chosen), chosen
+
+    # Chosen from the limit as given, so the same file gets the same PCA.
+    # When what the job holds (this session's data, or other processes in
+    # the job) leaves less free now, the choice is made
+    # again with the same headroom (the room less what is held): a smaller
+    # chunk (the same covariance PCA, another IncrementalPCA result) and,
+    # for auto, IncrementalPCA when the covariance matrix no longer fits.
+    # Refused, rather than killed partway, when even the smallest chunk
+    # exceeds all that is free.
+    free = budget if memory_limit_gb is None else _resolve_memory_limit_bytes(memory_limit_gb, "pp.pca")
+    held = 0.0 if memory_limit_gb is None else max(0.0, budget - _memory._baseline_bytes() - free)
+    given = choose(usable)
+    chunk, method = choose(usable - held)
+    if peak(min_chunk, method) > free:
+        of = "" if memory_limit_gb is None else f" of memory_limit_gb={memory_limit_gb:g}"
+        # Held by this session, or by other processes in the job.
+        elsewhere = ", or free memory the job holds" if held > 0 else ""
+        scores = 4.0 * n_obs_in_memory * n_comps
+        if scores > free:  # neither method nor the genes shrink them
+            raise MemoryError(
+                f"PCA's scores ({n_obs_in_memory:,} cells x {n_comps} components, {scores / 1e9:.1f} GB) "
+                f"exceed the {free / 1e9:.1f} GB the process has free{of}. Run PCA on the file without "
+                f"copy=True, which writes them there, ask for fewer n_comps{elsewhere}, or raise the limit."
+            )
+        matrix = f" (a {covariance_bytes / 1e9:.1f} GB gene x gene matrix)" if method == "covariance" else ""
         raise MemoryError(
-            f"PCA with method='covariance' on {n_vars} genes needs {peak(min_chunk, method, 0) / 1e9:.1f} GB "
-            f"(a {covariance_bytes / 1e9:.1f} GB gene x gene matrix), over the "
-            f"{budget / 1e9:.1f} GB memory budget. Use method='incremental', or restrict PCA to "
-            "highly variable genes (cx.pp.highly_variable_genes, use_highly_variable=True)."
+            f"PCA with method={method!r} on {n_vars} genes needs {peak(min_chunk, method) / 1e9:.1f} GB even in "
+            f"chunks of {min_chunk} cells{matrix}, over the {free / 1e9:.1f} GB the process has free{of}. "
+            + ("Use method='incremental', or restrict" if method == "covariance" else "Restrict")
+            + f" PCA to highly variable genes (cx.pp.highly_variable_genes, use_highly_variable=True){elsewhere}."
         )
-    # The peak grows monotonically with the chunk: bisect for the largest that fits.
-    lo, hi = min_chunk, max_chunk
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        lo, hi = (mid, hi) if peak(mid, method) <= usable else (lo, mid - 1)
-    chunk = lo
+    if (chunk, method) != given:
+        message = (f"method={method!r} in chunks of {chunk} cells rather than method={given[1]!r} in chunks of "
+                   f"{given[0]} that memory_limit_gb={memory_limit_gb:g} gives, as the job has only "
+                   f"{free / 1e9:.1f} GB free")
+        if method == "incremental":
+            _messages.warn("pp.pca", message + ": IncrementalPCA's result differs from a run with the room")
+        else:
+            logger.info(f"PCA: {message}")
     if chunk < max_chunk:
         logger.info(f"PCA: chunk lowered to {chunk} to fit the memory budget")
     logger.info(
@@ -309,31 +358,11 @@ def _pca_scratch_path(path) -> Path:
 
 
 def _check_writable(path) -> None:
-    """Fail before the passes, not after them, when the results could not be
-    written: HDF5 opens a file for writing only if no other handle has it open
-    -- in this process, or, with file locking on (HDF5's default), another."""
-    if not os.access(path, os.W_OK):
-        raise PermissionError(f"{path} is not writable, so PCA could not store its results; pass copy=True to get them in memory.")
-    try:
-        h5py.File(path, "r+").close()
-    except OSError as err:
-        raise _open_elsewhere(path, err) from err
-    scratch = _pca_scratch_path(path)
-    try:  # the scores' scratch file goes beside the output
-        scratch.touch()
-        scratch.unlink()
-    except OSError as err:
-        raise PermissionError(
-            f"PCA cannot create its scratch file {scratch} beside {path} ({err}); "
-            "pass copy=True to get the results in memory."
-        ) from err
+    _check_results_writable(path, _pca_scratch_path(path), "PCA", "pass copy=True to get them in memory")
 
 
 def _open_elsewhere(path, err: OSError) -> OSError:
-    return OSError(
-        f"{path} is open elsewhere (another AnnData object or process holds it), so PCA could not "
-        f"write its results ({err}); close it and rerun, or pass copy=True to get them in memory."
-    )
+    return _results_open_elsewhere(path, err, "PCA", "pass copy=True to get them in memory")
 
 
 def _open_x(f: h5py.File):

@@ -334,7 +334,7 @@ def _auto_gene_chunk_size(
         n_obs, n_genes, available_memory_gb=memory_limit_gb,
     )
     n_layers = len(channels) if channels else 1
-    accumulator_budget = 0.15 * _resolve_memory_limit_bytes(memory_limit_gb)
+    accumulator_budget = 0.15 * _resolve_memory_limit_bytes(memory_limit_gb, "tl.batch_process")
     accumulator_cap = int(accumulator_budget // (2 * n_layers * max(n_groups, 1) * 8))
     return max(1, min(chunk_size, accumulator_cap))
 

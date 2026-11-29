@@ -224,20 +224,135 @@ def test_explicit_limit_larger_than_the_cgroup_is_capped(monkeypatch):
 
 
 def test_conversion_buffer_budget_is_capped_by_the_cgroup(monkeypatch):
-    import crispyx.data as cxd
-
-    monkeypatch.setattr(cxd, "_cgroup_available_bytes", lambda: float(200 * GIB))
+    monkeypatch.setattr(_memory, "_cgroup_available_bytes", lambda: float(200 * GIB))
     # Half of the requested 400 GB would be 200 GB, over the whole allocation.
     assert _conversion_buffer_budget_bytes(400) == pytest.approx(0.5 * 200 * GIB)
     # Half of a request that fits is unchanged.
     assert _conversion_buffer_budget_bytes(80) == pytest.approx(40e9)
 
 
-def test_no_cgroup_leaves_every_budget_untouched(monkeypatch):
-    import crispyx.data as cxd
-
+def test_explicit_limit_leaves_out_what_the_process_holds(monkeypatch):
+    """memory_limit_gb is the process's limit (a job's --mem): what the
+    process held once crispyx was imported is not budget, and the budget does not move with what the
+    session holds later (data, or memory a call freed that the allocator
+    keeps)."""
+    monkeypatch.undo()  # conftest sets crispyx's footprint to 0
     monkeypatch.setattr(_memory, "_cgroup_available_bytes", lambda: None)
-    monkeypatch.setattr(cxd, "_cgroup_available_bytes", lambda: None)
+    monkeypatch.setattr(_memory, "_import_footprint", int(0.4e9))
+    monkeypatch.setattr(_memory, "_resident_bytes", lambda: int(5e9))  # the session grew since
+    assert _memory._resolve_memory_limit_bytes(1) == pytest.approx(0.6e9)
+    assert _conversion_buffer_budget_bytes(1) == pytest.approx(0.3e9)
+    # Sizes that identify a result take the limit as given.
+    assert _memory._given_limit_bytes(1) == pytest.approx(1e9)
+    # A limit within crispyx's own footprint is an error, not a budget of 0
+    # that would size a conversion to one gene per pass.
+    with pytest.raises(MemoryError, match=r"memory_limit_gb=0.1 leaves nothing to work with: the process held "
+                                          r"0.40 GB of it once crispyx was imported"):
+        _memory._resolve_memory_limit_bytes(0.1)
+
+
+def test_the_import_footprint_does_not_depend_on_the_import_order():
+    """The footprint is what the process holds once crispyx is imported, so
+    libraries the caller imported first (Scanpy) are in it all the same."""
+    import subprocess
+    import sys
+
+    def footprint(first):
+        code = f"{first}\nimport crispyx\nfrom crispyx import _memory\nprint(_memory._baseline_bytes())"
+        return int(subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                                  cwd=Path(_memory.__file__).parents[1]).stdout.split()[-1])
+
+    alone, after = footprint(""), footprint("import numpy, pandas, scipy, anndata, scanpy")
+    assert alone > 0.1e9 and abs(after - alone) < 0.1e9
+
+
+def test_a_limit_as_given_is_capped_by_the_cgroup_ceiling_not_its_headroom(monkeypatch):
+    """PCA's method and chunk take the limit as given: under a 16 GB cgroup,
+    12 GB stays 12 GB however much the job holds, while a call's budget is
+    still capped by what is free."""
+    for working_set, budget in ((0.4e9, 12e9), (8.4e9, 7.6e9)):
+        monkeypatch.setattr(_memory, "_cgroup_limits", lambda w=working_set: iter([(16e9, w)]))
+        assert _memory._given_limit_bytes(12) == pytest.approx(12e9)
+        assert _memory._resolve_memory_limit_bytes(12) == pytest.approx(budget)
+    # A limit over the ceiling is capped by it.
+    assert _memory._given_limit_bytes(20) == pytest.approx(16e9)
+
+
+def test_a_small_limit_runs_with_the_real_footprint(tmp_path, monkeypatch):
+    """The suite zeroes the footprint for its tiny limits: with the real one a
+    conversion at 1 GB still runs, and a limit within it is refused."""
+    import anndata as ad
+    import scipy.sparse as sp
+
+    from crispyx.data import convert_to_csc, convert_to_csr
+
+    monkeypatch.undo()
+    footprint = _memory._baseline_bytes()
+    assert 0.1e9 < footprint < 1e9
+    x = sp.random(2000, 500, density=0.05, format="csr", random_state=0, dtype=np.float32)
+    path = tmp_path / "x.h5ad"
+    ad.AnnData(x).write_h5ad(path)
+    convert_to_csc(path, output_path=tmp_path / "csc.h5ad", memory_limit_gb=1, verbose=False).close()
+    back = convert_to_csr(tmp_path / "csc.h5ad", output_path=tmp_path / "csr.h5ad", memory_limit_gb=1,
+                          verbose=False)
+    back.close()
+    assert (ad.read_h5ad(tmp_path / "csr.h5ad").X != x).nnz == 0
+    with pytest.raises(MemoryError, match="^convert_to_csc: memory_limit_gb=.* leaves nothing to work with"):
+        convert_to_csc(path, output_path=tmp_path / "refused.h5ad", memory_limit_gb=footprint / 1e9 * 0.9,
+                       verbose=False)
+
+
+def test_a_worker_is_sized_without_the_callers_data(monkeypatch):
+    """A worker imports crispyx and holds none of the caller's data: 20 GB
+    loaded before crispyx does not make each worker 20 GB. When no fresh
+    interpreter can run, the footprint stands in."""
+    monkeypatch.setattr(_memory, "_import_footprint", int(20e9))
+    monkeypatch.setattr(_memory, "_measured_worker_mb", None)
+    real_run = _memory.subprocess.run
+
+    def no_interpreter(*args, **kwargs):
+        raise _memory.subprocess.TimeoutExpired("python", 60)
+
+    # A failed measurement stands in for one call and is not kept ...
+    monkeypatch.setattr(_memory.subprocess, "run", no_interpreter)
+    assert _memory._worker_base_mb() == pytest.approx(20e3)
+    assert _memory._measured_worker_mb is None
+    # ... so the next call measures, and that is kept.
+    monkeypatch.setattr(_memory.subprocess, "run", real_run)
+    measured = _memory._worker_base_mb()
+    assert 100 < measured < 2000 and _memory._measured_worker_mb == measured
+    monkeypatch.setattr(_memory.subprocess, "run", no_interpreter)
+    assert _memory._worker_base_mb() == measured
+
+
+def test_a_single_worker_does_not_probe_the_worker_size(monkeypatch):
+    """The probe is a process of its own, inside the job's memory: none
+    when no worker runs."""
+    from crispyx.de import _apeglm_worker_count
+
+    def probe():
+        raise AssertionError("probed")
+
+    monkeypatch.setattr("crispyx.de._worker_base_mb", probe)
+    assert _apeglm_worker_count(1, 10_000, 64, None) == 1
+
+
+def test_apeglm_workers_leave_room_for_the_controls_loaded_after(monkeypatch):
+    """Counted before the dense controls load, so their size is reserved."""
+    from crispyx.de import _apeglm_worker_count
+
+    monkeypatch.setattr("crispyx.de._worker_base_mb", lambda: 100.0)
+    monkeypatch.setattr(_memory, "_resolve_n_jobs", lambda n_jobs: 64)
+    monkeypatch.setattr("crispyx.de._resolve_n_jobs", lambda n_jobs: 64)
+    monkeypatch.setattr(_memory, "_cgroup_available_bytes", lambda: None)
+    # 10 GB, 80% usable: 79 workers of just over 100 MB, capped at 64; 6 GB
+    # of controls leave 2 GB, 19 workers.
+    assert _apeglm_worker_count(64, 10, 1, 10, control_bytes=0) == 64
+    assert _apeglm_worker_count(64, 10, 1, 10, control_bytes=6e9) == 19
+
+
+def test_no_cgroup_leaves_every_budget_untouched(monkeypatch):
+    monkeypatch.setattr(_memory, "_cgroup_available_bytes", lambda: None)
     assert _memory._resolve_memory_limit_bytes(170) == pytest.approx(170e9)
     assert _conversion_buffer_budget_bytes(170) == pytest.approx(85e9)
     assert np.isfinite(_memory._resolve_memory_limit_bytes(None))
@@ -266,9 +381,24 @@ def test_slurm_allocation_stands_in_for_an_invisible_cgroup(no_slurm, env, expec
     no_slurm.setenv("SLURM_JOB_ID", "42")
     for name, value in env.items():
         no_slurm.setenv(name, value)
-    assert _memory._granted_bytes() == pytest.approx(expected)
-    assert _memory._resolve_memory_limit_bytes(400) == pytest.approx(expected)
+    # What is left of it: the allocation less what the process holds.
+    no_slurm.setattr(_memory, "_resident_bytes", lambda: int(0.5e9))
+    assert _memory._granted_bytes() == pytest.approx(expected - 0.5e9)
+    assert _memory._resolve_memory_limit_bytes(400) == pytest.approx(expected - 0.5e9)
     assert _memory._resolve_memory_limit_bytes(100) == pytest.approx(100e9)
+
+
+def test_a_limit_over_the_slurm_allocation_gives_no_more_than_the_allocation(no_slurm):
+    """--mem=16G, 0.4 GB footprint: overstating the limit as 20 GB gives what
+    16 GB gives, the allocation less the footprint, not the whole allocation."""
+    no_slurm.setenv("SLURM_JOB_ID", "42")
+    no_slurm.setenv("SLURM_MEM_PER_NODE", str(16 * 1024))
+    no_slurm.setattr(_memory, "_cgroup_limits", lambda: iter([]))
+    no_slurm.setattr(_memory, "_import_footprint", int(0.4e9))
+    no_slurm.setattr(_memory, "_resident_bytes", lambda: int(0.4e9))
+    exact = _memory._resolve_memory_limit_bytes(16 * GIB / 1e9)
+    assert exact == pytest.approx(16 * GIB - 0.4e9)
+    assert _memory._resolve_memory_limit_bytes(20) == pytest.approx(exact)
 
 
 def test_unknown_slurm_allocation_asks_for_memory_limit_gb(no_slurm):
