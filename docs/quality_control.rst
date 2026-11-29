@@ -488,8 +488,10 @@ each cell's profile along the genome as infercnvpy does: its expression
 less normal reference cells', averaged over windows of 100 genes in genomic
 order. It needs each gene's ``chromosome``, ``start`` and ``end`` in
 ``var``, which :func:`crispyx.pp.genomic_position_from_gtf` reads from the
-GTF annotation of the genome the reads were aligned to (Ensembl, GENCODE,
-UCSC or human RefSeq names; genes off chr1-22, X and Y are left unplaced):
+GTF annotation of the genome the reads were aligned to: one with ``gene``
+records (Ensembl, GENCODE or NCBI RefSeq; UCSC's GTF downloads list only
+transcripts), with Ensembl, UCSC or human RefSeq chromosome names (genes off
+chr1-22, X and Y are left unplaced):
 
 .. code-block:: python
 

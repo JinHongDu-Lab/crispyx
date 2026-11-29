@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     import anndata as AnnData
 
 from ._checkpoint import _create_progress_context
-from ._memory import _given_limit_bytes
+from ._memory import _given_limit_bytes, _import_counted
 from .data import (
     _check_results_writable,
     _results_open_elsewhere,
@@ -812,7 +812,7 @@ def umap(
     cx.pp.neighbors : Compute k-nearest neighbors graph.
     cx.pl.umap : Plot UMAP embedding.
     """
-    import scanpy as sc
+    sc = _import_counted("scanpy")
     
     # Detect if this is a crispyx.AnnData wrapper (backed, with .path)
     is_crispyx_wrapper = isinstance(adata, CrispyxAnnData)
@@ -981,7 +981,7 @@ def leiden(
         raise ImportError("cx.tl.leiden needs igraph: pip install 'crispyx[leiden]'") from err
     import anndata as ad
     import pandas as pd
-    import scanpy as sc
+    sc = _import_counted("scanpy")
     from anndata.io import read_elem
 
     path = resolve_path_to_update(data, "obs", has_inplace=False)

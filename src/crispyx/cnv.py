@@ -28,12 +28,12 @@ from .data import (
     _append_sparse_block,
     _check_results_writable,
     _close_wrappers_on,
+    _open_matrix,
     _results_open_elsewhere,
     _scratch_root,
     iter_matrix_chunks,
     load_obs,
     load_var,
-    read_backed,
     resolve_data_path,
     resolve_path_to_update,
     write_var,
@@ -86,7 +86,8 @@ def _gtf_genes(gtf_file: str | Path) -> pd.DataFrame:
         }))
     genes = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
     if genes.empty:
-        raise ValueError(f"pp.genomic_position_from_gtf: {gtf_file} has no 'gene' records on chr1-22, X or Y")
+        raise ValueError(f"pp.genomic_position_from_gtf: {gtf_file} has no 'gene' records on chr1-22, X or Y "
+                         "(UCSC's GTFs list only transcripts: use an Ensembl, GENCODE or NCBI RefSeq GTF)")
     return genes
 
 
@@ -127,8 +128,9 @@ def genomic_position_from_gtf(
         Path to an h5ad file, or a crispyx AnnData / backed anndata.AnnData
         (``inplace=False`` only).
     gtf_file
-        GTF annotation of the genome the counts were aligned to (Ensembl,
-        GENCODE or NCBI RefSeq).
+        GTF annotation of the genome the counts were aligned to, with
+        ``gene`` records (Ensembl, GENCODE or NCBI RefSeq; not UCSC's GTFs,
+        which list only transcripts).
     gtf_gene_id
         GTF attribute matched to ``var``: ``"gene_name"`` (symbols; RefSeq's
         ``gene``) or ``"gene_id"`` (Ensembl IDs; RefSeq's are symbols).
@@ -269,7 +271,9 @@ def infercnv(
     ``window_size`` genes in genomic order (pyramid weights, every
     ``step``-th window, each chromosome on its own), centred on the cell's
     median window, and values under ``dynamic_threshold`` standard
-    deviations are set to 0. Same arguments and defaults as infercnvpy.
+    deviations are set to 0. infercnvpy's arguments keep its defaults;
+    ``batch_key`` and ``min_reference_cells`` are crispyx's (infercnvpy
+    takes a reference of any size).
     With ``batch_key`` each batch (e.g. a sample) is compared with its own
     reference cells and has its own threshold, as if run on its own; a
     reference group a batch lacks is left out of that batch's range.
@@ -334,7 +338,8 @@ def infercnv(
         ``uns[key_added]["windows"]``.
     chunk_size
         Cells per chunk, rounded down to a multiple of 256 (at least 256);
-        from ``memory_limit_gb`` when ``None``.
+        from ``memory_limit_gb`` when ``None``, which is an error when the
+        memory cannot hold 256 cells.
     memory_limit_gb
         Memory limit of the process in GB; ``None`` uses the memory detected
         as available.
@@ -396,21 +401,32 @@ def infercnv(
     unthresholded = None
     parts = []
     try:
-        backed = read_backed(path)
-        try:
-            matrix = backed.X if layer is None else backed.layers[layer]
+        key = "X" if layer is None else f"layers/{layer}"
+        with h5py.File(path, "r") as handle:
+            if key not in handle:
+                raise KeyError(f"{name}: the file has no layer {layer!r}")
+        with _open_matrix(path, key) as matrix:
             n_vars = matrix.shape[1]
             if chunk_size is None:
                 # The chunk densely over the placed genes, about four times
-                # (the values, their differences, clipped, and the indexing).
+                # (the values, their differences, clipped, and the indexing),
+                # in a quarter of the budget; the 256 cells the sums need in
+                # all of it.
                 budget = _resolve_memory_limit_bytes(memory_limit_gb)
-                chunk_size = int(min(n_obs, 5000, max(1, 0.25 * budget // (32 * len(columns)))))
+                per_cell = 32 * len(columns)
+                if per_cell * _SUM_ROWS > budget:
+                    raise MemoryError(
+                        f"{name}: {_SUM_ROWS} cells over {len(columns):,} genes need about "
+                        f"{per_cell * _SUM_ROWS / 1e9:.2f} GB, more than the {budget / 1e9:.2f} GB available: "
+                        "raise memory_limit_gb, or pass chunk_size to run anyway",
+                    )
+                chunk_size = int(min(n_obs, 5000, max(1, 0.25 * budget // per_cell)))
             chunk_size = max(1, int(chunk_size) // _SUM_ROWS) * _SUM_ROWS
 
             def blocks(label):
                 with _create_progress_context(-(-n_obs // chunk_size), label, verbose, unit="chunk") as bar:
                     for slc, block in iter_matrix_chunks(
-                        backed, axis=0, matrix=matrix, chunk_size=chunk_size, convert_to_dense=False,
+                        None, axis=0, matrix=matrix, chunk_size=chunk_size, convert_to_dense=False,
                     ):
                         bar.update(1)
                         block = block[:, columns]
@@ -536,8 +552,6 @@ def infercnv(
                         _append_sparse_block(out, block, f"X_{key_added}")
                     else:
                         parts.append(block)
-        finally:
-            backed.file.close()
         uns = {"chr_pos": {chromosome: int(start) for chromosome, start in chr_pos.items()}, "windows": windows}
         _messages.print_done(verbose, name, f"{n_obs:,} cells x {len(windows):,} windows on {len(chr_pos)} chromosomes")
         if not inplace:

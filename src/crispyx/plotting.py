@@ -17,6 +17,7 @@ import pandas as pd
 import scipy.sparse as sp
 from anndata.io import read_elem
 
+from ._memory import _import_counted
 from .data import (
     AnnData,
     OverlapResult,
@@ -409,7 +410,7 @@ def rank_genes_groups(
 ):
     """Scanpy-style rank_genes_groups plot from on-disk crispyx results."""
     try:
-        import scanpy as sc
+        sc = _import_counted("scanpy")
     except ImportError as exc:  # pragma: no cover - depends on optional dependency
         raise ImportError("scanpy is required for rank_genes_groups plotting") from exc
 
@@ -541,7 +542,7 @@ def rank_genes_groups_df(
 
 def _require_matplotlib():
     try:
-        import matplotlib.pyplot as plt
+        plt = _import_counted("matplotlib.pyplot")
     except ImportError:
         logger.warning("matplotlib not installed; cannot create plot")
         return None
@@ -1038,7 +1039,7 @@ def plot_pca(
     matplotlib.axes.Axes or list of Axes, or None if show=True.
     """
     try:
-        import scanpy as sc
+        sc = _import_counted("scanpy")
     except ImportError as exc:
         raise ImportError("scanpy is required for PCA plotting") from exc
 
@@ -1129,7 +1130,7 @@ def plot_pca_variance_ratio(
     matplotlib.axes.Axes or None if show=True.
     """
     try:
-        import scanpy as sc
+        sc = _import_counted("scanpy")
     except ImportError as exc:
         raise ImportError("scanpy is required for PCA plotting") from exc
 
@@ -1190,7 +1191,7 @@ def plot_pca_loadings(
     matplotlib.axes.Axes or None if show=True.
     """
     try:
-        import scanpy as sc
+        sc = _import_counted("scanpy")
     except ImportError as exc:
         raise ImportError("scanpy is required for PCA plotting") from exc
 
@@ -1299,7 +1300,7 @@ def plot_umap(
     cx.pp.neighbors : Compute neighbor graph (required for UMAP).
     """
     try:
-        import scanpy as sc
+        sc = _import_counted("scanpy")
     except ImportError as exc:
         raise ImportError("scanpy is required for UMAP plotting") from exc
 
@@ -1407,7 +1408,7 @@ def _file_dendrogram(path: Path, adata: ad.AnnData, groupby: list[str], pca, nam
     """``uns["dendrogram_<groupby>"]`` as :func:`scanpy.tl.dendrogram` with
     its defaults computes it on the file (as Scanpy's plots do when none is
     stored): on ``X`` for up to 50 genes, else on ``X_pca``."""
-    import scanpy as sc
+    sc = _import_counted("scanpy")
 
     key = f"dendrogram_{'_'.join(groupby)}"
     if key in adata.uns:
@@ -1472,7 +1473,7 @@ def plot_dotplot(
     -------
     What :func:`scanpy.pl.dotplot` returns.
     """
-    import scanpy as sc
+    sc = _import_counted("scanpy")
 
     if _in_memory(data):
         return sc.pl.dotplot(data, var_names, groupby, use_raw=use_raw, layer=layer, gene_symbols=gene_symbols,
@@ -1523,7 +1524,7 @@ def plot_violin(
     -------
     What :func:`scanpy.pl.violin` returns.
     """
-    import scanpy as sc
+    sc = _import_counted("scanpy")
 
     if _in_memory(data):
         return sc.pl.violin(data, keys, groupby, use_raw=use_raw, layer=layer, **kwargs)
@@ -1580,7 +1581,9 @@ def plot_chromosome_heatmap(
         (``random_state``); every cell when ``None``.
     vmin, vmax
         Colour range, centred at 0 when it spans 0; symmetric about 0 by
-        default (the largest absolute value plotted).
+        default (the largest absolute value plotted). One alone is mirrored
+        about 0, or, on the far side of 0 (``vmin=0.1``), runs to the
+        largest absolute value plotted.
     cmap
         Diverging colour map.
     figsize
@@ -1599,8 +1602,8 @@ def plot_chromosome_heatmap(
         What :func:`scanpy.pl.heatmap` returns (``"heatmap_ax"`` ...), unless
         ``show``.
     """
-    import matplotlib.pyplot as plt
-    import scanpy as sc
+    plt = _import_counted("matplotlib.pyplot")
+    sc = _import_counted("scanpy")
     from matplotlib.colors import Normalize, TwoSlopeNorm
 
     from .cnv import _stored_profiles
@@ -1633,10 +1636,14 @@ def plot_chromosome_heatmap(
 
     values = X.data if sp.issparse(X) else X
     largest = float(np.nanmax(np.abs(values))) if values.size else 0.0
+    # A bound left out mirrors the other about 0, or, when the other is on
+    # the far side of 0 (vmin=0.1), is the largest absolute value plotted.
     if vmax is None:
-        vmax = -vmin if vmin is not None else (largest or 1.0)
+        vmax = -vmin if vmin is not None and vmin < 0 else (largest or 1.0)
     if vmin is None:
-        vmin = -vmax
+        vmin = -vmax if vmax > 0 else -(largest or 1.0)
+    if vmin >= vmax:
+        raise ValueError(f"pl.chromosome_heatmap: vmin={vmin:g} is not below vmax={vmax:g}")
     # Centred at 0 when the range spans it (gains and losses); a range on one
     # side of 0 (gains only) is drawn as it is.
     norm = TwoSlopeNorm(0, vmin=vmin, vmax=vmax) if vmin < 0 < vmax else Normalize(vmin=vmin, vmax=vmax)

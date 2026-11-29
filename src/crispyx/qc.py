@@ -20,7 +20,7 @@ from anndata.io import write_elem
 
 from . import _messages
 from ._memory import (
-    _EvictEvery, _granted_bytes, _resolve_memory_limit_bytes, drop_file_cache, release_freed_memory,
+    _EvictEvery, _granted_bytes, _import_counted, _resolve_memory_limit_bytes, drop_file_cache, release_freed_memory,
 )
 from ._checkpoint import _create_progress_context
 from ._disk import estimate_bytes, warn_if_disk_space_low
@@ -681,7 +681,7 @@ def scrublet(
     pd.DataFrame or None
         ``doublet_score`` and ``predicted_doublet``, indexed like ``obs``.
     """
-    import scanpy as sc
+    sc = _import_counted("scanpy")
 
     path = resolve_path_to_update(data, "obs") if inplace else resolve_data_path(data)
     _messages.print_reading(verbose, "pp.scrublet", path)
@@ -795,7 +795,7 @@ def _scrublet_peak_bytes(cells: ad.AnnData, scrublet_kwargs: dict) -> tuple[floa
     ``scrublet_kwargs``, and the number of genes it selects: Scrublet's own
     gene selection (its first steps, run on a copy), since its dense matrices
     are cells x selected genes."""
-    import scanpy as sc
+    sc = _import_counted("scanpy")
 
     probe = cells.copy()
     sc.pp.filter_genes(probe, min_cells=3)
@@ -2887,7 +2887,9 @@ def check_perturbation_data(
     if len(par_y):
         warnings_.append(f"{len(par_y)} genes have a _PAR_Y row beside their X row, so their counts are split: "
                          "pp.collapse_genes(by=var_names without the suffix) sums them; " + _examples(par_y))
-    suffixed = var_names[var_names.str.match(r"^.+[-_.]\d+$")]
+    # An Ensembl ID's ".k" is its version, not a copy's suffix.
+    suffixed = var_names[var_names.str.match(r"^.+[-_.]\d+$")
+                         & ~var_names.str.match(_ENSEMBL_ID + r"\.\d+$")]
     made_unique = suffixed[suffixed.str.replace(r"[-_.]\d+$", "", regex=True).isin(var_names)]
     if len(made_unique):
         warnings_.append(f"{len(made_unique)} var_names look like copies of other var_names made unique "

@@ -145,7 +145,8 @@ of cells or genes rather than the matrix, and where it takes
 ``memory_limit_gb`` (detected from the machine or the job when not given; on
 a Slurm job set it to ``--mem``) it sizes that chunk from it. The limit is the
 whole process's: what importing crispyx added (crispyx and the libraries it
-imports, 0.3-0.4 GB) is taken off it, measured once so that a budget does not
+imports, 0.3-0.4 GB, and Scanpy and Matplotlib when it first imports them) is
+taken off it, measured once so that a budget does not
 move with the session. Data you load yourself is not counted: leave room for
 it. Sizes that identify a result (PCA's method and chunk, a
 resumable run's chunks) take the limit as given. Some terms still

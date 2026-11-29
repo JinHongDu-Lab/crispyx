@@ -121,6 +121,35 @@ def test_profiles_are_written_to_the_file(tmp_path):
                                                  verbose=False)[0]["windows"])
 
 
+def test_only_the_matrix_is_read(tmp_path, monkeypatch):
+    """A rerun streams X alone: the profiles of the last run in obsm, and
+    any graphs in obsp, are not loaded."""
+    from crispyx import data
+
+    path, _ = _tumour(tmp_path)
+    cx.tl.infercnv(path, reference_key="type", reference_cat=["T", "B"], verbose=False)
+
+    def whole_file(*args, **kwargs):
+        raise AssertionError("the whole file was loaded")
+
+    monkeypatch.setattr(data, "read_backed", whole_file)
+    cx.tl.infercnv(path, reference_key="type", reference_cat=["T", "B"], verbose=False)
+    with pytest.raises(KeyError, match="the file has no layer 'counts'"):
+        cx.tl.infercnv(path, layer="counts", inplace=False, verbose=False)
+
+
+def test_a_memory_limit_too_small_for_a_block_is_an_error(tmp_path, monkeypatch):
+    """The sums need 256 cells at once: a budget that cannot hold them is an
+    error rather than silently exceeded; chunk_size runs anyway."""
+    from crispyx import cnv
+
+    path, _ = _tumour(tmp_path)
+    monkeypatch.setattr(cnv, "_resolve_memory_limit_bytes", lambda limit: 1e6)
+    with pytest.raises(MemoryError, match=r"256 cells over [\d,]+ genes need about 0.01 GB, more than the 0.00 GB"):
+        cx.tl.infercnv(path, memory_limit_gb=1, inplace=False, verbose=False)
+    cx.tl.infercnv(path, chunk_size=256, inplace=False, verbose=False)
+
+
 def test_the_file_is_checked_before_the_passes_and_scratch_is_removed(tmp_path, monkeypatch):
     """A file open elsewhere is an error before any pass; the profiles kept
     for the threshold go to the scratch root and are removed after the run."""
@@ -128,7 +157,7 @@ def test_the_file_is_checked_before_the_passes_and_scratch_is_removed(tmp_path, 
     from crispyx import cnv
 
     path, _ = _tumour(tmp_path)
-    monkeypatch.setattr(cnv, "read_backed", lambda *a: pytest.fail("a pass ran"))
+    monkeypatch.setattr(cnv, "_open_matrix", lambda *a: pytest.fail("a pass ran"))
     with h5py.File(path, "r"):
         with pytest.raises(OSError, match="open elsewhere.*inplace=False"):
             cx.tl.infercnv(path, verbose=False)
@@ -273,6 +302,16 @@ def test_chromosome_heatmap(tmp_path):
     axes = cx.pl.chromosome_heatmap(path, "type", vmin=0, vmax=0.3)
     assert (axes["heatmap_ax"].images[0].norm.vmin, axes["heatmap_ax"].images[0].norm.vmax) == (0, 0.3)
     plt.close("all")
+    # One bound alone is mirrored about 0, or on the far side of 0 runs to
+    # the largest absolute value.
+    largest = np.abs(ad.read_h5ad(path).obsm["X_cnv"].data).max()
+    for given, expected in (({"vmin": -0.2}, (-0.2, 0.2)), ({"vmin": 0.1}, (0.1, largest)),
+                            ({"vmax": -0.1}, (-largest, -0.1))):
+        norm = cx.pl.chromosome_heatmap(path, "type", **given)["heatmap_ax"].images[0].norm
+        np.testing.assert_allclose((norm.vmin, norm.vmax), expected, rtol=1e-6)
+        plt.close("all")
+    with pytest.raises(ValueError, match="vmin=5 is not below vmax="):
+        cx.pl.chromosome_heatmap(path, "type", vmin=5)
     # swap_axes: windows on y, so the chromosome lines are horizontal.
     axes = cx.pl.chromosome_heatmap(path, "type", swap_axes=True)
     lines = [sorted(seg[0][1] for seg in c.get_segments()) for c in axes["heatmap_ax"].collections]
@@ -384,3 +423,8 @@ def test_positions_from_a_refseq_or_ucsc_gtf(tmp_path):
     with pytest.warns(UserWarning):
         placed = cx.pp.genomic_position_from_gtf(path, ucsc, inplace=False, verbose=False)
     assert placed.loc["DDX11L1", "chromosome"] == "chr1"
+    # UCSC's own GTFs list transcripts and exons, no genes.
+    transcripts = tmp_path / "knownGene.gtf"
+    transcripts.write_text('chr1\tknownGene\ttranscript\t11869\t14409\t.\t+\t.\tgene_id "ENST1"; gene_name "DDX11L1";\n')
+    with pytest.raises(ValueError, match=r"no 'gene' records .*\(UCSC's GTFs list only transcripts"):
+        cx.pp.genomic_position_from_gtf(path, transcripts, inplace=False, verbose=False)

@@ -261,6 +261,25 @@ def test_the_import_footprint_leaves_out_what_was_loaded_before(monkeypatch):
     assert _memory._baseline_bytes() == pytest.approx(0.4e9)
 
 
+def test_a_library_imported_on_first_use_is_counted(monkeypatch):
+    """Scanpy, imported when a function first needs it, joins the footprint
+    as if crispyx had imported it; a library the caller imported does not."""
+    import sys
+
+    monkeypatch.setattr(_memory, "_import_footprint", int(0.4e9))
+    resident = iter([int(1e9), int(1.3e9)])
+    monkeypatch.setattr(_memory, "_resident_bytes", lambda: next(resident))
+    module = object()
+    monkeypatch.setattr(_memory.importlib, "import_module",
+                        lambda name: sys.modules.setdefault(name, module))
+    monkeypatch.delitem(sys.modules, "a_heavy_library", raising=False)
+    assert _memory._import_counted("a_heavy_library") is module
+    assert _memory._import_footprint == pytest.approx(0.7e9)
+    assert _memory._import_counted("a_heavy_library") is module  # imported now: not counted again
+    assert _memory._import_footprint == pytest.approx(0.7e9)
+    monkeypatch.delitem(sys.modules, "a_heavy_library")
+
+
 def test_no_cgroup_leaves_every_budget_untouched(monkeypatch):
     monkeypatch.setattr(_memory, "_cgroup_available_bytes", lambda: None)
     assert _memory._resolve_memory_limit_bytes(170) == pytest.approx(170e9)

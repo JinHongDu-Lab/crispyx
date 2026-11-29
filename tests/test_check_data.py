@@ -144,6 +144,11 @@ def test_split_genes_are_reported(tmp_path):
     warnings = _messages(cx.pp.check_data(path, perturbation_column="perturbation", verbose=False), "warning")
     assert any("3 var_names look like copies of other var_names made unique" in m and "'NKX2-5-1'" in m for m in warnings)
     assert not any("_PAR_Y" in m for m in warnings)
+    # An Ensembl ID's version is not a copy's suffix.
+    var.index = ["ENSG00000183072", "ENSG00000183072.5", "GATA4", "B", "C", "MYH6"]
+    cx.write_var(path, var)
+    warnings = _messages(cx.pp.check_data(path, perturbation_column="perturbation", verbose=False), "warning")
+    assert not any("made unique" in m for m in warnings)
 
 
 def test_an_unknown_gene_name_column_is_an_error(tmp_path):

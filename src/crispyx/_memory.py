@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import functools
 import gc
+import importlib
 import logging
 import os
 import re
+import sys
 from pathlib import Path
 
 import joblib
@@ -439,15 +441,29 @@ def _resident_bytes() -> int:
 
 #: What importing crispyx added to the process's resident memory (crispyx and
 #: the libraries it imports, measured across its import, so not data or
-#: libraries the caller loaded first): what an explicit limit leaves out.
-#: Recorded once, so a budget does not change with what the session holds
-#: later -- data loaded, or memory a call freed that the allocator keeps.
+#: libraries the caller loaded first), and the libraries it imports on first
+#: use (:func:`_import_counted`): what an explicit limit leaves out. Recorded
+#: once each, so a budget does not change with what the session holds later
+#: -- data loaded, or memory a call freed that the allocator keeps.
 _import_footprint: int = 0
 
 
 def _record_import_footprint(resident_before: int) -> None:
     global _import_footprint
     _import_footprint = max(0, _resident_bytes() - resident_before)
+
+
+def _import_counted(name: str):
+    """Module *name*, imported on first use (Scanpy, Matplotlib), with the
+    memory its import adds counted in the import footprint, as if crispyx
+    had imported it. One already imported (by the caller) is not counted."""
+    global _import_footprint
+    if name in sys.modules:
+        return sys.modules[name]
+    before = _resident_bytes()
+    module = importlib.import_module(name)
+    _import_footprint += max(0, _resident_bytes() - before)
+    return module
 
 
 def _baseline_bytes() -> int:
@@ -472,7 +488,7 @@ def _resolve_memory_limit_bytes(memory_limit_gb: float | None) -> float:
 
     *memory_limit_gb* is the limit on the whole process, as a job's
     ``--mem`` is: what importing crispyx added (crispyx and the libraries it
-    imports, :func:`_baseline_bytes`) is taken off it, as the detected
+    imports, then or on first use, :func:`_baseline_bytes`) is taken off it, as the detected
     memory (``None``) already leaves out what the process holds. Data the
     caller loads, and libraries imported before crispyx, are not counted. Either way the result
     is capped by what the job will grant when that is known, so a budget can
