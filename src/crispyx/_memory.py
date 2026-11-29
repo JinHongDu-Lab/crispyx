@@ -460,6 +460,15 @@ def _record_import_footprint() -> None:
     _import_footprint = _resident_bytes()
 
 
+def _worker_base_mb() -> float:
+    """Resident size of one worker process before its tasks, in MB: a joblib
+    (loky) worker imports crispyx, and Scanpy with it, to unpickle its
+    function, so it holds what this process held once crispyx was imported
+    -- less, when the caller had loaded data first, which errs towards
+    fewer workers."""
+    return _import_footprint / 1e6
+
+
 def _baseline_bytes() -> int:
     """What an explicit limit leaves out: what the process held once
     crispyx was imported."""

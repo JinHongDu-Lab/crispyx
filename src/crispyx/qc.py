@@ -2766,7 +2766,8 @@ def check_perturbation_data(
       ``-k``, ``_k`` or ``.k`` suffix (``var_names_make_unique``, R's
       ``make.unique``), a symbol repeated in the symbol column;
     * no mitochondrial gene (``MT-`` / ``mt-``) among the gene names or
-      symbols, so a mitochondrial fraction would be 0 for every cell;
+      symbols, so a mitochondrial fraction would be 0 for every cell (not
+      checked when the names are Ensembl IDs without a symbol column);
     * ``X`` not holding integer counts, or cells whose row sum exceeds their
       recorded total (``n_counts_column``);
     * inconsistent compressed-sparse pointers (:func:`crispyx.data.check_sparse_layout`).
@@ -2904,7 +2905,12 @@ def check_perturbation_data(
             warnings_.append(f"{len(repeated)} symbols in '{symbol_column}' sit on more than one row, so results "
                              f"by symbol split their counts: pp.collapse_genes(by='{symbol_column}') sums them; "
                              + _examples(repeated))
-    if len(var_names) and not (symbols_all.str.match(_MITO_PREFIX).any() or var_names.str.match(_MITO_PREFIX).any()):
+    # Names that are Ensembl IDs with no symbols beside them hide the MT-
+    # genes; the Ensembl-ID warning above covers that.
+    by_id_only = symbol_column is None and var_names.str.match(_ENSEMBL_ID).mean() > 0.5
+    if len(var_names) and not by_id_only and not (
+        symbols_all.str.match(_MITO_PREFIX).any() or var_names.str.match(_MITO_PREFIX).any()
+    ):
         warnings_.append("no mitochondrial gene (MT- or mt- prefix) among the gene names"
                          + (f" or '{symbol_column}'" if symbol_column else "")
                          + ": a mitochondrial fraction (calculate_qc_metrics(qc_vars=...)) would be 0 for every "

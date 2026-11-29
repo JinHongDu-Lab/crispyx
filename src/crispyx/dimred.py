@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     import anndata as AnnData
 
 from ._checkpoint import _create_progress_context
-from ._memory import _given_limit_bytes
+from ._memory import _given_limit_bytes, _resolve_memory_limit_bytes
 from .data import (
     _check_results_writable,
     _results_open_elsewhere,
@@ -103,7 +103,9 @@ def _pca_chunk_size(
     same file gets the same chunk, and so the same IncrementalPCA result. A forced
     ``method="covariance"`` whose peak at ``min_chunk`` (chiefly the matrix)
     exceeds the whole budget raises :class:`MemoryError` rather than being
-    killed partway.
+    killed partway, as does a choice whose peak exceeds what an explicit
+    limit leaves free now (:func:`_resolve_memory_limit_bytes`: less what the
+    process holds, and the job's headroom).
     """
     if method not in ("auto", *PCA_METHODS):
         raise ValueError(f"method must be 'auto', 'covariance' or 'incremental', got {method!r}")
@@ -133,6 +135,14 @@ def _pca_chunk_size(
         mid = (lo + hi + 1) // 2
         lo, hi = (mid, hi) if peak(mid, method) <= usable else (lo, mid - 1)
     chunk = lo
+    # Chosen from the limit as given, so the same file gets the same PCA;
+    # refused, rather than killed partway, when the job has less free now.
+    if memory_limit_gb is not None and peak(chunk, method) > (free := _resolve_memory_limit_bytes(memory_limit_gb)):
+        raise MemoryError(
+            f"PCA with method={method!r} and chunks of {chunk} cells needs {peak(chunk, method) / 1e9:.1f} GB, "
+            f"over the {free / 1e9:.1f} GB the process has free of memory_limit_gb={memory_limit_gb:g}: free "
+            "memory (data this session holds) or run PCA in a fresh process."
+        )
     if chunk < max_chunk:
         logger.info(f"PCA: chunk lowered to {chunk} to fit the memory budget")
     logger.info(

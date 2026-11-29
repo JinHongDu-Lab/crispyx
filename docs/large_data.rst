@@ -147,10 +147,11 @@ a Slurm job set it to ``--mem``) it sizes that chunk from it. The limit is the
 whole process's: what the process held once crispyx was imported (crispyx
 and the libraries it imports, Scanpy among them, 0.4 GB, and anything loaded
 before) is taken off it, measured once so that a budget moves neither with the
-session nor with the order of the imports. Data you load afterwards is not
-counted: leave room for it. Sizes that identify a result (PCA's method and chunk, a
-resumable run's chunks) take the limit as given, capped by the job's whole
-allocation rather than what it has free at the call. Some terms still
+session nor with the order of the imports. Data you load after importing
+crispyx is not counted: leave room for it. Sizes that identify a result take
+the limit as given: PCA's method and chunk, capped by the job's whole
+allocation (a choice that does not fit what is free now raises
+``MemoryError``), and a resumable run's chunks. Some terms still
 grow with the screen. The table says, for each streaming function, what its
 peak grows with beyond the chunk, so a run can be sized from the file's shape.
 

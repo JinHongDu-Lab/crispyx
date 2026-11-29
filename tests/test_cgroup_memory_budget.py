@@ -278,6 +278,30 @@ def test_a_limit_as_given_is_capped_by_the_cgroup_ceiling_not_its_headroom(monke
     assert _memory._given_limit_bytes(20) == pytest.approx(16e9)
 
 
+def test_a_small_limit_runs_with_the_real_footprint(tmp_path, monkeypatch):
+    """The suite zeroes the footprint for its tiny limits: with the real one a
+    conversion at 1 GB still runs, and a limit within it is refused."""
+    import anndata as ad
+    import scipy.sparse as sp
+
+    from crispyx.data import convert_to_csc, convert_to_csr
+
+    monkeypatch.undo()
+    footprint = _memory._baseline_bytes()
+    assert 0.1e9 < footprint < 1e9
+    x = sp.random(2000, 500, density=0.05, format="csr", random_state=0, dtype=np.float32)
+    path = tmp_path / "x.h5ad"
+    ad.AnnData(x).write_h5ad(path)
+    convert_to_csc(path, output_path=tmp_path / "csc.h5ad", memory_limit_gb=1, verbose=False).close()
+    back = convert_to_csr(tmp_path / "csc.h5ad", output_path=tmp_path / "csr.h5ad", memory_limit_gb=1,
+                          verbose=False)
+    back.close()
+    assert (ad.read_h5ad(tmp_path / "csr.h5ad").X != x).nnz == 0
+    with pytest.raises(MemoryError, match="leaves nothing to work with"):
+        convert_to_csc(path, output_path=tmp_path / "refused.h5ad", memory_limit_gb=footprint / 1e9 * 0.9,
+                       verbose=False)
+
+
 def test_no_cgroup_leaves_every_budget_untouched(monkeypatch):
     monkeypatch.setattr(_memory, "_cgroup_available_bytes", lambda: None)
     assert _memory._resolve_memory_limit_bytes(170) == pytest.approx(170e9)

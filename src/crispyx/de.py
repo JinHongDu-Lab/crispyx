@@ -115,6 +115,7 @@ from ._statistics import (
 )
 from ._memory import (
     _estimate_max_workers,
+    _worker_base_mb,
 )
 
 logger = logging.getLogger(__name__)
@@ -2426,8 +2427,10 @@ def nb_glm_test(
         block_cell_bytes = largest_fit_cells * 8 * _DENSE_ARRAYS_PER_FIT
         min_block_mb = block_cell_bytes * _MIN_BLOCK_GENES / 1e6
 
+        worker_base_mb = _worker_base_mb()  # each worker's own imports
+
         def block_genes_for(workers: int) -> int:
-            share_mb = usable_mb / workers - fit_sparse_mb - 500
+            share_mb = usable_mb / workers - fit_sparse_mb - worker_base_mb
             return int(min(n_genes, max(_MIN_BLOCK_GENES, share_mb * 1e6 * 0.5 / block_cell_bytes)))
 
         # The reason named is the cap that binds: the fits or the dataset
@@ -2435,7 +2438,7 @@ def nb_glm_test(
         cap = max(1, min(effective_n_jobs, max_workers_by_size, n_fits))
         limit_reason = "perturbation_count" if n_fits <= max_workers_by_size else "small_dataset"
         workers = cap
-        while workers > 1 and usable_mb / workers - fit_sparse_mb - 500 < 2 * min_block_mb:
+        while workers > 1 and usable_mb / workers - fit_sparse_mb - worker_base_mb < 2 * min_block_mb:
             workers -= 1
         if workers < cap:
             limit_reason = "memory"
@@ -4884,10 +4887,6 @@ def _wilcoxon_test_standard(
     )
 
 
-# Resident size of one idle loky worker (interpreter, numpy, scipy).
-_APEGLM_WORKER_BASE_MB = 200.0
-
-
 def _apeglm_worker_count(
     n_jobs: int, n_cells: int, batch_size: int, memory_limit_gb: float | None
 ) -> int:
@@ -4901,7 +4900,7 @@ def _apeglm_worker_count(
     the parent (its default ``pre_dispatch="2*n_jobs"``), so each worker
     accounts for three batches in all.
     """
-    per_worker_mb = _APEGLM_WORKER_BASE_MB + (3 * 4 * batch_size + 8) * n_cells * 8 / 1e6
+    per_worker_mb = _worker_base_mb() + (3 * 4 * batch_size + 8) * n_cells * 8 / 1e6
     return min(
         _resolve_n_jobs(n_jobs),
         _estimate_max_workers(

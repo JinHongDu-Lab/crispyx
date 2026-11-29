@@ -563,7 +563,17 @@ def test_pca_method_and_chunk_take_the_limit_as_given(monkeypatch):
     from crispyx import _memory
 
     sizes = []
-    for footprint in (0, int(0.9e9)):
+    for footprint in (0, int(0.4e9)):
         monkeypatch.setattr(_memory, "_baseline_bytes", lambda f=footprint: f)
         sizes.append(_pca_chunk_size(20_000, 50, n_obs_in_memory=0, memory_limit_gb=1))
     assert sizes[0] == sizes[1]
+    # Under a cgroup the size is the same however much the job holds, but a
+    # choice the job has no room for now is refused rather than killed.
+    monkeypatch.setattr(_memory, "_baseline_bytes", lambda: 0)
+    for working_set in (0.4e9, 8.4e9):
+        monkeypatch.setattr(_memory, "_cgroup_limits", lambda w=working_set: iter([(16e9, w)]))
+        assert _pca_chunk_size(20_000, 50, memory_limit_gb=12) == ("covariance", 4096)[::-1]
+    monkeypatch.setattr(_memory, "_cgroup_limits", lambda: iter([(16e9, 13e9)]))
+    with pytest.raises(MemoryError, match=r"method='covariance' and chunks of 4096 cells needs 4.6 GB, over the "
+                                          r"3.0 GB the process has free"):
+        _pca_chunk_size(20_000, 50, memory_limit_gb=12)

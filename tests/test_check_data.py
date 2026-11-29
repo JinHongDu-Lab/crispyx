@@ -229,8 +229,13 @@ def test_a_file_without_perturbations_gets_the_gene_and_count_checks(tmp_path):
 def test_no_mitochondrial_gene_is_reported(tmp_path):
     genes = ["ENSG00000136574", "ENSG00000089225", "ENSG00000198804"]
     path = _write(tmp_path / "x.h5ad", ["a", "b"] * 6, genes=genes)
+    # Ensembl IDs alone hide MT-CO1 (ENSG00000198804): the IDs are reported,
+    # not a missing mitochondrial gene.
     warnings = _messages(cx.pp.check_data(path, verbose=False), "warning")
-    assert any("no mitochondrial gene" in m for m in warnings)
+    assert any("var_names are Ensembl IDs" in m for m in warnings)
+    assert not any("mitochondrial" in m for m in warnings)
+    symbols = _write(tmp_path / "symbols.h5ad", ["a", "b"] * 6, genes=["GATA4", "TBX5", "MYH6"])
+    assert any("no mitochondrial gene" in m for m in _messages(cx.pp.check_data(symbols, verbose=False), "warning"))
     # The symbols are in a column of var, found without being named.
     var = cx.load_var(path)
     var["gene_symbols"] = ["GATA4", "TBX5", "MT-CO1"]
