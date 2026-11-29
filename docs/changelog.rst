@@ -4,7 +4,7 @@ Changelog
 Version 0.2.13
 --------------
 
-*Released 2026-11-28.* The rest of what a 20-sample single-cell dataset asked of crispyx: gene-set and cell-cycle scores, copy-number profiles along the genome with per-group summaries and heatmaps, dot and violin plots that read only what they draw, and ``check_data`` without a perturbation column; an explicit ``memory_limit_gb`` now leaves out the memory crispyx and its libraries take, and ``scrublet`` takes one.
+*Released 2026-11-29.* The rest of what a 20-sample single-cell dataset asked of crispyx: gene-set and cell-cycle scores, copy-number profiles along the genome with per-group summaries and heatmaps, dot and violin plots that read only what they draw, and ``check_data`` without a perturbation column; an explicit ``memory_limit_gb`` now leaves out the memory crispyx and its libraries take, and ``scrublet`` takes one.
 
 **Added**
 

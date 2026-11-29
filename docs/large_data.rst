@@ -144,7 +144,8 @@ crispyx aims for memory you can predict before a run: each step holds a chunk
 of cells or genes rather than the matrix, and where it takes
 ``memory_limit_gb`` (detected from the machine or the job when not given; on
 a Slurm job set it to ``--mem``) it sizes that chunk from it. The limit is the
-whole process's: what the process held once crispyx was imported (crispyx
+whole process's, and one above the job's allocation counts as the
+allocation: what the process held once crispyx was imported (crispyx
 and the libraries it imports, Scanpy among them, 0.4 GB, and anything loaded
 before) is taken off it, measured once so that a budget moves neither with the
 session nor with the order of the imports. Data you load after importing
@@ -152,7 +153,10 @@ crispyx is not counted: leave room for it. Sizes that identify a result take
 the limit as given: PCA's method and chunk, capped by the job's whole
 allocation (when data the job holds leaves less free, they are chosen again
 with the same headroom: a lower chunk, or IncrementalPCA for ``auto``, which
-warns that its result changes), and a resumable run's chunks. Some terms still
+warns that its result changes; a method whose smallest chunk does not fit in
+what is free raises ``MemoryError`` before the passes), and a resumable run's
+chunks. A limit within what the process held at the import raises
+``MemoryError`` naming the function. Some terms still
 grow with the screen. The table says, for each streaming function, what its
 peak grows with beyond the chunk, so a run can be sized from the file's shape.
 
