@@ -1,6 +1,15 @@
 Changelog
 =========
 
+Version 0.2.15
+--------------
+
+*Unreleased.* Highly variable genes of small samples: a near-singular LOESS fit is refitted at a wider span instead of failing.
+
+**Fixed**
+
+* ``cx.pp.highly_variable_genes`` with a ``seurat_v3`` flavor no longer fails when the LOESS fit of variance on mean is near-singular, as it can be in a sample of a few hundred cells, whose means (counts over cells) take few distinct values and tie at the lowest ones: skmisc raised there (and Scanpy, which calls it the same way, still does) where R's ``loess`` warns and fits. That sample alone is refitted at ``span`` + 0.05, + 0.10, ... up to 1, the first fit is kept, and one warning names each such sample and its span; the other samples keep ``span``, so a call that succeeded gives the same result. A fit that fails at every span up to 1 is an error naming the sample, its cells and its non-constant genes. On simulated counts (3,000 genes, mostly lowly expressed) a sample of 120 cells fits first at span 0.5, and the top 500 genes of one of 2,000 cells at spans 0.3 and 0.5 share 97%.
+
 Version 0.2.14
 --------------
 

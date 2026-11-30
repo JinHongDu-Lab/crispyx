@@ -217,6 +217,42 @@ def _seurat_v3_select(
     return highly_variable, nbatches, median_rank
 
 
+#: Step by which the LOESS span widens after a fit skmisc refuses.
+_SPAN_STEP = 0.05
+
+
+def _fit_loess(x: np.ndarray, y: np.ndarray, span: float) -> tuple[np.ndarray, float]:
+    """Fitted values of Scanpy's degree-2 LOESS of ``y`` on ``x``, and the span used.
+
+    skmisc raises where R's ``loess`` (Seurat's) warns and fits: a fit that
+    is near-singular because a neighbourhood holds too few distinct ``x``.
+    A small batch's means are ``count / n_cells``, so many genes tie at
+    the lowest values, and a tie cut by a neighbourhood's edge gets zero
+    weight. The fit is then retried at ``span`` plus 0.05, 0.10, ... up to
+    1 (the whole range), and the first that fits is kept; with no failure
+    the result is Scanpy's. Re-raises the last error when none fits.
+    """
+    from skmisc.loess import loess
+
+    spans = [span, *np.round(np.arange(span + _SPAN_STEP, 1.0 + 1e-9, _SPAN_STEP), 10)]
+    for i, current in enumerate(spans):
+        try:
+            model = loess(x, y, span=float(current), degree=2, surface="interpolate")
+            model.fit()
+        except ValueError:
+            if i == len(spans) - 1:
+                raise
+            continue
+        return model.outputs.fitted_values, float(current)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _loess_message(error: ValueError) -> str:
+    """skmisc's message, which it passes as bytes, as text."""
+    message = error.args[0] if error.args else error
+    return (message.decode() if isinstance(message, bytes) else str(message)).strip()
+
+
 def _seurat_v3_flavor(
     backed: ad.AnnData,
     *,
@@ -224,6 +260,7 @@ def _seurat_v3_flavor(
     layer: str | None,
     codes: np.ndarray,
     n_batches: int,
+    batch_names: list[str] | None,
     span: float,
     chunk_size: int,
     show_progress: bool,
@@ -237,10 +274,10 @@ def _seurat_v3_flavor(
     closed-form identity ``Var(clip(x)) = (n*mean^2 + sum(clip(x)^2) -
     2*mean*sum(clip(x))) / ((n-1)*reg_std^2)``, which makes pass 2 chunk- and
     sparse-friendly. Two passes whatever the number of batches: each pass
-    accumulates every batch's sums at once.
+    accumulates every batch's sums at once. A batch whose fit is
+    near-singular at ``span`` is fitted at a wider one (:func:`_fit_loess`),
+    with one warning naming each such batch and its span.
     """
-    from skmisc.loess import loess
-
     _check_looks_like_counts(backed, storage_format=storage_format, layer=layer)
     moments = dict(storage_format=storage_format, layer=layer, codes=codes, n_batches=n_batches,
                    chunk_size=chunk_size, show_progress=show_progress)
@@ -248,15 +285,28 @@ def _seurat_v3_flavor(
     mean, var = _mean_var(sums, sqsums, n)
 
     reg_std = np.ones_like(mean)
+    widened = []
     for b in range(n_batches):
         not_const = var[b] > 0
         if not_const.any():
-            model = loess(
-                np.log10(mean[b, not_const]), np.log10(var[b, not_const]),
-                span=span, degree=2, surface="interpolate",
-            )
-            model.fit()
-            reg_std[b, not_const] = np.sqrt(10.0 ** model.outputs.fitted_values)
+            try:
+                fitted, used = _fit_loess(np.log10(mean[b, not_const]), np.log10(var[b, not_const]), span)
+            except ValueError as error:
+                where = "" if batch_names is None else f" in batch {batch_names[b]!r}"
+                raise ValueError(
+                    f"pp.highly_variable_genes: the LOESS fit of variance on mean failed at every span from "
+                    f"{span:g} to 1{where} ({int(n[b]):,} cells, {int(not_const.sum()):,} non-constant genes): "
+                    f"{_loess_message(error)}. Use flavor='mean_dispersion', or merge the batch with another."
+                ) from error
+            if used != span:
+                widened.append(f"{used:g}" if batch_names is None else f"{used:g} in batch {batch_names[b]!r}")
+            reg_std[b, not_const] = np.sqrt(10.0 ** fitted)
+    if widened:
+        of = "" if batch_names is None else f" ({len(widened)} of {n_batches} batches)"
+        _messages.warn("pp.highly_variable_genes", (
+            f"the LOESS fit of variance on mean was near-singular at span={span:g}{of}, as in small batches "
+            f"whose means take few distinct values; fitted at span {', '.join(widened)}"
+        ))
     clip_val = reg_std * np.sqrt(n)[:, None] + mean  # >= 0: clipping keeps zeros
 
     def _clipped(block, block_codes, genes):
@@ -382,13 +432,14 @@ def _mean_dispersion_batches(
 
 def _batch_codes(
     path: Path, batch_key: str | None, cell_mask: np.ndarray | None, n_obs: int,
-) -> tuple[np.ndarray, int]:
-    """Each cell's batch code (``-1``: not used) and the number of batches."""
+) -> tuple[np.ndarray, list[str] | None]:
+    """Each cell's batch code (``-1``: not used) and the batches' names
+    (``None`` without ``batch_key``: one batch)."""
     used = np.ones(n_obs, dtype=bool) if cell_mask is None else cell_mask
     codes = np.full(n_obs, -1, dtype=np.int64)
     if batch_key is None:
         codes[used] = 0
-        return codes, 1
+        return codes, None
     labels = load_obs(path)[batch_key][used]
     if labels.isna().any():
         raise ValueError(f"obs[{batch_key!r}] has missing values")
@@ -396,7 +447,7 @@ def _batch_codes(
     sizes = np.bincount(codes[used], minlength=len(names))
     if (sizes < 2).any():
         raise ValueError(f"batch {names[np.argmax(sizes < 2)]!r} has fewer than 2 cells")
-    return codes, len(names)
+    return codes, [str(name) for name in names]
 
 
 def _resolve_cell_mask(
@@ -508,7 +559,11 @@ def highly_variable_genes(
         normalize dispersion by mean expression level.
     span
         ``seurat_v3``-only: LOESS smoothing span (fraction of genes used to
-        estimate the variance at each point).
+        estimate the variance at each point). A batch whose fit is
+        near-singular at it (typically a small one, whose means take few
+        distinct values) is fitted at the smallest of ``span`` + 0.05,
+        + 0.10, ... up to 1 that fits, with a warning naming the batch and
+        span; Scanpy raises there. Other batches keep ``span``.
     layer
         If provided, use ``adata.layers[layer]`` instead of ``adata.X``.
     batch_key
@@ -602,7 +657,8 @@ def highly_variable_genes(
                 else calculate_optimal_chunk_size(n_obs, n_vars)
             )
 
-        codes, n_batches = _batch_codes(path, batch_key, cell_mask_arr, n_obs)
+        codes, batch_names = _batch_codes(path, batch_key, cell_mask_arr, n_obs)
+        n_batches = 1 if batch_names is None else len(batch_names)
         common = dict(
             storage_format=storage_format, layer=layer, codes=codes, n_batches=n_batches,
             chunk_size=chunk_size, show_progress=bool(verbose),
@@ -619,7 +675,7 @@ def highly_variable_genes(
             else:
                 variances_norm, highly_variable, extra = _mean_dispersion_batches(sums, sqsums, n, **thresholds)
         else:
-            sums, sqsums, n, norm = _seurat_v3_flavor(backed, span=span, **common)
+            sums, sqsums, n, norm = _seurat_v3_flavor(backed, batch_names=batch_names, span=span, **common)
             highly_variable, nbatches, rank = _seurat_v3_select(
                 norm, n_top_genes, paper=flavor == "seurat_v3_paper",
             )

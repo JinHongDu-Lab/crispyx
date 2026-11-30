@@ -335,6 +335,19 @@ two ``seurat_v3`` flavors differ only in how they rank genes across samples:
    * - ``"seurat_v3_paper"``
      - number of samples, then median rank (Seurat's ``SelectIntegrationFeatures``)
 
+**Small samples.** A gene's mean over ``n`` cells is its total count over
+``n``, so in a sample of a few hundred cells the means take few distinct
+values, and many genes share the lowest ones (a single count in one cell).
+A LOESS neighbourhood whose edge cuts such a tie gives it no weight, and the
+fit at ``span=0.3`` can be near-singular: skmisc, which Scanpy and crispyx
+use, raises there, where R's ``loess`` (Seurat's) warns and fits. crispyx
+then refits that sample alone at ``span`` + 0.05, + 0.10, ... up to 1, keeps
+the first fit, and warns with the sample and the span used. The other samples
+keep ``span``, so wherever Scanpy succeeds the result is Scanpy's. A wider
+span changes few genes: on simulated counts (3,000 genes, mostly lowly
+expressed), a sample of 120 cells fits first at span 0.5, and in one of
+2,000 cells the top 500 genes at spans 0.3 and 0.5 share 97%.
+
 .. _quality-control-pca:
 
 Dimension reduction
