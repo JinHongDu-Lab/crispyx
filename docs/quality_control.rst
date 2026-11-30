@@ -491,7 +491,8 @@ Scanpy's arguments, defaults and scores). :func:`crispyx.tl.score_genes_cell_cyc
 scores the S and G2/M genes the same way and assigns ``phase``; without
 lists it scores the human ones crispyx ships, Tirosh et al.'s (2016) with
 the symbols Seurat updated in 2019 (:func:`crispyx.cell_cycle_genes`; genes
-not in the file are left out with a warning). Both read
+not in ``var_names`` are left out with a warning; for another organism, pass
+its own lists). Both read
 the log-normalised file twice, whatever the number of sets: the genes'
 means, then each cell's mean over the scored and reference genes (on CSC,
 only the gene blocks that hold them).

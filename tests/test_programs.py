@@ -69,8 +69,8 @@ def test_nmf_reaches_scikit_learns_solution(tmp_path, k):
 
     path, _ = _planted(tmp_path, n_samples=1, cells=300)
     X = _centred(ad.read_h5ad(path).X, 300)
-    W0, H0 = _nmf.nndsvda(X, k, 0)
-    ours = _nmf.nmf(X, k, init=(W0, H0))
+    W0, H0 = _nmf.nndsvda(_nmf.SparseOperand(X).matrix, k, 0)  # the start nmf takes, from its float32 X
+    ours = _nmf.nmf(X, k)
     assert ours.converged
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -79,12 +79,8 @@ def test_nmf_reaches_scikit_learns_solution(tmp_path, k):
     assert ours.loss == pytest.approx(0.5 * reference.reconstruction_err_ ** 2, rel=1e-5)
     tops = [set(np.argsort(-h)[:50]) for h in reference.components_]
     assert min(max(len(set(np.argsort(-h)[:50]) & t) for t in tops) for h in ours.H) >= 48
-    # Without init: NNDSVDa is deterministic for a seed, so two fits are identical; its start, from
-    # the float32 X the solver holds, differs from the float64 one above in the last digits, and
-    # the fit ends at the same programmes (their top genes), not at the same values.
-    first, second = _nmf.nmf(X, k), _nmf.nmf(X, k)
-    np.testing.assert_array_equal(first.H, second.H)
-    assert min(max(len(set(np.argsort(-h)[:50]) & set(np.argsort(-o)[:50])) for o in ours.H) for h in first.H) >= 48
+    # NNDSVDa is deterministic for a seed: a second fit is identical.
+    np.testing.assert_array_equal(_nmf.nmf(X, k).H, ours.H)
 
 
 def test_programmes_and_meta_programmes_recover_the_shared_ones(tmp_path):
@@ -156,8 +152,13 @@ def test_nmf_programs_errors(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="NMF rank 9 must be between 1 and the smaller of X's 20 rows and 6 columns"):
         _nmf.nmf(sp.random(20, 6, density=0.5, format="csr", random_state=0), 9)
     monkeypatch.setattr(programs, "_resolve_memory_limit_bytes", lambda *a: 50_000)
-    with pytest.raises(MemoryError, match="sample s00 .* raise memory_limit_gb, or lower n_genes"):
+    with pytest.raises(MemoryError, match="one fit of the largest sample at rank 9 needs .* raise memory_limit_gb"):
         cx.tl.nmf_programs(path, "sample", n_genes=300, verbose=False)
+    # Room for a fit's working memory, not for a 150-cell sample's values.
+    larger, _ = _planted(tmp_path, n_samples=2, cells=150, seed=3)
+    monkeypatch.setattr(programs, "_resolve_memory_limit_bytes", lambda *a: 350_000)
+    with pytest.raises(MemoryError, match=r"sample s00 \(150 cells, up to .* raise memory_limit_gb, or lower n_genes"):
+        cx.tl.nmf_programs(larger, "sample", ranks=(3,), n_genes=300, n_jobs=1, verbose=False)
     monkeypatch.undo()
     adata = ad.read_h5ad(path)
     X = adata.X.toarray()

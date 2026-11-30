@@ -315,11 +315,17 @@ def score_genes_cell_cycle(
     s_genes = shipped["S"] if s_genes is None else s_genes
     g2m_genes = shipped["G2M"] if g2m_genes is None else g2m_genes
     ctrl_size = min(len(s_genes), len(g2m_genes))
-    path, scores = _gene_set_scores(
-        data, {"S_score": (s_genes, ctrl_size), "G2M_score": (g2m_genes, ctrl_size)}, ctrl_as_ref=ctrl_as_ref,
-        gene_pool=gene_pool, n_bins=n_bins, random_state=random_state, use_raw=use_raw, layer=layer,
-        chunk_size=chunk_size, name="tl.score_genes_cell_cycle", verbose=verbose, inplace=inplace,
-    )
+    try:
+        path, scores = _gene_set_scores(
+            data, {"S_score": (s_genes, ctrl_size), "G2M_score": (g2m_genes, ctrl_size)}, ctrl_as_ref=ctrl_as_ref,
+            gene_pool=gene_pool, n_bins=n_bins, random_state=random_state, use_raw=use_raw, layer=layer,
+            chunk_size=chunk_size, name="tl.score_genes_cell_cycle", verbose=verbose, inplace=inplace,
+        )
+    except ValueError as error:
+        if shipped and "is in var_names" in str(error):
+            raise ValueError(f"{error}: the default lists are human gene symbols (cx.cell_cycle_genes()); for "
+                             "another organism or other identifiers, pass s_genes and g2m_genes") from error
+        raise
     phase = pd.Series("S", index=scores.index)
     phase[scores["G2M_score"] > scores["S_score"]] = "G2M"
     phase[(scores < 0).all(axis=1)] = "G1"

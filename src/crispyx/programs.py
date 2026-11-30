@@ -246,6 +246,12 @@ def nmf_programs(
             # A fit's own working memory: its factors, products and the randomised SVD of its
             # start, about 16 (cells + genes)(rank + 10) bytes; as many threads as half the rest holds.
             per_fit = 16.0 * (cells.max() + max(len(g) for g in genes)) * (max(ranks) + 10)
+            if per_fit > room:
+                raise MemoryError(
+                    f"{name}: one fit of the largest sample at rank {max(ranks)} needs about {per_fit / 1e9:.2f} GB "
+                    f"of working memory, more than the {max(room, 0) / 1e9:.2f} GB left: raise memory_limit_gb, or "
+                    "lower n_genes"
+                )
             workers = int(max(1, min(_resolve_n_jobs(n_jobs), n_samples * len(ranks), room / 2 // per_fit)))
             room -= workers * per_fit
             groups, current, held = [], [], 0.0

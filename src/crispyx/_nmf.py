@@ -95,23 +95,20 @@ def nmf(
     max_iter: int = 1000,
     tol: float = 1e-7,
     random_state: int | None = 0,
-    init: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> NMFResult:
     """Factorise ``X`` (non-negative, sparse) as ``W H`` at rank ``k``.
 
     Iterates HALS updates of W then H until the loss falls by less than
-    ``tol`` of itself over 10 iterations, or ``max_iter`` iterations.
-    ``init`` (W, H) replaces the NNDSVDa start. Pass a :class:`SparseOperand`
-    to fit several ranks without converting X each time.
+    ``tol`` of itself over 10 iterations, or ``max_iter`` iterations, from
+    the NNDSVDa start of the float32 X it holds. Pass a
+    :class:`SparseOperand` to fit several ranks without converting X each
+    time.
     """
     X = X if isinstance(X, SparseOperand) else SparseOperand(X)
     if not 1 <= k <= min(X.shape):
         raise ValueError(f"NMF rank {k} must be between 1 and the smaller of X's {X.shape[0]} rows and "
                          f"{X.shape[1]} columns")
-    if init is None:
-        W, H = nndsvda(X.matrix, k, random_state)
-    else:
-        W, H = init
+    W, H = nndsvda(X.matrix, k, random_state)
     # Both factors as rows x k, C-ordered: Ht is Hᵀ, so one kernel updates either.
     W, Ht = np.array(W, dtype=np.float64, order="C"), np.array(np.transpose(H), dtype=np.float64, order="C")
     losses = np.empty(max_iter + 1)

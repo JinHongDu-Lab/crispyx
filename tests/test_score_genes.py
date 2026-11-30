@@ -104,6 +104,12 @@ def test_cell_cycle_scores_the_shipped_genes_by_default(tmp_path):
     assert (obs["phase"].astype(str).to_numpy() == expected.obs["phase"].to_numpy()).all()
 
 
+def test_the_default_human_genes_on_other_identifiers_say_so(tmp_path):
+    path, _ = _lognorm(tmp_path)  # var_names g0, g1, ...: none of the human symbols
+    with pytest.raises(ValueError, match=r"the default lists are human gene symbols .* pass s_genes and g2m_genes"):
+        cx.tl.score_genes_cell_cycle(path, verbose=False)
+
+
 def test_csc_reads_only_the_gene_blocks_with_scored_genes(tmp_path, monkeypatch):
     from crispyx import score
 
