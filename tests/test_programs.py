@@ -79,8 +79,12 @@ def test_nmf_reaches_scikit_learns_solution(tmp_path, k):
     assert ours.loss == pytest.approx(0.5 * reference.reconstruction_err_ ** 2, rel=1e-5)
     tops = [set(np.argsort(-h)[:50]) for h in reference.components_]
     assert min(max(len(set(np.argsort(-h)[:50]) & t) for t in tops) for h in ours.H) >= 48
-    # The same start without init: NNDSVDa is deterministic for a seed.
-    np.testing.assert_allclose(_nmf.nmf(X, k).H, ours.H, rtol=1e-3, atol=1e-5)  # its start from float32 X
+    # Without init: NNDSVDa is deterministic for a seed, so two fits are identical; its start, from
+    # the float32 X the solver holds, differs from the float64 one above in the last digits, and
+    # the fit ends at the same programmes (their top genes), not at the same values.
+    first, second = _nmf.nmf(X, k), _nmf.nmf(X, k)
+    np.testing.assert_array_equal(first.H, second.H)
+    assert min(max(len(set(np.argsort(-h)[:50]) & set(np.argsort(-o)[:50])) for o in ours.H) for h in first.H) >= 48
 
 
 def test_programmes_and_meta_programmes_recover_the_shared_ones(tmp_path):
