@@ -18,7 +18,7 @@ from . import _messages
 from ._checkpoint import _column_block_chunks, _create_progress_context, _create_unfilled_array, _row_blocks
 from ._provenance import KEY as _PROVENANCE_KEY, call_fingerprint, reusable, stamp
 from ._disk import estimate_bytes, warn_if_disk_space_low
-from ._memory import _resolve_memory_limit_bytes
+from ._memory import _releasing, _resolve_memory_limit_bytes
 from ._grouping import (
     UNLABELLED, _group_seed, canonical_call_args, cell_labels, label_strings,
     resolve_group_reference_aliases,
@@ -942,15 +942,15 @@ def aggregate_pseudobulk(
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
 
-        all_integer = True
         context = "X" if layer is None else f"layer '{layer}'"
-        for start in range(0, backed.n_obs, chunk_size):
+
+        def chunk_is_integer(start: int) -> bool:
+            # In a function, as add_chunk below: no block outlives its chunk.
             end = min(start + chunk_size, backed.n_obs)
             local = multiplicity[start:end] > 0
-            if not local.any():
-                continue
-            block = _matrix_block(matrix, start, end)[local]
-            all_integer &= _validate_expression_block(block, context=context)
+            return not local.any() or _validate_expression_block(_matrix_block(matrix, start, end)[local], context=context)
+
+        all_integer = all([chunk_is_integer(start) for start in _releasing(range(0, backed.n_obs, chunk_size))])
         if method == "sum" and not all_integer:
             raise ValueError(
                 "method='sum' requires raw non-negative integer counts; the selected "
@@ -995,26 +995,30 @@ def aggregate_pseudobulk(
             )
             profiles.fill(0)
             n_chunks = (backed.n_obs + chunk_size - 1) // chunk_size
+            def add_chunk(start: int) -> None:
+                # In a function, so that a chunk's dense block is dropped
+                # before the next is read and none outlives the pass.
+                end = min(start + chunk_size, backed.n_obs)
+                local_codes = group_codes[start:end]
+                local_mult = multiplicity[start:end]
+                local = (local_codes >= 0) & (local_mult > 0)
+                if not local.any():
+                    return
+                block = _densify_block(_matrix_block(matrix, start, end)[local])
+                if method == "mean_log1p" and all_integer:
+                    np.log1p(block, out=block)
+                codes = local_codes[local]
+                weights = local_mult[local].astype(np.float64)
+                unique_codes, inverse = np.unique(codes, return_inverse=True)
+                indicator = sparse.csr_matrix(
+                    (weights, (inverse, np.arange(codes.size))),
+                    shape=(unique_codes.size, codes.size),
+                )
+                profiles[unique_codes] = profiles[unique_codes] + indicator @ block
+
             with _create_progress_context(n_chunks, "pb.aggregate", verbose, unit="chunk") as pbar:
-                for start in range(0, backed.n_obs, chunk_size):
-                    end = min(start + chunk_size, backed.n_obs)
-                    local_codes = group_codes[start:end]
-                    local_mult = multiplicity[start:end]
-                    local = (local_codes >= 0) & (local_mult > 0)
-                    if not local.any():
-                        pbar.update(1)
-                        continue
-                    block = _densify_block(_matrix_block(matrix, start, end)[local])
-                    if method == "mean_log1p" and all_integer:
-                        np.log1p(block, out=block)
-                    codes = local_codes[local]
-                    weights = local_mult[local].astype(np.float64)
-                    unique_codes, inverse = np.unique(codes, return_inverse=True)
-                    indicator = sparse.csr_matrix(
-                        (weights, (inverse, np.arange(codes.size))),
-                        shape=(unique_codes.size, codes.size),
-                    )
-                    profiles[unique_codes] = profiles[unique_codes] + indicator @ block
+                for start in _releasing(range(0, backed.n_obs, chunk_size)):
+                    add_chunk(start)
                     pbar.update(1)
             if method == "mean_log1p" and len(keys):
                 profiles[: len(keys)] /= aggregated_counts[:, None]

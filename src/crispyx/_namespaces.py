@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable, Literal, Sequence
 
@@ -75,6 +76,22 @@ from .qc import (
     scrublet,
 )
 from .sample import subsample
+
+
+@contextmanager
+def _opened(data):
+    """``data`` as the embedding functions take it: a path is opened as a
+    crispyx AnnData, which they write their results through, and closed when
+    the call ends. A call that fails then does not leave the file held open,
+    refusing the next write to it."""
+    if not isinstance(data, (str, Path)):
+        yield data
+        return
+    adata = AnnData(data)
+    try:
+        yield adata
+    finally:
+        adata.close()
 
 
 # ---------------------------------------------------------------------------
@@ -626,22 +643,18 @@ class _PreprocessingNamespace:
         """
         from .dimred import pca as _pca
 
-        if isinstance(data, (str, Path)):
-            adata = AnnData(data)  # crispyx backed file: results are written to it
-        else:
-            adata = data
-
-        return _pca(
-            adata,
-            n_comps=n_comps,
-            method=method,
-            use_highly_variable=use_highly_variable,
-            chunk_size=chunk_size,
-            memory_limit_gb=memory_limit_gb,
-            random_state=random_state,
-            copy=copy,
-            show_progress=show_progress,
-        )
+        with _opened(data) as adata:
+            return _pca(
+                adata,
+                n_comps=n_comps,
+                method=method,
+                use_highly_variable=use_highly_variable,
+                chunk_size=chunk_size,
+                memory_limit_gb=memory_limit_gb,
+                random_state=random_state,
+                copy=copy,
+                show_progress=show_progress,
+            )
 
     def neighbors(
         self,
@@ -654,6 +667,7 @@ class _PreprocessingNamespace:
         random_state: int = 0,
         copy: bool = False,
         show_progress: bool = True,
+        key_added: str | None = None,
     ) -> ad.AnnData | None:
         """Compute k-nearest neighbors graph from embeddings.
 
@@ -677,6 +691,12 @@ class _PreprocessingNamespace:
             If True, return copy with results.
         show_progress
             Show progress.
+        key_added
+            Store the graph as ``uns[key_added]``,
+            ``obsp["<key_added>_distances"]`` and
+            ``obsp["<key_added>_connectivities"]`` (Scanpy's names), beside
+            any other graph in the file; ``None`` uses ``"neighbors"``,
+            ``"distances"`` and ``"connectivities"``.
 
         Returns
         -------
@@ -685,22 +705,28 @@ class _PreprocessingNamespace:
         """
         from .dimred import neighbors as _neighbors
 
-        if isinstance(data, (str, Path)):
-            adata = AnnData(data)  # crispyx backed file: results are written to it
-        else:
-            adata = data
+        with _opened(data) as adata:
+            return _neighbors(
+                adata,
+                n_neighbors=n_neighbors,
+                n_pcs=n_pcs,
+                use_rep=use_rep,
+                metric=metric,
+                method=method,
+                random_state=random_state,
+                copy=copy,
+                show_progress=show_progress,
+                key_added=key_added,
+            )
 
-        return _neighbors(
-            adata,
-            n_neighbors=n_neighbors,
-            n_pcs=n_pcs,
-            use_rep=use_rep,
-            metric=metric,
-            method=method,
-            random_state=random_state,
-            copy=copy,
-            show_progress=show_progress,
-        )
+    def harmony_integrate(self, data, key, **kwargs) -> None:
+        """Harmony's batch-corrected components from the stored PCA, written to ``obsm``.
+
+        See :func:`crispyx.dimred.harmony_integrate`.
+        """
+        from .dimred import harmony_integrate as _harmony_integrate
+
+        return _harmony_integrate(data, key, **kwargs)
 
 
 class _PseudobulkNamespace:
@@ -858,6 +884,7 @@ class _ToolsNamespace:
         neighbors_key: str = "neighbors",
         random_state: int = 0,
         copy: bool = False,
+        key_added: str | None = None,
     ) -> ad.AnnData | None:
         """Compute UMAP embedding from pre-computed neighbor graph.
 
@@ -877,6 +904,9 @@ class _ToolsNamespace:
             Random seed.
         copy
             Return copy with results instead of in-place.
+        key_added
+            Store the embedding in ``obsm[key_added]`` and its parameters in
+            ``uns[key_added]``; ``None`` uses ``"X_umap"`` and ``"umap"``.
 
         Returns
         -------
@@ -885,20 +915,17 @@ class _ToolsNamespace:
         """
         from .dimred import umap as _umap
 
-        if isinstance(data, (str, Path)):
-            adata = AnnData(data)  # crispyx backed file: results are written to it
-        else:
-            adata = data
-
-        return _umap(
-            adata,
-            min_dist=min_dist,
-            spread=spread,
-            n_components=n_components,
-            neighbors_key=neighbors_key,
-            random_state=random_state,
-            copy=copy,
-        )
+        with _opened(data) as adata:
+            return _umap(
+                adata,
+                min_dist=min_dist,
+                spread=spread,
+                n_components=n_components,
+                neighbors_key=neighbors_key,
+                random_state=random_state,
+                copy=copy,
+                key_added=key_added,
+            )
 
     def leiden(self, data, resolution: float = 1.0, **kwargs) -> None:
         """Leiden clusters of the stored neighbour graph, written to ``obs``.
@@ -935,6 +962,15 @@ class _ToolsNamespace:
         from .cnv import infercnv as _infercnv
 
         return _infercnv(data, **kwargs)
+
+    def copykat(self, data, **kwargs):
+        """Segmented copy-number profiles and aneuploid cells, by CopyKAT's method.
+
+        See :func:`crispyx.cnv.copykat`.
+        """
+        from .cnv import copykat as _copykat
+
+        return _copykat(data, **kwargs)
 
     def cnv_summary(self, data, groupby, **kwargs):
         """Each group's mean copy-number profile per chromosome and its CNV score.

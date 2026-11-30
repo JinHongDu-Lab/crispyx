@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
+from ._memory import _releasing
 from .data import iter_matrix_chunks, read_backed
 
 if TYPE_CHECKING:
@@ -69,7 +70,7 @@ def _control_statistics(
     nnz = np.zeros(n_genes, dtype=np.int64)
     log_sum = np.zeros(n_genes, dtype=np.float64)
     try:
-        for start in range(0, control_rows.size, chunk_size):
+        for start in _releasing(range(0, control_rows.size, chunk_size)):
             csc = sp.csc_matrix(backed.X[control_rows[start:start + chunk_size], :], dtype=np.float64)
             csc.sum_duplicates()
             csc.eliminate_zeros()

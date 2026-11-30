@@ -71,6 +71,15 @@ for the full explanation and a worked example.
 
 .. autofunction:: crispyx.estimate_disk_usage
 
+Returning freed memory
+~~~~~~~~~~~~~~~~~~~~~~
+
+crispyx's streaming passes hand the memory they free back to the system as
+they run (:ref:`memory-model`). For memory freed outside them, e.g. by
+figures closed in a loop over samples, call ``release_freed_memory``.
+
+.. autofunction:: crispyx.release_freed_memory
+
 Quality control
 ~~~~~~~~~~~~~~~
 
@@ -173,7 +182,7 @@ Copy number
 ~~~~~~~~~~~
 
 .. automodule:: crispyx.cnv
-   :members: genomic_position_from_gtf, infercnv, cnv_summary
+   :members: genomic_position_from_gtf, infercnv, cnv_summary, copykat
    :show-inheritance:
 
 Plotting

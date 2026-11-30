@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import joblib
@@ -129,13 +130,60 @@ def release_freed_memory() -> None:
     Both glibc and macOS keep memory a process has freed, and a loop that
     allocates a different set of large arrays each time (one sample after
     another) grows its resident size from that kept memory rather than
-    reusing it: twenty Scrublet runs held about twice one run's peak. Call this
-    between such steps, once the previous step's arrays are dropped.
+    reusing it: twenty Scrublet runs held about twice one run's peak.
+    crispyx's streaming passes return what they free as they run; call this
+    for memory freed outside them, once the arrays are dropped: in a loop
+    that loads, plots or fits one sample after another with other libraries
+    (after ``plt.close(fig)``, say). It does nothing where the allocator has
+    no such call (Windows, musl).
     """
     gc.collect()
     release = _allocator_release()
     if release is not None:
         release()
+
+
+#: Seconds between two returns of freed memory during a streaming pass: the
+#: memory returned is paged in again by the next chunks, so the interval
+#: trades the kept memory against that time.
+_RELEASE_SECONDS = 5.0
+
+
+class _ReleaseEvery:
+    """Return the memory a streaming pass has freed to the system, at most
+    every ``_RELEASE_SECONDS``: the arrays of each chunk are freed before the
+    next chunk's are allocated, but the allocator keeps them (macOS most of
+    all) and the resident size grows chunk after chunk, past the pass's own
+    need. Only the allocator is asked (no garbage collection), so a call
+    costs little, and the interval bounds it for a pass of many small
+    chunks."""
+
+    def __init__(self) -> None:
+        self._release = _allocator_release()
+        self._last = -float("inf")
+
+    def __call__(self) -> None:
+        if time.monotonic() - self._last >= _RELEASE_SECONDS:
+            self.now()
+
+    def now(self) -> None:
+        if self._release is not None:
+            self._release()
+        self._last = time.monotonic()
+
+
+def _releasing(chunks):
+    """Iterate a streaming pass's ``chunks`` (or their starts), returning the
+    memory it frees to the system as it starts, every ``_RELEASE_SECONDS``
+    and as it ends, also when it stops early (:class:`_ReleaseEvery`). What
+    an earlier call freed is then not carried into this pass."""
+    release = _ReleaseEvery()
+    try:
+        for chunk in chunks:
+            release()
+            yield chunk
+    finally:
+        release.now()
 
 
 class _EvictEvery:

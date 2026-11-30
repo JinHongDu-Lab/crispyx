@@ -20,7 +20,7 @@ from anndata.io import write_elem
 
 from . import _messages
 from ._memory import (
-    _EvictEvery, _granted_bytes, _resolve_memory_limit_bytes, drop_file_cache, release_freed_memory,
+    _EvictEvery, _granted_bytes, _releasing, _resolve_memory_limit_bytes, drop_file_cache, release_freed_memory,
 )
 from ._checkpoint import _create_progress_context
 from ._disk import estimate_bytes, warn_if_disk_space_low
@@ -1535,7 +1535,7 @@ def _qc_column_oriented(
     backed = read_backed(path)
     try:
         with _create_progress_context(n_col_chunks, "pp.qc_summary (pass 1)", verbose, unit="chunk") as pbar:
-            for col_start in range(0, n_vars, chunk_size):
+            for col_start in _releasing(range(0, n_vars, chunk_size)):
                 col_end = min(col_start + chunk_size, n_vars)
                 # Column slice is O(1) for CSC
                 block = backed.X[:, col_start:col_end]
@@ -1573,7 +1573,7 @@ def _qc_column_oriented(
         backed = read_backed(path)
         try:
             with _create_progress_context(n_col_chunks, "pp.qc_summary (pass 2)", verbose, unit="chunk") as pbar:
-                for col_start in range(0, n_vars, chunk_size):
+                for col_start in _releasing(range(0, n_vars, chunk_size)):
                     col_end = min(col_start + chunk_size, n_vars)
                     block = backed.X[:, col_start:col_end]
                     selected = block[removed_cells]
@@ -1874,7 +1874,7 @@ def _qc_masks_only_column_oriented(
 
     backed = read_backed(path)
     try:
-        for col_start in range(0, n_vars, chunk_size):
+        for col_start in _releasing(range(0, n_vars, chunk_size)):
             col_end = min(col_start + chunk_size, n_vars)
             # Column slice is O(1) for CSC.
             block = backed.X[:, col_start:col_end]
@@ -1906,7 +1906,7 @@ def _qc_masks_only_column_oriented(
     if removed_cells.any():
         backed = read_backed(path)
         try:
-            for col_start in range(0, n_vars, chunk_size):
+            for col_start in _releasing(range(0, n_vars, chunk_size)):
                 col_end = min(col_start + chunk_size, n_vars)
                 block = backed.X[:, col_start:col_end]
                 selected = block[removed_cells]
@@ -2543,7 +2543,7 @@ def control_guide_correlation(
     sums = np.zeros((len(names), len(load_var(path))))
     backed = read_backed(path)
     try:
-        for start in range(0, rows.size, chunk_size):
+        for start in _releasing(range(0, rows.size, chunk_size)):
             block_rows = rows[start:start + chunk_size]
             block = sp.csr_matrix(backed.X[block_rows, :], dtype=np.float64)
             member = sp.csr_matrix((np.ones(block_rows.size), (code[block_rows], np.arange(block_rows.size))),
@@ -2667,7 +2667,7 @@ def assign_guides(
             names = np.asarray(list(guide_names), dtype=object)
         _check_guide_names(names, matrix.shape[1])
         calls = np.empty(matrix.shape[0], dtype=np.int64)
-        for start in range(0, matrix.shape[0], chunk_size):
+        for start in _releasing(range(0, matrix.shape[0], chunk_size)):
             block = matrix[start:start + chunk_size]
             block = block.toarray() if sp.issparse(block) else np.asarray(block)
             calls[start:start + block.shape[0]] = _dominant_guide(block, min_umi=min_umi, min_ratio=min_ratio)

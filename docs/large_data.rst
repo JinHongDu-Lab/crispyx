@@ -210,8 +210,15 @@ B batches or strata, k principal components.
      - No
    * - ``infercnv``
      - A chunk of cells dense over the placed genes (about 32 bytes per
-       cell and gene); a sparse genes x windows weight matrix. On disk, the
-       profiles before the threshold (4 bytes per cell and window).
+       cell and gene); a sparse genes x windows weight matrix; with
+       ``holdout_key``, 8 bytes per gene for each held-out group. On disk,
+       the profiles before the threshold (4 bytes per cell and window).
+     - Chunk size
+   * - ``copykat``
+     - A chunk of cells dense over the kept genes (about 40 bytes per cell
+       and gene); one batch's reference cells over them (4 bytes each) for
+       the median; the cells x windows result. On disk, the smoothed values
+       (4 bytes per cell and kept gene).
      - Chunk size
    * - ``pl.dotplot``, ``pl.violin``
      - The plotted genes for every cell, sparse; the ``obs`` columns drawn.
@@ -376,12 +383,53 @@ before the subset add the term above, which predicts 0.69 GB for the
 ``umap`` 0.27 GB and 1.17 GB.
 
 The peaks above are what crispyx allocates. The C allocator keeps memory a
-process frees for reuse, so resident memory can stay above them;
-``scrublet`` and the MatrixMarket readers hand it back to the system after
-each sample or band, since each allocates arrays of a new size. On macOS,
-pandas' parser buffers (about 0.2 GB) stay resident until the system is
-short of memory, so a run there can exceed a small limit. Peak resident
-memory of the whole process converting 40 million non-zeros:
+process frees for reuse, so resident memory can stay above them, on macOS
+most of all: the arrays each chunk frees stay resident there, and a call
+starts on top of what the last one freed. Every streaming pass therefore
+hands freed memory back to the system as it starts, every 5 seconds and as
+it ends; ``scrublet`` and the MatrixMarket readers do after each sample or
+band, since each allocates arrays of a new size. Four calls in one process
+(pseudo-bulk means, ``infercnv``, ``cnv_summary`` and three heatmaps at
+``memory_limit_gb=4``; 150,000 cells, 400 million non-zeros), resident
+memory of the whole process:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Freed memory
+     - Mac: peak
+     - Mac: held at the end
+     - Mac: time
+     - Linux server: peak
+     - Linux server: time
+   * - kept by the allocator (0.2.13)
+     - 4.9 GB
+     - 4.9 GB
+     - 53 s
+     - 1.7-2.3 GB
+     - 259-268 s
+   * - handed back
+     - 3.0 GB
+     - 1.8 GB
+     - 56-57 s
+     - 2.3 GB
+     - 263-264 s
+
+Each hand-back takes about 35 ms, and the memory returned is paged in again
+by the next chunks, hence an interval rather than every chunk.
+
+Memory freed outside crispyx's passes stays with the allocator in the same
+way: figures closed in a loop over samples, or data another library loaded
+and dropped. Call :func:`crispyx.release_freed_memory` after each round
+(after ``plt.close(fig)``); :func:`crispyx.pl.chromosome_heatmap` does so
+before it reads, so a loop of heatmaps needs nothing more than closing each
+figure. Twenty heatmaps saved and closed in a loop took the Mac process
+above from 1.1 to 5.1 GB, and take it to 2.0 GB now. On macOS
+about 0.4 GB of small freed blocks stays resident after a large pass (the
+allocator does not return them), and pandas' parser buffers (about 0.2 GB)
+stay resident until the system is short of memory, so a run there can
+exceed a small limit. Peak resident memory of the whole process converting
+40 million non-zeros:
 
 .. list-table::
    :header-rows: 1

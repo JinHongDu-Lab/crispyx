@@ -1,6 +1,8 @@
 """Copy-number profiles inferred from expression along the genome, streamed:
 infercnvpy's method (:func:`infercnvpy.tl.infercnv`), the gene positions it
-needs, read from a GTF file, and each group's mean profile per chromosome."""
+needs, read from a GTF file, each group's mean profile per chromosome, and
+CopyKAT's method (segmented profiles and aneuploid cells), written from its
+publication."""
 
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ from anndata.io import read_elem, sparse_dataset, write_elem
 from . import _messages
 from ._checkpoint import _create_progress_context
 from ._disk import warn_if_disk_space_low
-from ._memory import _EvictEvery, _resolve_memory_limit_bytes
+from ._memory import _EvictEvery, _releasing, _resolve_memory_limit_bytes
 from .data import (
     AnnData,
     _append_sparse_block,
@@ -36,6 +38,8 @@ from .data import (
     load_var,
     resolve_data_path,
     resolve_path_to_update,
+    write_obs,
+    write_obsm_to_h5ad,
     write_var,
 )
 
@@ -199,6 +203,13 @@ _STORE_CHUNK_BYTES = 2**30
 _SUMMARY_ROWS = 2048
 
 
+def _members(codes: np.ndarray, n_groups: int) -> sp.csr_matrix:
+    """A groups x cells indicator of each cell's group (none when negative):
+    its product with a block of cells is the groups' sums."""
+    within = np.flatnonzero(codes >= 0)
+    return sp.csr_matrix((np.ones(within.size), (codes[within], within)), shape=(n_groups, len(codes)))
+
+
 def _windows(
     var: pd.DataFrame, window_size: int, step: int,
 ) -> tuple[np.ndarray, sp.csr_matrix, dict[str, int], pd.DataFrame]:
@@ -253,6 +264,7 @@ def infercnv(
     reference_cat: str | Sequence[str] | None = None,
     reference: np.ndarray | None = None,
     batch_key: str | None = None,
+    holdout_key: str | None = None,
     min_reference_cells: int = 100,
     lfc_clip: float = 3,
     window_size: int = 100,
@@ -276,11 +288,21 @@ def infercnv(
     ``step``-th window, each chromosome on its own), centred on the cell's
     median window, and values under ``dynamic_threshold`` standard
     deviations are set to 0. infercnvpy's arguments keep its defaults;
-    ``batch_key`` and ``min_reference_cells`` are crispyx's (infercnvpy
-    takes a reference of any size).
+    ``batch_key``, ``holdout_key`` and ``min_reference_cells`` are crispyx's
+    (infercnvpy takes a reference of any size).
     With ``batch_key`` each batch (e.g. a sample) is compared with its own
     reference cells and has its own threshold, as if run on its own; a
     reference group a batch lacks is left out of that batch's range.
+
+    A reference cell is part of the mean it is compared with, so a group of
+    reference cells is closer to 0 than any other unchanged group would be,
+    and cannot tell how far one strays. With ``holdout_key`` (e.g. clusters,
+    or guides) each reference cell is compared with the reference cells of
+    its batch that have another value of it: a reference group's profiles
+    are then those of an unchanged group left out of the reference, the null
+    to read the other groups' against (:func:`cnv_summary`). The other
+    cells are compared with the whole reference as before; their values
+    change only through the threshold, taken over a batch's profiles.
 
     Memory holds a chunk of cells densely over the placed genes, never
     ``X``, which is read twice: for the reference means, then for the
@@ -317,10 +339,16 @@ def infercnv(
     batch_key
         ``obs`` column of the batches (e.g. ``"sample_id"``), each compared
         with its own reference cells, with its own threshold.
+    holdout_key
+        ``obs`` column grouping the reference cells (e.g. ``"leiden"``, or
+        the guide column of non-targeting cells): each is compared with its
+        batch's reference cells of the other groups. Memory holds a row of
+        gene sums per group, batch and reference category.
     min_reference_cells
         A batch (all cells without ``batch_key``) with fewer reference cells
         is an error: the mean of a few cells puts their noise into every
-        profile.
+        profile. So is a ``holdout_key`` group that leaves fewer to be
+        compared with.
     lfc_clip
         Clip the differences from the reference at this value.
     window_size
@@ -368,8 +396,8 @@ def infercnv(
     if missing:
         raise ValueError(f"{name}: var has no {sorted(missing)}: add the genes' positions "
                          "(pp.genomic_position_from_gtf)")
-    if reference is not None and (batch_key is not None or reference_key is not None):
-        raise ValueError(f"{name}: pass reference, or reference_key / batch_key, not both")
+    if reference is not None and not (batch_key is None and reference_key is None and holdout_key is None):
+        raise ValueError(f"{name}: pass reference, or reference_key / batch_key / holdout_key, not both")
     if (reference_key is None) != (reference_cat is None):
         raise ValueError(f"{name}: pass reference_key and reference_cat together (neither uses every cell's mean)")
     unplaced = var["chromosome"].isna()
@@ -400,6 +428,8 @@ def infercnv(
         if (batch < 0).any():
             raise ValueError(f"{name}: obs[{batch_key!r}] has missing values")
     n_batches = len(batches)
+    if holdout_key is not None and holdout_key not in obs.columns:
+        raise KeyError(f"{name}: obs has no column {holdout_key!r}")
 
     scratch = path.with_name(f".{path.name}.X_{key_added}.{os.getpid()}.partial")
     alternative = "pass inplace=False to get them in memory"
@@ -415,36 +445,7 @@ def infercnv(
                 raise KeyError(f"{name}: the file has no layer {layer!r}")
         with _open_matrix(path, key) as matrix:
             n_vars = matrix.shape[1]
-            if chunk_size is None:
-                # The chunk densely over the placed genes, about four times
-                # (the values, their differences, clipped, and the indexing),
-                # in a quarter of the budget; the 256 cells the sums need in
-                # all of it.
-                budget = _resolve_memory_limit_bytes(memory_limit_gb, name)
-                per_cell = 32 * len(columns)
-                if per_cell * _SUM_ROWS > budget:
-                    raise MemoryError(
-                        f"{name}: {_SUM_ROWS} cells over {len(columns):,} genes need about "
-                        f"{per_cell * _SUM_ROWS / 1e9:.2f} GB, more than the {budget / 1e9:.2f} GB available: "
-                        "raise memory_limit_gb, or pass chunk_size to run anyway",
-                    )
-                chunk_size = int(min(n_obs, 5000, max(1, 0.25 * budget // per_cell)))
-            chunk_size = max(1, int(chunk_size) // _SUM_ROWS) * _SUM_ROWS
-
-            def blocks(label):
-                with _create_progress_context(-(-n_obs // chunk_size), label, verbose, unit="chunk") as bar:
-                    for slc, block in iter_matrix_chunks(
-                        None, axis=0, matrix=matrix, chunk_size=chunk_size, convert_to_dense=False,
-                    ):
-                        bar.update(1)
-                        block = block[:, columns]
-                        yield slc, (block.toarray() if sp.issparse(block) else np.asarray(block)).astype(np.float64)
-
-            def sum_blocks(slc):
-                """The chunk's blocks of ``_SUM_ROWS`` cells, as slices of it."""
-                length = slc.stop - slc.start
-                return [slice(a, min(a + _SUM_ROWS, length)) for a in range(0, length, _SUM_ROWS)]
-
+            baseline, n_pieces = batch, 0  # each cell's reference: its batch's, or that without its held-out group
             if reference is None:
                 if reference_key is None:
                     _messages.vprint(verbose, name, "reference: the mean of every cell (pass reference_key and "
@@ -469,18 +470,85 @@ def infercnv(
                     found = ", ".join(f"{b} ({n:,})" for b, n in zip(batches[short], counts.sum(axis=1)[short]))
                     raise ValueError(f"{name}: fewer than min_reference_cells={min_reference_cells} reference "
                                      f"cells in {found}")
-                sums = np.zeros((n_batches * n_categories, len(columns)))
-                for slc, x in blocks("reference"):
-                    for part in sum_blocks(slc):
-                        g = group[slc][part]
-                        within = np.flatnonzero(g >= 0)
-                        member = sp.csr_matrix(
-                            (np.ones(within.size), (g[within], within)), shape=(len(sums), part.stop - part.start),
+                if holdout_key is not None:
+                    # A held-out set is a batch's reference cells of one
+                    # value; a piece of it, those of one reference category.
+                    # Both are numbered in sorted order, a set's pieces together.
+                    is_reference = group >= 0
+                    value, values = pd.factorize(obs[holdout_key].to_numpy()[is_reference])
+                    if (value < 0).any():
+                        raise ValueError(f"{name}: obs[{holdout_key!r}] has missing values among the reference cells")
+                    sets, set_of = np.unique(batch[is_reference] * len(values) + value, return_inverse=True)
+                    pieces, piece_of = np.unique(set_of * n_categories + category[is_reference], return_inverse=True)
+                    set_batch = sets // len(values)
+                    piece_set, piece_category = pieces // n_categories, pieces % n_categories
+                    left = counts[set_batch].astype(np.float64)  # reference cells left to a set, by category
+                    left[piece_set, piece_category] -= np.bincount(piece_of, minlength=len(pieces))
+                    few = left.sum(axis=1) < max(1, min_reference_cells)
+                    if few.any():
+                        found = ", ".join(
+                            f"{b} without {v} ({int(n):,})" for b, v, n in
+                            zip(batches[set_batch[few]], values[sets[few] % len(values)], left.sum(axis=1)[few])
                         )
-                        sums += member @ x[part]
+                        raise ValueError(f"{name}: fewer than min_reference_cells={min_reference_cells} reference "
+                                         f"cells left by holdout_key={holdout_key!r} in {found}")
+                    baseline, piece = batch.copy(), np.full(n_obs, -1, dtype=np.int64)
+                    baseline[is_reference], piece[is_reference] = n_batches + set_of, piece_of
+                    n_pieces = len(pieces)
+                    _messages.vprint(verbose, name, f"{len(sets):,} reference groups of obs[{holdout_key!r}] held out: "
+                                                    "each is compared with the rest of its batch's reference")
+            held_bytes = 8 * n_pieces * len(columns)
+            if chunk_size is None:
+                # The chunk densely over the placed genes, about four times
+                # (the values, their differences, clipped, and the indexing),
+                # in a quarter of the budget; the 256 cells the sums need in
+                # all of it, beside the held-out groups' sums.
+                budget = _resolve_memory_limit_bytes(memory_limit_gb, name)
+                per_cell = 32 * len(columns)
+                if per_cell * _SUM_ROWS + held_bytes > budget:
+                    beside = f" beside {held_bytes / 1e9:.2f} GB of sums for the held-out groups" if held_bytes else ""
+                    raise MemoryError(
+                        f"{name}: {_SUM_ROWS} cells over {len(columns):,} genes need about "
+                        f"{per_cell * _SUM_ROWS / 1e9:.2f} GB{beside}, more than the {budget / 1e9:.2f} GB available: "
+                        "raise memory_limit_gb, or pass chunk_size to run anyway",
+                    )
+                chunk_size = int(min(n_obs, 5000, max(1, 0.25 * (budget - held_bytes) // per_cell)))
+            chunk_size = max(1, int(chunk_size) // _SUM_ROWS) * _SUM_ROWS
+
+            def blocks(label):
+                with _create_progress_context(-(-n_obs // chunk_size), label, verbose, unit="chunk") as bar:
+                    for slc, block in iter_matrix_chunks(
+                        None, axis=0, matrix=matrix, chunk_size=chunk_size, convert_to_dense=False,
+                    ):
+                        bar.update(1)
+                        block = block[:, columns]
+                        yield slc, (block.toarray() if sp.issparse(block) else np.asarray(block)).astype(np.float64)
+
+            def sum_blocks(slc):
+                """The chunk's blocks of ``_SUM_ROWS`` cells, as slices of it."""
+                length = slc.stop - slc.start
+                return [slice(a, min(a + _SUM_ROWS, length)) for a in range(0, length, _SUM_ROWS)]
+
+            def group_means(sums, cells):
+                """Each reference category's mean; NaN for one without cells,
+                which is then not in the range."""
                 with np.errstate(invalid="ignore", divide="ignore"):
-                    means = (sums / counts.reshape(-1, 1)).reshape(n_batches, n_categories, -1)
-                means[counts == 0] = np.nan  # a group a batch lacks is not in its range
+                    means = sums / cells[..., None]
+                means[cells == 0] = np.nan
+                return means
+
+            if reference is None:
+                sums = np.zeros((n_batches * n_categories, len(columns)))
+                piece_sums = np.zeros((n_pieces, len(columns)))
+                for slc, x in blocks("reference"):
+                    for rows in sum_blocks(slc):
+                        sums += _members(group[slc][rows], len(sums)) @ x[rows]
+                        held = piece[slc][rows] >= 0 if n_pieces else np.zeros(0, dtype=bool)
+                        if held.any():  # the groups in the block alone, not a row of sums for each
+                            present, code = np.unique(piece[slc][rows][held], return_inverse=True)
+                            piece_sums[present] += _members(code, len(present)) @ x[rows][held]
+                sums = sums.reshape(n_batches, n_categories, -1)
+                means = group_means(sums, counts)
                 low, high = np.nanmin(means, axis=1), np.nanmax(means, axis=1)
             else:
                 ref = np.atleast_2d(np.asarray(reference, dtype=np.float64))
@@ -489,21 +557,35 @@ def infercnv(
                 ref = ref[:, columns]
                 low, high = ref.min(axis=0, keepdims=True), ref.max(axis=0, keepdims=True)
 
+            def bounds(k):
+                """The lowest and highest reference mean of baseline ``k``: a
+                batch's, or from ``n_batches`` on a held-out set's, its
+                batch's sums less its own cells'."""
+                if k < n_batches:
+                    return low[k], high[k]
+                k -= n_batches
+                own = slice(*np.searchsorted(piece_set, [k, k + 1]))
+                rest = sums[set_batch[k]].copy()
+                rest[piece_category[own]] -= piece_sums[own]
+                means = group_means(rest, left[k])
+                return np.nanmin(means, axis=0), np.nanmax(means, axis=0)
+
             def profiles(x, codes):
                 # Between the lowest and highest reference mean counts as no
                 # change; with one reference group that is x less its mean.
                 present = np.unique(codes)
                 for k in present:
                     rows = slice(None) if len(present) == 1 else codes == k
-                    part = x[rows]
-                    x[rows] = np.where(part > high[k], part - high[k], np.where(part < low[k], part - low[k], 0.0))
+                    values, (lowest, highest) = x[rows], bounds(k)
+                    x[rows] = np.where(values > highest, values - highest,
+                                       np.where(values < lowest, values - lowest, 0.0))
                 np.clip(x, -lfc_clip, lfc_clip, out=x)
                 smoothed = (smooth_t @ x.T).T
                 return smoothed - np.median(smoothed, axis=1, keepdims=True)
 
             n_chunks = -(-n_obs // chunk_size)
             if dynamic_threshold is None:
-                finished = (profiles(x, batch[slc]) for slc, x in blocks("profiles"))
+                finished = (profiles(x, baseline[slc]) for slc, x in blocks("profiles"))
             else:
                 # The profiles go to a scratch file as they are computed, with
                 # the standard deviation of every value of a batch (the
@@ -526,7 +608,7 @@ def infercnv(
                     )
                     for slc, x in blocks("profiles"):
                         codes = batch[slc]
-                        values = profiles(x, codes)
+                        values = profiles(x, baseline[slc])
                         stored[slc] = values
                         evict(values.size * 4)
                         for part in sum_blocks(slc):
@@ -542,7 +624,7 @@ def infercnv(
                 def read_back():
                     with h5py.File(unthresholded, "r") as store, \
                             _create_progress_context(n_chunks, "threshold", verbose, unit="chunk") as bar:
-                        for start in range(0, n_obs, chunk_size):
+                        for start in _releasing(range(0, n_obs, chunk_size)):
                             slc = slice(start, min(start + chunk_size, n_obs))
                             values = store["profiles"][slc]
                             evict(values.nbytes)
@@ -595,14 +677,14 @@ def _stored_profiles(data, use_rep: str) -> Iterator[tuple[pd.DataFrame, dict, o
     key = f"X_{use_rep}"
     if isinstance(data, ad.AnnData) and not data.isbacked:
         if key not in data.obsm or use_rep not in data.uns:
-            raise KeyError(f"no obsm[{key!r}] / uns[{use_rep!r}]: run tl.infercnv first")
+            raise KeyError(f"no obsm[{key!r}] / uns[{use_rep!r}]: run tl.infercnv or tl.copykat first")
         yield data.obs, data.uns[use_rep], data.obsm[key]
         return
     path = resolve_data_path(data)
     obs = load_obs(path)
     with h5py.File(path, "r") as h5:
         if f"obsm/{key}" not in h5 or f"uns/{use_rep}" not in h5:
-            raise KeyError(f"{path} has no obsm[{key!r}] / uns[{use_rep!r}]: run tl.infercnv first")
+            raise KeyError(f"{path} has no obsm[{key!r}] / uns[{use_rep!r}]: run tl.infercnv or tl.copykat first")
         elem = h5["obsm"][key]
         yield obs, read_elem(h5["uns"][use_rep]), sparse_dataset(elem) if isinstance(elem, h5py.Group) else elem
 
@@ -658,12 +740,10 @@ def cnv_summary(
         codes, sizes = grouped.ngroup().fillna(-1).to_numpy(dtype=np.int64), grouped.size()  # -1: no label
         n_obs, n_windows = matrix.shape
         sums, magnitude = np.zeros((len(sizes), n_windows)), np.zeros(len(sizes))
-        for start in range(0, n_obs, _SUMMARY_ROWS):
+        for start in _releasing(range(0, n_obs, _SUMMARY_ROWS)):
             block = matrix[start:start + _SUMMARY_ROWS]
             block = block.tocsr() if sp.issparse(block) else sp.csr_matrix(np.asarray(block))
-            group = codes[start:start + block.shape[0]]
-            within = np.flatnonzero(group >= 0)
-            member = sp.csr_matrix((np.ones(within.size), (group[within], within)), shape=(len(sizes), block.shape[0]))
+            member = _members(codes[start:start + block.shape[0]], len(sizes))
             sums += (member @ block).toarray()
             magnitude += member @ np.asarray(abs(block).sum(axis=1)).ravel()
     starts = sorted(((chromosome, int(first)) for chromosome, first in uns["chr_pos"].items()), key=lambda t: t[1])
@@ -674,3 +754,576 @@ def cnv_summary(
     for (chromosome, a), b in zip(starts, bounds[1:]):
         table[chromosome] = sums[:, a:b].sum(axis=1) / (cells * (b - a))
     return table[table["cells"] >= min_cells].reset_index(drop=True)
+
+
+#: Cells of the smoothed values read back at a time by :func:`copykat`: fixed,
+#: so that its sums do not change with ``chunk_size``.
+_COPYKAT_ROWS = 2048
+
+#: The fewest cells in a chunk :func:`copykat` sizes from the memory limit: a
+#: limit that cannot hold them beside the result is an error, not a pass of
+#: one cell at a time.
+_COPYKAT_MIN_CHUNK = 256
+
+#: Most cells of a batch clustered by Ward's method, whose distances take
+#: 4 n^2 bytes; the others join the nearer of the two clusters.
+_WARD_CELLS = 10_000
+
+#: Gamma prior (shape, rate) of a window's mean ratio to the baseline: one
+#: gene at ratio 1.
+_COPYKAT_PRIOR = (1.0, 1.0)
+
+#: Breakpoints a consensus profile should give before its cut-off stops being
+#: halved, and how often it is halved.
+_MIN_BREAKPOINTS, _CUT_HALVINGS = 25, 2
+
+#: Probabilities whose quantiles, of both distributions, a Kolmogorov-Smirnov
+#: distance is taken over.
+_KS_GRID = np.linspace(0.005, 0.995, 100)
+
+
+def _gene_blocks(var: pd.DataFrame, win_size: int) -> tuple[np.ndarray, np.ndarray, dict[str, int], pd.DataFrame]:
+    """The rows of ``var`` chromosome by chromosome in genomic order; each
+    one's window, blocks of ``win_size`` consecutive genes of a chromosome (a
+    shorter tail joins the last block; one block for a chromosome with fewer
+    genes); each chromosome's first window; and each window's chromosome,
+    first and last gene, the genomic span of its genes and their number."""
+    chromosomes = _natural_sort([c for c in var["chromosome"].astype(str).unique() if c.startswith("chr") and c != "chrM"])
+    names = var.index.to_numpy(dtype=object)
+    starts, ends = var["start"].to_numpy(dtype=np.int64), var["end"].to_numpy(dtype=np.int64)
+    order, window_of, tables, chr_pos, n_windows = [], [], [], {}, 0
+    for chromosome in chromosomes:
+        genes = var.index.get_indexer(var.loc[var["chromosome"] == chromosome].sort_values("start", kind="stable").index)
+        blocks = max(1, len(genes) // win_size)
+        local = np.minimum(np.arange(len(genes)) // win_size, blocks - 1)
+        first = np.searchsorted(local, np.arange(blocks))
+        last = np.append(first[1:], len(genes)) - 1
+        tables.append(pd.DataFrame({
+            "chromosome": chromosome, "first_gene": names[genes[first]], "last_gene": names[genes[last]],
+            "start": starts[genes[first]], "end": np.maximum.reduceat(ends[genes], first), "genes": last - first + 1,
+        }))
+        chr_pos[chromosome] = n_windows
+        order.append(genes)
+        window_of.append(n_windows + local)
+        n_windows += blocks
+    return np.concatenate(order), np.concatenate(window_of), chr_pos, pd.concat(tables, ignore_index=True)
+
+
+def _dlm_smooth(values: np.ndarray, bounds: Sequence[int], ratio: float) -> np.ndarray:
+    """Each row smoothed along each stretch of columns ``bounds[i]:bounds[i+1]``
+    (a chromosome's genes) by a local-level dynamic linear model: a random
+    walk of variance ``ratio`` observed with noise of variance 1, with no
+    prior on its start. Its smoothed mean minimises
+    ``sum (y - m)^2 + sum diff(m)^2 / ratio``, a symmetric tridiagonal system
+    solved for every row at once."""
+    from scipy.linalg import solveh_banded
+
+    smoothed = np.empty_like(values)
+    for a, b in zip(bounds, bounds[1:]):
+        n = b - a
+        if n < 2:
+            smoothed[:, a:b] = values[:, a:b]
+            continue
+        diagonal = np.full(n, 1 + 2 / ratio)
+        diagonal[[0, -1]] = 1 + 1 / ratio
+        banded = np.vstack([np.append(0.0, np.full(n - 1, -1 / ratio)), diagonal])  # the upper band, then the diagonal
+        smoothed[:, a:b] = solveh_banded(banded, values[:, a:b].T).T
+    return smoothed
+
+
+def _gamma_ks(shape_a: np.ndarray, rate_a: np.ndarray, shape_b: np.ndarray, rate_b: np.ndarray) -> np.ndarray:
+    """The Kolmogorov-Smirnov distance between Gamma distributions, pair by
+    pair: the largest gap between the two distribution functions over the
+    quantiles of both at :data:`_KS_GRID`."""
+    from scipy.stats import gamma
+
+    a = gamma(shape_a[:, None], scale=1 / rate_a[:, None])
+    b = gamma(shape_b[:, None], scale=1 / rate_b[:, None])
+    points = np.concatenate([a.ppf(_KS_GRID), b.ppf(_KS_GRID)], axis=1)
+    return np.abs(a.cdf(points) - b.cdf(points)).max(axis=1)
+
+
+def _breakpoints(consensus: np.ndarray, window_of: np.ndarray, same_chromosome: np.ndarray, ks_cut: float) -> np.ndarray:
+    """Whether each pair of adjacent windows is separated by a breakpoint in
+    a consensus profile (genes' log ratios to the baseline). A window's mean
+    ratio has a Gamma posterior (its genes' ratios as Poisson counts, the
+    prior :data:`_COPYKAT_PRIOR`); adjacent windows of a chromosome whose
+    posteriors are more than ``ks_cut`` apart (Kolmogorov-Smirnov) are
+    separated. A profile with fewer than :data:`_MIN_BREAKPOINTS` gets half
+    the cut-off, at most :data:`_CUT_HALVINGS` times."""
+    alpha, beta = _COPYKAT_PRIOR
+    n_windows = len(same_chromosome) + 1
+    shape = alpha + np.bincount(window_of, weights=np.exp(consensus), minlength=n_windows)
+    rate = beta + np.bincount(window_of, minlength=n_windows)
+    distance = np.where(same_chromosome, _gamma_ks(shape[:-1], rate[:-1], shape[1:], rate[1:]), 0.0)
+    for halving in range(_CUT_HALVINGS + 1):
+        breaks = distance > ks_cut / 2 ** halving
+        if breaks.sum() >= _MIN_BREAKPOINTS:
+            break
+    return breaks
+
+
+def _two_clusters(values: np.ndarray, random_state: int) -> np.ndarray:
+    """Each row's cluster (0 or 1) when the rows are cut in two by
+    hierarchical clustering with Ward linkage on Euclidean distances. Above
+    :data:`_WARD_CELLS` rows, that many drawn at random are clustered and the
+    others join the cluster whose mean profile is nearer."""
+    from scipy.cluster.hierarchy import fcluster, ward
+
+    n = len(values)
+    if n < 2:
+        return np.zeros(n, dtype=np.int64)
+    sample = np.arange(n)
+    if n > _WARD_CELLS:
+        sample = np.sort(np.random.default_rng(random_state).choice(n, _WARD_CELLS, replace=False))
+    labels = fcluster(ward(values[sample].astype(np.float64)), 2, criterion="maxclust") - 1
+    if n == len(sample):
+        return labels
+    if not labels.any():
+        return np.zeros(n, dtype=np.int64)
+    # The nearer centre: |v - c|^2 is smallest where |c|^2 - 2 v.c is.
+    # In the rows' own precision: a float64 centre would make the product copy every row as float64.
+    centres = np.vstack([values[sample][labels == k].mean(axis=0) for k in (0, 1)]).astype(values.dtype)
+    nearer = np.argmin((centres ** 2).sum(axis=1) - 2 * (values @ centres.T), axis=1)
+    nearer[sample] = labels
+    return nearer
+
+
+def copykat(
+    data: str | Path | AnnData,
+    *,
+    reference_key: str,
+    reference_cat: str | Sequence[str],
+    batch_key: str | None = None,
+    groupby: str | None = None,
+    layer: str | None = None,
+    min_genes: int = 200,
+    low_dr: float = 0.05,
+    up_dr: float = 0.1,
+    n_gene_chr: int = 5,
+    win_size: int = 25,
+    ks_cut: float = 0.1,
+    min_reference_cells: int = 100,
+    min_group_cells: int = 100,
+    exclude_genes: Sequence[str] | None = None,
+    exclude_chromosomes: Sequence[str] | None = ("chrY",),
+    dlm_ratio: float = 0.00625,
+    key_added: str = "copykat",
+    random_state: int = 0,
+    chunk_size: int | None = None,
+    memory_limit_gb: float | None = None,
+    verbose: int | bool = True,
+) -> None:
+    """Segmented copy-number profiles of cells from raw counts, and which
+    cells are aneuploid: CopyKAT's method (Gao et al., Nature Biotechnology
+    2021) with known normal cells, streamed.
+
+    Written from the publication, not from the R package: where the paper
+    gives no value, crispyx's choice is stated below, so results agree with
+    CopyKAT's in kind, not to the digit.
+
+    1. Cells with fewer than ``min_genes`` detected genes are left out, then
+       genes detected in under ``low_dr`` of the cells; a cell with fewer
+       than ``n_gene_chr`` detected genes on a chromosome is left out too.
+    2. Counts are stabilised by the Freeman-Tukey transformation,
+       ``log(sqrt(x) + sqrt(x + 1))``, and each cell is centred on its mean
+       (crispyx's choice: it takes out the cell's depth).
+    3. Each cell is smoothed along each chromosome by a first-order dynamic
+       linear model (a random walk observed with noise), whose state to
+       observation variance ratio is ``dlm_ratio`` (not in the paper; the
+       default averages over about 13 genes each side).
+    4. The baseline is the median of the reference cells, gene by gene, in
+       each batch; a cell's relative expression is its smoothed value less
+       its batch's baseline. Genes detected in under ``up_dr`` of the cells
+       are dropped here.
+    5. Breakpoints are found on consensus profiles, the mean relative
+       expression of each ``groupby`` group of a batch (of the batch, without
+       ``groupby``): windows of ``win_size`` genes; the mean ratio of a
+       window, its genes' ratios as Poisson counts with a Gamma prior, has a
+       Gamma posterior; adjacent windows whose posteriors are more than
+       ``ks_cut`` apart (Kolmogorov-Smirnov distance) are separated. The
+       posterior is known in closed form, so the distance is computed from
+       it rather than from 1,000 simulated draws, and the result has no
+       sampling noise. A profile with fewer than 25 breakpoints gets half
+       the cut-off, twice at most. A batch's breakpoints are those of all
+       its profiles.
+    6. A cell's value on a segment is the log of the posterior mean of the
+       segment's genes, centred on the cell's mean over genes.
+    7. The cells of a batch are cut in two clusters (Ward linkage, Euclidean
+       distance); the one with the larger share of reference cells is
+       ``diploid``, the other ``aneuploid``.
+
+    The counts are read twice a chunk of cells at a time, and the smoothed
+    values go to a scratch file (4 bytes per cell and kept gene). Memory
+    holds a chunk densely over the kept genes, one batch's reference cells
+    over them for the median, and the result. CopyKAT's 220 kb bins are not
+    made: values are stored by window of ``win_size`` genes, the layout of
+    :func:`infercnv`, so :func:`cnv_summary` and
+    :func:`crispyx.pl.chromosome_heatmap` read them with
+    ``use_rep=key_added``. Its search for normal cells without a reference
+    is not implemented.
+
+    Parameters
+    ----------
+    data
+        Path to an h5ad file of raw counts (anything else is an error)
+        whose ``var`` has ``chromosome``, ``start`` and ``end``
+        (:func:`genomic_position_from_gtf`), or a crispyx AnnData on it.
+    reference_key, reference_cat
+        ``obs`` column and its value(s) of the normal cells.
+    batch_key
+        ``obs`` column of the batches (e.g. ``"sample_id"``): each has its
+        own baseline, breakpoints and clusters.
+    groupby
+        ``obs`` column of the groups (e.g. ``"leiden"``) whose consensus
+        profiles the breakpoints are found on; groups under
+        ``min_group_cells`` cells are left out of that. Memory holds a row
+        of gene sums for each group of each batch.
+    layer
+        Use ``layers[layer]`` instead of ``X``.
+    min_genes, low_dr, up_dr, n_gene_chr, win_size, ks_cut
+        CopyKAT's ``min.gene.per.cell``, ``LOW.DR``, ``UP.DR``,
+        ``ngene.chr``, ``win.size`` and ``KS.cut``, with its defaults.
+    min_reference_cells
+        A batch with fewer reference cells is an error.
+    exclude_genes
+        Genes left out (CopyKAT drops HLA and cell-cycle genes; pass them
+        here).
+    exclude_chromosomes
+        Chromosome(s) left out.
+    key_added
+        The values go to ``obsm["X_<key_added>"]`` (cells x windows), the
+        calls to ``obs["<key_added>_pred"]`` (``aneuploid``, ``diploid``, or
+        ``not defined`` for a cell left out, whose values are 0: take such
+        cells out of the grouping column before :func:`cnv_summary`, which
+        would count their zeros in a group's mean), and
+        ``chr_pos``, ``windows``, each batch's ``segments`` and the
+        ``clusters``' sizes and shares of reference cells to
+        ``uns[key_added]``.
+    random_state
+        Seed of the cells drawn for the clustering of a batch of more than
+        10,000 cells.
+    chunk_size
+        Cells per chunk; from ``memory_limit_gb`` when ``None``.
+    memory_limit_gb
+        Memory limit of the process in GB; ``None`` uses the memory detected
+        as available.
+    verbose
+        Print progress.
+    """
+    from scipy.stats import fisher_exact
+
+    name = "tl.copykat"
+    path = resolve_path_to_update(data, "obsm", has_inplace=False)
+    _messages.print_reading(verbose, name, path)
+    var, obs = load_var(path), load_obs(path)
+    n_obs = len(obs)
+    if var.index.has_duplicates:
+        raise ValueError(f"{name}: var_names are not unique")
+    missing = {"chromosome", "start", "end"} - set(var.columns)
+    if missing:
+        raise ValueError(f"{name}: var has no {sorted(missing)}: add the genes' positions "
+                         "(pp.genomic_position_from_gtf)")
+    absent = [key for key in (reference_key, batch_key, groupby) if key is not None and key not in obs.columns]
+    if absent:
+        raise KeyError(f"{name}: obs has no column {', '.join(map(repr, absent))}")
+    categories = list(np.atleast_1d(np.asarray(reference_cat, dtype=object)))
+    absent = [c for c in categories if not (obs[reference_key] == c).any()]
+    if absent:
+        raise ValueError(f"{name}: obs[{reference_key!r}] has no {absent}")
+    is_reference = obs[reference_key].isin(categories).to_numpy()
+    if batch_key is None:
+        batch, batches = np.zeros(n_obs, dtype=np.int64), pd.Index(["all cells"])
+    else:
+        batch, batches = pd.factorize(obs[batch_key])
+        if (batch < 0).any():
+            raise ValueError(f"{name}: obs[{batch_key!r}] has missing values")
+    group, groups = (np.zeros(n_obs, dtype=np.int64), [None]) if groupby is None else pd.factorize(obs[groupby])
+    n_batches, n_groups = len(batches), max(1, len(groups))
+
+    def short_of_reference(cells):
+        counts = np.bincount(batch[is_reference & cells], minlength=n_batches)
+        short = counts < max(1, min_reference_cells)
+        if short.any():
+            found = ", ".join(f"{b} ({n:,})" for b, n in zip(batches[short], counts[short]))
+            raise ValueError(f"{name}: fewer than min_reference_cells={min_reference_cells} reference cells in {found}")
+
+    short_of_reference(np.ones(n_obs, dtype=bool))
+    chromosome = var["chromosome"].astype(object)
+    placed = chromosome.notna() & chromosome.astype(str).str.startswith("chr") & (chromosome != "chrM")
+    if exclude_chromosomes is not None:
+        placed &= ~chromosome.isin(np.atleast_1d(np.asarray(exclude_chromosomes, dtype=object)))
+    if exclude_genes is not None:
+        placed &= ~var.index.isin(np.atleast_1d(np.asarray(exclude_genes, dtype=object)))
+    if var.loc[placed, ["start", "end"]].isna().any(axis=None):
+        raise ValueError(f"{name}: genes with a chromosome but no start or end in var")
+    if not placed.any():
+        raise ValueError(f"{name}: no gene is left on a chromosome named 'chr*' (pp.genomic_position_from_gtf "
+                         "names them so)")
+    if chunk_size is not None and chunk_size < 1:
+        raise ValueError(f"{name}: chunk_size must be positive")
+    if win_size < 1 or not dlm_ratio > 0:
+        raise ValueError(f"{name}: win_size must be at least 1 and dlm_ratio positive")
+
+    key = "X" if layer is None else f"layers/{layer}"
+    with h5py.File(path, "r") as handle:
+        if key not in handle:
+            raise KeyError(f"{name}: the file has no layer {layer!r}")
+    _close_wrappers_on(path)
+    _check_results_writable(path, None, name, "work on a copy of the file")
+    smoothed_path = None
+    try:
+        with _open_matrix(path, key) as matrix:
+            # Pass 1, the stored values alone: genes per cell, then cells per gene.
+            detected, n_genes = np.zeros(matrix.shape[1]), np.zeros(n_obs, dtype=np.int64)
+            n_chunks = -(-n_obs // (2 * _COPYKAT_ROWS))
+            with _create_progress_context(n_chunks, "detection", verbose, unit="chunk") as bar:
+                for slc, block in iter_matrix_chunks(
+                    None, axis=0, matrix=matrix, chunk_size=2 * _COPYKAT_ROWS, convert_to_dense=False,
+                ):
+                    block = sp.csr_matrix(block)
+                    if block.nnz and (block.data.min() < 0 or (block.data != np.rint(block.data)).any()):
+                        raise ValueError(f"{name}: the matrix holds values that are not counts (normalised or "
+                                         "log-transformed?); pass the raw counts, e.g. with layer=")
+                    nonzero = block != 0
+                    n_genes[slc] = np.asarray(nonzero.sum(axis=1)).ravel()
+                    detected += np.asarray(nonzero[n_genes[slc] >= min_genes].sum(axis=0)).ravel()
+                    bar.update(1)
+            kept = n_genes >= min_genes
+            if not kept.any():
+                raise ValueError(f"{name}: no cell has min_genes={min_genes} detected genes (are these raw counts?)")
+            short_of_reference(kept)
+            rate = detected / kept.sum()
+            smoothing = placed.to_numpy() & (rate >= low_dr)
+            if smoothing.sum() < 7000:
+                _messages.warn(name, f"{int(smoothing.sum()):,} genes with a position are detected in "
+                                     f"{low_dr:.0%} of the cells; CopyKAT asks for 7,000")
+            on_each = chromosome[smoothing].value_counts()
+            sparse_ones = _natural_sort(on_each.index[on_each < n_gene_chr])
+            if sparse_ones:  # no cell could have n_gene_chr detected genes there
+                _messages.warn(name, f"{', '.join(sparse_ones)} left out: fewer than n_gene_chr={n_gene_chr} genes "
+                                     f"detected in {low_dr:.0%} of the cells")
+                smoothing &= ~chromosome.isin(sparse_ones).to_numpy()
+            if not smoothing.any():
+                raise ValueError(f"{name}: no gene with a position is detected in {low_dr:.0%} of the cells")
+            order, _, _, _ = _gene_blocks(var.loc[smoothing, ["chromosome", "start", "end"]], win_size)
+            columns = np.flatnonzero(smoothing)[order]  # var positions, in genomic order
+            chromosome_of = chromosome.to_numpy()[columns]
+            bounds = np.append(np.flatnonzero(np.append(True, chromosome_of[1:] != chromosome_of[:-1])), len(columns))
+            segmented = rate[columns] >= up_dr
+            if not segmented.any():
+                raise ValueError(f"{name}: no gene with a position is detected in {up_dr:.0%} of the cells")
+            # Already in genomic order, so the order returned is 0, 1, ...
+            _, window_of, chr_pos, windows = _gene_blocks(
+                var.iloc[columns[segmented]][["chromosome", "start", "end"]], win_size,
+            )
+            n_kept, n_windows = len(window_of), len(windows)
+
+            # Before the second pass, not after it: what the steps after it
+            # hold has to fit. The cells kept so far bound those kept at the
+            # end. Throughout: the result with one batch's rows of it for the
+            # clustering, and a row of gene sums per group of a batch. On top,
+            # one step at a time: the largest batch's reference cells for
+            # their median, a block of the smoothed values read back, or
+            # Ward's distances.
+            limit = _resolve_memory_limit_bytes(memory_limit_gb, name)
+            result_bytes = 8.0 * n_obs * n_windows
+            if result_bytes > limit:
+                raise MemoryError(
+                    f"{name}: the values of {n_obs:,} cells on {n_windows:,} windows need "
+                    f"{result_bytes / 1e9:.2f} GB, more than the {limit / 1e9:.2f} GB available: raise memory_limit_gb",
+                )
+            n_pairs = len(np.unique((batch * (n_groups + 1) + np.where(group < 0, n_groups, group))[kept]))
+            most_reference = np.bincount(batch[is_reference & kept], minlength=n_batches).max()
+            clustered = min(np.bincount(batch[kept], minlength=n_batches).max(), _WARD_CELLS)
+            steps = {
+                f"the median of a batch's {most_reference:,} reference cells (mark fewer cells as the reference)":
+                    4.0 * most_reference * n_kept,
+                f"a block of {_COPYKAT_ROWS:,} cells read back": 28.0 * _COPYKAT_ROWS * n_kept,
+                f"the distances between {clustered:,} cells for the clustering": 4.0 * clustered ** 2,
+            }
+            step = max(steps, key=steps.get)
+            held = result_bytes + 8.0 * n_pairs * n_kept
+            if held + steps[step] > limit:
+                raise MemoryError(
+                    f"{name}: beside {result_bytes / 1e9:.2f} GB for the result and "
+                    f"{8.0 * n_pairs * n_kept / 1e9:.2f} GB for the profiles of {n_pairs:,} groups (a groupby with "
+                    f"fewer groups takes less), {step} needs {steps[step] / 1e9:.2f} GB over {n_kept:,} genes, more "
+                    f"than the {limit / 1e9:.2f} GB available: raise memory_limit_gb",
+                )
+            if chunk_size is None:
+                # The chunk densely over the smoothed genes, about five times
+                # (counts, transformed, smoothed, and the solver's copies),
+                # in a quarter of what the result leaves; the fewest cells of
+                # a chunk in all of it.
+                per_cell = 40 * len(columns)
+                if per_cell * _COPYKAT_MIN_CHUNK > limit - result_bytes:
+                    raise MemoryError(
+                        f"{name}: {_COPYKAT_MIN_CHUNK} cells over {len(columns):,} genes need about "
+                        f"{per_cell * _COPYKAT_MIN_CHUNK / 1e9:.2f} GB beside {result_bytes / 1e9:.2f} GB for the "
+                        f"result, more than the {limit / 1e9:.2f} GB available: raise memory_limit_gb, or pass "
+                        "chunk_size to run anyway",
+                    )
+                chunk_size = int(min(n_obs, 4096, max(_COPYKAT_MIN_CHUNK, 0.25 * (limit - result_bytes) // per_cell)))
+            size = 4.0 * n_obs * n_kept
+            where = _scratch_root(size, path.parent)
+            warn_if_disk_space_low(size, where, context=f"{name} smoothed values")
+            handle, smoothed_path = tempfile.mkstemp(prefix=".cx_copykat_", suffix=".h5", dir=where)
+            os.close(handle)
+            smoothed_path = Path(smoothed_path)
+            evict = _EvictEvery(smoothed_path)
+            # Pass 2: transformed, centred and smoothed, a chunk of cells at a time.
+            with h5py.File(smoothed_path, "w") as store:
+                stored = store.create_dataset(
+                    "smoothed", shape=(n_obs, n_kept), dtype=np.float32,
+                    chunks=(max(1, min(chunk_size, n_obs, _STORE_CHUNK_BYTES // (4 * n_kept))), n_kept),
+                )
+                with _create_progress_context(-(-n_obs // chunk_size), "smoothing", verbose, unit="chunk") as bar:
+                    for slc, block in iter_matrix_chunks(
+                        None, axis=0, matrix=matrix, chunk_size=chunk_size, convert_to_dense=False,
+                    ):
+                        block = block[:, columns]
+                        x = (block.toarray() if sp.issparse(block) else np.asarray(block)).astype(np.float64)
+                        on_chromosome = np.add.reduceat((x > 0).astype(np.int32), bounds[:-1], axis=1)
+                        kept[slc] &= (on_chromosome >= n_gene_chr).all(axis=1)
+                        x = np.log(np.sqrt(x) + np.sqrt(x + 1))
+                        x -= x.mean(axis=1, keepdims=True)
+                        stored[slc] = _dlm_smooth(x, bounds, dlm_ratio)[:, segmented]
+                        evict(4 * x.shape[0] * n_kept)
+                        bar.update(1)
+        short_of_reference(kept)
+
+        def rows_of(store, cells):
+            """The stored rows of ``cells`` (sorted), read a block at a time."""
+            rows = np.empty((cells.size, n_kept), dtype=np.float32)
+            for start in _releasing(range(cells[0] // _COPYKAT_ROWS * _COPYKAT_ROWS, cells[-1] + 1, _COPYKAT_ROWS)):
+                a, b = np.searchsorted(cells, start), np.searchsorted(cells, start + _COPYKAT_ROWS)
+                if b > a:
+                    block = store["smoothed"][start:start + _COPYKAT_ROWS]
+                    evict(block.nbytes)
+                    rows[a:b] = block[cells[a:b] - start]
+            return rows
+
+        def relative(store):
+            """Each block of cells' smoothed values less their batch's baseline."""
+            for start in _releasing(range(0, n_obs, _COPYKAT_ROWS)):
+                slc = slice(start, min(start + _COPYKAT_ROWS, n_obs))
+                block = store["smoothed"][slc]
+                evict(block.nbytes)
+                yield slc, block.astype(np.float64) - baseline[batch[slc]]
+
+        alpha, beta = _COPYKAT_PRIOR
+        same_chromosome = windows["chromosome"].to_numpy()[1:] == windows["chromosome"].to_numpy()[:-1]
+        genes_in_window = windows["genes"].to_numpy()
+        values = np.zeros((n_obs, n_windows), dtype=np.float32)
+        with h5py.File(smoothed_path, "r") as store:
+            # Consensus profiles: the mean relative expression of each group
+            # of a batch, for the pairs of batch and group that occur (cells
+            # without a group count for their batch alone).
+            pairs, consensus = np.unique((batch * (n_groups + 1) + np.where(group < 0, n_groups, group))[kept],
+                                         return_inverse=True)
+            pair_batch, grouped = pairs // (n_groups + 1), pairs % (n_groups + 1) < n_groups
+            cells_in = np.bincount(consensus, minlength=len(pairs))
+            consensus_of = np.full(n_obs, -1, dtype=np.int64)
+            consensus_of[kept] = consensus
+            # What is left beside the result and the groups' sums (checked before the smoothing pass).
+            room = limit - 2 * values.nbytes - 8.0 * len(pairs) * n_kept
+            baseline = np.empty((n_batches, n_kept))
+            reference_cells = [np.flatnonzero((batch == b) & is_reference & kept) for b in range(n_batches)]
+            largest = max(cells.size for cells in reference_cells)
+            # As many batches' reference cells per read of the file as fit
+            # (with one batch's copy for its median): batches interleaved in
+            # the file would otherwise each read nearly all of it.
+            waiting = list(range(n_batches))
+            while waiting:
+                taken = [waiting.pop(0)]
+                held = reference_cells[taken[0]].size + largest
+                while waiting and 4.0 * (held + reference_cells[waiting[0]].size) * n_kept <= room:
+                    held += reference_cells[waiting[0]].size
+                    taken.append(waiting.pop(0))
+                if len(taken) == 1:
+                    baseline[taken[0]] = np.median(rows_of(store, reference_cells[taken[0]]), axis=0,
+                                                   overwrite_input=True)
+                    continue
+                every = np.sort(np.concatenate([reference_cells[b] for b in taken]))
+                rows = rows_of(store, every)
+                for b in taken:
+                    baseline[b] = np.median(rows[np.searchsorted(every, reference_cells[b])], axis=0,
+                                            overwrite_input=True)
+                del rows
+            sums = np.zeros((len(pairs), n_kept))
+            for slc, r in relative(store):
+                inside = consensus_of[slc] >= 0
+                if inside.any():  # the groups in the block alone
+                    present, code = np.unique(consensus_of[slc][inside], return_inverse=True)
+                    sums[present] += _members(code, len(present)) @ r[inside]
+            segment_of, segments = [], []
+            for b in range(n_batches):
+                of_batch = pair_batch == b
+                large = of_batch & grouped & (cells_in >= max(1, min_group_cells))
+                profiles = sums[large] / cells_in[large][:, None]
+                if not large.any():  # no group of that size: the batch as one
+                    profiles = sums[of_batch].sum(axis=0, keepdims=True) / max(1, cells_in[of_batch].sum())
+                breaks = np.any([_breakpoints(profile, window_of, same_chromosome, ks_cut) for profile in profiles], axis=0)
+                segment = np.append(0, np.cumsum(breaks | ~same_chromosome))
+                segment_of.append(segment)
+                first = np.flatnonzero(np.append(True, segment[1:] != segment[:-1]))
+                last = np.append(first[1:], n_windows) - 1
+                segments.append(pd.DataFrame({
+                    "batch": batches[b], "chromosome": windows["chromosome"].to_numpy()[first],
+                    "first_window": first, "last_window": last, "start": windows["start"].to_numpy()[first],
+                    "end": windows["end"].to_numpy()[last], "genes": np.add.reduceat(genes_in_window, first),
+                }))
+            # A cell's value on a segment: the log posterior mean of its genes' ratios, centred.
+            for slc, r in relative(store):
+                np.exp(r, out=r)
+                for b in np.unique(batch[slc]):
+                    rows = np.flatnonzero((batch[slc] == b) & kept[slc])
+                    genes = segments[b]["genes"].to_numpy()
+                    member = sp.csr_matrix(
+                        (np.ones(n_kept), (np.arange(n_kept), segment_of[b][window_of])), shape=(n_kept, len(genes)),
+                    )
+                    level = np.log((alpha + r[rows] @ member) / (beta + genes))
+                    level -= (level @ genes / n_kept)[:, None]
+                    values[slc.start + rows] = level[:, segment_of[b]]
+
+        calls = np.full(n_obs, "not defined", dtype=object)
+        clusters = []
+        for b in range(n_batches):
+            cells = np.flatnonzero((batch == b) & kept)
+            cluster = _two_clusters(values[cells], random_state)
+            reference = is_reference[cells]
+            inside = [(reference[cluster == k].sum(), (cluster == k).sum()) for k in (0, 1)]
+            share = [r / max(1, n) for r, n in inside]
+            diploid = int(share[1] > share[0])
+            (r_d, n_d), (r_a, n_a) = inside[diploid], inside[1 - diploid]
+            pvalue = fisher_exact([[r_d, n_d - r_d], [r_a, n_a - r_a]], alternative="greater")[1]
+            if pvalue >= 0.05:
+                _messages.warn(name, f"{batches[b]}: the reference cells are not enriched in either of the two "
+                                     f"clusters (p = {pvalue:.2g}); its calls separate nothing known")
+            calls[cells] = np.where(cluster == diploid, "diploid", "aneuploid")
+            clusters.append({"batch": batches[b], "diploid": n_d, "aneuploid": n_a, "reference_in_diploid": share[diploid],
+                             "reference_in_aneuploid": share[1 - diploid], "pvalue": pvalue})
+
+        uns = {
+            "chr_pos": {name_: int(first) for name_, first in chr_pos.items()}, "windows": windows,
+            "segments": pd.concat(segments, ignore_index=True).astype({"batch": str}),
+            "clusters": pd.DataFrame(clusters).astype({"batch": str}),
+        }
+        _close_wrappers_on(path)
+        write_obsm_to_h5ad(path, f"X_{key_added}", values)
+        with h5py.File(path, "r+") as dst:
+            parent = dst.require_group("uns")
+            if key_added in parent:
+                del parent[key_added]
+            write_elem(parent, key_added, uns)
+        obs[f"{key_added}_pred"] = pd.Categorical(calls, categories=["aneuploid", "diploid", "not defined"])
+        write_obs(path, obs)
+        _messages.print_done(
+            verbose, name, f"{int(kept.sum()):,} of {n_obs:,} cells x {n_windows:,} windows of {n_kept:,} genes; "
+                           f"{int((calls == 'aneuploid').sum()):,} aneuploid",
+        )
+    finally:
+        if smoothed_path is not None:
+            smoothed_path.unlink(missing_ok=True)
+    return None

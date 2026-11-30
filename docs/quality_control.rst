@@ -364,6 +364,24 @@ Scanpy does; ``use_raw=False`` for ``X``):
 
    cx.pl.dotplot(adata_norm, {"T cells": ["CD3E", "IL7R"], "B cells": ["MS4A1"]}, "leiden")
 
+When samples or batches dominate the components, correct them with Harmony
+and build a second graph on the result. ``key_added`` (Scanpy's names) keeps
+the first graph, embedding and clusters in the file beside the new ones:
+
+.. code-block:: python
+
+   cx.pp.harmony_integrate(adata_norm, "sample_id")           # obsm["X_pca_harmony"]
+   cx.pp.neighbors(adata_norm, use_rep="X_pca_harmony", key_added="harmony")
+   cx.tl.umap(adata_norm, neighbors_key="harmony", key_added="X_umap_harmony")
+   cx.tl.leiden(adata_norm, neighbors_key="harmony", key_added="leiden_harmony")
+   cx.pl.umap(adata_norm, basis="X_umap_harmony", color="leiden_harmony")
+
+:func:`crispyx.pp.harmony_integrate` reads only the stored components and
+``obs`` and runs harmonypy on them (``pip install 'crispyx[harmony]'``), with
+the arguments of :func:`scanpy.external.pp.harmony_integrate`. The graph is
+stored as ``uns["harmony"]``, ``obsp["harmony_distances"]`` and
+``obsp["harmony_connectivities"]``.
+
 Plot the embedding:
 
 .. code-block:: python
@@ -514,7 +532,8 @@ chr1-22, X and Y are left unplaced):
        and highest group means counts as no change. Every cell's mean
        without ``reference_key``. With ``batch_key``, each batch's own
        reference cells (at least ``min_reference_cells``, 100), as if the
-       batches were run one at a time.
+       batches were run one at a time. With ``holdout_key``, a reference
+       cell's own group is left out of what it is compared with (below).
    * - Profile
      - The difference, clipped at ``lfc_clip``, averaged over windows of
        ``window_size`` genes with pyramid weights (every ``step``-th window,
@@ -546,3 +565,88 @@ or gained an arm.
 group against windows by chromosome, reading only the rows it draws;
 ``max_cells`` subsamples each group, since Scanpy's heatmap holds them
 densely.
+
+How far may a group's mean stray before it counts as a change? The
+reference groups cannot say as they are: a reference cell is part of the
+mean it is compared with, so a cluster that makes up most of the reference
+barely differs from it, whatever its cell type. With ``holdout_key`` each
+reference cell is compared with its batch's reference cells of the other
+``holdout_key`` groups instead (at least ``min_reference_cells`` of them),
+and the reference groups' rows of the summary become a null: unchanged
+groups left out of the reference, cell-type differences included.
+
+.. code-block:: python
+
+   cx.tl.infercnv("lognorm.h5ad", reference_key="cell_type", reference_cat=["T cell", "B cell"],
+                  batch_key="sample_id", holdout_key="leiden")
+   table = cx.tl.cnv_summary("lognorm.h5ad", "leiden", batch_key="sample_id", min_cells=100)
+   chromosomes = table.columns[4:]
+   normal = table["leiden"].isin(normal_clusters)                     # the reference's clusters
+   limit = table.loc[normal, chromosomes].abs().quantile(0.99)        # per chromosome, over samples
+   changed = table[chromosomes].abs() > limit                         # among the normal rows: the false-positive rate
+
+The other cells are compared with the whole reference as before. In a
+screen whose reference is the non-targeting cells, ``holdout_key`` set to
+the guide column gives the same null per non-targeting guide. Memory also
+holds a row of gene sums per held-out group.
+
+A second method on the same file, from raw counts: :func:`crispyx.tl.copykat`
+follows CopyKAT (Gao et al., 2021) with known normal cells. It gives
+profiles that are constant between breakpoints, and calls each cell
+``aneuploid`` or ``diploid``:
+
+.. code-block:: python
+
+   cx.tl.copykat("counts.h5ad", reference_key="cell_type", reference_cat=["T cell", "B cell"],
+                 batch_key="sample_id", groupby="leiden")
+   # obs["copykat_pred"]; obsm["X_copykat"]: cells x windows of 25 genes;
+   # uns["copykat"]: windows, each sample's segments, the two clusters and their shares of reference cells
+   cx.tl.cnv_summary("counts.h5ad", "leiden", batch_key="sample_id", use_rep="copykat")
+   cx.pl.chromosome_heatmap("counts.h5ad", "leiden", batch="S1", batch_key="sample_id", use_rep="copykat")
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Step
+     - What crispyx does
+   * - Cells and genes
+     - Cells with fewer than 200 detected genes, or fewer than 5 on a
+       chromosome, are ``not defined``, with values of 0 (take them out of
+       a grouping before ``cnv_summary``); genes detected in under 5% of
+       the cells are left out (under 10% after smoothing).
+   * - Transform and smooth
+     - ``log(sqrt(x) + sqrt(x + 1))``, each cell centred on its mean, then
+       smoothed along each chromosome by a first-order dynamic linear model.
+   * - Baseline
+     - The median of a batch's reference cells, gene by gene.
+   * - Breakpoints
+     - On the mean profile of each ``groupby`` group of a batch: adjacent
+       windows of 25 genes whose Gamma posteriors (a Poisson-Gamma model of
+       the window's mean ratio) are more than ``ks_cut`` apart in
+       Kolmogorov-Smirnov distance.
+   * - Values
+     - Per cell and segment, the log posterior mean of the segment's genes,
+       centred on the cell.
+   * - Call
+     - A batch's cells cut in two clusters (Ward linkage, Euclidean
+       distance); the one richer in reference cells is ``diploid``.
+
+It is written from the publication, not from the R package (whose GPL-2
+licence does not allow its code in crispyx): where the paper gives no
+value (the smoothing variances, the Gamma prior, how groups for the
+breakpoints are formed), the docstring states crispyx's choice, and results
+agree with CopyKAT's in kind, not to the digit. On simulated counts (1,500
+cells, 12,000 genes; chromosomes and arms gained or lost in two subclones,
+40% normal cells) CopyKAT 1.2.5 and crispyx gave every cell the same call;
+the tumour groups' mean profiles correlate at 0.98 with a slope of 1.04 to
+1.07, a tumour cell's profile at 0.90 (median); CopyKAT took 238 s on four
+cores, crispyx 0.8 s. Real tumours have not been compared. Two differences
+are by
+design: the posterior is used in closed form, so there is no sampling noise;
+and the groups are yours (``groupby``) and the normal cells known, where
+CopyKAT clusters every pair of cells, which does not scale. As in CopyKAT
+there is one cut in two: a subclone far from the rest of a tumour can fall
+on the diploid side, which a summary by cluster shows. The counts are read
+twice; the smoothed values go to a scratch file (4 bytes per cell and kept
+gene).

@@ -1257,6 +1257,7 @@ def plot_umap(
     save: str | bool | None = None,
     ax=None,
     return_fig: bool | None = None,
+    basis: str = "X_umap",
     **kwargs,
 ):
     """Plot UMAP embedding from on-disk crispyx/backed AnnData or in-memory AnnData.
@@ -1268,6 +1269,9 @@ def plot_umap(
     ----------
     data
         Path to h5ad, crispyx.AnnData, or backed anndata.AnnData with X_umap computed.
+    basis
+        ``obsm`` key of the embedding to plot (``key_added`` of
+        :func:`crispyx.tl.umap`, e.g. one on batch-corrected components).
     color
         Keys for annotations of observations in .obs or variables in .var.
     components
@@ -1304,31 +1308,36 @@ def plot_umap(
         raise ImportError("scanpy is required for UMAP plotting") from exc
 
     # Handle both backed and in-memory AnnData
+    opened = None
     if isinstance(data, ad.AnnData) and not hasattr(data, 'path'):
         # In-memory AnnData: use directly
         adata = data
     else:
         # Backed data: resolve path and load
         path = _resolve_path(data)
-        adata = read_backed(path)
-    
-    # Check X_umap exists
-    if "X_umap" not in adata.obsm:
-        raise ValueError(
-            "X_umap not found in adata.obsm. Run cx.tl.umap() first."
+        adata = opened = read_backed(path)
+    try:
+        if basis not in adata.obsm:
+            raise ValueError(
+                f"{basis} not found in adata.obsm. Run cx.tl.umap() first."
+            )
+
+        # Load into memory for plotting (just embeddings + obs)
+        adata_plot = ad.AnnData(
+            X=sp.csr_matrix((adata.n_obs, adata.n_vars), dtype=np.float32),
+            obs=adata.obs.copy() if hasattr(adata.obs, 'copy') else pd.DataFrame(adata.obs),
         )
-    
-    # Load into memory for plotting (just embeddings + obs)
-    adata_plot = ad.AnnData(
-        X=sp.csr_matrix((adata.n_obs, adata.n_vars), dtype=np.float32),
-        obs=adata.obs.copy() if hasattr(adata.obs, 'copy') else pd.DataFrame(adata.obs),
-    )
-    adata_plot.obsm["X_umap"] = np.asarray(adata.obsm["X_umap"])
-    
-    # Copy uns['umap'] if present
-    if "umap" in adata.uns:
-        adata_plot.uns["umap"] = dict(adata.uns["umap"])
-    
+        adata_plot.obsm["X_umap"] = np.asarray(adata.obsm[basis])
+
+        # Copy uns['umap'] if present
+        if "umap" in adata.uns:
+            adata_plot.uns["umap"] = dict(adata.uns["umap"])
+    finally:
+        # The file is not left open, least of all by a call that failed:
+        # the next write to it would be refused.
+        if opened is not None:
+            opened.file.close()
+
     return sc.pl.umap(
         adata_plot,
         color=color,
@@ -1563,7 +1572,10 @@ def plot_chromosome_heatmap(
     bounded by a line. Cells without a group (NA) are left out. Only ``obsm["X_<use_rep>"]`` (the rows plotted),
     ``uns`` and ``obs`` are read from the file. Scanpy's heatmap holds the
     plotted rows densely: plot one batch, or pass ``max_cells``, for a large
-    cohort.
+    cohort. In a loop over samples, close each figure once saved: a call
+    first returns to the system what closed figures have freed
+    (:func:`crispyx.release_freed_memory`), which the allocator otherwise
+    keeps, figure after figure.
 
     Parameters
     ----------
@@ -1607,8 +1619,10 @@ def plot_chromosome_heatmap(
     import scanpy as sc
     from matplotlib.colors import Normalize, TwoSlopeNorm
 
+    from ._memory import release_freed_memory
     from .cnv import _stored_profiles
 
+    release_freed_memory()
     with _stored_profiles(data, use_rep) as (obs, uns, matrix):
         if groupby not in obs.columns:
             raise KeyError(f"pl.chromosome_heatmap: obs has no column {groupby!r}")

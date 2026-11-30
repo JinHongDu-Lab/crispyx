@@ -13,7 +13,7 @@ import logging
 import os
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Sequence
 
 import h5py
 import numpy as np
@@ -33,6 +33,7 @@ from . import _memory
 from ._memory import _given_limit_bytes, _resolve_memory_limit_bytes
 from .data import (
     _check_results_writable,
+    _close_wrappers_on,
     _results_open_elsewhere,
     iter_matrix_chunks,
     load_obs,
@@ -611,6 +612,7 @@ def neighbors(
     random_state: int = 0,
     copy: bool = False,
     show_progress: bool = True,
+    key_added: str | None = None,
 ) -> "AnnData" | None:
     """Compute k-nearest neighbors graph from embeddings.
     
@@ -642,6 +644,13 @@ def neighbors(
         If True, return a copy with results. Otherwise modify in place.
     show_progress
         Show progress information. Default True.
+    key_added
+        Store the graph under this key, as Scanpy does:
+        ``uns[key_added]``, ``obsp["<key_added>_distances"]`` and
+        ``obsp["<key_added>_connectivities"]``, beside any other graph in
+        the file (e.g. one on batch-corrected components, see
+        :func:`harmony_integrate`). ``None`` stores ``uns["neighbors"]``,
+        ``obsp["distances"]`` and ``obsp["connectivities"]``.
     
     Returns
     -------
@@ -685,12 +694,24 @@ def neighbors(
             f"Available keys: {list(adata.obsm.keys())}"
         )
     
+    if key_added == "neighbors":  # the default key, whose obsp entries have no prefix (as Scanpy reads them)
+        key_added = None
+    if key_added is not None and key_added in adata.uns and not _is_graph(adata.uns[key_added]):
+        raise ValueError(
+            f"key_added={key_added!r} is taken in uns by something that is not a neighbour graph, which the "
+            "graph's record would replace. Give the graph its own key."
+        )
     X = adata.obsm[use_rep]
     
     # Load to memory if needed (backed obsm)
     if hasattr(X, 'to_memory'):
         X = X.to_memory()
-    X = np.asarray(X)
+    X = _in_memory(X)
+    if is_crispyx_wrapper and not copy:
+        # Before the search, not after it: every crispyx AnnData on the file
+        # closed (each reopens on its next access), and the file writable.
+        _close_wrappers_on(adata.path)
+        _check_results_writable(adata.path, None, "pp.neighbors", "pass copy=True to get them in memory")
     
     # Subset PCs if requested
     if n_pcs is not None and n_pcs < X.shape[1]:
@@ -742,28 +763,30 @@ def neighbors(
     connectivities = _compute_connectivities_umap(knn_indices, knn_distances, n_obs, n_neighbors)
     
     # Prepare uns dict
+    uns_key = "neighbors" if key_added is None else key_added
+    distances_key = "distances" if key_added is None else f"{key_added}_distances"
+    connectivities_key = "connectivities" if key_added is None else f"{key_added}_connectivities"
     neighbors_uns = {
-        "connectivities_key": "connectivities",
-        "distances_key": "distances",
+        "connectivities_key": connectivities_key,
+        "distances_key": distances_key,
         "params": {
             "n_neighbors": n_neighbors,
             "method": method,
             "metric": metric,
             "use_rep": use_rep,
-            "n_pcs": n_pcs if n_pcs is not None else X.shape[1],
+            "n_pcs": X.shape[1],  # those used: a larger n_pcs takes them all
         },
     }
     
     # Store results: use close-write-reopen for crispyx wrapper, direct for in-memory
     if is_crispyx_wrapper and not copy:
-        # Close file handle
         path = adata.path
-        adata.close()
+        _close_wrappers_on(path)
         
         # Write results to h5ad file
-        write_obsp_to_h5ad(path, "distances", distances)
-        write_obsp_to_h5ad(path, "connectivities", connectivities)
-        write_uns_dict_to_h5ad(path, "neighbors", neighbors_uns)
+        write_obsp_to_h5ad(path, distances_key, distances)
+        write_obsp_to_h5ad(path, connectivities_key, connectivities)
+        write_uns_dict_to_h5ad(path, uns_key, neighbors_uns)
         
         # File will be reopened lazily on next access
         logger.info(
@@ -772,9 +795,9 @@ def neighbors(
         )
     else:
         # In-memory AnnData: store directly
-        adata.obsp["distances"] = distances
-        adata.obsp["connectivities"] = connectivities
-        adata.uns["neighbors"] = neighbors_uns
+        adata.obsp[distances_key] = distances
+        adata.obsp[connectivities_key] = connectivities
+        adata.uns[uns_key] = neighbors_uns
         
         logger.info(
             f"Neighbors complete: {n_neighbors} neighbors, "
@@ -794,6 +817,7 @@ def umap(
     neighbors_key: str = "neighbors",
     random_state: int = 0,
     copy: bool = False,
+    key_added: str | None = None,
 ) -> "AnnData" | None:
     """Compute UMAP embedding from pre-computed neighbor graph.
     
@@ -823,6 +847,10 @@ def umap(
         Random seed for reproducibility.
     copy
         If True, return a copy with results. Otherwise modify in place.
+    key_added
+        Store the embedding in ``obsm[key_added]`` and its parameters in
+        ``uns[key_added]``, as Scanpy does, beside any other embedding in
+        the file; ``None`` stores ``obsm["X_umap"]`` and ``uns["umap"]``.
     
     Returns
     -------
@@ -862,11 +890,23 @@ def umap(
     # Detect if this is a crispyx.AnnData wrapper (backed, with .path)
     is_crispyx_wrapper = isinstance(adata, CrispyxAnnData)
     
+    parameters_key = "umap" if key_added is None else key_added
+    if parameters_key == neighbors_key or (parameters_key in adata.uns and _is_graph(adata.uns[parameters_key])):
+        raise ValueError(
+            f"{parameters_key!r} is the key of a neighbour graph: the embedding's parameters, stored under "
+            f"key_added ('umap' by default), would replace the graph's in uns. Give the embedding its own key "
+            f"(e.g. key_added='X_umap_{parameters_key}')."
+        )
     # Check for neighbor graph
     if neighbors_key not in adata.uns:
         raise ValueError(
             f"'{neighbors_key}' not found in adata.uns. "
             f"Run cx.pp.neighbors() first."
+        )
+    if key_added is not None and key_added == dict(dict(adata.uns[neighbors_key]).get("params", {})).get("use_rep"):
+        raise ValueError(
+            f"key_added={key_added!r} is the representation the graph was built on: the embedding would replace "
+            "it in obsm. Give the embedding its own key."
         )
     
     # For backed data, we need to load neighbors into memory
@@ -875,40 +915,47 @@ def umap(
         n_obs = adata.n_obs
         
         # Load neighbor graph components into memory
-        connectivities = adata.obsp["connectivities"]
+        neighbors_uns = dict(adata.uns[neighbors_key])
+        connectivities_key = neighbors_uns.get("connectivities_key", "connectivities")
+        distances_key = neighbors_uns.get("distances_key", "distances")
+        connectivities = adata.obsp[connectivities_key]
         if sparse.issparse(connectivities):
             connectivities = connectivities.tocsr()
         else:
             connectivities = sparse.csr_matrix(connectivities)
         
-        distances = adata.obsp["distances"]
+        distances = adata.obsp[distances_key]
         if sparse.issparse(distances):
             distances = distances.tocsr()
         else:
             distances = sparse.csr_matrix(distances)
         
-        neighbors_uns = dict(adata.uns[neighbors_key])
-        
-        # Create a minimal in-memory AnnData with neighbors and optionally X_pca
+        # Create a minimal in-memory AnnData with the graph and the
+        # representation it was built on (Scanpy looks it up by the graph's
+        # parameters), for spectral initialization
         import anndata
         obsm_dict = {}
         init_pos = "spectral"
-        
-        # Include X_pca if available for spectral initialization
-        if "X_pca" in adata.obsm:
-            X_pca = adata.obsm["X_pca"]
-            X_pca = np.asarray(X_pca)
-            obsm_dict["X_pca"] = X_pca
+        rep = dict(neighbors_uns.get("params", {})).get("use_rep", "X_pca")
+        if rep in adata.obsm:
+            obsm_dict[rep] = _in_memory(adata.obsm[rep])
         else:
-            # Use random initialization if no X_pca
+            # The representation is not in obsm (or is X, which is not read):
+            # Scanpy would look it up by the graph's parameters and fail, so
+            # they name the placeholder X for the call, and the start is random.
             init_pos = "random"
-            logger.info("X_pca not found, using random initialization for UMAP")
+            neighbors_uns["params"] = _params_on_x(neighbors_uns.get("params", {}))
+            logger.info(f"{rep} not read, using random initialization for UMAP")
+        # Before the embedding, not after it: every crispyx AnnData on the
+        # file closed (each reopens on its next access), and the file writable.
+        _close_wrappers_on(path)
+        _check_results_writable(path, None, "tl.umap", "pass copy=True to get them in memory")
         
         adata_mem = anndata.AnnData(
             X=sparse.csr_matrix((n_obs, 1)),  # Minimal X (not used)
             obsp={
-                "connectivities": connectivities,
-                "distances": distances,
+                connectivities_key: connectivities,
+                distances_key: distances,
             },
             uns={neighbors_key: neighbors_uns},
         )
@@ -931,11 +978,13 @@ def umap(
             init_pos=init_pos,
             neighbors_key=neighbors_key,
             random_state=random_state,
+            key_added=key_added,
         )
         
         # Extract results
-        X_umap = adata_mem.obsm["X_umap"]
-        umap_uns = adata_mem.uns.get("umap", {
+        obsm_key, uns_key = ("X_umap", "umap") if key_added is None else (key_added, key_added)
+        X_umap = adata_mem.obsm[obsm_key]
+        umap_uns = adata_mem.uns.get(uns_key, {
             "params": {
                 "min_dist": min_dist,
                 "spread": spread,
@@ -944,11 +993,9 @@ def umap(
             }
         })
         
-        # Close crispyx wrapper and write results
-        adata.close()
-        
-        write_obsm_to_h5ad(path, "X_umap", X_umap)
-        write_uns_dict_to_h5ad(path, "umap", umap_uns)
+        _close_wrappers_on(path)
+        write_obsm_to_h5ad(path, obsm_key, X_umap)
+        write_uns_dict_to_h5ad(path, uns_key, umap_uns)
         
         logger.info(
             f"UMAP complete: {n_components} components (written to {path})"
@@ -971,21 +1018,137 @@ def umap(
             f"(min_dist={min_dist}, spread={spread})"
         )
         
-        # Run scanpy's UMAP
-        sc.tl.umap(
-            adata,
-            min_dist=min_dist,
-            spread=spread,
-            n_components=n_components,
-            neighbors_key=neighbors_key,
-            random_state=random_state,
-        )
+        # Run scanpy's UMAP. As on a file, a graph whose representation is
+        # no longer in obsm starts from random positions: Scanpy is given
+        # the graph's parameters without it for the call.
+        graph = adata.uns[neighbors_key]
+        rep = dict(dict(graph).get("params", {})).get("use_rep")
+        found = rep is None or rep == "X" or rep in adata.obsm  # Scanpy's own choice, X, or an obsm key
+        if not found:
+            logger.info(f"{rep} not found, using random initialization for UMAP")
+            adata.uns[neighbors_key] = {**dict(graph), "params": _params_on_x(dict(graph).get("params", {}))}
+        try:
+            sc.tl.umap(
+                adata,
+                min_dist=min_dist,
+                spread=spread,
+                n_components=n_components,
+                neighbors_key=neighbors_key,
+                random_state=random_state,
+                key_added=key_added,
+                **({} if found else {"init_pos": "random"}),
+            )
+        finally:
+            adata.uns[neighbors_key] = graph
         
         logger.info(f"UMAP complete: {n_components} components")
         
         if copy:
             return adata
         return None
+
+
+def _in_memory(representation):
+    """An ``obsm`` entry as the neighbour search and Scanpy take it: CSR when
+    sparse (the profiles of :func:`crispyx.tl.infercnv`, say), else a dense
+    array. ``np.asarray`` of a sparse matrix is a 0-d object array."""
+    return sparse.csr_matrix(representation) if sparse.issparse(representation) else np.asarray(representation)
+
+
+def _is_graph(entry) -> bool:
+    """Whether a ``uns`` entry is a neighbour graph's record (a mapping with
+    ``connectivities_key``; a string or an array is not)."""
+    return hasattr(entry, "keys") and "connectivities_key" in entry.keys()
+
+
+def _params_on_x(params) -> dict:
+    """A graph's parameters with ``X`` named as its representation, for a
+    Scanpy call that should take ``X`` as it is: without ``use_rep`` Scanpy
+    would compute a PCA of ``X`` and store it, and with a key that is not in
+    ``obsm`` it fails."""
+    return {**{k: v for k, v in dict(params).items() if k != "n_pcs"}, "use_rep": "X"}
+
+
+def harmony_integrate(
+    data: "str | Path | CrispyxAnnData",
+    key: str | Sequence[str],
+    *,
+    basis: str = "X_pca",
+    adjusted_basis: str = "X_pca_harmony",
+    max_iter_harmony: int = 10,
+    random_state: int = 0,
+    verbose: int | bool = True,
+    **kwargs,
+) -> None:
+    """Batch-corrected components by Harmony, from the stored PCA: what
+    :func:`scanpy.external.pp.harmony_integrate` computes, with its
+    arguments.
+
+    Harmony (Korsunsky et al., 2019; the ``harmonypy`` package:
+    ``pip install 'crispyx[harmony]'``) moves the cells of each batch
+    towards shared clusters in the space of the components. Only
+    ``obsm[basis]`` and ``obs`` are read into memory, never ``X``, and the
+    corrected components are written to ``obsm[adjusted_basis]`` at the
+    precision of ``obsm[basis]``. Build the graph on them with
+    ``cx.pp.neighbors(use_rep=adjusted_basis, key_added=...)``, which keeps
+    the uncorrected graph and its clusters in the file.
+
+    Parameters
+    ----------
+    data
+        Path to an h5ad file with the components (:func:`pca`), or a
+        crispyx AnnData on it.
+    key
+        ``obs`` column(s) of the batches to remove (e.g. ``"sample_id"``).
+    basis
+        ``obsm`` key of the components to correct.
+    adjusted_basis
+        ``obsm`` key the corrected components are written to.
+    max_iter_harmony
+        Most rounds of Harmony (each a clustering and a correction).
+    random_state
+        Random seed.
+    verbose
+        Let harmonypy log its rounds.
+    **kwargs
+        Passed to :func:`harmonypy.run_harmony` (``theta``, ``sigma``,
+        ``nclust`` ...).
+    """
+    try:
+        import harmonypy
+    except ImportError as err:
+        raise ImportError("cx.pp.harmony_integrate needs harmonypy: pip install 'crispyx[harmony]'") from err
+    from anndata.io import read_elem
+
+    name = "pp.harmony_integrate"
+    path = resolve_path_to_update(data, "obsm", has_inplace=False)
+    keys = [key] if isinstance(key, str) else list(key)
+    # Before the run, not after it: a file that could not take the result.
+    _close_wrappers_on(path)
+    _check_results_writable(path, None, name, "work on a copy of the file")
+    obs = load_obs(path)
+    absent = [k for k in keys if k not in obs.columns]
+    if absent:
+        raise KeyError(f"{name}: obs has no column {', '.join(map(repr, absent))}")
+    if obs[keys].isna().any(axis=None):
+        raise ValueError(f"{name}: obs[{keys}] has missing values")
+    with h5py.File(path, "r") as f:
+        if basis not in f.get("obsm", {}):
+            raise KeyError(f"{name}: obsm has no {basis!r}; run cx.pp.pca first")
+        components = read_elem(f["obsm"][basis])
+        components = components.toarray() if sparse.issparse(components) else np.asarray(components)
+    result = harmonypy.run_harmony(
+        components.astype(np.float64), obs[keys], keys, max_iter_harmony=max_iter_harmony,
+        random_state=random_state, verbose=bool(verbose), **kwargs,
+    )
+    # Cells x components since harmonypy 0.1; components x cells before it.
+    corrected = np.asarray(result.Z_corr)
+    if corrected.shape != components.shape:
+        corrected = corrected.T
+    if corrected.shape != components.shape:
+        raise RuntimeError(f"{name}: harmonypy returned {result.Z_corr.shape} components for {components.shape}")
+    _close_wrappers_on(path)
+    write_obsm_to_h5ad(path, adjusted_basis, corrected.astype(components.dtype, copy=False))
 
 
 def leiden(
@@ -1033,6 +1196,12 @@ def leiden(
     with h5py.File(path, "r") as f:
         if neighbors_key not in f.get("uns", {}):
             raise ValueError(f"uns[{neighbors_key!r}] not found; run cx.pp.neighbors first")
+        taken = f["uns"].get(key_added)
+        if key_added == neighbors_key or (isinstance(taken, h5py.Group) and "connectivities_key" in taken):
+            raise ValueError(
+                f"key_added={key_added!r} is the key of a neighbour graph: the clusters' parameters would replace "
+                "the graph's in uns. Give the clusters their own key."
+            )
         neighbors = read_elem(f["uns"][neighbors_key])
         graph_key = neighbors.get("connectivities_key", "connectivities")
         graph = read_elem(f["obsp"][graph_key])

@@ -626,3 +626,231 @@ def test_pca_method_and_chunk_take_the_limit_as_given(monkeypatch):
                                           r"256 cells \(a 3.2 GB gene x gene matrix\), over the 1.0 GB the process "
                                           r"has free of memory_limit_gb=12. .* or free memory the job holds"):
         _pca_chunk_size(20_000, 50, method="covariance", memory_limit_gb=12)
+
+
+# ---------------------------------------------------------------------------
+# A second graph and embedding beside the first; Harmony
+# ---------------------------------------------------------------------------
+
+def _two_batches(tmp_path, n_obs: int = 300):
+    """A file whose stored components differ between two batches by a shift
+    on the first one."""
+    import pandas as pd
+
+    rng = np.random.default_rng(0)
+    batch = np.repeat(["a", "b"], n_obs // 2)
+    pcs = rng.normal(size=(n_obs, 8)).astype(np.float32)
+    pcs[batch == "b", 0] += 10
+    adata = ad.AnnData(sparse.csr_matrix((n_obs, 5), dtype=np.float32),
+                       obs=pd.DataFrame({"batch": batch}, index=[f"c{i}" for i in range(n_obs)]),
+                       obsm={"X_pca": pcs})
+    path = tmp_path / "batches.h5ad"
+    adata.write_h5ad(path)
+    return path, pcs, batch
+
+
+def test_a_second_graph_embedding_and_clusters_beside_the_first(tmp_path):
+    """key_added (Scanpy's names) keeps the first graph, embedding and
+    clusters in the file; umap and leiden read the graph a key names."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    path, pcs, batch = _two_batches(tmp_path)
+    cx.pp.neighbors(path, n_neighbors=10, method="sklearn", show_progress=False)
+    cx.tl.umap(path)
+    cx.tl.leiden(path)
+    first = ad.read_h5ad(path)
+    unshifted = pcs.copy()
+    unshifted[batch == "b", 0] -= 10
+    write_obsm_to_h5ad(path, "X_alt", unshifted)
+    cx.pp.neighbors(path, n_neighbors=10, method="sklearn", use_rep="X_alt", key_added="alt", show_progress=False)
+    cx.tl.umap(path, neighbors_key="alt", key_added="X_umap_alt")
+    cx.tl.leiden(path, neighbors_key="alt", key_added="leiden_alt")
+    stored = ad.read_h5ad(path)
+    assert stored.uns["alt"]["connectivities_key"] == "alt_connectivities"
+    assert stored.uns["alt"]["distances_key"] == "alt_distances" and stored.uns["alt"]["params"]["use_rep"] == "X_alt"
+    for key in ("distances", "connectivities"):
+        assert (stored.obsp[key] != first.obsp[key]).nnz == 0
+    np.testing.assert_array_equal(stored.obsm["X_umap"], first.obsm["X_umap"])
+    assert (stored.obs["leiden"] == first.obs["leiden"]).all()
+    # The second graph is the one an in-memory run builds on that representation.
+    memory = ad.AnnData(sparse.csr_matrix((len(pcs), 5)), obsm={"X_alt": unshifted})
+    neighbors(memory, n_neighbors=10, method="sklearn", use_rep="X_alt", key_added="alt", show_progress=False)
+    assert "neighbors" not in memory.uns and (memory.obsp["alt_distances"] != stored.obsp["alt_distances"]).nnz == 0
+    umap(memory, neighbors_key="alt", key_added="X_umap_alt")
+    assert "X_umap" not in memory.obsm and memory.obsm["X_umap_alt"].shape == (len(pcs), 2)
+    assert stored.obsm["X_umap_alt"].shape == (len(pcs), 2) and np.isfinite(stored.obsm["X_umap_alt"]).all()
+    assert "X_umap_alt" in stored.uns and "leiden_alt" in stored.obs
+    # The shift splits the first graph's clusters by batch, not the second's.
+    purity = lambda key: stored.obs.groupby(key, observed=True)["batch"].agg(lambda b: b.value_counts(normalize=True).iloc[0]).min()
+    assert purity("leiden") == 1.0 and purity("leiden_alt") < 0.9
+    cx.pl.umap(path, basis="X_umap_alt", color="batch", show=False)
+    plt.close("all")
+    with pytest.raises(ValueError, match="X_umap_none not found"):
+        cx.pl.umap(path, basis="X_umap_none", show=False)
+    # The embedding's key is not the graph's: its parameters would replace the graph's record.
+    with pytest.raises(ValueError, match="'alt' is the key of a neighbour graph"):
+        cx.tl.umap(path, neighbors_key="alt", key_added="alt")
+    copied = neighbors(cx.read_h5ad_ondisk(path), n_neighbors=5, method="sklearn", use_rep="X_alt", key_added="five",
+                       copy=True, show_progress=False)
+    assert "five" in copied.uns and "five" not in ad.read_h5ad(path).uns
+    # Nor the key of another graph in the file.
+    with pytest.raises(ValueError, match="'neighbors' is the key of a neighbour graph"):
+        cx.tl.umap(path, neighbors_key="alt", key_added="neighbors")
+    with pytest.raises(ValueError, match="key_added='X_alt' is the representation the graph was built on"):
+        cx.tl.umap(path, neighbors_key="alt", key_added="X_alt")
+    with pytest.raises(ValueError, match="key_added='alt' is the key of a neighbour graph: the clusters'"):
+        cx.tl.leiden(path, neighbors_key="alt", key_added="alt")
+    # A failed plot does not keep the file open: the next write goes through.
+    with pytest.raises(ValueError, match="X_umap_none not found") as failed:
+        cx.pl.umap(path, basis="X_umap_none", show=False)
+    cx.pp.neighbors(path, n_neighbors=10, method="sklearn", use_rep="X_alt", key_added="alt", show_progress=False)
+    del failed
+    # The graph's representation gone from the file: a random start, not Scanpy's lookup failing.
+    with h5py.File(path, "a") as f:
+        del f["obsm"]["X_alt"]
+    cx.tl.umap(path, neighbors_key="alt", key_added="X_umap_random")
+    assert ad.read_h5ad(path).obsm["X_umap_random"].shape == (len(pcs), 2)
+    in_memory = umap(cx.read_h5ad_ondisk(path), neighbors_key="alt", key_added="X_umap_random2", copy=True)
+    assert in_memory.obsm["X_umap_random2"].shape == (len(pcs), 2)
+    assert in_memory.uns["alt"]["params"]["use_rep"] == "X_alt"  # the graph's record is as it was
+    # A graph asked for more components than there are records those it used, so umap finds them.
+    cx.pp.neighbors(path, n_neighbors=10, n_pcs=20, method="sklearn", key_added="wide", show_progress=False)
+    assert ad.read_h5ad(path).uns["wide"]["params"]["n_pcs"] == pcs.shape[1]
+    cx.tl.umap(path, neighbors_key="wide", key_added="X_umap_wide")
+
+
+def test_harmony_integrate_matches_harmonypy(tmp_path):
+    harmonypy = pytest.importorskip("harmonypy")
+    path, pcs, batch = _two_batches(tmp_path)
+    cx.pp.harmony_integrate(path, "batch", verbose=False)
+    stored = ad.read_h5ad(path)
+    expected = np.asarray(harmonypy.run_harmony(pcs.astype(np.float64), stored.obs[["batch"]], ["batch"],
+                                                verbose=False).Z_corr)
+    expected = expected if expected.shape == pcs.shape else expected.T
+    corrected = stored.obsm["X_pca_harmony"]
+    assert corrected.dtype == np.float32
+    np.testing.assert_allclose(corrected, expected, atol=1e-5)
+    np.testing.assert_array_equal(stored.obsm["X_pca"], pcs)
+    gap = lambda x: abs(x[batch == "b", 0].mean() - x[batch == "a", 0].mean())
+    assert gap(corrected) < gap(pcs)
+    # Another key, from a crispyx AnnData, with harmonypy's own arguments.
+    obs = cx.load_obs(path)
+    cx.write_obs(path, obs.assign(lane=np.tile(["x", "y", "z"], len(obs) // 3)))
+    cx.pp.harmony_integrate(cx.read_h5ad_ondisk(path), ("batch", "lane"), adjusted_basis="X_h2", max_iter_harmony=2,
+                            sigma=0.2, verbose=False)
+    assert ad.read_h5ad(path).obsm["X_h2"].shape == pcs.shape
+    # Another crispyx AnnData on the file is closed for the write, not left to fail it after the run.
+    other = cx.read_h5ad_ondisk(path)
+    assert len(other.obs) == len(pcs)
+    cx.pp.harmony_integrate(str(path), "batch", adjusted_basis="X_h3", max_iter_harmony=1, verbose=False)
+    assert ad.read_h5ad(path).obsm["X_h3"].shape == pcs.shape
+    with pytest.raises(KeyError, match="obs has no column 'sample'"):
+        cx.pp.harmony_integrate(path, "sample", verbose=False)
+    with pytest.raises(KeyError, match="obsm has no 'X_none'; run cx.pp.pca first"):
+        cx.pp.harmony_integrate(path, "batch", basis="X_none", verbose=False)
+    obs = cx.load_obs(path)
+    obs["batch"] = obs["batch"].astype(object).where(np.arange(len(obs)) > 3)
+    cx.write_obs(path, obs)
+    with pytest.raises(ValueError, match="has missing values"):
+        cx.pp.harmony_integrate(path, "batch", verbose=False)
+
+
+def test_harmony_without_harmonypy_says_how_to_install(tmp_path, monkeypatch):
+    import sys
+
+    path, _, _ = _two_batches(tmp_path)
+    monkeypatch.setitem(sys.modules, "harmonypy", None)
+    with pytest.raises(ImportError, match=r"pip install 'crispyx\[harmony\]'"):
+        cx.pp.harmony_integrate(path, "batch")
+
+
+def test_umap_takes_the_graph_as_scanpy_would(tmp_path):
+    """In memory: a graph Scanpy built on X is embedded as Scanpy embeds it;
+    one whose obsm representation is gone starts at random, adding nothing
+    to the object but the embedding."""
+    import scanpy as sc
+
+    rng = np.random.default_rng(0)
+    on_x = ad.AnnData(rng.normal(size=(200, 30)).astype(np.float32))
+    sc.pp.neighbors(on_x, n_neighbors=10)  # 30 genes: Scanpy takes X, and records no representation
+    expected = on_x.copy()
+    sc.tl.umap(expected, random_state=0)
+    umap(on_x)
+    np.testing.assert_allclose(on_x.obsm["X_umap"], expected.obsm["X_umap"], atol=1e-5)
+    gone = ad.AnnData(rng.normal(size=(200, 80)).astype(np.float32),
+                      obsm={"X_alt": rng.normal(size=(200, 6)).astype(np.float32)})
+    neighbors(gone, n_neighbors=10, method="sklearn", use_rep="X_alt", show_progress=False)
+    del gone.obsm["X_alt"]
+    umap(gone)
+    assert list(gone.obsm) == ["X_umap"] and "pca" not in gone.uns  # no PCA of X on the way
+    assert gone.uns["neighbors"]["params"]["use_rep"] == "X_alt"
+
+
+def test_graph_and_embedding_are_written_with_the_file_open_in_another_object(tmp_path):
+    """Another crispyx AnnData on the file is closed for the write, and the
+    file is checked before the search or the embedding, not after it."""
+    path, pcs, _ = _two_batches(tmp_path)
+    other = cx.read_h5ad_ondisk(path)
+    assert other.n_obs == len(pcs)
+    cx.pp.neighbors(str(path), n_neighbors=10, method="sklearn", show_progress=False)
+    assert other.n_obs == len(pcs)  # reopened
+    cx.tl.umap(str(path))
+    stored = ad.read_h5ad(path)
+    assert "connectivities" in stored.obsp and stored.obsm["X_umap"].shape == (len(pcs), 2)
+    with h5py.File(path, "r"):  # a handle that is not crispyx's stays the caller's to close
+        with pytest.raises(OSError, match="open elsewhere.*copy=True"):
+            cx.pp.neighbors(str(path), n_neighbors=10, method="sklearn", show_progress=False)
+        with pytest.raises(OSError, match="open elsewhere.*copy=True"):
+            cx.tl.umap(str(path))
+
+
+def test_keys_already_in_uns(tmp_path):
+    """A graph may be computed again under its key, but does not replace
+    another kind of entry; an embedding's key may name any entry but a graph."""
+    path, pcs, _ = _two_batches(tmp_path)
+    cx.pp.neighbors(path, n_neighbors=10, method="sklearn", key_added="alt", show_progress=False)
+    cx.pp.neighbors(path, n_neighbors=5, method="sklearn", key_added="alt", show_progress=False)
+    assert ad.read_h5ad(path).uns["alt"]["params"]["n_neighbors"] == 5
+    cx.tl.umap(path, neighbors_key="alt", key_added="X_umap_alt")
+    with pytest.raises(ValueError, match="key_added='X_umap_alt' is taken in uns by something that is not a neighbour"):
+        cx.pp.neighbors(path, n_neighbors=5, method="sklearn", key_added="X_umap_alt", show_progress=False)
+    # "neighbors" is the default key: plain obsp names, which the default umap and leiden read.
+    cx.pp.neighbors(path, n_neighbors=10, method="sklearn", key_added="neighbors", show_progress=False)
+    stored = ad.read_h5ad(path)
+    assert stored.uns["neighbors"]["connectivities_key"] == "connectivities" and "neighbors_distances" not in stored.obsp
+    cx.tl.leiden(path)
+    # A graph under the embedding's default key: the default umap would replace its record.
+    cx.pp.neighbors(path, n_neighbors=10, method="sklearn", key_added="umap", show_progress=False)
+    with pytest.raises(ValueError, match="'umap' is the key of a neighbour graph"):
+        cx.tl.umap(path, neighbors_key="umap")
+    with pytest.raises(ValueError, match="'umap' is the key of a neighbour graph"):
+        cx.tl.umap(path)
+    cx.tl.umap(path, neighbors_key="umap", key_added="X_umap_own")
+    memory = ad.AnnData(sparse.csr_matrix((len(pcs), 5)), obsm={"X_pca": pcs}, uns={"note": "hello"})
+    neighbors(memory, n_neighbors=10, method="sklearn", show_progress=False)
+    umap(memory, key_added="note")  # a string entry is not a graph: no error from looking inside it
+    assert memory.obsm["note"].shape == (len(pcs), 2)
+    with pytest.raises(ValueError, match="key_added='note' is taken in uns"):
+        neighbors(memory, n_neighbors=10, method="sklearn", key_added="note", show_progress=False)
+
+
+def test_a_sparse_representation(tmp_path):
+    """A graph on a sparse obsm entry (copy-number profiles, say), its
+    embedding from the file, and Harmony on it."""
+    pytest.importorskip("harmonypy")
+    path, pcs, batch = _two_batches(tmp_path)
+    adata = ad.read_h5ad(path)
+    adata.obsm["X_sparse"] = sparse.csr_matrix(np.where(np.abs(pcs) > 0.5, pcs, 0))
+    adata.write_h5ad(path)
+    cx.pp.neighbors(path, n_neighbors=10, method="sklearn", use_rep="X_sparse", key_added="sparse", show_progress=False)
+    cx.tl.umap(path, neighbors_key="sparse", key_added="X_umap_sparse")
+    cx.pp.harmony_integrate(path, "batch", basis="X_sparse", adjusted_basis="X_sparse_harmony", max_iter_harmony=1,
+                            verbose=False)
+    stored = ad.read_h5ad(path)
+    assert stored.obsm["X_umap_sparse"].shape == (len(pcs), 2) and stored.obsm["X_sparse_harmony"].shape == pcs.shape
+    dense = ad.AnnData(sparse.csr_matrix((len(pcs), 5)), obsm={"X_sparse": adata.obsm["X_sparse"].toarray()})
+    neighbors(dense, n_neighbors=10, method="sklearn", use_rep="X_sparse", show_progress=False)
+    np.testing.assert_allclose(dense.obsp["distances"].toarray(), stored.obsp["sparse_distances"].toarray(), atol=1e-4)

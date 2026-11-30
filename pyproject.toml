@@ -44,7 +44,7 @@ dependencies = [
     "joblib>=1.4",
     "scikit-learn>=1.0",
     "scikit-misc>=0.1.4",
-    "scanpy>=1.10",  # sc.pp.scrublet, sc.tl.leiden(flavor="igraph")
+    "scanpy>=1.11",  # sc.tl.umap(key_added=); sc.pp.scrublet, sc.tl.leiden(flavor="igraph") since 1.10
     "seaborn>=0.12",
     "matplotlib>=3.5",
     "tqdm>=4.66",  # 4.66 reads TQDM_DISABLE
@@ -52,10 +52,12 @@ dependencies = [
 
 [project.optional-dependencies]
 leiden = ["igraph>=0.10"]
+harmony = ["harmonypy"]
 scrublet = ["scikit-image"]
 test = [
     "filelock",
     "igraph>=0.10",
+    "harmonypy",
     "scikit-image",
     "pytest",
     "statsmodels>=0.14",
