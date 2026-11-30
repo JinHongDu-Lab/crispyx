@@ -140,15 +140,25 @@ def test_nmf_programs_errors(tmp_path, monkeypatch):
         cx.tl.nmf_programs(path, "donor", verbose=False)
     with pytest.raises(ValueError, match="n_top must be between 1 and n_genes"):
         cx.tl.nmf_programs(path, "sample", n_genes=40, verbose=False)
+    with pytest.raises(ValueError, match=r"fewer than 12 expressed genes \(n_top, and the largest rank\) in s00, s01"):
+        cx.tl.nmf_programs(path, "sample", ranks=(12,), n_genes=10, n_top=5, verbose=False)
+    with pytest.raises(ValueError, match="NMF rank 9 must be between 1 and the smaller of X's 20 rows and 6 columns"):
+        _nmf.nmf(sp.random(20, 6, density=0.5, format="csr", random_state=0), 9)
     monkeypatch.setattr(programs, "_resolve_memory_limit_bytes", lambda *a: 50_000)
     with pytest.raises(MemoryError, match="sample s00 .* raise memory_limit_gb, or lower n_genes"):
         cx.tl.nmf_programs(path, "sample", n_genes=300, verbose=False)
     monkeypatch.undo()
     adata = ad.read_h5ad(path)
-    adata.X = sp.csr_matrix(adata.X.toarray() - 1)  # scaled, not log-normalised
+    X = adata.X.toarray()
+    X[adata.obs["sample"] == "s01"] -= 1  # scaled, not log-normalised
+    adata.X = sp.csr_matrix(X)
     adata.write_h5ad(path)
     with pytest.raises(ValueError, match="negative values; pass log-normalised expression"):
-        cx.tl.nmf_programs(path, "sample", n_genes=300, verbose=False)
+        cx.tl.nmf_programs(path, "sample", n_genes=300, ranks=(3,), verbose=False)
+    # Cells left out by cell_mask are not checked, though they share a chunk with the cells used.
+    used = (adata.obs["sample"] == "s00").to_numpy()
+    table = cx.tl.nmf_programs(path, "sample", cell_mask=used, n_genes=300, ranks=(3,), verbose=False)
+    assert set(table["batch"]) == {"s00"}
 
 
 def _table(programmes: dict[str, list[str]]) -> pd.DataFrame:
@@ -180,6 +190,9 @@ def test_meta_programme_rules():
     # The genes: those of most programmes, g8-g49 in all seven or nearly, then ties broken by score.
     assert set(_genes(8, 42)) <= set(genes["gene"]) and len(genes) == 50
     # Six programmes share 10+ genes with each founder candidate: not more than min_group_size=6.
+    # Without an order column: the founder's genes are taken by score, the result is the same.
+    unordered, _ = cx.tl.meta_programs(_table(progs).drop(columns="order"))
+    pd.testing.assert_frame_equal(unordered, genes)
     genes, members = cx.tl.meta_programs(_table(progs), min_group_size=6)
     assert genes.empty and members["meta_program"].isna().all()
 

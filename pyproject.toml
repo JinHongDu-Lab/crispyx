@@ -44,6 +44,7 @@ dependencies = [
     "joblib>=1.4",
     "scikit-learn>=1.0",
     "scikit-misc>=0.1.4",
+    "threadpoolctl>=2.0",  # threadpool_limits(user_api="blas")
     "scanpy>=1.11",  # sc.tl.umap(key_added=); sc.pp.scrublet, sc.tl.leiden(flavor="igraph") since 1.10
     "seaborn>=0.12",
     "matplotlib>=3.5",

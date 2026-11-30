@@ -105,6 +105,9 @@ def nmf(
     to fit several ranks without converting X each time.
     """
     X = X if isinstance(X, SparseOperand) else SparseOperand(X)
+    if not 1 <= k <= min(X.shape):
+        raise ValueError(f"NMF rank {k} must be between 1 and the smaller of X's {X.shape[0]} rows and "
+                         f"{X.shape[1]} columns")
     if init is None:
         W, H = nndsvda(X.matrix, k, random_state)
     else:

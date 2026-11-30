@@ -218,7 +218,8 @@ def nmf_programs(
             n_chunks = len(chunk_starts(len(obs), rows_read, selected=used))
             with _create_progress_context(n_chunks, "gene means", verbose, unit="chunk") as bar:
                 for slc, block in blocks(used):
-                    if block.nnz and block.data.min() < 0:
+                    mine = block if used[slc].all() else block[used[slc]]  # a chunk spans unused cells too
+                    if mine.nnz and mine.data.min() < 0:
                         raise ValueError(f"{name}: X holds negative values; pass log-normalised expression")
                     _add_group_moments(block, codes[slc], sums, squares, stored, counted)
                     bar.update(1)
@@ -227,9 +228,10 @@ def nmf_programs(
             del sums
             genes = [np.sort(np.argsort(-means[s], kind="stable")[:n_genes]) for s in range(n_samples)]
             genes = [g[means[s, g] > 0] for s, g in enumerate(genes)]
-            short = [s for s in range(n_samples) if len(genes[s]) < n_top]
+            fewest = max(n_top, max(ranks))
+            short = [s for s in range(n_samples) if len(genes[s]) < fewest]
             if short:
-                raise ValueError(f"{name}: fewer than n_top={n_top} expressed genes in "
+                raise ValueError(f"{name}: fewer than {fewest} expressed genes (n_top, and the largest rank) in "
                                  f"{', '.join(samples[s] for s in short)}")
             # A sample's stored values over its genes bound those left after centring.
             bound = np.array([float(stored[s, genes[s]].sum()) for s in range(n_samples)])
@@ -442,7 +444,8 @@ def meta_programs(
             if neighbours.iloc[0] <= min_group_size:
                 break
             founder = neighbours.index[0]
-            cluster, current = [founder], list(programs.loc[programs["program"] == founder].sort_values("order")["gene"])
+            founder_genes = programs.loc[programs["program"] == founder]
+            cluster, current = [founder], list(founder_genes.sort_values("score", ascending=False, kind="stable")["gene"])
             history = list(current)
             pool.remove(founder)
             while pool:

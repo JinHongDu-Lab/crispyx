@@ -671,6 +671,27 @@ def test_seurat_v3_widens_the_span_of_the_failing_batch_alone(tmp_path):
     np.testing.assert_allclose(got["variances_norm"], (large["variances_norm"] + small["variances_norm"]) / 2)
 
 
+def test_the_span_ladder_ends_at_one(monkeypatch):
+    import skmisc.loess
+
+    from crispyx import hvg
+
+    tried = []
+
+    class Loess:  # fits at span 1 alone
+        def __init__(self, x, y, *, span, **kwargs):
+            tried.append(span)
+            self.span, self.outputs = span, type("Outputs", (), {"fitted_values": y})
+
+        def fit(self):
+            if self.span < 1.0:
+                raise ValueError(b"near singularities")
+
+    monkeypatch.setattr(skmisc.loess, "loess", Loess)
+    _, used = hvg._fit_loess(np.arange(5.0), np.arange(5.0), 0.33)
+    assert used == 1.0 and tried[0] == 0.33 and tried[-2] == pytest.approx(0.98) and len(tried) == 15
+
+
 def test_seurat_v3_fit_that_fails_at_every_span_names_the_batch(tmp_path):
     # The non-constant genes have one of two means: no quadratic fits two points.
     X = np.zeros((100, 1000), dtype=np.float32)

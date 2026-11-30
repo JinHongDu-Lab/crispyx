@@ -235,6 +235,8 @@ def _fit_loess(x: np.ndarray, y: np.ndarray, span: float) -> tuple[np.ndarray, f
     from skmisc.loess import loess
 
     spans = [span, *np.round(np.arange(span + _SPAN_STEP, 1.0 + 1e-9, _SPAN_STEP), 10)]
+    if spans[-1] < 1.0:  # a span that is not 1 less a multiple of the step ends at 1 too
+        spans.append(1.0)
     for i, current in enumerate(spans):
         try:
             model = loess(x, y, span=float(current), degree=2, surface="interpolate")

@@ -736,7 +736,9 @@ sample's baseline, so the difference does not depend on it), and the largest
 share of the genome one group has beyond the other groups' limit is the
 cut-off. A sample whose aneuploid cluster differs from its reference cells
 beyond the limit over no more of the genome than that is called all
-``diploid``, with a warning; ``uns["copykat"]["clusters"]`` has the share and
+``diploid``, with a warning, as is one whose aneuploid cluster is smaller
+than ``min_group_cells`` (its mean is noisier than any reference group's,
+so the limit does not apply to it); ``uns["copykat"]["clusters"]`` has the share and
 the verdict, ``reference_groups`` and ``cutoff`` the measure. With ``k``
 groups, a cluster without a change that differs from the reference as a group
 of reference cells does passes with probability about ``1 / (k + 1)``, so the

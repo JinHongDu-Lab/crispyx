@@ -1027,8 +1027,10 @@ def copykat(
        genes) a group has beyond the other groups' limit is the cut-off. A
        batch's aneuploid cluster whose mean differs from its batch's
        reference cells beyond the limit over no more of the genome than the
-       cut-off is no copy-number change: every cell of the batch is called
-       ``diploid``, with a warning. A cluster of cells without a change that
+       cut-off is no copy-number change, nor is one smaller than
+       ``min_group_cells`` (its mean is noisier than the reference groups'
+       the limit comes from): every cell of the batch is called ``diploid``,
+       with a warning. A cluster of cells without a change that
        differs from the reference as a group of reference cells does exceeds
        the largest of ``k`` groups' shares with probability about
        ``1 / (k + 1)``: with fewer than 9 groups (10%), or no ``groupby``,
@@ -1400,7 +1402,9 @@ def copykat(
                     (np.abs(aneuploid.mean(axis=0, dtype=np.float64) - reference_sums[b] / reference_n[b]) > window_limit)
                     @ weights / weights.sum()
                 )
-            found = n_a > 0 and not genome_share <= cutoff  # NaN, unchecked: the split stands
+            # A cluster smaller than the reference groups has a noisier mean than any of them: the
+            # null does not cover it, so it cannot pass. Unchecked (NaN), the split stands.
+            found = n_a > 0 and not genome_share <= cutoff and not (checked and n_a < max(1, min_group_cells))
             calls[cells] = np.where((cluster == diploid) | (not found), "diploid", "aneuploid")
             clusters.append({"batch": batches[b], "diploid": n_d, "aneuploid": n_a, "reference_in_diploid": share[diploid],
                              "reference_in_aneuploid": share[1 - diploid], "genome_share": genome_share,
@@ -1415,12 +1419,21 @@ def copykat(
             ))
         elif not clusters["aneuploid_found"].all():
             none = clusters[~clusters["aneuploid_found"]]
-            _messages.warn(name, (
-                f"{', '.join(f'{b} ({s:.2f})' for b, s in zip(none['batch'], none['genome_share']))}: the aneuploid "
-                f"cluster differs from the reference cells over no more of the genome than groups of reference cells "
-                f"differ from each other (at most {cutoff:.2f}), so the two clusters may be cell types; every cell "
-                "of these batches is called diploid"
-            ))
+            small = none["aneuploid"] < max(1, min_group_cells)
+            if (~small).any():
+                _messages.warn(name, (
+                    f"{', '.join(f'{b} ({s:.2f})' for b, s in zip(none['batch'][~small], none['genome_share'][~small]))}: "
+                    f"the aneuploid cluster differs from the reference cells over no more of the genome than groups "
+                    f"of reference cells differ from each other (at most {cutoff:.2f}), so the two clusters may be "
+                    "cell types; every cell of these batches is called diploid"
+                ))
+            if small.any():
+                _messages.warn(name, (
+                    f"{', '.join(f'{b} ({n:,} cells)' for b, n in zip(none['batch'][small], none['aneuploid'][small]))}: "
+                    f"the aneuploid cluster is smaller than min_group_cells={min_group_cells}, the reference groups "
+                    "the check is measured on, so it cannot be told from noise; every cell of these batches is "
+                    "called diploid"
+                ))
         reference_groups = pd.DataFrame({
             "batch": np.asarray(batches, dtype=object)[null["batch"].to_numpy()].astype(str),
             "group": np.asarray(groups, dtype=object)[null["group"].to_numpy()].astype(str),

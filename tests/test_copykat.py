@@ -39,9 +39,9 @@ def _tumour(tmp_path, n: int = 700, per_chromosome: int = 400, seed: int = 0):
     return path, obs, var
 
 
-def _cell_types(tmp_path, tumour: dict[str, bool], per_chromosome: int = 400, seed: int = 0):
+def _cell_types(tmp_path, tumour: dict[str, bool], per_chromosome: int = 400, seed: int = 0, others: int = 400):
     """Counts of nine normal cell types (100 cells each per sample, all the
-    reference) and 400 cells of another type per sample, each type with its
+    reference) and ``others`` cells of another type per sample, each type with its
     own expression program (5% of the genes three times higher); in a sample
     marked ``True`` the other type has chr3 gained and the first half of chr5
     lost too. Six chromosomes."""
@@ -51,7 +51,7 @@ def _cell_types(tmp_path, tumour: dict[str, bool], per_chromosome: int = 400, se
     chromosome = np.repeat(names, per_chromosome)
     start = np.concatenate([np.sort(rng.choice(100_000_000, per_chromosome, replace=False)) for _ in names])
     var = pd.DataFrame({"chromosome": chromosome, "start": start, "end": start + 5_000}, index=[f"g{j}" for j in range(g)])
-    sizes = {**{f"n{i}": 100 for i in range(1, 10)}, "other": 400}
+    sizes = {**{f"n{i}": 100 for i in range(1, 10)}, "other": others}
     program = {k: np.where(rng.random(g) < 0.05, 3.0, 1.0) for k in sizes}
     changed = np.ones(g)
     changed[chromosome == "chr3"] = 1.5
@@ -111,6 +111,17 @@ def test_each_batch_gets_its_own_verdict_against_the_pooled_groups(tmp_path):
     assert clusters.to_dict() == {"s1": True, "s2": False}
     assert len(warned) == 1 and warned[0].startswith("tl.copykat: s2 (0.")
     assert stored.uns["copykat"]["reference_groups"]["batch"].value_counts().to_dict() == {"s1": 9, "s2": 9}
+
+
+def test_an_aneuploid_cluster_smaller_than_the_reference_groups_is_not_confirmed(tmp_path):
+    # 60 tumour cells: their cut is copy number, but a mean of 60 cells is noisier than the
+    # groups of 100 reference cells the limit comes from, so the check cannot confirm it.
+    path, obs = _cell_types(tmp_path, {"s1": True}, others=60)
+    stored, warned = _checked(path)
+    clusters = stored.uns["copykat"]["clusters"].iloc[0]
+    assert clusters["aneuploid"] < 100 and not clusters["aneuploid_found"]
+    assert (stored.obs["copykat_pred"] == "diploid").all()
+    assert len(warned) == 1 and "smaller than min_group_cells=100" in warned[0] and "all cells (" in warned[0]
 
 
 def test_too_few_reference_groups_leave_the_split_unchecked(tmp_path):
