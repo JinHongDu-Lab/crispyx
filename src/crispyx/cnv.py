@@ -894,6 +894,12 @@ def _two_clusters(values: np.ndarray, random_state: int) -> np.ndarray:
 #: probability about 1 / (k + 1), 10% with 9.
 _MIN_NULL_GROUPS = 9
 
+#: A cut-off of the check above this share of the genome is warned about: an aneuploid
+#: cluster must differ over more than the cut-off to be called, and a tumour with arm-level
+#: changes typically alters a tenth to two fifths of its genome, so above a quarter many
+#: could not pass. It is usually one reference group far from the rest that sets it.
+_HIGH_CUTOFF = 0.25
+
 
 def _reference_null(
     values: np.ndarray,
@@ -1034,7 +1040,9 @@ def copykat(
        differs from the reference as a group of reference cells does exceeds
        the largest of ``k`` groups' shares with probability about
        ``1 / (k + 1)``: with fewer than 9 groups (10%), or no ``groupby``,
-       the clusters are called unchecked, with a warning. Clustering each
+       the clusters are called unchecked, with a warning. A cut-off above
+       0.25 is warned about too, naming the reference group that sets it
+       (often one far from the rest, such as doublets). Clustering each
        batch (e.g. Leiden) rather than labelling cell types gives more
        groups, and batches pool theirs.
 
@@ -1385,6 +1393,17 @@ def copykat(
         )
         checked = len(null) >= _MIN_NULL_GROUPS
         cutoff = float(null["share"].max()) if checked else np.nan
+        if checked and cutoff > _HIGH_CUTOFF:
+            ranked = null.sort_values("share", ascending=False, kind="stable")
+            top, runner_up = ranked.iloc[0], float(ranked["share"].iloc[1])
+            of_batch = "" if batch_key is None else f" of batch {batches[int(top['batch'])]}"
+            _messages.warn(name, (
+                f"the check's cut-off is {cutoff:.2f}: reference group {groups[int(top['group'])]!r}{of_batch} "
+                f"({int(top['cells']):,} cells) differs from the other reference cells "
+                f"over {cutoff:.0%} of the genome (the next group: {runner_up:.0%}). An aneuploid cluster must differ "
+                "over more than that to be called, so tumours with fewer changes are called diploid. Check that group "
+                "(doublets, a cell type far from the rest) and leave it out of the reference if it does not belong"
+            ))
         calls = np.full(n_obs, "not defined", dtype=object)
         clusters = []
         for b in range(n_batches):

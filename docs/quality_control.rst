@@ -743,7 +743,12 @@ the verdict, ``reference_groups`` and ``cutoff`` the measure. With ``k``
 groups, a cluster without a change that differs from the reference as a group
 of reference cells does passes with probability about ``1 / (k + 1)``, so the
 check needs 9 groups (10%) and is skipped below that, with a warning: cluster
-the cells (``leiden``) rather than label cell types to have more. On simulated
+the cells (``leiden``) rather than label cell types to have more. The cut-off
+is the largest group's, so one group far from the rest (doublets, a distant
+cell type) can raise it until tumours that change less of their genome are
+called diploid: a cut-off above 0.25 is warned about, naming that group and
+the next one's share, to leave it out of the reference if it does not
+belong. On simulated
 counts (nine normal cell types of 100 cells, all the reference, and 400 cells
 of another type, each type with its own expression program) the other type
 was called aneuploid in 6 of 6 draws with chromosome gains and losses

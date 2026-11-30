@@ -39,12 +39,14 @@ def _tumour(tmp_path, n: int = 700, per_chromosome: int = 400, seed: int = 0):
     return path, obs, var
 
 
-def _cell_types(tmp_path, tumour: dict[str, bool], per_chromosome: int = 400, seed: int = 0, others: int = 400):
+def _cell_types(tmp_path, tumour: dict[str, bool], per_chromosome: int = 400, seed: int = 0, others: int = 400,
+                odd_reference: bool = False):
     """Counts of nine normal cell types (100 cells each per sample, all the
     reference) and ``others`` cells of another type per sample, each type with its
     own expression program (5% of the genes three times higher); in a sample
     marked ``True`` the other type has chr3 gained and the first half of chr5
-    lost too. Six chromosomes."""
+    lost too. With ``odd_reference``, normal type n1 is 1.6 times higher on
+    chr1-chr4 (a reference group far from the rest). Six chromosomes."""
     rng = np.random.default_rng(seed)
     names = [f"chr{k}" for k in range(1, 7)]
     g = per_chromosome * len(names)
@@ -53,6 +55,8 @@ def _cell_types(tmp_path, tumour: dict[str, bool], per_chromosome: int = 400, se
     var = pd.DataFrame({"chromosome": chromosome, "start": start, "end": start + 5_000}, index=[f"g{j}" for j in range(g)])
     sizes = {**{f"n{i}": 100 for i in range(1, 10)}, "other": others}
     program = {k: np.where(rng.random(g) < 0.05, 3.0, 1.0) for k in sizes}
+    if odd_reference:
+        program["n1"] = program["n1"] * np.where(np.isin(chromosome, ["chr1", "chr2", "chr3", "chr4"]), 1.6, 1.0)
     changed = np.ones(g)
     changed[chromosome == "chr3"] = 1.5
     changed[(chromosome == "chr5") & (np.arange(g) % per_chromosome < per_chromosome // 2)] = 0.5
@@ -122,6 +126,21 @@ def test_an_aneuploid_cluster_smaller_than_the_reference_groups_is_not_confirmed
     assert clusters["aneuploid"] < 100 and not clusters["aneuploid_found"]
     assert (stored.obs["copykat_pred"] == "diploid").all()
     assert len(warned) == 1 and "smaller than min_group_cells=100" in warned[0] and "all cells (" in warned[0]
+
+
+def test_a_high_cut_off_names_the_reference_group_setting_it(tmp_path):
+    path, _ = _cell_types(tmp_path, {"s1": True}, odd_reference=True)
+    stored, warned = _checked(path)
+    cutoff = stored.uns["copykat"]["cutoff"]
+    groups = stored.uns["copykat"]["reference_groups"].set_index("group")["genome_share"]
+    assert cutoff > 0.25 and groups.idxmax() == "n1"
+    high = [w for w in warned if "cut-off is" in w]
+    assert len(high) == 1 and "reference group 'n1' (100 cells)" in high[0]
+    assert f"over {cutoff:.0%} of the genome" in high[0]
+    # The usual reference stays below it, with no such warning.
+    path, _ = _cell_types(tmp_path, {"s1": True})
+    stored, warned = _checked(path)
+    assert stored.uns["copykat"]["cutoff"] <= 0.25 and not any("cut-off is" in w for w in warned)
 
 
 def test_too_few_reference_groups_leave_the_split_unchecked(tmp_path):
