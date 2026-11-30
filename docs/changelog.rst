@@ -4,7 +4,7 @@ Changelog
 Version 0.2.15
 --------------
 
-*Unreleased.* Expression programmes shared by samples: NMF per sample by crispyx's own sparse solver, and Gavish et al.'s meta-programmes. CopyKAT's split checked against the reference cells, with an outcome of no aneuploid cells. Cell-cycle genes shipped with crispyx. Highly variable genes of small samples: a near-singular LOESS fit is refitted at a wider span instead of failing.
+*Released 2026-11-30.* Expression programmes shared by samples: NMF per sample by crispyx's own sparse solver, and Gavish et al.'s meta-programmes. CopyKAT's split checked against the reference cells, with an outcome of no aneuploid cells. Cell-cycle genes shipped with crispyx. Highly variable genes of small samples: a near-singular LOESS fit is refitted at a wider span instead of failing.
 
 **Added**
 
@@ -20,6 +20,13 @@ Version 0.2.15
 **Fixed**
 
 * ``cx.pp.highly_variable_genes`` with a ``seurat_v3`` flavor no longer fails when the LOESS fit of variance on mean is near-singular, as it can be in a sample of a few hundred cells, whose means (counts over cells) take few distinct values and tie at the lowest ones: skmisc raised there (and Scanpy, which calls it the same way, still does) where R's ``loess`` warns and fits. That sample alone is refitted at ``span`` + 0.05, + 0.10, ... up to 1, the first fit is kept, and one warning names each such sample and its span; the other samples keep ``span``, so a call that succeeded gives the same result. A fit that fails at every span up to 1 is an error naming the sample, its cells and its non-constant genes. On simulated counts (3,000 genes, mostly lowly expressed) a sample of 120 cells fits first at span 0.5, and the top 500 genes of one of 2,000 cells at spans 0.3 and 0.5 share 97%.
+
+**Documentation**
+
+* :doc:`quality_control`, "Expression programmes shared by samples": NMF per sample, the meta-programmes and how crispyx factorises without densifying, with its speed and memory against scikit-learn.
+* :doc:`quality_control`, "Copy-number profiles": whether CopyKAT's split is copy number, and the check against groups of reference cells.
+* :doc:`quality_control`, "Highly variable genes": why small samples refit at a wider span.
+* :doc:`quality_control`, "Gene-set scores and cell-cycle phase": the shipped cell-cycle genes.
 
 Version 0.2.14
 --------------
