@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from importlib.resources import files
 from pathlib import Path
 from typing import Sequence
 
@@ -249,11 +250,26 @@ def score_genes(
     return None
 
 
+def cell_cycle_genes() -> dict[str, list[str]]:
+    """Human cell-cycle genes: Tirosh et al.'s (Science, 2016) with the
+    symbols Seurat updated in 2019 (``cc.genes.updated.2019``).
+
+    Returns
+    -------
+    dict
+        ``"S"``: the 43 S-phase genes, ``"G2M"``: the 54 G2/M genes, in
+        Seurat's order. Shipped with crispyx (taken from Seurat's
+        MIT-licensed source; the file's header names the commit).
+    """
+    table = pd.read_csv(files("crispyx") / "resources" / "cell_cycle_genes_human.tsv", sep="\t", comment="#")
+    return {phase: table.loc[table["phase"] == phase, "gene"].tolist() for phase in ("S", "G2M")}
+
+
 def score_genes_cell_cycle(
     data: str | Path | AnnData | ad.AnnData,
     *,
-    s_genes: Sequence[str],
-    g2m_genes: Sequence[str],
+    s_genes: Sequence[str] | None = None,
+    g2m_genes: Sequence[str] | None = None,
     ctrl_as_ref: bool = True,
     gene_pool: Sequence[str] | None = None,
     n_bins: int = 25,
@@ -279,7 +295,10 @@ def score_genes_cell_cycle(
         Path to an h5ad file of log-normalised expression, or a crispyx
         AnnData / backed anndata.AnnData (``inplace=False`` only).
     s_genes, g2m_genes
-        Genes of the S and G2/M phases (e.g. Tirosh et al.'s lists).
+        Genes of the S and G2/M phases; ``None`` takes that phase's human
+        genes of :func:`cell_cycle_genes` (Tirosh et al.'s, as Seurat's
+        ``cc.genes.updated.2019``). Genes not in ``var_names`` are left out
+        with a warning; for another organism, pass its own lists.
     ctrl_as_ref, gene_pool, n_bins, random_state, use_raw, layer, chunk_size, verbose
         As in :func:`score_genes`.
     inplace
@@ -292,6 +311,9 @@ def score_genes_cell_cycle(
         ``S_score``, ``G2M_score`` and ``phase``, indexed like ``obs``, when
         ``inplace=False``.
     """
+    shipped = cell_cycle_genes() if s_genes is None or g2m_genes is None else {}
+    s_genes = shipped["S"] if s_genes is None else s_genes
+    g2m_genes = shipped["G2M"] if g2m_genes is None else g2m_genes
     ctrl_size = min(len(s_genes), len(g2m_genes))
     path, scores = _gene_set_scores(
         data, {"S_score": (s_genes, ctrl_size), "G2M_score": (g2m_genes, ctrl_size)}, ctrl_as_ref=ctrl_as_ref,

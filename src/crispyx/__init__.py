@@ -113,6 +113,7 @@ from .qc import (
 )
 from .residual import residual_effects
 from .sample import subsample
+from .score import cell_cycle_genes
 
 # ---------------------------------------------------------------------------
 # Scanpy-style namespace singletons: cx.pp, cx.pb, cx.tl, cx.pl
@@ -159,6 +160,7 @@ __all__ = [
     "highly_variable_genes",
     # Subsampling
     "subsample",
+    "cell_cycle_genes",
     # Pseudo-bulk
     "PseudobulkMethod",
     "aggregate_pseudobulk",

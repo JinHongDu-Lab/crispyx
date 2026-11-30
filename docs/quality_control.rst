@@ -488,7 +488,10 @@ Gene-set scores and cell-cycle phase
 expression of the set less its mean over reference genes of matched
 expression, drawn from bins of the genes' means (Seurat's method, with
 Scanpy's arguments, defaults and scores). :func:`crispyx.tl.score_genes_cell_cycle`
-scores the S and G2/M genes the same way and assigns ``phase``. Both read
+scores the S and G2/M genes the same way and assigns ``phase``; without
+lists it scores the human ones crispyx ships, Tirosh et al.'s (2016) with
+the symbols Seurat updated in 2019 (:func:`crispyx.cell_cycle_genes`; genes
+not in the file are left out with a warning). Both read
 the log-normalised file twice, whatever the number of sets: the genes'
 means, then each cell's mean over the scored and reference genes (on CSC,
 only the gene blocks that hold them).
@@ -496,7 +499,7 @@ only the gene blocks that hold them).
 .. code-block:: python
 
    cx.tl.score_genes("lognorm.h5ad", ["HBG1", "HBG2", "GATA1"], score_name="erythroid")
-   cx.tl.score_genes_cell_cycle("lognorm.h5ad", s_genes=s_genes, g2m_genes=g2m_genes)
+   cx.tl.score_genes_cell_cycle("lognorm.h5ad")  # cx.cell_cycle_genes(): {"S": [...], "G2M": [...]}
    # obs: erythroid, S_score, G2M_score, phase
 
 The reference genes depend on how the genes rank by mean. crispyx sums in

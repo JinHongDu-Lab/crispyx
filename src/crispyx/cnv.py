@@ -1073,7 +1073,7 @@ def copykat(
         A batch with fewer reference cells is an error.
     exclude_genes
         Genes left out (CopyKAT drops HLA and cell-cycle genes; pass them
-        here).
+        here, e.g. those of :func:`crispyx.cell_cycle_genes`).
     exclude_chromosomes
         Chromosome(s) left out.
     key_added

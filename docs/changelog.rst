@@ -4,7 +4,11 @@ Changelog
 Version 0.2.15
 --------------
 
-*Unreleased.* CopyKAT's split checked against the reference cells, with an outcome of no aneuploid cells. Highly variable genes of small samples: a near-singular LOESS fit is refitted at a wider span instead of failing.
+*Unreleased.* CopyKAT's split checked against the reference cells, with an outcome of no aneuploid cells. Cell-cycle genes shipped with crispyx. Highly variable genes of small samples: a near-singular LOESS fit is refitted at a wider span instead of failing.
+
+**Added**
+
+* ``cx.cell_cycle_genes()``: the human cell-cycle genes of Tirosh et al. (2016) with the symbols Seurat updated in 2019 (``cc.genes.updated.2019``: 43 S and 54 G2/M genes), shipped with crispyx, from Seurat's MIT-licensed source (the file's header names the commit and its SHA-256). ``cx.tl.score_genes_cell_cycle`` scores them when ``s_genes`` or ``g2m_genes`` is not given; genes not in the file are left out with a warning, as before.
 
 **Changed**
 

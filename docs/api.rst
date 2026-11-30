@@ -175,7 +175,7 @@ Gene-set scores
 ~~~~~~~~~~~~~~~
 
 .. automodule:: crispyx.score
-   :members: score_genes, score_genes_cell_cycle
+   :members: score_genes, score_genes_cell_cycle, cell_cycle_genes
    :show-inheritance:
 
 Copy number

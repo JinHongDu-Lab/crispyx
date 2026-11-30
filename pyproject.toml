@@ -89,7 +89,7 @@ version = {attr = "crispyx._version.__version__"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-crispyx = ["py.typed"]
+crispyx = ["py.typed", "resources/*.tsv"]
 
 [tool.pytest.ini_options]
 addopts = "-q"
