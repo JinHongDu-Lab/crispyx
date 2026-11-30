@@ -1,7 +1,7 @@
 Quality control and dimension reduction
 =======================================
 
-Filtering cells, perturbations and genes, selecting highly variable genes, embedding cells, scoring gene sets and inferring copy number, all streamed from disk. Normalisation is part of these steps; :doc:`large_data` covers the storage formats they prefer.
+Filtering cells, perturbations and genes, selecting highly variable genes, embedding cells, scoring gene sets, finding expression programmes shared by samples and inferring copy number, all streamed from disk. Normalisation is part of these steps; :doc:`large_data` covers the storage formats they prefer.
 
 
 Quality control
@@ -511,6 +511,55 @@ In a screen, a perturbation that slows or speeds the cell cycle shifts the
 expression of every cycling gene: compare ``phase`` across perturbations
 (e.g. by pseudo-bulk of the scores) before reading such genes as its
 targets.
+
+Expression programmes shared by samples
+---------------------------------------
+
+Cells of one sample vary along a few programmes (cycling, stress, hypoxia,
+an interferon response, a differentiation state), and the programmes that
+recur across samples (patients, cell lines, screens) are the ones worth
+naming. :func:`crispyx.tl.nmf_programs` factorises each sample's expression
+with non-negative matrix factorisation (NMF) at several ranks, and
+:func:`crispyx.tl.meta_programs` keeps the programmes that recur and
+clusters them into meta-programmes, as Gavish et al. (Nature, 2023) did
+across a thousand tumours:
+
+.. code-block:: python
+
+   programs = cx.tl.nmf_programs("lognorm.h5ad", batch_key="sample_id", cell_mask=malignant)
+   genes, members = cx.tl.meta_programs(programs)
+   for mp, g in genes.groupby("meta_program"):
+       cx.tl.score_genes("lognorm.h5ad", g["gene"].tolist(), score_name=mp)
+
+Per sample, its 7,000 genes of highest mean are centred on their means and
+negative values set to 0, so only expression above a gene's mean is
+factorised (Kinker et al., Nature Genetics, 2020), at ranks 4 to 9; each
+component is a programme, summarised by its 50 genes of highest score.
+A programme is kept when it recurs at another rank of its sample (35 of
+50 genes), shares 10 genes with a programme of another sample, and is not
+redundant with one kept before it; programmes are then clustered greedily
+(a founder sharing 10 genes with more than 5 others, then the programme
+sharing most genes with the meta-programme's 50 joins, and those genes are
+updated), following the authors' published code (MIT licence).
+
+Centring keeps the matrix sparse: a value at or below its gene's mean,
+zeros included, becomes 0. crispyx factorises it without densifying it,
+by its own NMF (hierarchical alternating least squares from an NNDSVDa
+start, Frobenius loss, as scikit-learn's ``solver="cd"``, which reaches
+the same solution from the same start), in numba kernels that run the
+samples' fits in parallel threads. The matrix is read twice: the samples'
+gene means, then as many samples at a time as ``memory_limit_gb`` holds
+(8 bytes per value above its gene's mean), so memory follows the largest
+samples, not the file. On a Linux server, 24,350 cells in 109 samples (an
+HCT116 screen's batches, 130-286 cells each) at ranks 4-9 took 44 s, or
+55 s within ``memory_limit_gb=1`` (peak 0.80 GB), where scikit-learn's NMF
+on each sample of the file held in memory took 1,105 s (peak 1.39 GB);
+their programmes share 50 of 50 top genes (median; 49 at the 10th
+percentile). Gavish et al. used the R NMF package's ``snmf/r``
+with 10 random starts, so programmes agree with theirs in kind, not gene
+for gene; the meta-programmes of a programme table are those of the
+authors' code (checked on simulated programmes: the same programmes kept,
+the same meta-programmes, genes in the same order).
 
 Copy-number profiles
 --------------------

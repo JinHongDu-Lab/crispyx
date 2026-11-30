@@ -5,7 +5,7 @@ crispyx exposes a Scanpy-style API through four namespace singletons:
 
 * ``cx.pp`` — Preprocessing (QC, normalisation, HVG selection, PCA, neighbours, format conversion)
 * ``cx.pb`` — Pseudo-bulk aggregation
-* ``cx.tl`` — Tools (differential expression, LFC shrinkage, overlap analysis, clusters, gene-set scores, copy number)
+* ``cx.tl`` — Tools (differential expression, LFC shrinkage, overlap analysis, clusters, gene-set scores, expression programmes, copy number)
 * ``cx.pl`` — Plotting
 
 Most functions also accept file paths or backed AnnData objects directly.
@@ -176,6 +176,13 @@ Gene-set scores
 
 .. automodule:: crispyx.score
    :members: score_genes, score_genes_cell_cycle, cell_cycle_genes
+   :show-inheritance:
+
+Expression programmes
+~~~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: crispyx.programs
+   :members: nmf_programs, meta_programs
    :show-inheritance:
 
 Copy number

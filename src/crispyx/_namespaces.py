@@ -954,6 +954,24 @@ class _ToolsNamespace:
 
         return _score_genes_cell_cycle(data, **kwargs)
 
+    def nmf_programs(self, data, batch_key=None, **kwargs):
+        """NMF programmes of each sample, at several ranks.
+
+        See :func:`crispyx.programs.nmf_programs`.
+        """
+        from .programs import nmf_programs as _nmf_programs
+
+        return _nmf_programs(data, batch_key, **kwargs)
+
+    def meta_programs(self, programs, **kwargs):
+        """Meta-programmes: the NMF programmes recurring across samples, clustered.
+
+        See :func:`crispyx.programs.meta_programs`.
+        """
+        from .programs import meta_programs as _meta_programs
+
+        return _meta_programs(programs, **kwargs)
+
     def infercnv(self, data, **kwargs):
         """Copy-number profiles of cells from expression along the genome.
 

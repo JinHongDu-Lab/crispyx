@@ -2368,3 +2368,117 @@ def _group_moments_csr(indptr, indices, data, codes, sums, sumsq, expr_counts, c
             sums[code, gene] += value
             sumsq[code, gene] += value * value
             expr_counts[code, gene] += 1
+
+
+@nb.njit(nogil=True, cache=True)
+def _csr_times_dense(indptr, indices, data, dense, out):
+    """``out = X @ dense`` for X in CSR (``indptr``, ``indices``, ``data``)
+    and a C-ordered ``dense`` of X's columns x k, accumulated in float64
+    whatever X's dtype (NMF's X Hᵀ and Xᵀ W). Serial, without the GIL: NMF
+    runs its fits in parallel threads (a parallel region costs ~0.2 ms to
+    start, more than a sweep of a few hundred cells takes)."""
+    k = out.shape[1]
+    for row in range(out.shape[0]):
+        for t in range(k):
+            out[row, t] = 0.0
+        for entry in range(indptr[row], indptr[row + 1]):
+            value = np.float64(data[entry])
+            column = indices[entry]
+            for t in range(k):
+                out[row, t] += value * dense[column, t]
+
+
+@nb.njit(nogil=True, cache=True)
+def _hals_rows(factor, numerator, gram):
+    """One HALS sweep of NMF's ``factor`` (rows x k, in place): each entry
+    the non-negative least-squares minimiser with the others fixed, given
+    ``numerator`` (X Hᵀ for W) and ``gram`` (H Hᵀ). A row's update uses that
+    row alone, so sweeping row by row equals sweeping column by column.
+    Serial, without the GIL (see :func:`_csr_times_dense`)."""
+    k = factor.shape[1]
+    for row in range(factor.shape[0]):
+        for j in range(k):
+            if gram[j, j] <= 0.0:
+                continue
+            fitted = 0.0
+            for t in range(k):
+                fitted += factor[row, t] * gram[t, j]
+            value = factor[row, j] + (numerator[row, j] - fitted) / gram[j, j]
+            factor[row, j] = value if value > 0.0 else 0.0
+
+
+@nb.njit(nogil=True, cache=True)
+def _csr_transpose_times_dense(indptr, indices, data, dense, out):
+    """``out = Xᵀ @ dense`` for X in CSR and a C-ordered ``dense`` of X's
+    rows x k, by scattering each row into ``out`` (X's columns x k), in
+    float64: no column-ordered copy of X (NMF's Xᵀ W). Serial, without the
+    GIL (see :func:`_csr_times_dense`)."""
+    k = out.shape[1]
+    out[:] = 0.0
+    for row in range(dense.shape[0]):
+        for entry in range(indptr[row], indptr[row + 1]):
+            value = np.float64(data[entry])
+            column = indices[entry]
+            for t in range(k):
+                out[column, t] += value * dense[row, t]
+
+
+@nb.njit(nogil=True, cache=True)
+def _gram(factor, out):
+    """``out = factorᵀ factor`` (k x k) for a rows x k ``factor``."""
+    k = factor.shape[1]
+    out[:] = 0.0
+    for row in range(factor.shape[0]):
+        for a in range(k):
+            value = factor[row, a]
+            for b in range(a, k):
+                out[a, b] += value * factor[row, b]
+    for a in range(k):
+        for b in range(a):
+            out[a, b] = out[b, a]
+
+
+@nb.njit(nogil=True, cache=True)
+def _nmf_hals(indptr, indices, data, squared_norm, W, Ht, max_iter, tol, window, losses):
+    """NMF of X (CSR) as W Htᵀ by HALS, in place on ``W`` (rows x k) and ``Ht``
+    (columns x k), entirely without the GIL: per iteration, W from X Ht and
+    Htᵀ Ht, then Ht from Xᵀ W and Wᵀ W, then the loss ``0.5 ||X - W Htᵀ||²``
+    from those products. Stops when the loss falls by less than ``tol`` of
+    itself over ``window`` iterations, or after ``max_iter``. ``losses`` (at
+    least ``max_iter + 1`` long) receives the losses; returns the iterations
+    run and whether the rule stopped them."""
+    n, k = W.shape
+    g = Ht.shape[0]
+    XHt, XtW = np.empty((n, k)), np.empty((g, k))
+    HtH, WtW = np.empty((k, k)), np.empty((k, k))
+    _gram(Ht, HtH)
+    _gram(W, WtW)
+    _csr_transpose_times_dense(indptr, indices, data, W, XtW)
+    cross = 0.0
+    for c in range(g):
+        for t in range(k):
+            cross += Ht[c, t] * XtW[c, t]
+    fit = 0.0
+    for a in range(k):
+        for b in range(k):
+            fit += WtW[a, b] * HtH[a, b]
+    losses[0] = 0.5 * max(squared_norm - 2.0 * cross + fit, 0.0)
+    for iteration in range(1, max_iter + 1):
+        _csr_times_dense(indptr, indices, data, Ht, XHt)
+        _hals_rows(W, XHt, HtH)
+        _csr_transpose_times_dense(indptr, indices, data, W, XtW)
+        _gram(W, WtW)
+        _hals_rows(Ht, XtW, WtW)
+        _gram(Ht, HtH)
+        cross = 0.0
+        for c in range(g):
+            for t in range(k):
+                cross += Ht[c, t] * XtW[c, t]
+        fit = 0.0
+        for a in range(k):
+            for b in range(k):
+                fit += WtW[a, b] * HtH[a, b]
+        losses[iteration] = 0.5 * max(squared_norm - 2.0 * cross + fit, 0.0)
+        if iteration >= window and losses[iteration - window] - losses[iteration] <= tol * losses[iteration]:
+            return iteration, True
+    return max_iter, False

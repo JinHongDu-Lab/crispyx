@@ -44,7 +44,11 @@ without materializing the full matrix.
   KNN graph and Leiden clustering on backed AnnData; Harmony batch
   correction of the stored PCA (cx.pp.harmony_integrate) with a second
   graph, UMAP and clusters under key_added
-- Gene-set and cell-cycle scores (cx.tl.score_genes, Scanpy's scores) and
+- Expression programmes: NMF per sample at several ranks (cx.tl.nmf_programs,
+  crispyx's own sparse NMF, a group of samples in memory at a time) and
+  meta-programmes shared by samples (cx.tl.meta_programs, Gavish et al. 2023)
+- Gene-set and cell-cycle scores (cx.tl.score_genes, Scanpy's scores; human
+  cell-cycle genes shipped, cx.cell_cycle_genes) and
   copy-number profiles along the genome (cx.tl.infercnv, infercnvpy's method,
   per sample with batch_key, reference groups held out as a null with
   holdout_key; gene positions from a GTF with
