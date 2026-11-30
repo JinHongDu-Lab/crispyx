@@ -70,10 +70,12 @@ def _cell_types(tmp_path, tumour: dict[str, bool], per_chromosome: int = 400, se
 
 
 def _checked(path, **kwargs):
-    """copykat on :func:`_cell_types`, and the warnings other than CopyKAT's 7,000 genes."""
+    """copykat on :func:`_cell_types`, and its warnings other than CopyKAT's 7,000 genes (not
+    other libraries': pandas 3 deprecations from anndata, say)."""
     with pytest.warns(UserWarning) as record:
         cx.tl.copykat(path, reference_key="known", reference_cat="normal", groupby="type", verbose=False, **kwargs)
-    return ad.read_h5ad(path), [str(w.message) for w in record if "7,000" not in str(w.message)]
+    own = [str(w.message) for w in record if str(w.message).startswith("tl.copykat:")]
+    return ad.read_h5ad(path), [message for message in own if "7,000" not in message]
 
 
 def test_a_split_by_copy_number_is_checked_against_the_reference_groups(tmp_path):

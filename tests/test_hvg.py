@@ -649,9 +649,10 @@ def test_seurat_v3_widens_the_span_of_a_near_singular_fit(tmp_path, flavor):
         sc.pp.highly_variable_genes(ad.read_h5ad(path), flavor=flavor, n_top_genes=500, span=0.3)
     with pytest.warns(UserWarning, match=r"near-singular at span=0\.3, as in small batches .*fitted at span 0\.5$"):
         got = highly_variable_genes(path, **kwargs)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")  # the span the warning names fits as asked
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
         expected = highly_variable_genes(path, span=0.5, **kwargs)
+    assert not any("LOESS" in str(w.message) for w in record)  # the span the warning names fits as asked
     pd.testing.assert_frame_equal(got, expected)
     assert got["highly_variable"].sum() == 500
 
@@ -662,10 +663,11 @@ def test_seurat_v3_widens_the_span_of_the_failing_batch_alone(tmp_path):
     kwargs = dict(n_top_genes=500, inplace=False, verbose=False)
     with pytest.warns(UserWarning, match=r"\(1 of 2 batches\).*fitted at span 0\.5 in batch 'small'$"):
         got = highly_variable_genes(path, batch_key="batch", cell_mask=None, **kwargs)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
         large = highly_variable_genes(path, cell_mask=batch == "large", **kwargs)  # at span 0.3
         small = highly_variable_genes(path, cell_mask=batch == "small", span=0.5, **kwargs)
+    assert not any("LOESS" in str(w.message) for w in record)
     np.testing.assert_allclose(got["variances_norm"], (large["variances_norm"] + small["variances_norm"]) / 2)
 
 
