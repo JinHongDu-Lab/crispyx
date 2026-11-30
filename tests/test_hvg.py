@@ -671,6 +671,19 @@ def test_seurat_v3_widens_the_span_of_the_failing_batch_alone(tmp_path):
     np.testing.assert_allclose(got["variances_norm"], (large["variances_norm"] + small["variances_norm"]) / 2)
 
 
+def test_span_must_be_positive_and_a_wide_one_is_tried_alone(tmp_path):
+    path = _small_batch_counts(tmp_path)
+    with pytest.raises(ValueError, match="span must be positive"):
+        highly_variable_genes(path, n_top_genes=100, span=0, cell_mask=None, verbose=False)
+    X = np.zeros((100, 1000), dtype=np.float32)  # two distinct means: no span fits
+    X[np.arange(1000) % 100, np.arange(1000)] = np.where(np.arange(1000) < 600, 1, 2)
+    flat = tmp_path / "flat.h5ad"
+    ad.AnnData(sp.csr_matrix(X), obs=pd.DataFrame(index=[f"c{i}" for i in range(100)]),
+               var=pd.DataFrame(index=[f"g{j}" for j in range(1000)])).write_h5ad(flat)
+    with pytest.raises(ValueError, match=r"failed at span 1\.5 \(100 cells"):
+        highly_variable_genes(flat, n_top_genes=100, span=1.5, cell_mask=None, verbose=False)
+
+
 def test_the_span_ladder_ends_at_one(monkeypatch):
     import skmisc.loess
 

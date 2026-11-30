@@ -170,6 +170,8 @@ def nmf_programs(
         raise ValueError(f"{name}: ranks must be positive integers")
     if not 1 <= n_top <= n_genes:
         raise ValueError(f"{name}: n_top must be between 1 and n_genes")
+    if max_iter < 1 or not tol >= 0:
+        raise ValueError(f"{name}: max_iter must be at least 1 and tol non-negative")
     path = resolve_data_path(data)
     _messages.print_reading(verbose, name, path)
     obs, var_names = load_obs(path), load_var(path).index
@@ -202,7 +204,7 @@ def nmf_programs(
             # A chunk read takes about _CHUNK_BYTES_PER_VALUE per stored value (the block, its
             # rows of a sample, their centred values): at most an eighth of what the sums leave.
             per_row = _stored_per_row(backed, n_vars)
-            rows_read = int(max(1, min(chunk_size, (limit - accumulators) / 8 / (_CHUNK_BYTES_PER_VALUE * per_row))))
+            rows_read = int(max(1, min(chunk_size, (limit - accumulators) / 8 / (_CHUNK_BYTES_PER_VALUE * max(per_row, 1.0)))))
             chunk_bytes = _CHUNK_BYTES_PER_VALUE * per_row * rows_read
 
             def blocks(selected):

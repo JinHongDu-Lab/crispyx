@@ -296,8 +296,9 @@ def _seurat_v3_flavor(
             except ValueError as error:
                 where = "" if batch_names is None else f" in batch {batch_names[b]!r}"
                 raise ValueError(
-                    f"pp.highly_variable_genes: the LOESS fit of variance on mean failed at every span from "
-                    f"{span:g} to 1{where} ({int(n[b]):,} cells, {int(not_const.sum()):,} non-constant genes): "
+                    f"pp.highly_variable_genes: the LOESS fit of variance on mean failed at "
+                    f"{f'span {span:g}' if span >= 1 else f'every span from {span:g} to 1'}{where} "
+                    f"({int(n[b]):,} cells, {int(not_const.sum()):,} non-constant genes): "
                     f"{_loess_message(error)}. Use flavor='mean_dispersion', or merge the batch with another."
                 ) from error
             if used != span:
@@ -631,6 +632,8 @@ def highly_variable_genes(
         )
     if flavor != "mean_dispersion" and n_top_genes is None:
         raise ValueError(f"n_top_genes is required for flavor={flavor!r}.")
+    if flavor != "mean_dispersion" and not span > 0:
+        raise ValueError(f"span must be positive (the fraction of genes in each LOESS neighbourhood), not {span!r}.")
 
     path = resolve_path_to_update(data, "var") if inplace else resolve_data_path(data)
     _messages.print_reading(verbose, "pp.highly_variable_genes", path)

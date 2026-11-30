@@ -140,6 +140,13 @@ def test_nmf_programs_errors(tmp_path, monkeypatch):
         cx.tl.nmf_programs(path, "donor", verbose=False)
     with pytest.raises(ValueError, match="n_top must be between 1 and n_genes"):
         cx.tl.nmf_programs(path, "sample", n_genes=40, verbose=False)
+    with pytest.raises(ValueError, match="max_iter must be at least 1 and tol non-negative"):
+        cx.tl.nmf_programs(path, "sample", max_iter=0, verbose=False)
+    empty = tmp_path / "empty.h5ad"  # no stored value at all
+    ad.AnnData(sp.csr_matrix((20, 100), dtype=np.float32), obs=pd.DataFrame({"sample": ["a"] * 20},
+               index=[f"c{i}" for i in range(20)]), var=pd.DataFrame(index=[f"g{j}" for j in range(100)])).write_h5ad(empty)
+    with pytest.raises(ValueError, match="fewer than 50 expressed genes"):
+        cx.tl.nmf_programs(empty, "sample", verbose=False)
     with pytest.raises(ValueError, match=r"fewer than 12 expressed genes \(n_top, and the largest rank\) in s00, s01"):
         cx.tl.nmf_programs(path, "sample", ranks=(12,), n_genes=10, n_top=5, verbose=False)
     with pytest.raises(ValueError, match="NMF rank 9 must be between 1 and the smaller of X's 20 rows and 6 columns"):

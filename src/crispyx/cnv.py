@@ -1418,7 +1418,8 @@ def copykat(
                   "clusters of each batch are called without checking that they differ in copy number"
             ))
         elif not clusters["aneuploid_found"].all():
-            none = clusters[~clusters["aneuploid_found"]]
+            # A cut that left one cluster (an empty aneuploid one) is diploid with nothing to explain.
+            none = clusters[~clusters["aneuploid_found"] & (clusters["aneuploid"] > 0)]
             small = none["aneuploid"] < max(1, min_group_cells)
             if (~small).any():
                 _messages.warn(name, (
