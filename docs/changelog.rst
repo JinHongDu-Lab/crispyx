@@ -4,7 +4,7 @@ Changelog
 Version 0.2.15
 --------------
 
-*Released 2026-11-30.* Expression programmes shared by samples: NMF per sample by crispyx's own sparse solver, and Gavish et al.'s meta-programmes. CopyKAT's split checked against the reference cells, with an outcome of no aneuploid cells. Cell-cycle genes shipped with crispyx. Highly variable genes of small samples: a near-singular LOESS fit is refitted at a wider span instead of failing.
+*Released 2026-12-01.* Expression programmes shared by samples: NMF per sample by crispyx's own sparse solver, and Gavish et al.'s meta-programmes. CopyKAT's split checked against the reference cells, with an outcome of no aneuploid cells. Cell-cycle genes shipped with crispyx. Highly variable genes of small samples: a near-singular LOESS fit is refitted at a wider span instead of failing.
 
 **Added**
 
