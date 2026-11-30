@@ -613,7 +613,8 @@ profiles that are constant between breakpoints, and calls each cell
    cx.tl.copykat("counts.h5ad", reference_key="cell_type", reference_cat=["T cell", "B cell"],
                  batch_key="sample_id", groupby="leiden")
    # obs["copykat_pred"]; obsm["X_copykat"]: cells x windows of 25 genes;
-   # uns["copykat"]: windows, each sample's segments, the two clusters and their shares of reference cells
+   # uns["copykat"]: windows, each sample's segments, the two clusters and their shares of reference cells,
+   #   the check of each split (clusters["genome_share"], ["aneuploid_found"]), its reference_groups and cutoff
    cx.tl.cnv_summary("counts.h5ad", "leiden", batch_key="sample_id", use_rep="copykat")
    cx.pl.chromosome_heatmap("counts.h5ad", "leiden", batch="S1", batch_key="sample_id", use_rep="copykat")
 
@@ -644,6 +645,10 @@ profiles that are constant between breakpoints, and calls each cell
    * - Call
      - A batch's cells cut in two clusters (Ward linkage, Euclidean
        distance); the one richer in reference cells is ``diploid``.
+   * - Check (crispyx's)
+     - The aneuploid cluster must differ from the batch's reference cells
+       over more of the genome than groups of reference cells differ from
+       each other; otherwise every cell of the batch is ``diploid``.
 
 It is written from the publication, not from the R package (whose GPL-2
 licence does not allow its code in crispyx): where the paper gives no
@@ -651,7 +656,7 @@ value (the smoothing variances, the Gamma prior, how groups for the
 breakpoints are formed), the docstring states crispyx's choice, and results
 agree with CopyKAT's in kind, not to the digit. On simulated counts (1,500
 cells, 12,000 genes; chromosomes and arms gained or lost in two subclones,
-40% normal cells) CopyKAT 1.2.5 and crispyx gave every cell the same call;
+40% normal cells) CopyKAT 1.2.5 and crispyx 0.2.14 gave every cell the same call;
 the tumour groups' mean profiles correlate at 0.98 with a slope of 1.04 to
 1.07, a tumour cell's profile at 0.90 (median); CopyKAT took 238 s on four
 cores, crispyx 0.8 s. Real tumours have not been compared. Two differences
@@ -663,3 +668,30 @@ there is one cut in two: a subclone far from the rest of a tumour can fall
 on the diploid side, which a summary by cluster shows. The counts are read
 twice; the smoothed values go to a scratch file (4 bytes per cell and kept
 gene).
+
+**Is the split copy number?** The cut in two is made whether or not a sample
+has a tumour, and differences in expression between cell types survive the
+smoothing, so in a sample without one (or with a tumour that differs little
+from normal cells) the two clusters can be cell types, the reference cells
+on both sides. A test on the reference cells' share of each cluster cannot
+tell: the reference is itself a set of cell types, so a split along cell
+type concentrates it too. crispyx checks the split against the reference
+cells instead. The ``groupby`` groups of the reference cells (at least
+``min_group_cells`` each, all samples pooled) measure how far normal cell
+types differ: per window, the largest difference between a group's mean and
+that of its sample's other reference cells is the limit (both share the
+sample's baseline, so the difference does not depend on it), and the largest
+share of the genome one group has beyond the other groups' limit is the
+cut-off. A sample whose aneuploid cluster differs from its reference cells
+beyond the limit over no more of the genome than that is called all
+``diploid``, with a warning; ``uns["copykat"]["clusters"]`` has the share and
+the verdict, ``reference_groups`` and ``cutoff`` the measure. With ``k``
+groups, a cluster without a change that differs from the reference as a group
+of reference cells does passes with probability about ``1 / (k + 1)``, so the
+check needs 9 groups (10%) and is skipped below that, with a warning: cluster
+the cells (``leiden``) rather than label cell types to have more. On simulated
+counts (nine normal cell types of 100 cells, all the reference, and 400 cells
+of another type, each type with its own expression program) the other type
+was called aneuploid in 6 of 6 draws with chromosome gains and losses
+(genome share 0.33-0.40 against cut-offs of 0.14-0.20) and in none of 6
+without (0-0.09), where the cut alone splits the cells by type.

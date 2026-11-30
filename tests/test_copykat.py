@@ -39,10 +39,100 @@ def _tumour(tmp_path, n: int = 700, per_chromosome: int = 400, seed: int = 0):
     return path, obs, var
 
 
+def _cell_types(tmp_path, tumour: dict[str, bool], per_chromosome: int = 400, seed: int = 0):
+    """Counts of nine normal cell types (100 cells each per sample, all the
+    reference) and 400 cells of another type per sample, each type with its
+    own expression program (5% of the genes three times higher); in a sample
+    marked ``True`` the other type has chr3 gained and the first half of chr5
+    lost too. Six chromosomes."""
+    rng = np.random.default_rng(seed)
+    names = [f"chr{k}" for k in range(1, 7)]
+    g = per_chromosome * len(names)
+    chromosome = np.repeat(names, per_chromosome)
+    start = np.concatenate([np.sort(rng.choice(100_000_000, per_chromosome, replace=False)) for _ in names])
+    var = pd.DataFrame({"chromosome": chromosome, "start": start, "end": start + 5_000}, index=[f"g{j}" for j in range(g)])
+    sizes = {**{f"n{i}": 100 for i in range(1, 10)}, "other": 400}
+    program = {k: np.where(rng.random(g) < 0.05, 3.0, 1.0) for k in sizes}
+    changed = np.ones(g)
+    changed[chromosome == "chr3"] = 1.5
+    changed[(chromosome == "chr5") & (np.arange(g) % per_chromosome < per_chromosome // 2)] = 0.5
+    mean, blocks, obs = rng.gamma(0.8, 1.5, g), [], []
+    for sample, has_tumour in tumour.items():
+        kind = np.repeat(list(sizes), list(sizes.values()))
+        ratio = np.vstack([program[k] * (changed if has_tumour and k == "other" else 1) for k in kind])
+        blocks.append(rng.poisson(mean * ratio * rng.uniform(0.6, 1.6, (len(kind), 1))))
+        obs.append(pd.DataFrame({"type": kind, "known": np.where(kind == "other", "other", "normal"), "sample": sample}))
+    obs = pd.concat(obs, ignore_index=True)
+    obs.index = [f"c{i}" for i in range(len(obs))]
+    path = tmp_path / "cell_types.h5ad"
+    ad.AnnData(sp.csr_matrix(np.vstack(blocks).astype(np.float32)), obs=obs, var=var).write_h5ad(path)
+    return path, obs
+
+
+def _checked(path, **kwargs):
+    """copykat on :func:`_cell_types`, and the warnings other than CopyKAT's 7,000 genes."""
+    with pytest.warns(UserWarning) as record:
+        cx.tl.copykat(path, reference_key="known", reference_cat="normal", groupby="type", verbose=False, **kwargs)
+    return ad.read_h5ad(path), [str(w.message) for w in record if "7,000" not in str(w.message)]
+
+
+def test_a_split_by_copy_number_is_checked_against_the_reference_groups(tmp_path):
+    path, obs = _cell_types(tmp_path, {"s1": True})
+    stored, warned = _checked(path)
+    assert warned == []
+    calls = stored.obs["copykat_pred"].to_numpy()
+    assert (calls == np.where(obs["type"] == "other", "aneuploid", "diploid")).all()
+    uns = stored.uns["copykat"]
+    clusters, groups = uns["clusters"].iloc[0], uns["reference_groups"]
+    assert clusters["aneuploid_found"] and clusters["genome_share"] > uns["cutoff"] + 0.1
+    assert sorted(groups["group"]) == [f"n{i}" for i in range(1, 10)] and (groups["cells"] == 100).all()
+    assert uns["cutoff"] == groups["genome_share"].max()
+
+
+def test_a_split_without_copy_number_change_calls_every_cell_diploid(tmp_path):
+    path, _ = _cell_types(tmp_path, {"s1": False})
+    stored, warned = _checked(path)
+    assert (stored.obs["copykat_pred"] == "diploid").all()
+    clusters = stored.uns["copykat"]["clusters"].iloc[0]
+    assert not clusters["aneuploid_found"] and clusters["genome_share"] <= stored.uns["copykat"]["cutoff"]
+    assert clusters["aneuploid"] > 0  # the split was made, and found to be no copy-number change
+    assert len(warned) == 1 and "all cells (0." in warned[0] and "every cell of these batches is called diploid" in warned[0]
+
+
+def test_each_batch_gets_its_own_verdict_against_the_pooled_groups(tmp_path):
+    path, obs = _cell_types(tmp_path, {"s1": True, "s2": False})
+    stored, warned = _checked(path, batch_key="sample")
+    calls, sample = stored.obs["copykat_pred"].to_numpy(), obs["sample"].to_numpy()
+    assert (calls[sample == "s1"] == np.where(obs["type"][sample == "s1"] == "other", "aneuploid", "diploid")).all()
+    assert (calls[sample == "s2"] == "diploid").all()
+    clusters = stored.uns["copykat"]["clusters"].set_index("batch")["aneuploid_found"]
+    assert clusters.to_dict() == {"s1": True, "s2": False}
+    assert len(warned) == 1 and warned[0].startswith("tl.copykat: s2 (0.")
+    assert stored.uns["copykat"]["reference_groups"]["batch"].value_counts().to_dict() == {"s1": 9, "s2": 9}
+
+
+def test_too_few_reference_groups_leave_the_split_unchecked(tmp_path):
+    path, _, _ = _tumour(tmp_path)
+    # The reference cells are one group, with no other reference cells beside it.
+    with pytest.warns(UserWarning, match=r"0 group\(s\) of at least min_group_cells=100 reference cells, fewer than "
+                                         r"the 9 needed .* without checking"):
+        cx.tl.copykat(path, reference_key="known", reference_cat="normal", groupby="kind", min_reference_cells=50,
+                      verbose=False)
+    # Three groups of about 70 reference cells, beside about 140 others: eligible at min_group_cells=50, still too few.
+    cx.write_obs(path, cx.load_obs(path).assign(kind=lambda o: np.where(
+        o["kind"] == "normal", "normal" + pd.Series(np.arange(len(o)) % 3, index=o.index).astype(str), o["kind"])))
+    with pytest.warns(UserWarning, match=r"3 group\(s\) of at least min_group_cells=50 .* fewer than the 9"):
+        cx.tl.copykat(path, reference_key="known", reference_cat="normal", groupby="kind", min_reference_cells=50,
+                      min_group_cells=50, verbose=False)
+    with pytest.warns(UserWarning, match=r"0 group\(s\) .* \(no groupby\), fewer than the 9"):
+        cx.tl.copykat(path, reference_key="known", reference_cat="normal", min_reference_cells=50, verbose=False)
+
+
 def _run(path, **kwargs):
     kwargs = {"reference_key": "known", "reference_cat": "normal", "min_reference_cells": 50, "verbose": False, **kwargs}
-    with pytest.warns(UserWarning, match="CopyKAT asks for 7,000"):
+    with pytest.warns(UserWarning) as record:  # the reference here is one cell type: the split goes unchecked
         cx.tl.copykat(path, **kwargs)
+    assert any("CopyKAT asks for 7,000" in str(w.message) for w in record)
     return ad.read_h5ad(path)
 
 
@@ -98,7 +188,9 @@ def test_aneuploid_cells_and_their_segments(tmp_path):
     assert values.shape == (700, len(windows)) and values.dtype == np.float32 and windows["genes"].sum() <= 2400
     clusters = uns["clusters"].iloc[0]
     assert (clusters["diploid"], clusters["aneuploid"]) == (300, 400) and clusters["reference_in_aneuploid"] == 0
-    assert clusters["pvalue"] < 1e-10
+    # One group of reference cells: the split stands unchecked.
+    assert np.isnan(clusters["genome_share"]) and clusters["aneuploid_found"] and np.isnan(uns["cutoff"])
+    assert "pvalue" not in uns["clusters"].columns
     # Gains and losses show on their chromosomes alone; the half of chr5 lost ends at a breakpoint.
     table = cx.tl.cnv_summary(path, "kind", use_rep="copykat").set_index("kind")
     assert table.loc["a", "chr3"] > 0.08 and table.loc["a", "chr5"] < -0.04 and table.loc["b", "chr6"] > 0.08

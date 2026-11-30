@@ -4,7 +4,12 @@ Changelog
 Version 0.2.15
 --------------
 
-*Unreleased.* Highly variable genes of small samples: a near-singular LOESS fit is refitted at a wider span instead of failing.
+*Unreleased.* CopyKAT's split checked against the reference cells, with an outcome of no aneuploid cells. Highly variable genes of small samples: a near-singular LOESS fit is refitted at a wider span instead of failing.
+
+**Changed**
+
+* ``cx.tl.copykat`` checks that a batch's two clusters differ in copy number rather than in cell type, and calls every cell of the batch ``diploid`` when they do not: the cut in two is made whether or not the batch has a tumour, and expression differences between cell types survive the smoothing. The ``groupby`` groups of the reference cells (``min_group_cells`` each, beside as many other reference cells of their batch; all batches pooled) measure how far normal cell types differ: per window, the largest difference between a group's mean and the mean of its batch's other reference cells is the limit, and the largest share of the genome a group has beyond the other groups' limit is the cut-off; an aneuploid cluster that differs from its batch's reference cells beyond the limit over no more of the genome than that is no copy-number change, with a warning naming the batch. With ``k`` groups a cluster without a change passes with probability about ``1 / (k + 1)``, so fewer than 9 groups (or no ``groupby``) leave the split unchecked, with a warning. ``uns["copykat"]["clusters"]`` has ``genome_share`` and ``aneuploid_found`` per batch, ``uns["copykat"]["reference_groups"]`` and ``uns["copykat"]["cutoff"]`` the measure. On simulated counts (nine normal cell types of 100 cells as the reference, 400 cells of another type, each type with its own expression program) the other type was called aneuploid in 6 of 6 draws with chromosome gains and losses and in none of 6 without, where the cut alone splits the cells by type.
+* ``cx.tl.copykat`` no longer reports a Fisher test of the reference cells' enrichment in the diploid cluster (``pvalue``) or warns from it: the reference is itself a set of cell types, so a split along cell type passed it too, and with thousands of cells it was 0 whatever the split.
 
 **Fixed**
 

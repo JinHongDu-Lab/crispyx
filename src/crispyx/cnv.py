@@ -889,6 +889,68 @@ def _two_clusters(values: np.ndarray, random_state: int) -> np.ndarray:
     return nearer
 
 
+#: Groups of reference cells the check of :func:`copykat`'s split needs: a
+#: cluster without a change passes the largest of k groups' shares with
+#: probability about 1 / (k + 1), 10% with 9.
+_MIN_NULL_GROUPS = 9
+
+
+def _reference_null(
+    values: np.ndarray,
+    batch: np.ndarray,
+    group: np.ndarray,
+    reference: np.ndarray,
+    n_batches: int,
+    min_cells: int,
+    weights: np.ndarray,
+) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, np.ndarray]:
+    """How far normal cell types differ in copy-number values.
+
+    A group of reference cells is a ``group`` of one batch's ``reference``
+    cells with at least ``min_cells`` of them and at least ``min_cells``
+    other reference cells in its batch. Its difference is ``|its mean -
+    the mean of the batch's other reference cells|`` per window: within a
+    batch every profile has the same baseline, so a difference of means
+    does not depend on it. Returns the groups (``batch`` and ``group``
+    codes, ``cells`` and ``share``: the share of the windows, weighted by
+    ``weights``, where the group's difference exceeds the largest of the
+    other groups', leave one out), the per-window limit (the largest
+    difference; empty without a group), and the sums and numbers of each
+    batch's reference cells.
+    """
+    def summed(codes, n):
+        """Each code's sum of ``values`` rows, in float64 a block at a time (no float64 copy of them all)."""
+        out = np.zeros((n, values.shape[1]))
+        for start in range(0, len(codes), _COPYKAT_ROWS):
+            rows = slice(start, start + _COPYKAT_ROWS)
+            out += _members(codes[rows], n) @ values[rows].astype(np.float64)
+        return out
+
+    batch_sums = summed(np.where(reference, batch, -1), n_batches)
+    batch_cells = np.bincount(batch[reference], minlength=n_batches)
+    n_groups = int(group.max()) + 1 if len(group) else 0
+    inside = reference & (group >= 0)
+    pairs, inverse = np.unique((batch * n_groups + group)[inside], return_inverse=True)
+    codes = np.full(len(group), -1, dtype=np.int64)
+    codes[inside] = inverse
+    sums, cells = summed(codes, len(pairs)), np.bincount(inverse, minlength=len(pairs))
+    pair_batch = pairs // max(1, n_groups)
+    rest = batch_cells[pair_batch] - cells
+    eligible = (cells >= max(1, min_cells)) & (rest >= max(1, min_cells))
+    sums, cells, rest, pairs, pair_batch = (a[eligible] for a in (sums, cells, rest, pairs, pair_batch))
+    difference = np.abs(sums / cells[:, None] - (batch_sums[pair_batch] - sums) / rest[:, None])
+    table = pd.DataFrame({"batch": pair_batch, "group": pairs % max(1, n_groups), "cells": cells,
+                          "share": np.nan})
+    if len(difference) == 0:
+        return table, np.empty(0), batch_sums, batch_cells
+    limit = difference.max(axis=0)
+    if len(difference) > 1:
+        top = np.sort(difference, axis=0)
+        others = np.where(difference == top[-1], top[-2], top[-1])  # the largest of the other groups'
+        table["share"] = (difference > others) @ weights / weights.sum()
+    return table, limit, batch_sums, batch_cells
+
+
 def copykat(
     data: str | Path | AnnData,
     *,
@@ -952,6 +1014,27 @@ def copykat(
     7. The cells of a batch are cut in two clusters (Ward linkage, Euclidean
        distance); the one with the larger share of reference cells is
        ``diploid``, the other ``aneuploid``.
+    8. crispyx's addition, not CopyKAT's (which always calls the two
+       clusters): a check that they differ in copy number rather than in
+       cell type. The cut is made whether or not a batch has a tumour, and
+       expression differences between cell types survive the smoothing, so
+       the clusters can be cell types. The ``groupby`` groups of the
+       reference cells (at least ``min_group_cells`` of them, beside as many
+       other reference cells in their batch) measure how far normal cell
+       types differ: per window, the largest ``|a group's mean - the mean of
+       its batch's other reference cells|`` over all batches' groups is the
+       limit, and the largest share of the genome (windows weighted by their
+       genes) a group has beyond the other groups' limit is the cut-off. A
+       batch's aneuploid cluster whose mean differs from its batch's
+       reference cells beyond the limit over no more of the genome than the
+       cut-off is no copy-number change: every cell of the batch is called
+       ``diploid``, with a warning. A cluster of cells without a change that
+       differs from the reference as a group of reference cells does exceeds
+       the largest of ``k`` groups' shares with probability about
+       ``1 / (k + 1)``: with fewer than 9 groups (10%), or no ``groupby``,
+       the clusters are called unchecked, with a warning. Clustering each
+       batch (e.g. Leiden) rather than labelling cell types gives more
+       groups, and batches pool theirs.
 
     The counts are read twice a chunk of cells at a time, and the smoothed
     values go to a scratch file (4 bytes per cell and kept gene). Memory
@@ -978,7 +1061,9 @@ def copykat(
         ``obs`` column of the groups (e.g. ``"leiden"``) whose consensus
         profiles the breakpoints are found on; groups under
         ``min_group_cells`` cells are left out of that. Memory holds a row
-        of gene sums for each group of each batch.
+        of gene sums for each group of each batch. Its groups of reference
+        cells also check the clusters (step 8), so clusters of cells rather
+        than one label per cell type give that check more groups.
     layer
         Use ``layers[layer]`` instead of ``X``.
     min_genes, low_dr, up_dr, n_gene_chr, win_size, ks_cut
@@ -997,8 +1082,14 @@ def copykat(
         ``not defined`` for a cell left out, whose values are 0: take such
         cells out of the grouping column before :func:`cnv_summary`, which
         would count their zeros in a group's mean), and
-        ``chr_pos``, ``windows``, each batch's ``segments`` and the
-        ``clusters``' sizes and shares of reference cells to
+        ``chr_pos``, ``windows``, each batch's ``segments``, its
+        ``clusters`` (the two clusters' sizes and shares of reference cells;
+        ``genome_share``, the share of the genome over which the aneuploid
+        one differs from the reference cells beyond the limit, missing when
+        unchecked; ``aneuploid_found``, whether its cells are called
+        aneuploid), the ``reference_groups`` of the check (``batch``,
+        ``group``, ``cells``, ``genome_share`` beyond the other groups'
+        limit) and the ``cutoff`` (missing when unchecked) to
         ``uns[key_added]``.
     random_state
         Seed of the cells drawn for the clustering of a batch of more than
@@ -1011,8 +1102,6 @@ def copykat(
     verbose
         Print progress.
     """
-    from scipy.stats import fisher_exact
-
     name = "tl.copykat"
     path = resolve_path_to_update(data, "obsm", has_inplace=False)
     _messages.print_reading(verbose, name, path)
@@ -1287,6 +1376,13 @@ def copykat(
                     level -= (level @ genes / n_kept)[:, None]
                     values[slc.start + rows] = level[:, segment_of[b]]
 
+        # The check of each split: how far normal cell types differ, from the groups of reference cells.
+        weights = genes_in_window.astype(np.float64)
+        null, window_limit, reference_sums, reference_n = _reference_null(
+            values, batch, group, is_reference & kept, n_batches, min_group_cells, weights,
+        )
+        checked = len(null) >= _MIN_NULL_GROUPS
+        cutoff = float(null["share"].max()) if checked else np.nan
         calls = np.full(n_obs, "not defined", dtype=object)
         clusters = []
         for b in range(n_batches):
@@ -1296,19 +1392,45 @@ def copykat(
             inside = [(reference[cluster == k].sum(), (cluster == k).sum()) for k in (0, 1)]
             share = [r / max(1, n) for r, n in inside]
             diploid = int(share[1] > share[0])
-            (r_d, n_d), (r_a, n_a) = inside[diploid], inside[1 - diploid]
-            pvalue = fisher_exact([[r_d, n_d - r_d], [r_a, n_a - r_a]], alternative="greater")[1]
-            if pvalue >= 0.05:
-                _messages.warn(name, f"{batches[b]}: the reference cells are not enriched in either of the two "
-                                     f"clusters (p = {pvalue:.2g}); its calls separate nothing known")
-            calls[cells] = np.where(cluster == diploid, "diploid", "aneuploid")
+            n_d, n_a = inside[diploid][1], inside[1 - diploid][1]
+            genome_share = np.nan
+            if checked:
+                aneuploid = values[cells[cluster != diploid]]
+                genome_share = 0.0 if n_a == 0 else float(
+                    (np.abs(aneuploid.mean(axis=0, dtype=np.float64) - reference_sums[b] / reference_n[b]) > window_limit)
+                    @ weights / weights.sum()
+                )
+            found = n_a > 0 and not genome_share <= cutoff  # NaN, unchecked: the split stands
+            calls[cells] = np.where((cluster == diploid) | (not found), "diploid", "aneuploid")
             clusters.append({"batch": batches[b], "diploid": n_d, "aneuploid": n_a, "reference_in_diploid": share[diploid],
-                             "reference_in_aneuploid": share[1 - diploid], "pvalue": pvalue})
+                             "reference_in_aneuploid": share[1 - diploid], "genome_share": genome_share,
+                             "aneuploid_found": bool(found)})
+        clusters = pd.DataFrame(clusters).astype({"batch": str})
+        if not checked:
+            _messages.warn(name, (
+                f"{len(null)} group(s) of at least min_group_cells={min_group_cells} reference cells"
+                + ("" if groupby is not None else " (no groupby)")
+                + f", fewer than the {_MIN_NULL_GROUPS} needed to measure how far normal cell types differ: the two "
+                  "clusters of each batch are called without checking that they differ in copy number"
+            ))
+        elif not clusters["aneuploid_found"].all():
+            none = clusters[~clusters["aneuploid_found"]]
+            _messages.warn(name, (
+                f"{', '.join(f'{b} ({s:.2f})' for b, s in zip(none['batch'], none['genome_share']))}: the aneuploid "
+                f"cluster differs from the reference cells over no more of the genome than groups of reference cells "
+                f"differ from each other (at most {cutoff:.2f}), so the two clusters may be cell types; every cell "
+                "of these batches is called diploid"
+            ))
+        reference_groups = pd.DataFrame({
+            "batch": np.asarray(batches, dtype=object)[null["batch"].to_numpy()].astype(str),
+            "group": np.asarray(groups, dtype=object)[null["group"].to_numpy()].astype(str),
+            "cells": null["cells"].to_numpy(dtype=np.int64), "genome_share": null["share"].to_numpy(dtype=np.float64),
+        })
 
         uns = {
             "chr_pos": {name_: int(first) for name_, first in chr_pos.items()}, "windows": windows,
             "segments": pd.concat(segments, ignore_index=True).astype({"batch": str}),
-            "clusters": pd.DataFrame(clusters).astype({"batch": str}),
+            "clusters": clusters, "reference_groups": reference_groups, "cutoff": cutoff,
         }
         _close_wrappers_on(path)
         write_obsm_to_h5ad(path, f"X_{key_added}", values)
