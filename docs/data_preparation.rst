@@ -68,9 +68,10 @@ each, in the temporary directory or beside the output.
      - Do
    * - Guide-capture or antibody rows in the same matrix
      - ``gex_only=False`` keeps them (the default drops them, as in Scanpy);
-       ``var["feature_types"]`` tells them apart, and
-       :func:`crispyx.write_filtered_subset` splits them off, for example as
-       the guide matrix :func:`crispyx.pp.assign_guides` takes
+       ``var["feature_types"]`` tells them apart.
+       :func:`crispyx.pp.assign_guides` calls guides from that file
+       (``feature_type="CRISPR Guide Capture"``), and
+       :func:`crispyx.write_filtered_subset` splits off the genes
    * - Files named ``<sample>_matrix.mtx.gz``, ...
      - ``prefix="<sample>_"``
    * - Gene symbols on several rows
@@ -80,6 +81,39 @@ each, in the temporary directory or beside the output.
      - :func:`crispyx.read_mtx` (``transpose=True`` when its rows are genes),
        then name the cells and genes with :func:`crispyx.write_obs` and
        :func:`crispyx.write_var`
+
+From a 10x HDF5 file
+~~~~~~~~~~~~~~~~~~~~
+
+When Cell Ranger's counts come as an ``.h5`` file
+(``filtered_feature_bc_matrix.h5``, or ``filtered_gene_bc_matrices_h5.h5``
+from Cell Ranger 2), convert it with :func:`crispyx.read_10x_h5`. It takes the
+names and defaults of Scanpy's ``sc.read_10x_h5``, which reads the whole
+matrix into memory, and copies the file into an h5ad a band of cells at a
+time instead. Cell Ranger stores each cell's counts together, so this is one
+read of the file and no scratch copy:
+
+.. code-block:: python
+
+   counts = cx.read_10x_h5(
+       "data/filtered_feature_bc_matrix.h5",
+       output_path="data/counts.h5ad",
+   )
+
+``gex_only``, ``var_names`` and ``make_unique`` work as in
+:func:`crispyx.read_10x_mtx`; ``genome`` keeps one genome's features.
+``var`` also carries the file's other feature columns: ``genome``, and for
+guides ``target_gene_id`` and ``target_gene_name`` from the feature
+reference. To call guides and keep the genes from one library:
+
+.. code-block:: python
+
+   combined = cx.read_10x_h5("data/filtered_feature_bc_matrix.h5",
+                             output_path="data/combined.h5ad", gex_only=False)
+   guide = cx.pp.assign_guides(combined, feature_type="CRISPR Guide Capture")
+   genes = (cx.load_var(combined.path)["feature_types"] == "Gene Expression").to_numpy()
+   cx.write_filtered_subset(combined.path, cell_mask=np.ones(len(guide), bool),
+                            gene_mask=genes, output_path="data/counts.h5ad")
 
 Data preparation utilities
 --------------------------

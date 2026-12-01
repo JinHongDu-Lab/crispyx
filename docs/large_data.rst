@@ -196,6 +196,14 @@ B batches or strata, k principal components.
        12-byte records; O(n + g) names. The non-zeros are also written once
        to scratch files on disk.
      - Block size, band size
+   * - ``read_10x_h5``
+     - One band of cells, about 25 bytes per non-zero; O(n + g) names. No
+       scratch files.
+     - Band size
+   * - ``assign_guides``
+     - O(n) calls. CSR: one chunk of all features. CSC: the guide columns,
+       12 bytes per guide non-zero.
+     - No
    * - ``scrublet``
      - One sample's cells, run through :func:`scanpy.pp.scrublet` in memory,
        which copies them and scales a dense matrix for PCA: Scanpy's peak for

@@ -1,6 +1,27 @@
 Changelog
 =========
 
+Version 0.2.16
+--------------
+
+*Unreleased.* Cell Ranger's HDF5 files streamed into an h5ad. Guides called from a matrix that also holds the genes, on sparse counts.
+
+**Added**
+
+* ``cx.read_10x_h5``: a 10x Genomics HDF5 matrix (Cell Ranger 3 and later, probe-barcode matrices included, and Cell Ranger 2) into an h5ad file, with the names and defaults of Scanpy's ``sc.read_10x_h5`` and the ``var_names`` and ``make_unique`` of ``cx.read_10x_mtx``. Cell Ranger stores each cell's counts together, so the file is copied a band of cells at a time within ``memory_limit_gb`` (about 25 bytes per non-zero), one read and one write with no scratch files, where Scanpy holds the whole matrix. ``var`` keeps every feature column of the file (``genome``; ``target_gene_id`` and ``target_gene_name`` for guides); a probe-barcode matrix's probes go to ``var["probe_ids"]`` and its ``filtered_barcodes`` to ``obs``. The output is reused by the same call on the same file. Unsorted or repeated entries are sorted and summed; a broken ``indptr``, an index outside the features or a shape that does not match the names is an error that leaves no output.
+* ``feature_type`` in ``cx.pp.assign_guides``: the guide columns taken from a matrix that also holds other features, by ``var["feature_types"]`` (``"CRISPR Guide Capture"``), such as Cell Ranger's matrix read with ``gex_only=False``. A CSR or dense file is streamed a block of cells at a time and the guide columns sliced from each block; of a CSC file only the guide columns are read. The guide names default to the selected ``var_names``; a file without ``feature_types``, or without the type asked for, is an error naming what it has.
+
+**Changed**
+
+* ``cx.pp.assign_guides`` applies its rule to the sparse counts in one numba pass instead of densifying each block: on a Mac, a block of 4,096 cells x 8,588 guides took 0.02 ms instead of 64 ms (and 134 MiB), with the same calls. Repeated entries of a sparse input are summed first, as the dense matrix holds them.
+
+**Documentation**
+
+* :doc:`data_preparation`, "From a 10x HDF5 file": reading Cell Ranger's ``.h5``, and calling guides and keeping the genes of one library.
+* :doc:`quality_control`, "Assign guides to cells": guides among other features with ``feature_type``.
+* :doc:`large_data`, memory model: ``read_10x_h5`` and ``assign_guides``.
+* README, :doc:`comparison` and ``llms.txt`` list 10x HDF5 among the formats read.
+
 Version 0.2.15
 --------------
 

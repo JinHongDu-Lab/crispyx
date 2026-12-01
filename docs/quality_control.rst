@@ -139,6 +139,17 @@ answers below.
    cx.write_obs("data/counts.h5ad", obs)
    # then map guide names to targets: normalise_perturbation_labels(target_pattern=...)
 
+When the guide counts share a matrix with the genes, as in Cell Ranger's
+output read with ``gex_only=False``, ``feature_type`` takes the guide columns
+by ``var["feature_types"]``; the calls are indexed by the same cells:
+
+.. code-block:: python
+
+   guide = cx.pp.assign_guides("data/combined.h5ad", feature_type="CRISPR Guide Capture")
+
+The rule runs on the sparse counts. A CSR file is streamed a block of cells
+at a time; of a CSC file only the guide columns are read.
+
 Check the file before analysis
 ------------------------------
 
