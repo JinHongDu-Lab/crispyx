@@ -81,8 +81,103 @@ def test_names_and_columns_are_checked_before_any_cell_is_read(tmp_path, monkeyp
     def no_cells(*args, **kwargs):
         raise AssertionError("a block of cells was read before the names were checked")
 
-    monkeypatch.setattr(crispyx.qc, "_dominant_guide", no_cells)
+    monkeypatch.setattr(crispyx.qc, "_dominant_guide_csr", no_cells)
     with pytest.raises(ValueError, match="2 guide names for 3 columns"):
         cx.pp.assign_guides(path, ["a", "b"], verbose=False)
     with pytest.raises(ValueError, match="no guide columns"):
         cx.pp.assign_guides(UMIS[:, :0], [], verbose=False)
+
+
+# --- the sparse rule against the dense one --------------------------------------
+
+
+def _dense_rule(counts, *, min_umi, min_ratio):
+    """The rule on a dense block, as crispyx computed it before 0.2.16."""
+    counts = np.asarray(counts)
+    if counts.shape[1] == 1:
+        top, second, idx = counts[:, 0], np.zeros(len(counts), counts.dtype), np.zeros(len(counts), np.int64)
+    else:
+        part = np.partition(counts, counts.shape[1] - 2, axis=1)
+        top, second, idx = part[:, -1], part[:, -2], counts.argmax(axis=1)
+    ok = (top >= min_umi) & (top >= min_ratio * second) & (top > second)
+    return np.where(ok, idx, -1)
+
+
+def _random_umis(rng, n, g, density, dtype):
+    x = sp.random(n, g, density=density, format="csr", random_state=rng,
+                  data_rvs=lambda k: rng.integers(1, 8, k)).astype(dtype)
+    return x
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int32])
+@pytest.mark.parametrize("g", [1, 2, 7, 60])
+def test_sparse_rule_matches_the_dense_rule(dtype, g):
+    from crispyx.qc import _guide_calls
+
+    rng = np.random.default_rng(g)
+    for density in (0.0, 0.05, 0.3, 1.0):  # rows with no, one and many non-zeros; ties at top and second
+        x = _random_umis(rng, 300, g, density, dtype)
+        for min_umi, min_ratio in ((1, 1.0), (3, 2.0), (2, 1.5)):
+            want = _dense_rule(x.toarray(), min_umi=min_umi, min_ratio=min_ratio)
+            assert np.array_equal(_guide_calls(x, min_umi=min_umi, min_ratio=min_ratio), want)
+            assert np.array_equal(_guide_calls(x.toarray(), min_umi=min_umi, min_ratio=min_ratio), want)
+
+
+def test_sparse_rule_sums_duplicates_and_ignores_stored_zeros():
+    from crispyx.qc import _guide_calls
+
+    # row 0: sgA stored twice (3 + 3 = 6) against sgB 4; row 1: an explicit 0 and sgC 5
+    x = sp.csr_matrix((np.array([3, 4, 3, 0, 5], np.float32), np.array([0, 1, 0, 0, 2]), np.array([0, 3, 5])),
+                      shape=(2, 3))
+    assert not x.has_canonical_format
+    data_before = x.data.copy()
+    assert _guide_calls(x, min_umi=3, min_ratio=1.5).tolist() == [0, 2]
+    assert np.array_equal(x.data, data_before)  # the caller's matrix is untouched
+
+
+# --- guides among other features (feature_type) ---------------------------------
+
+GENES = ["G1", "G2", "G3", "G4"]
+
+
+def _combined():
+    """GENES then GUIDES interleaved with a gene, as a combined var."""
+    rng = np.random.default_rng(0)
+    genes = rng.poisson(2, (len(UMIS), len(GENES))).astype(np.float32)
+    # columns: G1 sgA G2 G3 sgB G4 sgC
+    order = ["G1", "sgA", "G2", "G3", "sgB", "G4", "sgC"]
+    values = {**{g: genes[:, i] for i, g in enumerate(GENES)}, **{s: UMIS[:, i] for i, s in enumerate(GUIDES)}}
+    x = np.column_stack([values[c] for c in order])
+    var = pd.DataFrame({"feature_types": ["CRISPR Guide Capture" if c.startswith("sg") else "Gene Expression"
+                                          for c in order]}, index=order)
+    return ad.AnnData(x, obs=pd.DataFrame(index=[f"c{i}" for i in range(len(UMIS))]), var=var)
+
+
+@pytest.mark.parametrize("storage", ["csr", "csc", "dense"])
+@pytest.mark.parametrize("chunk_size", [1, 3, 100])
+def test_feature_type_on_a_combined_file(tmp_path, storage, chunk_size):
+    a = _combined()
+    if storage != "dense":
+        a.X = sp.csr_matrix(a.X) if storage == "csr" else sp.csc_matrix(a.X)
+    path = tmp_path / f"combined_{storage}.h5ad"
+    a.write(path)
+    got = cx.pp.assign_guides(path, feature_type="CRISPR Guide Capture", chunk_size=chunk_size, verbose=False)
+    assert list(got.index) == list(a.obs_names)
+    _check(got)
+    _check(cx.pp.assign_guides(a, feature_type="CRISPR Guide Capture", chunk_size=chunk_size, verbose=False))
+    renamed = cx.pp.assign_guides(path, ["x", "y", "z"], feature_type="CRISPR Guide Capture", verbose=False)
+    assert renamed.iloc[0] == "x" and renamed.iloc[-1] == "z"
+
+
+def test_feature_type_errors(tmp_path):
+    a = _combined()
+    with pytest.raises(ValueError, match="present: 'Gene Expression', 'CRISPR Guide Capture'"):
+        cx.pp.assign_guides(a, feature_type="Antibody Capture", verbose=False)
+    with pytest.raises(ValueError, match="2 guide names for 3 columns"):
+        cx.pp.assign_guides(a, ["a", "b"], feature_type="CRISPR Guide Capture", verbose=False)
+    with pytest.raises(ValueError, match="a bare array has no var"):
+        cx.pp.assign_guides(UMIS, GUIDES, feature_type="CRISPR Guide Capture", verbose=False)
+    path = tmp_path / "no_types.h5ad"
+    ad.AnnData(sp.csr_matrix(UMIS), var=pd.DataFrame(index=GUIDES)).write(path)
+    with pytest.raises(ValueError, match="cx.write_var"):
+        cx.pp.assign_guides(path, feature_type="CRISPR Guide Capture", verbose=False)
