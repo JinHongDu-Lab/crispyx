@@ -2019,7 +2019,9 @@ def _selected_columns(matrix, columns: np.ndarray) -> sp.csr_matrix:
     """Every row of the backed ``matrix`` at ``columns`` (in that order), as
     CSR, read on its fast axis: a CSR or dense matrix a row chunk at a time
     keeping those columns, a CSC one only in the column blocks that hold
-    one. Memory: the result and one chunk."""
+    one. Memory: the result and one chunk for a CSR or dense matrix; for a
+    CSC one, the column blocks and their stacked copy, then that copy and
+    the CSR result."""
     columns = np.asarray(columns, dtype=np.int64)
     n_obs, n_vars = matrix.shape
     if n_obs == 0:  # no chunks to stack
@@ -2039,7 +2041,11 @@ def _selected_columns(matrix, columns: np.ndarray) -> sp.csr_matrix:
             convert_to_dense=False, selected=selected,
         )
     ]
-    return sp.hstack(parts, format="csc")[:, np.searchsorted(held, columns)].tocsr()
+    held_columns = sp.hstack(parts, format="csc")
+    del parts
+    if not np.array_equal(held, columns):
+        held_columns = held_columns[:, np.searchsorted(held, columns)]
+    return held_columns.tocsr()
 
 
 def _segment_blocks(segment: _RowSegment, chunk_size: int) -> Iterator[Any]:
@@ -5413,9 +5419,10 @@ def read_10x_mtx(
         column; the IDs go to ``var["gene_ids"]``) or by their IDs (its
         first; the symbols go to ``var["gene_symbols"]``).
     make_unique
-        Make gene symbols unique by appending ``-1``, ``-2``, ... to repeats
-        (:func:`anndata.utils.make_index_unique`). Sum the repeats instead
-        with :func:`collapse_genes` when they are one gene.
+        Make the names unique by appending ``-1``, ``-2``, ... to repeats
+        (:func:`anndata.utils.make_index_unique`), over every feature before
+        ``gex_only`` drops any. Sum the repeats instead with
+        :func:`collapse_genes` when they are one gene.
     gex_only
         Keep only the rows whose feature type (the table's third column,
         stored as ``var["feature_types"]``) is ``Gene Expression``. With
@@ -5456,7 +5463,7 @@ def read_10x_mtx(
         obs = pd.DataFrame(index=pd.Index(barcodes[0].to_numpy(), dtype=str))
         by_symbol = features.shape[1] == 1 or var_names == "gene_symbols"
         index = pd.Index(features[min(features.shape[1] - 1, 1 if by_symbol else 0)].to_numpy(), dtype=str)
-        var = pd.DataFrame(index=ad.utils.make_index_unique(index) if make_unique and by_symbol else index)
+        var = pd.DataFrame(index=ad.utils.make_index_unique(index) if make_unique else index)
         if features.shape[1] > 1:
             other, column = ("gene_ids", 0) if by_symbol else ("gene_symbols", 1)
             var[other] = features[column].to_numpy()
@@ -5528,11 +5535,11 @@ def _10x_h5_names(
 
     by_symbol = var_names == "gene_symbols"
     index = pd.Index(symbols if by_symbol else columns.pop("gene_ids"), dtype=str)
+    if make_unique:  # over every feature, before any is dropped, as read_10x_mtx
+        index = ad.utils.make_index_unique(index)
     if not by_symbol:
         columns = {"gene_symbols": symbols, **columns}
     var = pd.DataFrame({key: values[keep] for key, values in columns.items()}, index=index[keep])
-    if make_unique and by_symbol:
-        var.index = ad.utils.make_index_unique(var.index)
     obs = pd.DataFrame(index=pd.Index(_h5_strings(group["barcodes"]), dtype=str))
     if "filtered_barcodes" in group:
         obs["filtered_barcodes"] = group["filtered_barcodes"][()].astype(bool)

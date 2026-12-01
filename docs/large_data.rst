@@ -202,7 +202,7 @@ B batches or strata, k principal components.
      - Band size
    * - ``assign_guides``
      - O(n) calls. CSR: one chunk of all features. CSC: the guide columns,
-       12 bytes per guide non-zero.
+       about 24 bytes per guide non-zero.
      - No
    * - ``scrublet``
      - One sample's cells, run through :func:`scanpy.pp.scrublet` in memory,

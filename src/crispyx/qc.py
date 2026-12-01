@@ -2632,7 +2632,9 @@ def assign_guides(
         ``X`` also holds other features, such as Cell Ranger's matrix read
         with ``gex_only=False``. A CSR or dense h5ad is streamed in blocks of
         ``chunk_size`` cells; of a CSC one only the guide columns are read,
-        and held (12 bytes per non-zero).
+        and held (about 24 bytes per guide non-zero at the conversion to
+        CSR). An in-memory CSC matrix is converted to CSR once, its guide
+        columns only.
     guide_names
         The guides, one per guide column. Required for a bare array; taken
         from ``var_names`` otherwise.
@@ -2703,6 +2705,8 @@ def assign_guides(
             matrix = guide_counts
             index = pd.RangeIndex(matrix.shape[0])
             columns, names = guides_of(pd.DataFrame(index=pd.RangeIndex(matrix.shape[1])), matrix.shape[1])
+        if sp.issparse(matrix) and matrix.format == "csc":  # a row slice of CSC scans every non-zero
+            matrix, columns = (matrix if columns is None else matrix[:, columns]).tocsr(), None
         calls = np.empty(matrix.shape[0], dtype=np.int64)
         for start in _releasing(range(0, matrix.shape[0], chunk_size)):
             block = matrix[start:start + chunk_size]

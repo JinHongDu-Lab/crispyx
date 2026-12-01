@@ -181,3 +181,18 @@ def test_feature_type_errors(tmp_path):
     ad.AnnData(sp.csr_matrix(UMIS), var=pd.DataFrame(index=GUIDES)).write(path)
     with pytest.raises(ValueError, match="cx.write_var"):
         cx.pp.assign_guides(path, feature_type="CRISPR Guide Capture", verbose=False)
+
+
+def test_columns_of_a_csc_file_come_in_the_order_asked(tmp_path):
+    from crispyx.data import _selected_columns, read_backed
+
+    x = sp.random(40, 12, density=0.3, format="csc", random_state=0, dtype=np.float32)
+    path = tmp_path / "c.h5ad"
+    ad.AnnData(x).write(path)
+    backed = read_backed(path)
+    try:
+        for columns in (np.arange(12), np.array([7, 2, 9, 2])):
+            got = _selected_columns(backed.X, columns)
+            assert got.format == "csr" and np.array_equal(got.toarray(), x.toarray()[:, columns])
+    finally:
+        backed.file.close()

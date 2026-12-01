@@ -116,6 +116,14 @@ def test_probe_barcode_matrix_matches_scanpy(tmp_path):
     assert "probe_ids" in ours.var and "filtered_barcodes" in ours.obs
 
 
+def test_probe_matrix_gene_ids_made_unique(tmp_path):
+    path = _write_v3(tmp_path / "m.h5", _counts(1), probes=True)  # two probes per gene
+    ids = _read(path, tmp_path / "i.h5ad", var_names="gene_ids")
+    assert ids.var_names.is_unique and list(ids.var_names[:4]) == ["ENSG0000", "ENSG0000-1", "ENSG0001", "ENSG0001-1"]
+    kept = _read(path, tmp_path / "k.h5ad", var_names="gene_ids", make_unique=False)
+    assert list(kept.var_names[:2]) == ["ENSG0000", "ENSG0000"]
+
+
 def test_v2_matches_scanpy(tmp_path):
     one = _write_v2(tmp_path / "one.h5", {"GRCh38": _counts(2, n_features=N_GENES)})
     _same_as_scanpy(_read(one, tmp_path / "one.h5ad", make_unique=False), sc.read_10x_h5(one))
@@ -141,11 +149,13 @@ def test_same_as_read_10x_mtx_of_the_same_library(tmp_path):
     from scipy.io import mmwrite
 
     counts = _counts(5)
-    path = _write_v3(tmp_path / "m.h5", counts)
+    features = _features()  # an antibody named as the gene after it: G1-1 in both readers, whatever gex_only drops
+    features["feature_type"] = ["Antibody Capture", *features["feature_type"][1:]]
+    features["name"] = ["G1", *features["name"][1:]]
+    path = _write_v3(tmp_path / "m.h5", counts, features=features)
     folder = tmp_path / "mex"
     folder.mkdir()
     mmwrite(folder / "matrix.mtx", sp.coo_matrix(counts))
-    features = _features()
     pd.DataFrame({k: features[k] for k in ("id", "name", "feature_type")}).to_csv(
         folder / "features.tsv", sep="\t", header=False, index=False)
     pd.Series([f"BC{c:03d}-1" for c in range(N_CELLS)]).to_csv(folder / "barcodes.tsv", header=False, index=False)
@@ -155,8 +165,13 @@ def test_same_as_read_10x_mtx_of_the_same_library(tmp_path):
                                            verbose=False).path)
         assert np.array_equal(ours.X.toarray(), mtx.X.toarray())
         assert list(ours.obs_names) == list(mtx.obs_names) and list(ours.var_names) == list(mtx.var_names)
+        assert "G1-1" in ours.var_names
         for column in mtx.var.columns:
             assert list(ours.var[column]) == list(mtx.var[column])
+    for var_names in ("gene_symbols", "gene_ids"):
+        mtx = ad.read_h5ad(cx.read_10x_mtx(folder, output_path=tmp_path / f"mtx_{var_names}.h5ad", var_names=var_names,
+                                           verbose=False).path)
+        assert list(_read(path, tmp_path / f"h5_{var_names}.h5ad", var_names=var_names).var_names) == list(mtx.var_names)
 
 
 def test_bands_give_the_same_file(tmp_path, monkeypatch):
