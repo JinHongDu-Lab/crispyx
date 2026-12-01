@@ -79,6 +79,37 @@ def test_cell_cycle_matches_scanpy(tmp_path, fmt):
     assert set(obs["phase"]) == {"G1", "S", "G2M"}
 
 
+def test_shipped_cell_cycle_genes():
+    genes = cx.cell_cycle_genes()
+    assert list(genes) == ["S", "G2M"] and (len(genes["S"]), len(genes["G2M"])) == (43, 54)
+    assert genes["S"][:3] == ["MCM5", "PCNA", "TYMS"] and genes["G2M"][-1] == "CENPA"
+    assert not set(genes["S"]) & set(genes["G2M"])
+    assert "PIMREG" in genes["G2M"] and "FAM64A" not in genes["G2M"]  # the 2019 symbols
+
+
+def test_cell_cycle_scores_the_shipped_genes_by_default(tmp_path):
+    genes = cx.cell_cycle_genes()
+    path, adata = _lognorm(tmp_path)
+    present = [g for g in genes["S"] + genes["G2M"] if g != "UBR7"]  # one S gene not measured
+    names = present + [f"g{j}" for j in range(adata.n_vars - len(present))]
+    adata.var_names = names
+    cx.write_var(path, cx.load_var(path).set_axis(names))
+    expected = adata.copy()
+    sc.tl.score_genes_cell_cycle(expected, s_genes=genes["S"], g2m_genes=genes["G2M"])
+    with pytest.warns(UserWarning, match=r"1 genes of 'S_score' are not in var_names and are ignored: UBR7"):
+        cx.tl.score_genes_cell_cycle(path, verbose=False)
+    obs = cx.load_obs(path)
+    np.testing.assert_allclose(obs[["S_score", "G2M_score"]], expected.obs[["S_score", "G2M_score"]], rtol=1e-12,
+                               atol=1e-12)
+    assert (obs["phase"].astype(str).to_numpy() == expected.obs["phase"].to_numpy()).all()
+
+
+def test_the_default_human_genes_on_other_identifiers_say_so(tmp_path):
+    path, _ = _lognorm(tmp_path)  # var_names g0, g1, ...: none of the human symbols
+    with pytest.raises(ValueError, match=r"the default lists are human gene symbols .* pass s_genes and g2m_genes"):
+        cx.tl.score_genes_cell_cycle(path, verbose=False)
+
+
 def test_csc_reads_only_the_gene_blocks_with_scored_genes(tmp_path, monkeypatch):
     from crispyx import score
 

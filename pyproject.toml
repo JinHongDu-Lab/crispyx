@@ -44,6 +44,7 @@ dependencies = [
     "joblib>=1.4",
     "scikit-learn>=1.0",
     "scikit-misc>=0.1.4",
+    "threadpoolctl>=2.0",  # threadpool_limits(user_api="blas")
     "scanpy>=1.11",  # sc.tl.umap(key_added=); sc.pp.scrublet, sc.tl.leiden(flavor="igraph") since 1.10
     "seaborn>=0.12",
     "matplotlib>=3.5",
@@ -89,7 +90,7 @@ version = {attr = "crispyx._version.__version__"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-crispyx = ["py.typed"]
+crispyx = ["py.typed", "resources/*.tsv"]
 
 [tool.pytest.ini_options]
 addopts = "-q"

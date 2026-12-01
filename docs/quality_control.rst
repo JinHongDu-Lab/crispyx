@@ -1,7 +1,7 @@
 Quality control and dimension reduction
 =======================================
 
-Filtering cells, perturbations and genes, selecting highly variable genes, embedding cells, scoring gene sets and inferring copy number, all streamed from disk. Normalisation is part of these steps; :doc:`large_data` covers the storage formats they prefer.
+Filtering cells, perturbations and genes, selecting highly variable genes, embedding cells, scoring gene sets, finding expression programmes shared by samples and inferring copy number, all streamed from disk. Normalisation is part of these steps; :doc:`large_data` covers the storage formats they prefer.
 
 
 Quality control
@@ -335,6 +335,19 @@ two ``seurat_v3`` flavors differ only in how they rank genes across samples:
    * - ``"seurat_v3_paper"``
      - number of samples, then median rank (Seurat's ``SelectIntegrationFeatures``)
 
+**Small samples.** A gene's mean over ``n`` cells is its total count over
+``n``, so in a sample of a few hundred cells the means take few distinct
+values, and many genes share the lowest ones (a single count in one cell).
+A LOESS neighbourhood whose edge cuts such a tie gives it no weight, and the
+fit at ``span=0.3`` can be near-singular: skmisc, which Scanpy and crispyx
+use, raises there, where R's ``loess`` (Seurat's) warns and fits. crispyx
+then refits that sample alone at ``span`` + 0.05, + 0.10, ... up to 1, keeps
+the first fit, and warns with the sample and the span used. The other samples
+keep ``span``, so wherever Scanpy succeeds the result is Scanpy's. A wider
+span changes few genes: on simulated counts (3,000 genes, mostly lowly
+expressed), a sample of 120 cells fits first at span 0.5, and in one of
+2,000 cells the top 500 genes at spans 0.3 and 0.5 share 97%.
+
 .. _quality-control-pca:
 
 Dimension reduction
@@ -475,7 +488,11 @@ Gene-set scores and cell-cycle phase
 expression of the set less its mean over reference genes of matched
 expression, drawn from bins of the genes' means (Seurat's method, with
 Scanpy's arguments, defaults and scores). :func:`crispyx.tl.score_genes_cell_cycle`
-scores the S and G2/M genes the same way and assigns ``phase``. Both read
+scores the S and G2/M genes the same way and assigns ``phase``; without
+lists it scores the human ones crispyx ships, Tirosh et al.'s (2016) with
+the symbols Seurat updated in 2019 (:func:`crispyx.cell_cycle_genes`; genes
+not in ``var_names`` are left out with a warning; for another organism, pass
+its own lists). Both read
 the log-normalised file twice, whatever the number of sets: the genes'
 means, then each cell's mean over the scored and reference genes (on CSC,
 only the gene blocks that hold them).
@@ -483,7 +500,7 @@ only the gene blocks that hold them).
 .. code-block:: python
 
    cx.tl.score_genes("lognorm.h5ad", ["HBG1", "HBG2", "GATA1"], score_name="erythroid")
-   cx.tl.score_genes_cell_cycle("lognorm.h5ad", s_genes=s_genes, g2m_genes=g2m_genes)
+   cx.tl.score_genes_cell_cycle("lognorm.h5ad")  # cx.cell_cycle_genes(): {"S": [...], "G2M": [...]}
    # obs: erythroid, S_score, G2M_score, phase
 
 The reference genes depend on how the genes rank by mean. crispyx sums in
@@ -495,6 +512,55 @@ In a screen, a perturbation that slows or speeds the cell cycle shifts the
 expression of every cycling gene: compare ``phase`` across perturbations
 (e.g. by pseudo-bulk of the scores) before reading such genes as its
 targets.
+
+Expression programmes shared by samples
+---------------------------------------
+
+Cells of one sample vary along a few programmes (cycling, stress, hypoxia,
+an interferon response, a differentiation state), and the programmes that
+recur across samples (patients, cell lines, screens) are the ones worth
+naming. :func:`crispyx.tl.nmf_programs` factorises each sample's expression
+with non-negative matrix factorisation (NMF) at several ranks, and
+:func:`crispyx.tl.meta_programs` keeps the programmes that recur and
+clusters them into meta-programmes, as Gavish et al. (Nature, 2023) did
+across a thousand tumours:
+
+.. code-block:: python
+
+   programs = cx.tl.nmf_programs("lognorm.h5ad", batch_key="sample_id", cell_mask=malignant)
+   genes, members = cx.tl.meta_programs(programs)
+   for mp, g in genes.groupby("meta_program"):
+       cx.tl.score_genes("lognorm.h5ad", g["gene"].tolist(), score_name=mp)
+
+Per sample, its 7,000 genes of highest mean are centred on their means and
+negative values set to 0, so only expression above a gene's mean is
+factorised (Kinker et al., Nature Genetics, 2020), at ranks 4 to 9; each
+component is a programme, summarised by its 50 genes of highest score.
+A programme is kept when it recurs at another rank of its sample (35 of
+50 genes), shares 10 genes with a programme of another sample, and is not
+redundant with one kept before it; programmes are then clustered greedily
+(a founder sharing 10 genes with more than 5 others, then the programme
+sharing most genes with the meta-programme's 50 joins, and those genes are
+updated), following the authors' published code (MIT licence).
+
+Centring keeps the matrix sparse: a value at or below its gene's mean,
+zeros included, becomes 0. crispyx factorises it without densifying it,
+by its own NMF (hierarchical alternating least squares from an NNDSVDa
+start, Frobenius loss, as scikit-learn's ``solver="cd"``, which reaches
+the same solution from the same start), in numba kernels that run the
+samples' fits in parallel threads. The matrix is read twice: the samples'
+gene means, then as many samples at a time as ``memory_limit_gb`` holds
+(8 bytes per value above its gene's mean), so memory follows the largest
+samples, not the file. On a Linux server, 24,350 cells in 109 samples (an
+HCT116 screen's batches, 130-286 cells each) at ranks 4-9 took 44 s, or
+55 s within ``memory_limit_gb=1`` (peak 0.80 GB), where scikit-learn's NMF
+on each sample of the file held in memory took 1,105 s (peak 1.39 GB);
+their programmes share 50 of 50 top genes (median; 49 at the 10th
+percentile). Gavish et al. used the R NMF package's ``snmf/r``
+with 10 random starts, so programmes agree with theirs in kind, not gene
+for gene; the meta-programmes of a programme table are those of the
+authors' code (checked on simulated programmes: the same programmes kept,
+the same meta-programmes, genes in the same order).
 
 Copy-number profiles
 --------------------
@@ -600,7 +666,8 @@ profiles that are constant between breakpoints, and calls each cell
    cx.tl.copykat("counts.h5ad", reference_key="cell_type", reference_cat=["T cell", "B cell"],
                  batch_key="sample_id", groupby="leiden")
    # obs["copykat_pred"]; obsm["X_copykat"]: cells x windows of 25 genes;
-   # uns["copykat"]: windows, each sample's segments, the two clusters and their shares of reference cells
+   # uns["copykat"]: windows, each sample's segments, the two clusters and their shares of reference cells,
+   #   the check of each split (clusters["genome_share"], ["aneuploid_found"]), its reference_groups and cutoff
    cx.tl.cnv_summary("counts.h5ad", "leiden", batch_key="sample_id", use_rep="copykat")
    cx.pl.chromosome_heatmap("counts.h5ad", "leiden", batch="S1", batch_key="sample_id", use_rep="copykat")
 
@@ -631,6 +698,10 @@ profiles that are constant between breakpoints, and calls each cell
    * - Call
      - A batch's cells cut in two clusters (Ward linkage, Euclidean
        distance); the one richer in reference cells is ``diploid``.
+   * - Check (crispyx's)
+     - The aneuploid cluster must differ from the batch's reference cells
+       over more of the genome than groups of reference cells differ from
+       each other; otherwise every cell of the batch is ``diploid``.
 
 It is written from the publication, not from the R package (whose GPL-2
 licence does not allow its code in crispyx): where the paper gives no
@@ -638,7 +709,7 @@ value (the smoothing variances, the Gamma prior, how groups for the
 breakpoints are formed), the docstring states crispyx's choice, and results
 agree with CopyKAT's in kind, not to the digit. On simulated counts (1,500
 cells, 12,000 genes; chromosomes and arms gained or lost in two subclones,
-40% normal cells) CopyKAT 1.2.5 and crispyx gave every cell the same call;
+40% normal cells) CopyKAT 1.2.5 and crispyx 0.2.14 gave every cell the same call;
 the tumour groups' mean profiles correlate at 0.98 with a slope of 1.04 to
 1.07, a tumour cell's profile at 0.90 (median); CopyKAT took 238 s on four
 cores, crispyx 0.8 s. Real tumours have not been compared. Two differences
@@ -650,3 +721,37 @@ there is one cut in two: a subclone far from the rest of a tumour can fall
 on the diploid side, which a summary by cluster shows. The counts are read
 twice; the smoothed values go to a scratch file (4 bytes per cell and kept
 gene).
+
+**Is the split copy number?** The cut in two is made whether or not a sample
+has a tumour, and differences in expression between cell types survive the
+smoothing, so in a sample without one (or with a tumour that differs little
+from normal cells) the two clusters can be cell types, the reference cells
+on both sides. A test on the reference cells' share of each cluster cannot
+tell: the reference is itself a set of cell types, so a split along cell
+type concentrates it too. crispyx checks the split against the reference
+cells instead. The ``groupby`` groups of the reference cells (at least
+``min_group_cells`` each, all samples pooled) measure how far normal cell
+types differ: per window, the largest difference between a group's mean and
+that of its sample's other reference cells is the limit (both share the
+sample's baseline, so the difference does not depend on it), and the largest
+share of the genome one group has beyond the other groups' limit is the
+cut-off. A sample whose aneuploid cluster differs from its reference cells
+beyond the limit over no more of the genome than that is called all
+``diploid``, with a warning, as is one whose aneuploid cluster is smaller
+than ``min_group_cells`` (its mean is noisier than any reference group's,
+so the limit does not apply to it); ``uns["copykat"]["clusters"]`` has the share and
+the verdict, ``reference_groups`` and ``cutoff`` the measure. With ``k``
+groups, a cluster without a change that differs from the reference as a group
+of reference cells does passes with probability about ``1 / (k + 1)``, so the
+check needs 9 groups (10%) and is skipped below that, with a warning: cluster
+the cells (``leiden``) rather than label cell types to have more. The cut-off
+is the largest group's, so one group far from the rest (doublets, a distant
+cell type) can raise it until tumours that change less of their genome are
+called diploid: a cut-off above 0.25 is warned about, naming that group and
+the next one's share, to leave it out of the reference if it does not
+belong. On simulated
+counts (nine normal cell types of 100 cells, all the reference, and 400 cells
+of another type, each type with its own expression program) the other type
+was called aneuploid in 6 of 6 draws with chromosome gains and losses
+(genome share 0.33-0.40 against cut-offs of 0.14-0.20) and in none of 6
+without (0-0.09), where the cut alone splits the cells by type.

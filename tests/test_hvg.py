@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import anndata as ad
@@ -619,3 +620,98 @@ def test_batch_key_writes_scanpy_columns_and_checks_batches(tmp_path):
     mask[-1] = True
     with pytest.raises(ValueError, match="'b2' has fewer than 2 cells"):
         highly_variable_genes(path, n_top_genes=15, batch_key="sample", cell_mask=mask, verbose=False)
+
+
+def _small_batch_counts(tmp_path, *, large: bool = False) -> Path:
+    """Negative-binomial counts of mostly lowly expressed genes: 120 cells in
+    batch ``small``, whose means take so few distinct values that the LOESS
+    fit is near-singular at span 0.3, and with ``large`` 2,000 cells in
+    batch ``large``, whose fit is not."""
+    def counts(n):
+        rng = np.random.default_rng(0)
+        mu = np.exp(rng.normal(-3.5, 1.6, 3000))
+        return rng.negative_binomial(2, 2 / (2 + mu[None, :]), size=(n, 3000)).astype(np.float32)
+
+    sizes = {"small": 120, **({"large": 2000} if large else {})}
+    X = np.vstack([counts(n) for n in sizes.values()])
+    obs = pd.DataFrame({"batch": np.repeat(list(sizes), list(sizes.values()))},
+                       index=[f"c{i}" for i in range(len(X))])
+    path = Path(tmp_path) / "small_batch.h5ad"
+    ad.AnnData(sp.csr_matrix(X), obs=obs, var=pd.DataFrame(index=[f"g{i}" for i in range(3000)])).write_h5ad(path)
+    return path
+
+
+@pytest.mark.parametrize("flavor", ["seurat_v3", "seurat_v3_paper"])
+def test_seurat_v3_widens_the_span_of_a_near_singular_fit(tmp_path, flavor):
+    path = _small_batch_counts(tmp_path)
+    kwargs = dict(flavor=flavor, n_top_genes=500, cell_mask=None, inplace=False, verbose=False)
+    with pytest.raises(ValueError, match="near singularities"):  # where Scanpy stops
+        sc.pp.highly_variable_genes(ad.read_h5ad(path), flavor=flavor, n_top_genes=500, span=0.3)
+    with pytest.warns(UserWarning, match=r"near-singular at span=0\.3, as in small batches .*fitted at span 0\.5$"):
+        got = highly_variable_genes(path, **kwargs)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        expected = highly_variable_genes(path, span=0.5, **kwargs)
+    assert not any("LOESS" in str(w.message) for w in record)  # the span the warning names fits as asked
+    pd.testing.assert_frame_equal(got, expected)
+    assert got["highly_variable"].sum() == 500
+
+
+def test_seurat_v3_widens_the_span_of_the_failing_batch_alone(tmp_path):
+    path = _small_batch_counts(tmp_path, large=True)
+    batch = ad.read_h5ad(path, backed="r").obs["batch"].to_numpy()
+    kwargs = dict(n_top_genes=500, inplace=False, verbose=False)
+    with pytest.warns(UserWarning, match=r"\(1 of 2 batches\).*fitted at span 0\.5 in batch 'small'$"):
+        got = highly_variable_genes(path, batch_key="batch", cell_mask=None, **kwargs)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        large = highly_variable_genes(path, cell_mask=batch == "large", **kwargs)  # at span 0.3
+        small = highly_variable_genes(path, cell_mask=batch == "small", span=0.5, **kwargs)
+    assert not any("LOESS" in str(w.message) for w in record)
+    np.testing.assert_allclose(got["variances_norm"], (large["variances_norm"] + small["variances_norm"]) / 2)
+
+
+def test_span_must_be_positive_and_a_wide_one_is_tried_alone(tmp_path):
+    path = _small_batch_counts(tmp_path)
+    with pytest.raises(ValueError, match="span must be positive"):
+        highly_variable_genes(path, n_top_genes=100, span=0, cell_mask=None, verbose=False)
+    X = np.zeros((100, 1000), dtype=np.float32)  # two distinct means: no span fits
+    X[np.arange(1000) % 100, np.arange(1000)] = np.where(np.arange(1000) < 600, 1, 2)
+    flat = tmp_path / "flat.h5ad"
+    ad.AnnData(sp.csr_matrix(X), obs=pd.DataFrame(index=[f"c{i}" for i in range(100)]),
+               var=pd.DataFrame(index=[f"g{j}" for j in range(1000)])).write_h5ad(flat)
+    with pytest.raises(ValueError, match=r"failed at span 1\.5 \(100 cells"):
+        highly_variable_genes(flat, n_top_genes=100, span=1.5, cell_mask=None, verbose=False)
+
+
+def test_the_span_ladder_ends_at_one(monkeypatch):
+    import skmisc.loess
+
+    from crispyx import hvg
+
+    tried = []
+
+    class Loess:  # fits at span 1 alone
+        def __init__(self, x, y, *, span, **kwargs):
+            tried.append(span)
+            self.span, self.outputs = span, type("Outputs", (), {"fitted_values": y})
+
+        def fit(self):
+            if self.span < 1.0:
+                raise ValueError(b"near singularities")
+
+    monkeypatch.setattr(skmisc.loess, "loess", Loess)
+    _, used = hvg._fit_loess(np.arange(5.0), np.arange(5.0), 0.33)
+    assert used == 1.0 and tried[0] == 0.33 and tried[-2] == pytest.approx(0.98) and len(tried) == 15
+
+
+def test_seurat_v3_fit_that_fails_at_every_span_names_the_batch(tmp_path):
+    # The non-constant genes have one of two means: no quadratic fits two points.
+    X = np.zeros((100, 1000), dtype=np.float32)
+    X[np.arange(1000) % 100, np.arange(1000)] = np.where(np.arange(1000) < 600, 1, 2)
+    obs = pd.DataFrame({"batch": ["b1"] * 100}, index=[f"c{i}" for i in range(100)])
+    path = Path(tmp_path) / "two_means.h5ad"
+    ad.AnnData(sp.csr_matrix(X), obs=obs, var=pd.DataFrame(index=[f"g{i}" for i in range(1000)])).write_h5ad(path)
+    with pytest.raises(ValueError, match=r"failed at every span from 0\.3 to 1 in batch 'b1' \(100 cells, "
+                                         r"1,000 non-constant genes\): .*mean_dispersion"):
+        highly_variable_genes(path, n_top_genes=100, batch_key="batch", cell_mask=None, verbose=False)
