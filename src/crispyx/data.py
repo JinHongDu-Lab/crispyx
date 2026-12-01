@@ -5473,6 +5473,211 @@ def read_10x_mtx(
     )
 
 
+_10X_MATRIX_KEYS = {"data", "indices", "indptr", "shape", "barcodes"}
+
+
+def _h5_strings(dataset: h5py.Dataset) -> np.ndarray:
+    """A string dataset of a 10x HDF5 file, decoded."""
+    return np.asarray(dataset.asstr()[()], dtype=object)
+
+
+def _10x_h5_names(
+    f: h5py.File, name: str, path: Path, *, genome: str | None, gex_only: bool,
+    var_names: str, make_unique: bool,
+) -> tuple[h5py.Group, pd.DataFrame, pd.DataFrame, np.ndarray]:
+    """The matrix group of the open 10x HDF5 file ``f``, its ``obs``, the
+    ``var`` of the kept features and the mask of those features."""
+    if "matrix" in f:  # Cell Ranger 3 and later
+        group = f["matrix"]
+        if "features" not in group:
+            raise ValueError(f"{name}: {path} has a /matrix group without features")
+        table = group["features"]
+        ids = _h5_strings(table["id"])
+        symbols = _h5_strings(table["name"])
+        columns: dict[str, np.ndarray] = {}
+        if "gene_id" in table:  # a probe-barcode (Flex) matrix: one row per probe
+            columns["gene_ids"], columns["probe_ids"] = _h5_strings(table["gene_id"]), ids
+        else:
+            columns["gene_ids"] = ids
+        columns["feature_types"] = _h5_strings(table["feature_type"])
+        for key, item in table.items():
+            if isinstance(item, h5py.Dataset) and key not in ("id", "name", "feature_type", "gene_id", "_all_tag_keys"):
+                columns[key] = _h5_strings(item) if item.dtype.kind in "SOU" else item[()]
+        keep = np.ones(len(ids), dtype=bool)
+        if genome is not None:
+            genomes = columns.get("genome", np.array([], dtype=object))
+            if genome not in set(genomes):
+                raise ValueError(f"{name}: {path} has no genome {genome!r}; it has {sorted(set(genomes))}")
+            keep &= genomes == genome
+        if gex_only:
+            keep &= columns["feature_types"] == "Gene Expression"
+            if not keep.any():
+                raise ValueError(f"{name}: {path} has no 'Gene Expression' features; gex_only=False keeps the others")
+    else:  # Cell Ranger 2: one group per genome
+        genomes = sorted(key for key, item in f.items() if isinstance(item, h5py.Group) and _10X_MATRIX_KEYS <= set(item))
+        if not genomes:
+            raise ValueError(f"{name}: {path} is not a 10x HDF5 matrix (no /matrix group, no genome group)")
+        if genome is None and len(genomes) > 1:
+            raise ValueError(f"{name}: {path} holds the genomes {genomes}; choose one with genome=")
+        if genome is not None and genome not in genomes:
+            raise ValueError(f"{name}: {path} has no genome {genome!r}; it has {genomes}")
+        group = f[genome or genomes[0]]
+        ids, symbols = _h5_strings(group["genes"]), _h5_strings(group["gene_names"])
+        columns = {"gene_ids": ids}
+        keep = np.ones(len(ids), dtype=bool)
+
+    by_symbol = var_names == "gene_symbols"
+    index = pd.Index(symbols if by_symbol else columns.pop("gene_ids"), dtype=str)
+    if not by_symbol:
+        columns = {"gene_symbols": symbols, **columns}
+    var = pd.DataFrame({key: values[keep] for key, values in columns.items()}, index=index[keep])
+    if make_unique and by_symbol:
+        var.index = ad.utils.make_index_unique(var.index)
+    obs = pd.DataFrame(index=pd.Index(_h5_strings(group["barcodes"]), dtype=str))
+    if "filtered_barcodes" in group:
+        obs["filtered_barcodes"] = group["filtered_barcodes"][()].astype(bool)
+    return group, obs, var, keep
+
+
+def read_10x_h5(
+    filename: str | Path,
+    *,
+    output_path: str | Path,
+    genome: str | None = None,
+    gex_only: bool = True,
+    var_names: Literal["gene_symbols", "gene_ids"] = "gene_symbols",
+    make_unique: bool = True,
+    memory_limit_gb: float | None = None,
+    verbose: int | bool = True,
+    force: bool = False,
+) -> "AnnData":
+    """Stream a 10x Genomics HDF5 matrix into an h5ad file, never holding it in memory.
+
+    Scanpy's ``sc.read_10x_h5`` with its names and defaults, for matrices
+    too large for memory: Cell Ranger's ``filtered_feature_bc_matrix.h5``
+    or ``raw_feature_bc_matrix.h5`` (Cell Ranger 3 and later, probe-barcode
+    matrices included) and ``filtered_gene_bc_matrices_h5.h5`` (Cell Ranger
+    2). The cells are named by the barcodes, the features as in
+    :func:`read_10x_mtx`.
+
+    Cell Ranger stores each barcode's counts together, so the file is
+    copied a band of cells at a time, in its order, without scratch files:
+    one read of the file and one write of ``output_path`` as a CSR matrix
+    of float32 counts.
+
+    ``var`` holds ``gene_ids`` (or ``gene_symbols``, with ``var_names=
+    "gene_ids"``), ``feature_types`` and every other feature column of the
+    file: ``genome``, and for guides ``pattern``, ``read``, ``sequence``,
+    ``target_gene_id`` and ``target_gene_name``. A probe-barcode matrix's
+    probes are in ``probe_ids``; its ``filtered_barcodes`` flag is a column
+    of ``obs``. Unlike Scanpy's reader, repeated gene symbols are made
+    unique by default, as :func:`read_10x_mtx` does.
+
+    The output carries crispyx's provenance: an existing output written by
+    the same call on the same file is reused (``force=True`` converts
+    again).
+
+    Parameters
+    ----------
+    filename
+        The ``.h5`` file.
+    output_path
+        The h5ad file to write.
+    genome
+        Keep only this genome's features (a Cell Ranger 2 file with several
+        genomes needs it).
+    gex_only
+        Keep only the ``Gene Expression`` features. With False, guide and
+        antibody capture stay in ``X``; call guides from the output with
+        :func:`crispyx.pp.assign_guides` (``feature_type="CRISPR Guide
+        Capture"``) and split off the genes with
+        :func:`write_filtered_subset`. A Cell Ranger 2 file has genes only.
+    var_names, make_unique
+        As in :func:`read_10x_mtx`.
+    memory_limit_gb
+        Bounds the band of cells held at once, about 25 bytes per non-zero
+        (``None``: the memory available).
+    verbose
+        Print progress.
+    force
+        Convert even when ``output_path`` holds this call's output.
+
+    Returns
+    -------
+    The output, backed.
+    """
+    name = "read_10x_h5"
+    if var_names not in ("gene_symbols", "gene_ids"):
+        raise ValueError(f"{name}: var_names must be 'gene_symbols' or 'gene_ids'; received {var_names!r}")
+    path, output_path = Path(filename), Path(output_path)
+    _refuse_overwriting_input([path], output_path)
+    fingerprint = run_fingerprint(path, params={
+        "genome": genome, "gex_only": bool(gex_only), "var_names": var_names, "make_unique": bool(make_unique),
+    })
+    if not force and reusable(output_path, "10x_h5", fingerprint, verbose):
+        return AnnData(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with h5py.File(path, "r") as f, _replace_on_success(output_path) as partial:
+        group, obs, var, keep = _10x_h5_names(
+            f, name, path, genome=genome, gex_only=gex_only, var_names=var_names, make_unique=make_unique,
+        )
+        n_features, n_cells = (int(n) for n in group["shape"][()])
+        if (n_features, n_cells) != (len(keep), len(obs)):
+            raise ValueError(f"{name}: {path} declares {n_features:,} features x {n_cells:,} barcodes but names "
+                             f"{len(keep):,} features and {len(obs):,} barcodes")
+        data, indices = group["data"], group["indices"]
+        indptr = group["indptr"][()].astype(np.int64)
+        row_nnz = np.diff(indptr)
+        if (len(indptr) != n_cells + 1 or indptr[0] != 0 or (row_nnz < 0).any()
+                or indptr[-1] != data.shape[0] or indptr[-1] != indices.shape[0]):
+            raise ValueError(f"{name}: {path} has inconsistent indptr, data and indices: the file is damaged")
+        n_genes = int(keep.sum())
+        index_dtype = np.dtype(np.int32 if n_genes <= np.iinfo(np.int32).max else np.int64)
+        gene_map = None if keep.all() else np.where(keep, np.cumsum(keep) - 1, -1).astype(index_dtype)
+        # Held per non-zero at the peak, while kept features are renumbered:
+        # the values as read, the new indices, the kept mask and its running count.
+        per_item = data.dtype.itemsize + indices.dtype.itemsize + index_dtype.itemsize + 1 + 8
+        bands = _contiguous_bands(row_nnz, per_item_bytes=per_item,
+                                  budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb, name))
+        del row_nnz
+        evict = _EvictEvery(path, partial)
+        with h5py.File(partial, "w") as h5, _create_progress_context(len(bands), name, verbose, unit="band") as pbar:
+            h5.attrs["encoding-type"], h5.attrs["encoding-version"] = "anndata", "0.1.0"
+            for lo, hi in _releasing(bands):
+                start, stop = indptr[lo], indptr[hi]
+                values, columns = data[start:stop], indices[start:stop]
+                if columns.size and (columns.min() < 0 or columns.max() >= n_features):
+                    raise ValueError(f"{name}: {path} has a feature index outside its {n_features:,} features")
+                pointers = indptr[lo:hi + 1] - start
+                if gene_map is not None:
+                    columns = gene_map[columns]
+                    kept = columns >= 0
+                    pointers = np.concatenate(([0], np.cumsum(kept)))[pointers]
+                    values = values[kept]
+                    columns = columns[kept]
+                    del kept
+                block = sp.csr_matrix(
+                    (values.astype(np.float32, copy=False), columns.astype(index_dtype, copy=False), pointers),
+                    shape=(hi - lo, n_genes),
+                )
+                del values, columns, pointers
+                if not block.has_canonical_format:
+                    block.sum_duplicates()
+                block.eliminate_zeros()
+                _append_sparse_block(h5, block)
+                evict((stop - start) * (data.dtype.itemsize + indices.dtype.itemsize) + block.data.nbytes
+                      + block.indices.nbytes)
+                del block
+                pbar.update(1)
+            write_elem(h5, "obs", obs)
+            write_elem(h5, "var", var)
+            write_elem(h5, "uns", {})
+        write_stamp(partial, stamp("10x_h5", fingerprint))
+    _messages.vprint(verbose, name, f"{path} -> {output_path}: {n_cells:,} cells x {n_genes:,} features")
+    return AnnData(output_path)
+
+
 def convert_to_csr(
     data: str | Path | "AnnData" | ad.AnnData,
     *,
