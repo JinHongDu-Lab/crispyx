@@ -78,10 +78,7 @@ def subsample(
         Exactly one must be given. ``n`` draws exactly this many items from
         every stratum; ``frac`` draws ``round(frac * pool_size)`` items,
         matching ``pandas.DataFrameGroupBy.sample(n=, frac=)`` semantics —
-        both are per-stratum quantities, not a global total. Hence pandas's
-        names rather than Scanpy's ``n_obs``/``fraction``, which count over
-        all cells; with ``groupby=None`` they are the same: ``n=`` is
-        ``sc.pp.subsample(n_obs=)`` and ``frac=`` its ``fraction=``.
+        both are per-stratum quantities, not a global total.
     groupby
         One obs column, a sequence of obs columns, or ``None`` (default).
         Defines the strata that are sampled independently of each other.

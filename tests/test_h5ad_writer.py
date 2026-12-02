@@ -144,3 +144,15 @@ def test_obs_columns_checked_and_layers_in_any_order(tmp_path):
         writer.append(x, layers={"b": 2 * x, "a": x})
     out = ad.read_h5ad(tmp_path / "w.h5ad")
     np.testing.assert_array_equal(out.layers["b"].toarray(), 2 * np.vstack([x, x]))
+
+
+def test_close_inside_the_block_and_layers_set_by_the_first_stored_block(tmp_path):
+    x = np.eye(2, N_GENES)
+    with cx.H5adWriter(tmp_path / "w.h5ad", var=_var(), verbose=False) as writer:
+        with pytest.raises(ValueError, match="obs has 1 rows"):  # nothing stored: layers not fixed
+            writer.append(x, obs=pd.DataFrame(index=["c0"]), layers={"counts": x})
+        writer.append(x, layers={"raw": x})
+        writer.close().close()
+    assert [k for k in ad.read_h5ad(tmp_path / "w.h5ad").layers if k is not None] == ["raw"]
+    with pytest.raises(ValueError, match="float16"):
+        cx.H5adWriter(tmp_path / "f.h5ad", var=_var(), dtype="float16")

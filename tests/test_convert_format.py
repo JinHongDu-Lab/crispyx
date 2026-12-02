@@ -460,3 +460,15 @@ def test_the_source_provenance_stamp_is_not_copied(tmp_path, target):
     out.close()
     with h5py.File(tmp_path / "out.h5ad", "r") as f:
         assert KEY not in f["uns"] and f["uns/note"][()] == b"kept"
+
+
+@targets
+def test_dense_float16_is_written_as_float32(tmp_path, target):
+    dense = _dense()
+    source = tmp_path / "f16.h5ad"
+    ad.AnnData(dense.astype(np.float16)).write(source)
+    out = CONVERT[target](source, output_path=tmp_path / "out.h5ad", verbose=False)
+    out.close()
+    x = ad.read_h5ad(tmp_path / "out.h5ad").X
+    assert x.dtype == np.float32
+    np.testing.assert_array_equal(x.toarray(), dense.astype(np.float16).astype(np.float32))

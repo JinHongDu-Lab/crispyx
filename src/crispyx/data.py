@@ -725,10 +725,14 @@ def _copy_h5_object(obj: h5py.Group | h5py.Dataset, dest: h5py.Group, name: str,
                                        dcpl=obj.id.get_create_plist()))
     out.attrs.update(obj.attrs)
     step = max(1, block_bytes * obj.shape[0] // obj.nbytes)
+    if obj.chunks:  # whole chunks: each compressed chunk read and written once
+        step = max(obj.chunks[0], step // obj.chunks[0] * obj.chunks[0])
+    linked = _EvictEvery(obj.file.filename)  # the file read, when a link leads out of the source
     for start in range(0, obj.shape[0], step):
         block = obj[start:start + step]
         out[start:start + step] = block
         evict(block.nbytes)
+        linked(block.nbytes)
 
 
 def _copy_extra_slots(
@@ -2059,9 +2063,9 @@ def _selected_columns(matrix, columns: np.ndarray) -> sp.csr_matrix:
     """Every row of the backed ``matrix`` at ``columns`` (in that order), as
     CSR, read on its fast axis: a CSR or dense matrix a row chunk at a time
     keeping those columns, a CSC one only in the column blocks that hold
-    one. Memory: the result and one chunk for a CSR or dense matrix; for a
-    CSC one, the column blocks and their stacked copy, then that copy and
-    the CSR result."""
+    one. Memory: about twice the result for a CSR or dense matrix (its
+    sliced chunks, then their stack); for a CSC one, the column blocks and
+    their stacked copy, then that copy and the CSR result."""
     columns = np.asarray(columns, dtype=np.int64)
     n_obs, n_vars = matrix.shape
     if n_obs == 0:  # no chunks to stack
@@ -4711,8 +4715,9 @@ def _convert_matrix(
     with _open_matrix(source_path, key) as matrix, _create_progress_context(
         n_chunks, f"{label} (pass 1)", verbose, unit="chunk"
     ) as pbar:
-        # A storage-format change must not change the values: keep the dtype.
-        value_dtype = np.dtype(matrix.dtype)
+        # A storage-format change must not change the values: keep the dtype
+        # (float16 as float32, which holds it exactly: scipy.sparse has no float16).
+        value_dtype = np.dtype(np.float32 if matrix.dtype == np.float16 else matrix.dtype)
         for slc, block in iter_matrix_chunks(None, matrix=matrix, axis=read_axis, chunk_size=chunk_size,
                                              convert_to_dense=False):
             block = _ensure_csr(block) if read_axis == 0 else sp.csc_matrix(block)
@@ -4976,6 +4981,8 @@ class H5adWriter:
         self.var = var.copy()
         self.var.index = self.var.index.astype(str)
         self.dtype = np.dtype(dtype)
+        if self.dtype == np.float16:
+            raise ValueError("H5adWriter: dtype float16 is not supported (scipy.sparse has none); use float32")
         self.uns = dict(uns or {})
         self.verbose = verbose
         self._obs: list[pd.DataFrame] = []
@@ -4993,6 +5000,8 @@ class H5adWriter:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
+        if self._h5 is None:  # closed inside the block: the file is in place
+            return
         if exc_type is None:
             self.close()
         else:
@@ -5035,9 +5044,7 @@ class H5adWriter:
         block = self._block(X, "X")
         n = block.shape[0]
         layers = dict(layers or {})
-        if self._layers is None:
-            self._layers = tuple(layers)
-        elif set(layers) != set(self._layers):
+        if self._layers is not None and set(layers) != set(self._layers):
             raise ValueError(f"H5adWriter: a block with layers {list(layers)}; the file's are {list(self._layers)}")
         layer_blocks = {key: self._block(value, f"layers[{key!r}]") for key, value in layers.items()}
         for key, value in layer_blocks.items():
@@ -5065,6 +5072,8 @@ class H5adWriter:
         for key, value in layer_blocks.items():
             _append_sparse_block(self._h5, value, f"layers/{key}")
         self._evict(sum(b.nnz for b in (block, *layer_blocks.values())) * (self.dtype.itemsize + 4))
+        if self._layers is None:  # set by the first block stored, as the obs columns
+            self._layers = tuple(layers)
         self._names |= names
         self._obs.append(obs)
         self._n_obs += n
@@ -5889,8 +5898,10 @@ def read_10x_h5(
     file: ``genome``, and for guides ``pattern``, ``read``, ``sequence``,
     ``target_gene_id`` and ``target_gene_name``. A probe-barcode matrix's
     probes are in ``probe_ids``; its ``filtered_barcodes`` flag is a column
-    of ``obs``. Unlike Scanpy's reader, repeated gene symbols are made
-    unique by default, as :func:`read_10x_mtx` does.
+    of ``obs``. A Cell Ranger 2 file holds gene expression alone: its
+    ``var`` has no ``feature_types``, and ``gex_only`` has nothing to drop.
+    Unlike Scanpy's reader, repeated gene symbols are made unique by
+    default, as :func:`read_10x_mtx` does.
 
     The output carries crispyx's provenance: an existing output written by
     the same call on the same file is reused (``force=True`` converts
