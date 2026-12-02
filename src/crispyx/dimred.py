@@ -1114,6 +1114,26 @@ def _graph_without_self(distances, n_neighbors: int) -> sparse.csr_matrix:
     )
 
 
+def _ingest_class():
+    """Scanpy's :class:`~scanpy.tl.Ingest`, its neighbour index built as Scanpy
+    1.12 builds it. Scanpy 1.11 (the newest for Python 3.10 and 3.11) then
+    rebuilds pynndescent's search forest with a call pynndescent 0.7 changed,
+    and fails; the index needs no such rebuild. Drop with Python 3.11."""
+    import scanpy as sc
+
+    class Ingest(sc.tl.Ingest):
+        def _init_pynndescent(self, distances):
+            from pynndescent import NNDescent
+
+            init_indices = np.hstack((np.arange(distances.shape[0])[:, None], np.stack(distances.tolil().rows)))
+            self._nnd_idx = NNDescent(
+                data=self._rep, metric=self._metric, metric_kwds=self._metric_kwds,
+                n_neighbors=self._n_neighbors, init_graph=init_indices, random_state=self._neigh_random_state,
+            )
+
+    return Ingest
+
+
 def ingest(
     adata: "str | Path | AnnData",
     adata_ref: "str | Path | AnnData",
@@ -1177,7 +1197,6 @@ def ingest(
     from its components, as in :func:`neighbors`); never either ``X``.
     """
     import anndata
-    import scanpy as sc
 
     methods = [embedding_method] if isinstance(embedding_method, str) else list(embedding_method)
     if set(methods) - {"pca", "umap"}:
@@ -1267,7 +1286,7 @@ def ingest(
     if "umap" in methods or labels:
         with warnings.catch_warnings():  # the reference's seed fixes one thread: umap-learn says so each call
             warnings.filterwarnings("ignore", message="n_jobs value", category=UserWarning)
-            ingest_ = sc.tl.Ingest(ref_light, neighbors_key=neighbors_key)
+            ingest_ = _ingest_class()(ref_light, neighbors_key=neighbors_key)
             ingest_.fit(anndata.AnnData(obs=pd.DataFrame(index=query_cells), obsm={"X_pca": x_pca[:, :n_pcs]}))
             ingest_.neighbors()
             if "umap" in methods:
