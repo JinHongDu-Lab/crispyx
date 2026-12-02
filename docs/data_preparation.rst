@@ -125,7 +125,8 @@ for :meth:`anndata.AnnData.write_h5ad`:
 
 .. code-block:: python
 
-   with cx.H5adWriter("data/generated.h5ad", var=genes) as writer:
+   gene_table = pd.DataFrame(index=gene_names)  # var: one row per gene
+   with cx.H5adWriter("data/generated.h5ad", var=gene_table) as writer:
        for x, obs, counts in batches:  # cells x genes, dense or sparse
            writer.append(x, obs=obs, layers={"counts": counts})
 

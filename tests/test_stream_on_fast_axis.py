@@ -23,6 +23,7 @@ from crispyx.data import (
     _HOST_TAG,
     _SLOW_AXIS_MIN_CHUNKS,
     _SLOW_AXIS_MIN_SAVING_SECONDS,
+    _matrix_shape_and_nbytes,
     _STALE_SCRATCH_SECONDS,
     _measure_read_throughput,
     _sweep_stale_scratch_copies,
@@ -212,7 +213,7 @@ class TestScratchCopyBytes:
         )
         assert scratch_copy_bytes(
             path, axis=1, policy="auto", chunk_size=10
-        ) == pytest.approx(2 * path.stat().st_size)
+        ) == pytest.approx(2 * _matrix_shape_and_nbytes(path)[1])  # X's data, linked or not
 
     def test_none_for_a_matched_format_or_a_non_converting_policy(self, tmp_path):
         path = _write_csr(tmp_path / "csr.h5ad")

@@ -428,7 +428,8 @@ def test_copies_large_datasets_in_blocks_with_their_storage(tmp_path):
     with h5py.File(tmp_path / "src.h5", "w") as f:
         g = f.create_group("g")
         g.attrs["encoding-type"] = "dict"
-        d = g.create_dataset("big", data=values, chunks=(100, 10), compression="gzip", compression_opts=4)
+        d = g.create_dataset("big", data=values, chunks=(100, 10), compression="gzip", compression_opts=4,
+                             fillvalue=-1)
         d.attrs["unit"] = "counts"
         g.create_dataset("small", data=np.arange(3))
         g["scalar"] = "s"
@@ -438,8 +439,24 @@ def test_copies_large_datasets_in_blocks_with_their_storage(tmp_path):
     with h5py.File(tmp_path / "dst.h5", "r") as f:
         big = f["g/big"]
         np.testing.assert_array_equal(big[()], values)
-        assert (big.compression, big.compression_opts, big.chunks) == ("gzip", 4, (100, 10))
+        assert (big.compression, big.compression_opts, big.chunks, big.fillvalue) == ("gzip", 4, (100, 10), -1)
         assert big.attrs["unit"] == "counts" and f["g"].attrs["encoding-type"] == "dict"
         np.testing.assert_array_equal(f["g/small"][()], np.arange(3))
         assert f["g/scalar"][()] == b"s"
     assert moved.count(4_000) == 10  # the big dataset, in blocks of 100 rows
+
+
+@targets
+def test_the_source_provenance_stamp_is_not_copied(tmp_path, target):
+    """A converted copy is not the output of the call that made its source:
+    a sorted file's stamp would let sort_by_perturbation reuse the copy."""
+    from crispyx._provenance import KEY
+
+    source = _write(tmp_path / "source.h5ad", _dense(), OTHER[target])
+    with h5py.File(source, "r+") as f:
+        f["uns"].create_group(KEY).attrs["kind"] = "sorted"
+        f["uns"]["note"] = "kept"
+    out = CONVERT[target](source, output_path=tmp_path / "out.h5ad", verbose=False)
+    out.close()
+    with h5py.File(tmp_path / "out.h5ad", "r") as f:
+        assert KEY not in f["uns"] and f["uns/note"][()] == b"kept"

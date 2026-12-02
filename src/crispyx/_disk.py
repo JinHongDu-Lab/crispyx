@@ -100,16 +100,6 @@ def estimate_sparse_output_bytes(
     return nnz * (value_itemsize + index_itemsize) * overhead
 
 
-def estimate_conversion_bytes(source_path: str | Path) -> float:
-    """Peak extra disk usage for a whole-file CSR<->CSC conversion.
-
-    The destination is roughly the same size as the source (same nnz,
-    swapped index array) and coexists with the source until the caller
-    deletes it, so peak usage is ~2x the source file's current size.
-    """
-    return 2.0 * float(Path(source_path).stat().st_size)
-
-
 @dataclass(frozen=True)
 class DiskEstimate:
     """Required vs. free space at one filesystem location.
@@ -222,7 +212,6 @@ __all__ = [
     "assess_bytes",
     "estimate_bytes",
     "format_bytes",
-    "estimate_conversion_bytes",
     "estimate_sparse_output_bytes",
     "warn_if_disk_space_low",
 ]

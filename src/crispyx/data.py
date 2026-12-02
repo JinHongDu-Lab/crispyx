@@ -38,7 +38,6 @@ from ._disk import (
     _free_bytes_at,
     assess_bytes,
     estimate_bytes,
-    estimate_conversion_bytes,
     estimate_sparse_output_bytes,
     format_bytes,
     warn_if_disk_space_low,
@@ -719,11 +718,11 @@ def _copy_h5_object(obj: h5py.Group | h5py.Dataset, dest: h5py.Group, name: str,
         obj.file.copy(obj, dest, name=name)
         evict(obj.nbytes if obj.shape is not None else 0)
         return
-    out = dest.create_dataset(
-        name, shape=obj.shape, dtype=obj.dtype, maxshape=obj.maxshape, chunks=obj.chunks,
-        compression=obj.compression, compression_opts=obj.compression_opts, shuffle=obj.shuffle,
-        fletcher32=obj.fletcher32, scaleoffset=obj.scaleoffset,
-    )
+    parent, _, leaf = name.rpartition("/")
+    group = dest.require_group(parent) if parent else dest
+    # the source's creation properties: chunks, filters (plugins included) and fill value
+    out = h5py.Dataset(h5py.h5d.create(group.id, leaf.encode(), obj.id.get_type(), obj.id.get_space(),
+                                       dcpl=obj.id.get_create_plist()))
     out.attrs.update(obj.attrs)
     step = max(1, block_bytes * obj.shape[0] // obj.nbytes)
     for start in range(0, obj.shape[0], step):
@@ -1303,14 +1302,20 @@ def _warn_slow_axis(fmt: str, axis: int) -> None:
     )
 
 
-def _matrix_shape_and_nbytes(path: Path) -> tuple[tuple[int, int], int]:
-    """Shape of ``X`` and the bytes a slow-axis chunk re-reads (``data`` + ``indices``)."""
+def _matrix_shape_and_nbytes(path: Path, key: str = "X") -> tuple[tuple[int, int], int]:
+    """Shape of the matrix at ``key`` and the bytes a slow-axis chunk re-reads (``data`` + ``indices``)."""
     with h5py.File(path, "r") as f:
-        x = f["X"]
+        x = f[key]
         if isinstance(x, h5py.Group):
             shape = tuple(int(v) for v in x.attrs["shape"])
             return shape, int(x["data"].nbytes + x["indices"].nbytes)
         return tuple(int(v) for v in x.shape), int(x.nbytes)
+
+
+def _x_copy_bytes(path: Path) -> float:
+    """Disk a temporary copy of ``X`` in the other layout needs: two copies of
+    its data, read through a standardized file's external link."""
+    return 2.0 * float(_matrix_shape_and_nbytes(path)[1])
 
 
 def validate_format_mismatch_policy(policy: str) -> None:
@@ -1471,7 +1476,7 @@ def scratch_copy_bytes(
         )
         if resolved.policy != "convert":
             return None
-    return estimate_conversion_bytes(path)
+    return _x_copy_bytes(path)
 
 
 def _slow_axis_cost_message(path: Path, *, fmt: str, axis: int, chunk_size: int) -> str:
@@ -1666,7 +1671,7 @@ def stream_on_fast_axis(
     access = "cell (row)" if axis == 0 else "gene (column)"
     if policy == "convert":
         scratch_dir.mkdir(parents=True, exist_ok=True)
-        disk = assess_bytes(estimate_conversion_bytes(path), scratch_dir)
+        disk = assess_bytes(_x_copy_bytes(path), scratch_dir)
         if not disk.sufficient:
             _messages.warn(
                 fn_name,
@@ -4516,7 +4521,7 @@ def _transpose_in_bands(
     spill = n_bands > 1 and _page_cache_is_charged()
     spill_dir = None
     if spill and _reserve_open_files(n_bands - 1):
-        reread_bytes = (n_bands - 1) * _matrix_shape_and_nbytes(source_path)[1]
+        reread_bytes = (n_bands - 1) * _matrix_shape_and_nbytes(source_path, group)[1]
         spill_dir = _spill_dir(spill_bytes, output_path, output_bytes, source_path, reread_bytes)
     if n_bands > 1:
         if spill_dir is not None:
@@ -4671,6 +4676,8 @@ def _convert_layout(
                         del dest[slot]
                     if slot in src:
                         _copy_h5_object(src[slot], dest, slot, evict)
+                if _PROVENANCE_KEY in dest.get("uns", {}):  # the source's stamp is not this file's
+                    del dest["uns"][_PROVENANCE_KEY]
     return n_obs, n_vars
 
 
@@ -4902,8 +4909,10 @@ def _append_sparse_block(h5: h5py.File, block: sp.spmatrix, key: str = "X") -> N
     if key in h5:
         sparse_dataset(h5[key]).append(block)
     else:
-        # int64 indptr: room for over 2**31 non-zeros; a new matrix leaves the caller's untouched
-        block = type(block)((block.data, block.indices, block.indptr.astype(np.int64)), shape=block.shape)
+        # int64 indptr: room for over 2**31 non-zeros. Set on a shallow copy, which leaves the
+        # caller's matrix untouched; the constructor would narrow it back to int32.
+        block = type(block)((block.data, block.indices, block.indptr), shape=block.shape, copy=False)
+        block.indptr = block.indptr.astype(np.int64)
         parent, _, name = key.rpartition("/")  # anndata takes no "/" in a key
         write_elem(h5[parent] if parent else h5, name, block)
 
@@ -6787,9 +6796,9 @@ def h5ad_data_bytes(path: str | Path) -> int:
 
 def _converted_file_bytes(path: str | Path) -> float:
     """Disk a whole-file conversion (:func:`convert_to_csr`,
-    :func:`convert_to_csc`) needs: :func:`~crispyx._disk.estimate_conversion_bytes`'s
-    two copies, of the data :func:`h5ad_data_bytes` counts, since the
-    converters write a standardized file's linked matrices as data."""
+    :func:`convert_to_csc`) needs: two copies of the data
+    :func:`h5ad_data_bytes` counts, since the converters write a
+    standardized file's linked matrices as data."""
     return 2.0 * float(h5ad_data_bytes(path))
 
 
