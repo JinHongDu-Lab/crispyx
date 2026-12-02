@@ -4838,9 +4838,10 @@ def convert_to_csc(
 
     Peak *disk* usage is not similarly bounded: the source and destination
     files coexist until the caller deletes the source, so this temporarily
-    requires roughly 2x the source file's size in free disk space (e.g. ~54 GB
-    for a 27 GB screen).  A warning is emitted automatically if the output
-    filesystem looks too tight for that.
+    requires roughly 2x the matrices' uncompressed data in free disk space
+    (e.g. ~54 GB for a 27 GB screen), a standardized file's linked matrices
+    included.  A warning is emitted automatically if the output filesystem
+    looks too tight for that.
 
     If ``X`` and every layer are already CSC, no file is written; the function
     returns a backed AnnData pointing to the original file.
@@ -4920,6 +4921,24 @@ def _append_sparse_block(h5: h5py.File, block: sp.spmatrix, key: str = "X") -> N
         block.indptr = block.indptr.astype(np.int64)
         parent, _, name = key.rpartition("/")  # anndata takes no "/" in a key
         write_elem(h5[parent] if parent else h5, name, block)
+
+
+def _obs_column_kind(column: pd.Series) -> str:
+    """What an ``obs`` column holds, as far as stacking blocks of it goes:
+    numbers of any width stack, as do categoricals of any categories of
+    one kind; a column of numbers in one block and strings in another
+    does not."""
+    dtype = column.dtype
+    if isinstance(dtype, pd.CategoricalDtype):
+        return f"categorical of {_obs_column_kind(pd.Series(dtype.categories))}"
+    if pd.api.types.is_bool_dtype(dtype):
+        return "bool"
+    if pd.api.types.is_numeric_dtype(dtype):
+        return "number"
+    if pd.api.types.is_datetime64_any_dtype(dtype):
+        return "datetime"
+    kind = pd.api.types.infer_dtype(column, skipna=True)
+    return "string" if kind in ("string", "empty") else kind
 
 
 class H5adWriter:
@@ -5056,9 +5075,15 @@ class H5adWriter:
             raise ValueError(f"H5adWriter: obs has {len(obs)} rows for {n} cells in X")
         obs = obs.copy()
         obs.index = obs.index.astype(str)
-        if self._obs and list(obs.columns) != list(self._obs[0].columns):  # stacked on close
-            raise ValueError(f"H5adWriter: a block with obs columns {list(obs.columns)}; the file's are "
-                             f"{list(self._obs[0].columns)}")
+        if self._obs:  # stacked on close: checked now, before more blocks are written
+            first = self._obs[0]
+            if list(obs.columns) != list(first.columns):
+                raise ValueError(f"H5adWriter: a block with obs columns {list(obs.columns)}; the file's are "
+                                 f"{list(first.columns)}")
+            for col in obs.columns:
+                kind, expected = _obs_column_kind(obs[col]), _obs_column_kind(first[col])
+                if n and kind != expected:
+                    raise ValueError(f"H5adWriter: obs[{col!r}] holds {kind} in this block, {expected} in the first")
         names = set(obs.index)
         repeated = (len(names) < n) or not self._names.isdisjoint(names)
         if repeated:
@@ -5086,6 +5111,9 @@ class H5adWriter:
             if "X" not in self._h5:
                 write_elem(self._h5, "X", sp.csr_matrix((0, len(self.var)), dtype=self.dtype))
             obs = pd.concat(self._obs) if self._obs else pd.DataFrame(index=pd.Index([], dtype=str))
+            for col in obs.columns:  # categories of every block, not object
+                if isinstance(self._obs[0][col].dtype, pd.CategoricalDtype):
+                    obs[col] = pd.api.types.union_categoricals([block[col] for block in self._obs])
             write_elem(self._h5, "obs", obs)
             write_elem(self._h5, "var", self.var)
             write_elem(self._h5, "uns", self.uns)
@@ -6034,10 +6062,11 @@ def convert_to_csr(
 
     Peak *disk* usage is not similarly bounded: the source and destination
     files coexist until the caller deletes the source, so this temporarily
-    requires roughly 2x the source file's size in free disk space.  A warning
-    is emitted automatically if the output filesystem looks too tight for that.
-    The temporary copy a ``format_mismatch_policy="convert"`` call makes needs
-    the same, though it holds ``X`` alone.
+    requires roughly 2x the matrices' uncompressed data in free disk space, a
+    standardized file's linked matrices included.  A warning is emitted
+    automatically if the output filesystem looks too tight for that. The
+    temporary copy a ``format_mismatch_policy="convert"`` call makes needs
+    the same for ``X`` alone.
 
     Every layer is converted the same way, one after another, each within
     ``memory_limit_gb``; ``obsm``, ``varm``, ``obsp``, ``varp``, ``uns`` and
@@ -6810,10 +6839,12 @@ def h5ad_data_bytes(path: str | Path) -> int:
 
 def _converted_file_bytes(path: str | Path) -> float:
     """Disk a whole-file conversion (:func:`convert_to_csr`,
-    :func:`convert_to_csc`) needs: two copies of the data
-    :func:`h5ad_data_bytes` counts, since the converters write a
-    standardized file's linked matrices as data."""
-    return 2.0 * float(h5ad_data_bytes(path))
+    :func:`convert_to_csc`) needs: two copies of ``X``, every layer and
+    ``raw/X``, uncompressed (as the converters write them) and read through
+    a standardized file's links, which the converters write as data."""
+    with h5py.File(path, "r") as f:
+        keys = [key for key in ("X", "raw/X") if key in f] + [f"layers/{key}" for key in f.get("layers", {})]
+    return 2.0 * float(sum(_matrix_shape_and_nbytes(Path(path), key)[1] for key in keys))
 
 
 def _write_linked_h5ad(source: Path, dest: Path, *, obs: pd.DataFrame, var: pd.DataFrame, uns: dict) -> None:
@@ -7186,20 +7217,16 @@ def sort_by_perturbation(
         label_order = [control_label] + sorted(set(labels) - {control_label})
         obs, var = backed.obs.copy(), backed.var.copy()
         uns = dict(backed.uns)
+        # Everything but the matrices, in the sorted order: obsm and obsp are
+        # held in memory (small beside X), as write_filtered_subset holds them.
+        slots = {slot: dict(getattr(backed, slot)) for slot in ("obsm", "varm", "obsp", "varp")}
+        matrices = ["X", *(f"layers/{key}" for key in backed.layers.keys() if key is not None)]
+        has_raw = "raw" in backed.file._file
     finally:
         backed.file.close()
-    del backed  # its obsm/obsp, loaded in memory, are read again below
-
-    # Everything but the matrices, in the sorted order: obsm and obsp are
-    # held in memory (small beside X), as write_filtered_subset holds them.
-    with h5py.File(path, "r") as handle:
-        slots = {
-            slot: {key: read_elem(handle[slot][key]) for key in handle[slot]}
-            for slot in ("obsm", "varm", "obsp", "varp") if slot in handle
-        }
-        matrices = ["X", *(f"layers/{key}" for key in handle.get("layers", {}))]
-        has_raw = "raw" in handle
+    del backed
     shell = ad.AnnData(obs=obs, var=var, **slots)[sort_indices].copy()
+    shell.obs = obs.iloc[sort_indices]  # subsetting the AnnData would drop unused categories
     del slots
     if has_raw:
         _messages.warn(

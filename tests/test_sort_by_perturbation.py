@@ -186,3 +186,17 @@ def test_layers_and_cell_slots_follow_the_cells(tmp_path, monkeypatch, fmt, band
     np.testing.assert_array_equal(got.obsp["distances"].toarray(), a.obsp["distances"].toarray()[order][:, order])
     np.testing.assert_array_equal(got.varm["PCs"], a.varm["PCs"])
     assert got.raw is None
+
+
+def test_unused_categories_are_kept(tmp_path):
+    obs = pd.DataFrame(
+        {"perturbation": pd.Categorical(["A", "ctrl", "B", "ctrl"], categories=["ctrl", "A", "B", "C"])},
+        index=[f"c{i}" for i in range(4)],
+    )
+    source = tmp_path / "s.h5ad"
+    ad.AnnData(sp.csr_matrix(np.eye(4, 3, dtype=np.float32)), obs=obs).write(source)
+    out = sort_by_perturbation(source, perturbation_column="perturbation", control_label="ctrl",
+                               output_path=tmp_path / "sorted.h5ad", verbose=False)
+    sorted_obs = ad.read_h5ad(out).obs
+    assert list(sorted_obs["perturbation"].cat.categories) == ["ctrl", "A", "B", "C"]
+    assert list(sorted_obs["perturbation"])[:2] == ["ctrl", "ctrl"]

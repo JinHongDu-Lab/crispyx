@@ -156,3 +156,18 @@ def test_close_inside_the_block_and_layers_set_by_the_first_stored_block(tmp_pat
     assert [k for k in ad.read_h5ad(tmp_path / "w.h5ad").layers if k is not None] == ["raw"]
     with pytest.raises(ValueError, match="float16"):
         cx.H5adWriter(tmp_path / "f.h5ad", var=_var(), dtype="float16")
+
+
+def test_obs_column_kinds_checked_on_append_and_categories_merged(tmp_path):
+    x = np.eye(2, N_GENES)
+    with pytest.raises(ValueError, match=r"obs\['n'\] holds string"):
+        with cx.H5adWriter(tmp_path / "w.h5ad", var=_var(), verbose=False) as writer:
+            writer.append(x, obs=pd.DataFrame({"n": [1, 2]}, index=["c0", "c1"]))
+            writer.append(x, obs=pd.DataFrame({"n": ["t", "u"]}, index=["c2", "c3"]))
+    with cx.H5adWriter(tmp_path / "w.h5ad", var=_var(), verbose=False) as writer:
+        writer.append(x, obs=pd.DataFrame({"n": [1, 2], "g": pd.Categorical(["x", "y"])}, index=["c0", "c1"]))
+        writer.append(x, obs=pd.DataFrame({"n": [0.5, 1.5], "g": pd.Categorical(["z", "z"])}, index=["c2", "c3"]))
+    obs = ad.read_h5ad(tmp_path / "w.h5ad").obs
+    assert isinstance(obs["g"].dtype, pd.CategoricalDtype)
+    assert list(obs["g"]) == ["x", "y", "z", "z"] and set(obs["g"].cat.categories) == {"x", "y", "z"}
+    np.testing.assert_array_equal(obs["n"], [1, 2, 0.5, 1.5])
