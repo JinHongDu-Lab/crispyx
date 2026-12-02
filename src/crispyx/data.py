@@ -4669,11 +4669,6 @@ def _convert_layout(
         formats = {key: _element_format(src[key]) for key in keys}
     obs.index, var.index = obs.index.astype(str), var.index.astype(str)
     n_obs, n_vars = len(obs), len(var)
-    if chunk_size is None:
-        chunk_size = calculate_optimal_chunk_size(
-            n_obs, n_vars, available_memory_gb=_resolve_memory_limit_bytes(memory_limit_gb, fn_name) / 1e9,
-        )
-        _messages.vprint(verbose, fn_name, f"chunk_size={chunk_size} (auto)")
     with _replace_on_success(output_path) as partial:
         ad.AnnData(obs=obs, var=var).write(partial)
         evict = _EvictEvery(partial, source_path)
@@ -4710,7 +4705,7 @@ def _convert_matrix(
     *,
     n_obs: int,
     n_vars: int,
-    chunk_size: int,
+    chunk_size: int | None,
     memory_limit_gb: float | None,
     verbose: int | bool,
     fn_name: str,
@@ -4723,6 +4718,12 @@ def _convert_matrix(
     label = fn_name if key == "X" else f"{fn_name} ({key})"
     by_rows = target == "csr"
     read_axis = 1 if fmt == "csc" else 0
+    if chunk_size is None:  # rows of n_vars values, or columns of n_obs
+        n_read, n_across = (n_obs, n_vars) if read_axis == 0 else (n_vars, n_obs)
+        chunk_size = calculate_optimal_chunk_size(
+            n_read, n_across, available_memory_gb=_resolve_memory_limit_bytes(memory_limit_gb, fn_name) / 1e9,
+        )
+        _messages.vprint(verbose, label, f"chunk_size={chunk_size} {'rows' if read_axis == 0 else 'columns'} (auto)")
     n_major, n_minor = (n_obs, n_vars) if by_rows else (n_vars, n_obs)
     n_chunks = -(-(n_obs if read_axis == 0 else n_vars) // chunk_size)
     major_nnz = np.zeros(n_major, dtype=np.int64)
@@ -4815,8 +4816,9 @@ def _convert_file(
         source_path, output_path, target, keys=keys, carry=True, chunk_size=chunk_size,
         memory_limit_gb=memory_limit_gb, verbose=verbose, fn_name=name,
     )
-    layers = f" and {len(keys) - 1} layer{'s' if len(keys) > 2 else ''}" if len(keys) > 1 else ""
-    _messages.print_done(verbose, name, f"{n_obs} cells × {n_vars} genes, X{layers} as {target.upper()}")
+    n_layers = len(keys) - ("X" in keys)
+    stored = " and ".join((["X"] if "X" in keys else []) + ([f"{n_layers} layer{'s' if n_layers > 1 else ''}"] if n_layers else []))
+    _messages.print_done(verbose, name, f"{n_obs} cells × {n_vars} genes, {stored} as {target.upper()}")
     return AnnData(output_path)
 
 
@@ -4971,8 +4973,10 @@ class H5adWriter:
     Each block (dense or sparse, cells x ``var``) is stored as CSR with its
     zeros dropped, cast to ``dtype``, and appended to ``X`` on disk; the
     layers and ``obs`` columns of the first block are the file's, and every
-    later block must have the same ones (layers in any order). ``obs`` is kept in memory (one row per cell) and
-    written, with ``var`` and ``uns``, when the writer closes. The file
+    later block must have the same ones (layers in any order). ``var`` and
+    ``uns`` are written when the writer opens; ``obs`` is kept in memory
+    (one row per cell) and written when it closes, each categorical
+    column with the categories of every block in order of appearance. The file
     appears at ``path`` only then: an exception inside the ``with`` block,
     or a writer never closed, leaves nothing there. Memory: one block and
     its CSR copy, plus ``obs``. A writer closed with no block appended
@@ -4987,7 +4991,7 @@ class H5adWriter:
     dtype
         The values' type in ``X`` and every layer.
     uns
-        Written to ``uns`` on close.
+        Written to ``uns`` as the writer opens.
     verbose
         Print the cells and genes written on close.
 
@@ -4998,7 +5002,7 @@ class H5adWriter:
         cell names, which must not repeat over the file); without it the
         cells are numbered on from the last block.
     close()
-        Write ``obs``, ``var`` and ``uns`` and put the file in place;
+        Write ``obs`` and put the file in place;
         returns it as a backed :class:`AnnData`.
     """
 
@@ -5029,6 +5033,14 @@ class H5adWriter:
         self._h5: h5py.File | None = h5py.File(self._partial, "w")
         self._h5.attrs["encoding-type"], self._h5.attrs["encoding-version"] = "anndata", "0.1.0"
         self._evict = _EvictEvery(self._partial)
+        try:  # given now, so a value h5ad cannot hold fails before any block is written
+            holder = ad.AnnData(var=self.var)
+            holder.strings_to_categoricals()  # text with missing values, as AnnData.write stores it
+            write_elem(self._h5, "var", holder.var)
+            write_elem(self._h5, "uns", self.uns)
+        except BaseException as error:
+            self._abort(type(error), error, error.__traceback__)
+            raise
 
     def __enter__(self) -> "H5adWriter":
         return self
@@ -5119,23 +5131,26 @@ class H5adWriter:
         self._n_obs += n
 
     def close(self) -> "AnnData":
-        """Write ``obs``, ``var`` and ``uns`` and put the file at ``path``."""
+        """Write ``obs`` and put the file at ``path``."""
         if self._h5 is None:
             raise ValueError("H5adWriter: already closed")
         try:
             if "X" not in self._h5:
                 write_elem(self._h5, "X", sp.csr_matrix((0, len(self.var)), dtype=self.dtype))
             obs = pd.concat(self._obs) if self._obs else pd.DataFrame(index=pd.Index([], dtype=str))
-            for col in obs.columns:  # categories of every block, not object
-                if isinstance(self._obs[0][col].dtype, pd.CategoricalDtype):
-                    obs[col] = pd.api.types.union_categoricals([block[col] for block in self._obs])
+            for col in obs.columns:  # categories of every block in order of appearance, not object
+                first = self._obs[0][col].dtype
+                if isinstance(first, pd.CategoricalDtype):
+                    categories = first.categories
+                    for block in self._obs[1:]:
+                        new = block[col].cat.categories
+                        categories = categories.append(new[~new.isin(categories)])
+                    obs[col] = pd.Categorical(obs[col], categories=categories, ordered=first.ordered)
             # Text columns with missing values become categoricals, as
             # AnnData.write stores them; h5ad has no other encoding for them.
-            holder = ad.AnnData(obs=obs, var=self.var)
+            holder = ad.AnnData(obs=obs)
             holder.strings_to_categoricals()
             write_elem(self._h5, "obs", holder.obs)
-            write_elem(self._h5, "var", holder.var)
-            write_elem(self._h5, "uns", self.uns)
             self._h5.close()
             self._h5 = None
         except BaseException as error:

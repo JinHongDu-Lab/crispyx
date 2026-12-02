@@ -185,3 +185,26 @@ def test_text_with_missing_values_is_written_as_anndata_writes_it(tmp_path):
     assert got.obs["label"].isna().tolist() == [False, False, True, False]
     assert list(got.obs["label"].dropna()) == ["a", "b", "c"]
     assert got.var["symbol"].isna().tolist() == [True] + [False] * (N_GENES - 1)
+
+
+def test_categories_of_another_dtype_or_order_are_unioned(tmp_path):
+    """Number categories of two widths, and ordered categoricals with other
+    categories: every block's categories, in order of appearance."""
+    x = np.eye(2, N_GENES)
+    with cx.H5adWriter(tmp_path / "w.h5ad", var=_var(), verbose=False) as writer:
+        writer.append(x, obs=pd.DataFrame({"dose": pd.Categorical([1, 2]),
+                                           "grade": pd.Categorical(["lo", "hi"], categories=["lo", "hi"], ordered=True)},
+                                          index=["c0", "c1"]))
+        writer.append(x, obs=pd.DataFrame({"dose": pd.Categorical([1.5, 1.5]),
+                                           "grade": pd.Categorical(["mid", "lo"], categories=["lo", "mid"], ordered=True)},
+                                          index=["c2", "c3"]))
+    obs = ad.read_h5ad(tmp_path / "w.h5ad").obs
+    np.testing.assert_array_equal(obs["dose"].astype(float), [1, 2, 1.5, 1.5])
+    assert list(obs["grade"].cat.categories) == ["lo", "hi", "mid"] and obs["grade"].cat.ordered
+    assert list(obs["grade"]) == ["lo", "hi", "mid", "lo"]
+
+
+def test_var_or_uns_h5ad_cannot_hold_fails_before_any_block(tmp_path):
+    with pytest.raises(Exception):
+        cx.H5adWriter(tmp_path / "w.h5ad", var=_var(), uns={"run": {1, 2}}, verbose=False)
+    assert list(tmp_path.iterdir()) == []

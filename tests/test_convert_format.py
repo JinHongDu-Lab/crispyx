@@ -472,3 +472,30 @@ def test_dense_float16_is_written_as_float32(tmp_path, target):
     x = ad.read_h5ad(tmp_path / "out.h5ad").X
     assert x.dtype == np.float32
     np.testing.assert_array_equal(x.toarray(), dense.astype(np.float16).astype(np.float32))
+
+
+def test_auto_chunk_counts_columns_of_a_csc_source_against_its_cells(tmp_path, monkeypatch):
+    """A CSC source is read by columns, each as long as there are cells: the
+    automatic chunk is sized for that, rows for a CSR source."""
+    calls = []
+    real = cxd.calculate_optimal_chunk_size
+    monkeypatch.setattr(cxd, "calculate_optimal_chunk_size",
+                        lambda n_read, n_across, **kw: calls.append((n_read, n_across)) or real(n_read, n_across, **kw))
+    dense = _dense()
+    convert_to_csr(_write(tmp_path / "csc.h5ad", dense, "csc"), output_path=tmp_path / "a.h5ad", verbose=False).close()
+    convert_to_csc(_write(tmp_path / "csr.h5ad", dense, "csr"), output_path=tmp_path / "b.h5ad", verbose=False).close()
+    assert calls == [(30, 50), (50, 30)]
+
+
+@targets
+def test_a_file_of_layers_without_x_is_reported_as_such(tmp_path, target, capsys):
+    dense = _dense()
+    src = tmp_path / "src.h5ad"
+    holder = ad.AnnData(obs=pd.DataFrame(index=[f"c{i}" for i in range(50)]),
+                        var=pd.DataFrame(index=[f"g{j}" for j in range(30)]))
+    holder.layers["a"] = {"csc": sp.csr_matrix, "csr": sp.csc_matrix}[target](dense)
+    holder.layers["b"] = {"csc": sp.csr_matrix, "csr": sp.csc_matrix}[target](dense * 2)
+    holder.write(src)
+    CONVERT[target](src, output_path=tmp_path / "out.h5ad").close()
+    assert f"2 layers as {target.upper()}" in capsys.readouterr().out
+    _assert_canonical(tmp_path / "out.h5ad", dense * 2, target, key="layers/b")
