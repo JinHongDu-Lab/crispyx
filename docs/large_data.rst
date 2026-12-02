@@ -25,7 +25,9 @@ speedup on large screens (Feng-gwsf: 3.35 h → ~11 min):
    # Use adata_csc as input to rank_genes_groups() for fast Wilcoxon.
 
 The function auto-detects whether the source file is already CSC and returns
-it unchanged with no I/O. In the benchmark pipeline, CSC conversion is
+it unchanged with no I/O. Every layer is converted along with ``X``, and
+``obsm``, ``varm``, ``obsp``, ``varp``, ``uns`` and ``.raw`` are copied, so
+the output is the whole file in the other layout. In the benchmark pipeline, CSC conversion is
 bundled inside ``crispyx_de_wilcoxon`` (via ``run_wilcoxon_with_csc``) so
 that the reported wall-time includes both conversion and DE — giving a single
 honest total cost rather than a split accounting that would make Wilcoxon
@@ -186,7 +188,8 @@ B batches or strata, k principal components.
      - Two g-length accumulators; on CSC, chunks are n × c.
      - No
    * - ``sort_by_perturbation``, ``convert_to_csc`` / ``convert_to_csr``
-     - Output bands of at most half the budget; O(n) indices.
+     - Output bands of at most half the budget, ``X`` then each layer;
+       O(n) indices (``sort_by_perturbation`` also holds ``obsm``/``obsp``).
      - Band size
    * - ``read_csv`` / ``read_text``
      - One parsed block; O(n) row names.
@@ -204,6 +207,9 @@ B batches or strata, k principal components.
      - O(n) calls. CSR: one chunk of all features. CSC: the guide columns,
        about 24 bytes per guide non-zero.
      - No
+   * - ``H5adWriter``
+     - The block appended and its CSR copy (and its layers'); O(n) ``obs``.
+     - The caller's blocks
    * - ``scrublet``
      - One sample's cells, run through :func:`scanpy.pp.scrublet` in memory,
        which copies them and scales a dense matrix for PCA: Scanpy's peak for
@@ -543,7 +549,7 @@ the ``obsm`` entries every file has in the same form (array, sparse or
 DataFrame); ``label`` records each cell's source file (its stem, or its path
 if two files share a stem).
 Cell-cell graphs (``obsp``), ``varm``/``varp`` and ``.raw`` describe one file
-and are not carried over; ``verbose=1`` lists what was dropped.
+and are not carried over; a warning lists what was dropped.
 
 Some pipelines list only the genes detected in each sample. ``join="outer"``
 keeps every file's genes instead, as zeros in the files that lack them (in

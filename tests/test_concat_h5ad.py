@@ -69,7 +69,8 @@ def _expected(first, second):
 @pytest.mark.parametrize("dense_second", [False, True], ids=["csr", "dense"])
 def test_concat_keeps_one_copy_of_shared_cells(tmp_path, dense_second, capsys):
     paths, first, second = _pilot(tmp_path, dense_second=dense_second)
-    result = cx.pp.concat_h5ad(paths, output_path=tmp_path / "pilot.h5ad", label="source")
+    with pytest.warns(UserWarning, match=r"not carried over: \['layers/only_here'\]"):
+        result = cx.pp.concat_h5ad(paths, output_path=tmp_path / "pilot.h5ad", label="source")
     out = capsys.readouterr().out
     got = ad.read_h5ad(result.path)
     expected, n_shared = _expected(first, second)
@@ -85,7 +86,7 @@ def test_concat_keeps_one_copy_of_shared_cells(tmp_path, dense_second, capsys):
     expected = expected[:, got.var_names]
     np.testing.assert_array_equal(got.X.toarray(), _dense(expected.X))
     np.testing.assert_array_equal(got.layers["counts"].toarray(), _dense(expected.layers["counts"]))
-    assert "only_here" not in got.layers and "layers/only_here" in out
+    assert "only_here" not in got.layers
     np.testing.assert_array_equal(got.obsm["X_pca"], expected.obsm["X_pca"])
     assert got.obs["source"].tolist() == ["pilot_a"] * first.n_obs + ["pilot_b"] * 4
     assert isinstance(got.obs["batch"].dtype, pd.CategoricalDtype)
@@ -123,6 +124,7 @@ def test_obs_compared_by_value_not_dtype(tmp_path):
     paths, first, second = _pilot(tmp_path)
     first.obs["n"] = np.arange(first.n_obs)
     second.obs["n"] = np.arange(second.n_obs).astype(np.float64)
+    del second.layers["only_here"]  # the one slot not carried over, which is a warning
     first.write(paths[0])
     second.write(paths[1])
     with warnings.catch_warnings():

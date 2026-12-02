@@ -1683,8 +1683,10 @@ def stream_on_fast_axis(
                 f"format_mismatch_policy='off' streams the source as-is if you would "
                 f"rather pay the re-read.",
             )
-        convert = convert_to_csc if target == "csc" else convert_to_csr
-        convert(path, output_path=tmp_path, memory_limit_gb=memory_limit_gb, verbose=verbose)
+        _convert_layout(
+            Path(path), tmp_path, target, keys=("X",), carry=False, chunk_size=None,
+            memory_limit_gb=memory_limit_gb, verbose=verbose, fn_name=f"pp.convert_to_{target}",
+        )
         yield tmp_path
     finally:
         if tmp_path.exists():
@@ -2733,8 +2735,8 @@ def concat_h5ad(
         Temporary CSR copies go beside ``output_path``. Layers are streamed
         as stored.
     verbose
-        Level 1 reports the cells and genes dropped and what was not carried
-        over.
+        Level 1 reports the cells and genes dropped. What is not carried over
+        is a warning at any level.
     force
         Recompute even when ``output_path`` holds a result of this call: same
         files (path, size, modification time), in the same order, with the
@@ -2970,7 +2972,7 @@ def _concat_matrices(
         | {slot for meta in metas for slot in meta["extra"]}
     )
     if not_carried:
-        _messages.vprint(verbose, name, f"not carried over: {not_carried}")
+        _messages.warn(name, f"not carried over: {not_carried}")
 
     def segments(key, rows_from=None):
         return [
@@ -4242,10 +4244,9 @@ def check_sparse_layout(path: str | Path) -> None:
         )
 
 
-def _write_sparse_skeleton(
-    output_path: Path,
-    obs: pd.DataFrame,
-    var: pd.DataFrame,
+def _presized_sparse(
+    dest: h5py.File,
+    key: str,
     *,
     encoding: str,
     shape: tuple[int, int],
@@ -4254,23 +4255,19 @@ def _write_sparse_skeleton(
     value_dtype: np.dtype,
     index_dtype: np.dtype,
 ) -> None:
-    """Write ``obs``/``var`` via anndata, then replace ``X`` with an empty
-    compressed-sparse group whose ``data``/``indices`` datasets are pre-sized
-    to ``total_nnz`` so the converters can fill them band by band."""
-    placeholder = sp.csr_matrix(shape, dtype=value_dtype)
-    ad.AnnData(placeholder, obs=obs, var=var).write(output_path)
+    """Replace ``key`` of the open h5ad ``dest`` with a compressed-sparse
+    group whose ``data``/``indices`` are pre-sized to ``total_nnz``."""
+    if key in dest:
+        del dest[key]
+    grp = dest.create_group(key)
+    grp.attrs["encoding-type"] = np.bytes_(encoding)
+    grp.attrs["encoding-version"] = np.bytes_("0.1.0")
+    grp.attrs["shape"] = np.array(shape, dtype=np.int64)
     hdf5_chunk_size = min(262144, max(8192, total_nnz // 16))
-    with h5py.File(output_path, "r+", libver="latest") as dest:
-        if "X" in dest:
-            del dest["X"]
-        grp = dest.create_group("X")
-        grp.attrs["encoding-type"] = np.bytes_(encoding)
-        grp.attrs["encoding-version"] = np.bytes_("0.1.0")
-        grp.attrs["shape"] = np.array(shape, dtype=np.int64)
-        chunk_arg = (hdf5_chunk_size,) if total_nnz >= hdf5_chunk_size else None
-        grp.create_dataset("data", shape=(total_nnz,), dtype=value_dtype, chunks=chunk_arg)
-        grp.create_dataset("indices", shape=(total_nnz,), dtype=index_dtype, chunks=chunk_arg)
-        grp.create_dataset("indptr", data=indptr)
+    chunk_arg = (hdf5_chunk_size,) if total_nnz >= hdf5_chunk_size else None
+    grp.create_dataset("data", shape=(total_nnz,), dtype=value_dtype, chunks=chunk_arg)
+    grp.create_dataset("indices", shape=(total_nnz,), dtype=index_dtype, chunks=chunk_arg)
+    grp.create_dataset("indptr", data=indptr)
 
 
 # Bytes of one band written per call; the output's page cache is evicted
@@ -4346,21 +4343,21 @@ def _scatter_coo(
         offset[k] = pos + 1
 
 
-def _source_chunks(source_path: Path, axis: int, chunk_size: int) -> Iterator[tuple[int, sp.spmatrix]]:
-    """``(first major index, chunk)`` over the source: CSR row chunks for
-    ``axis=0``, CSC column chunks for ``axis=1``."""
-    backed = read_backed(source_path)
-    try:
+def _source_chunks(
+    source_path: Path, axis: int, chunk_size: int, key: str = "X",
+) -> Iterator[tuple[int, sp.spmatrix]]:
+    """``(first major index, chunk)`` over the matrix ``key`` of the source:
+    CSR row chunks for ``axis=0``, CSC column chunks for ``axis=1``."""
+    with _open_matrix(source_path, key) as matrix:
         major0 = 0
-        for _slc, block in iter_matrix_chunks(backed, axis=axis, chunk_size=chunk_size, convert_to_dense=False):
+        for _slc, block in iter_matrix_chunks(None, matrix=matrix, axis=axis, chunk_size=chunk_size,
+                                              convert_to_dense=False):
             if axis == 0:
                 chunk = _ensure_csr(block)
             else:
                 chunk = sp.csc_matrix(block) if sp.issparse(block) else sp.csc_matrix(np.asarray(block))
             yield major0, chunk
             major0 += chunk.shape[axis]
-    finally:
-        backed.file.close()
 
 
 #: Spilled triples read back per call when a band is rebuilt from its files.
@@ -4586,6 +4583,183 @@ def _transpose_in_bands(
             shutil.rmtree(scratch, ignore_errors=True)
 
 
+_CARRIED_SLOTS = ("obsm", "varm", "obsp", "varp", "uns", "raw")
+
+
+def _convert_layout(
+    source_path: Path,
+    output_path: Path,
+    target: str,
+    *,
+    keys: Sequence[str],
+    carry: bool,
+    chunk_size: int | None,
+    memory_limit_gb: float | None,
+    verbose: int | bool,
+    fn_name: str,
+) -> tuple[int, int]:
+    """Write the h5ad at ``source_path`` to ``output_path`` with the
+    matrices ``keys`` (``"X"``, ``"layers/<name>"``) stored as ``target``
+    (``"csr"`` or ``"csc"``), one after another, each within
+    ``memory_limit_gb``: a matrix already stored so is copied, any other
+    counted in one pass and written in a second, a band of its output at a
+    time (:func:`_transpose_in_bands`). With ``carry``, ``obsm``/``varm``/
+    ``obsp``/``varp``/``uns``/``raw`` are copied as HDF5 objects, values
+    untouched; without, the output holds ``obs``, ``var`` and ``keys``
+    alone. Returns ``(n_obs, n_vars)``."""
+    _finish_interrupted_swaps(source_path)
+    with h5py.File(source_path, "r") as src:
+        obs, var = (read_elem(src[_table_name(src, slot)]) for slot in ("obs", "var"))
+        formats = {key: _element_format(src[key]) for key in keys}
+    obs.index, var.index = obs.index.astype(str), var.index.astype(str)
+    n_obs, n_vars = len(obs), len(var)
+    if chunk_size is None:
+        chunk_size = calculate_optimal_chunk_size(n_obs, n_vars)
+        _messages.vprint(verbose, fn_name, f"chunk_size={chunk_size} (auto)")
+    with _replace_on_success(output_path) as partial:
+        ad.AnnData(obs=obs, var=var).write(partial)
+        for key in keys:
+            if formats[key] == target:
+                with h5py.File(source_path, "r") as src, h5py.File(partial, "r+") as dest:
+                    if key in dest:
+                        del dest[key]
+                    if "/" in key:
+                        dest.require_group(key.rsplit("/", 1)[0])
+                    src.copy(src[key], dest, name=key)
+            else:
+                _convert_matrix(
+                    source_path, partial, output_path, key, formats[key], target, n_obs=n_obs, n_vars=n_vars,
+                    chunk_size=chunk_size, memory_limit_gb=memory_limit_gb, verbose=verbose, fn_name=fn_name,
+                )
+        if carry:
+            with h5py.File(source_path, "r") as src, h5py.File(partial, "r+") as dest:
+                for slot in _CARRIED_SLOTS:
+                    if slot in dest:
+                        del dest[slot]
+                    if slot in src:
+                        src.copy(src[slot], dest, name=slot)
+    return n_obs, n_vars
+
+
+def _convert_matrix(
+    source_path: Path,
+    partial: Path,
+    output_path: Path,
+    key: str,
+    fmt: str,
+    target: str,
+    *,
+    n_obs: int,
+    n_vars: int,
+    chunk_size: int,
+    memory_limit_gb: float | None,
+    verbose: int | bool,
+    fn_name: str,
+) -> None:
+    """Write the matrix ``key`` of ``source_path``, stored as ``fmt``, into
+    ``partial`` at ``key`` as ``target``: its non-zeros counted per output
+    row (CSR) or column (CSC) in one pass, then written in a second. A CSC
+    source is read by columns, anything else by rows; rows read into CSR
+    are copied in place, any other pass scattered a band at a time."""
+    label = fn_name if key == "X" else f"{fn_name} ({key})"
+    by_rows = target == "csr"
+    read_axis = 1 if fmt == "csc" else 0
+    n_major, n_minor = (n_obs, n_vars) if by_rows else (n_vars, n_obs)
+    n_chunks = -(-(n_obs if read_axis == 0 else n_vars) // chunk_size)
+    major_nnz = np.zeros(n_major, dtype=np.int64)
+    total_nnz = 0
+    with _open_matrix(source_path, key) as matrix, _create_progress_context(
+        n_chunks, f"{label} (pass 1)", verbose, unit="chunk"
+    ) as pbar:
+        # A storage-format change must not change the values: keep the dtype.
+        value_dtype = np.dtype(matrix.dtype)
+        for slc, block in iter_matrix_chunks(None, matrix=matrix, axis=read_axis, chunk_size=chunk_size,
+                                             convert_to_dense=False):
+            block = _ensure_csr(block) if read_axis == 0 else sp.csc_matrix(block)
+            if by_rows and read_axis == 0:
+                major_nnz[slc] += np.diff(block.indptr)
+            else:
+                major_nnz += np.bincount(block.indices, minlength=n_major)
+            total_nnz += block.nnz
+            pbar.update(1)
+    indptr = np.zeros(n_major + 1, dtype=np.int32 if total_nnz <= np.iinfo(np.int32).max else np.int64)
+    np.cumsum(major_nnz, out=indptr[1:])
+    minor_dtype = np.dtype(np.int32 if n_minor <= np.iinfo(np.int32).max else np.int64)
+    with h5py.File(partial, "r+") as dest:
+        _presized_sparse(
+            dest, key, encoding=f"{target}_matrix", shape=(n_obs, n_vars), indptr=indptr, total_nnz=total_nnz,
+            value_dtype=value_dtype, index_dtype=minor_dtype,
+        )
+    if total_nnz == 0:
+        return
+    if by_rows and read_axis == 0:
+        # Rows read into CSR are already in the output's order: written
+        # straight into place, with no band buffer.
+        with _open_matrix(source_path, key) as matrix, h5py.File(partial, "r+") as dest, _create_progress_context(
+            n_chunks, f"{label} (pass 2)", verbose, unit="chunk"
+        ) as pbar:
+            ds_data, ds_indices = dest[f"{key}/data"], dest[f"{key}/indices"]
+            evict = _EvictEvery(partial)
+            for slc, block in iter_matrix_chunks(None, matrix=matrix, axis=0, chunk_size=chunk_size,
+                                                 convert_to_dense=False):
+                csr = _ensure_csr(block)
+                if csr.nnz:
+                    start = int(indptr[slc.start])
+                    ds_data[start:start + csr.nnz] = csr.data.astype(value_dtype, copy=False)
+                    ds_indices[start:start + csr.nnz] = csr.indices.astype(minor_dtype, copy=False)
+                    evict(csr.nnz * (value_dtype.itemsize + minor_dtype.itemsize))
+                pbar.update(1)
+        return
+    bands = _contiguous_bands(
+        major_nnz, per_item_bytes=value_dtype.itemsize + minor_dtype.itemsize,
+        budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb, fn_name),
+    )
+    _transpose_in_bands(
+        partial, output_path,
+        source_path=source_path, chunks=lambda: _source_chunks(source_path, read_axis, chunk_size, key),
+        n_chunks=n_chunks, bands=bands, indptr=indptr, value_dtype=value_dtype, minor_dtype=minor_dtype,
+        fn_name=fn_name, band_kind="row" if by_rows else "column", verbose=verbose, group=key,
+        label=f"{label} (pass 2)",
+    )
+
+
+def _convert_file(
+    data: str | Path | "AnnData" | ad.AnnData,
+    target: str,
+    *,
+    output_path: str | Path | None,
+    chunk_size: int | None,
+    memory_limit_gb: float | None,
+    output_dir: str | Path | None,
+    data_name: str | None,
+    verbose: int | bool,
+) -> "AnnData":
+    """:func:`convert_to_csr` and :func:`convert_to_csc`: ``X`` and every
+    layer stored as ``target``, the other slots copied."""
+    name = f"pp.convert_to_{target}"
+    source_path = resolve_data_path(data, require_exists=True)
+    _finish_interrupted_swaps(source_path)
+    with h5py.File(source_path, "r") as src:
+        keys = (["X"] if "X" in src else []) + [f"layers/{key}" for key in src.get("layers", {})]
+        if all(_element_format(src[key]) == target for key in keys):
+            _messages.vprint(verbose, name, f"Already {target.upper()}, returning source unchanged")
+            return AnnData(source_path)
+    if output_path is None:
+        output_path = resolve_output_path(source_path, suffix=target, output_dir=output_dir, data_name=data_name)
+    output_path = Path(output_path)
+    _refuse_overwriting_input([source_path], output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    warn_if_disk_space_low(estimate_conversion_bytes(source_path), output_path, context=name)
+    _messages.vprint(verbose, name, f"{source_path} → {output_path}")
+    n_obs, n_vars = _convert_layout(
+        source_path, output_path, target, keys=keys, carry=True, chunk_size=chunk_size,
+        memory_limit_gb=memory_limit_gb, verbose=verbose, fn_name=name,
+    )
+    layers = f" and {len(keys) - 1} layer{'s' if len(keys) > 2 else ''}" if len(keys) > 1 else ""
+    _messages.print_done(verbose, name, f"{n_obs} cells × {n_vars} genes, X{layers} as {target.upper()}")
+    return AnnData(output_path)
+
+
 def convert_to_csc(
     data: str | Path | "AnnData" | ad.AnnData,
     *,
@@ -4612,14 +4786,19 @@ def convert_to_csc(
     matrix ``K`` times larger than the budget costs ``K`` passes over the
     source instead of running out of memory.
 
+    Every layer is converted the same way, one after another, each within
+    ``memory_limit_gb``; ``obsm``, ``varm``, ``obsp``, ``varp``, ``uns`` and
+    ``.raw`` are copied unchanged. The output is the same file in the other
+    layout.
+
     Peak *disk* usage is not similarly bounded: the source and destination
     files coexist until the caller deletes the source, so this temporarily
     requires roughly 2x the source file's size in free disk space (e.g. ~54 GB
     for a 27 GB screen).  A warning is emitted automatically if the output
     filesystem looks too tight for that.
 
-    If the input file is already CSC, no file is written; the function returns a
-    backed AnnData pointing to the original file.
+    If ``X`` and every layer are already CSC, no file is written; the function
+    returns a backed AnnData pointing to the original file.
 
     Parameters
     ----------
@@ -4646,107 +4825,16 @@ def convert_to_csc(
     -------
     AnnData
         Backed (read-only) AnnData pointing to the written CSC h5ad file,
-        or to the source file if it was already CSC.
+        or to the source file if all of it was already CSC.
 
     Examples
     --------
     >>> adata_csc = cx.pp.convert_to_csc(preprocessed_path, output_dir=OUTPUT_DIR)
     """
-    source_path = resolve_data_path(data, require_exists=True)
-
-    # Fast path: input is already CSC — return it directly.
-    if get_matrix_storage_format(source_path) == "csc":
-        _messages.vprint(verbose, "pp.convert_to_csc", "Already CSC, returning source unchanged")
-        return AnnData(source_path)
-
-    # Resolve output path.
-    if output_path is None:
-        output_path = resolve_output_path(
-            source_path,
-            suffix="csc",
-            output_dir=output_dir,
-            data_name=data_name,
-        )
-    output_path = Path(output_path)
-    _refuse_overwriting_input([source_path], output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    warn_if_disk_space_low(
-        estimate_conversion_bytes(source_path), output_path,
-        context="pp.convert_to_csc",
+    return _convert_file(
+        data, "csc", output_path=output_path, chunk_size=chunk_size, memory_limit_gb=memory_limit_gb,
+        output_dir=output_dir, data_name=data_name, verbose=verbose,
     )
-
-    _messages.vprint(verbose, "pp.convert_to_csc", f"{source_path} → {output_path}")
-
-    # ------------------------------------------------------------------ Pass 1
-    # Read all rows in chunks; count non-zeros per *column*; collect metadata.
-    backed = read_backed(source_path)
-    try:
-        n_obs = backed.n_obs
-        n_vars = backed.n_vars
-        if chunk_size is None:
-            chunk_size = calculate_optimal_chunk_size(n_obs, n_vars)
-            _messages.vprint(verbose, "pp.convert_to_csc", f"chunk_size={chunk_size} (auto)")
-        obs = backed.obs.copy()
-        var = backed.var.copy()
-        obs.index = obs.index.astype(str)
-        var.index = var.index.astype(str)
-        # A storage-format change must not change the values: keep the dtype.
-        value_dtype = np.dtype(backed.X.dtype)
-
-        col_nnz = np.zeros(n_vars, dtype=np.int64)
-        total_nnz = 0
-        n_chunks = (n_obs + chunk_size - 1) // chunk_size
-        with _create_progress_context(n_chunks, "pp.convert_to_csc (pass 1)", verbose, unit="chunk") as pbar:
-            for _slc, block in iter_matrix_chunks(
-                backed, axis=0, chunk_size=chunk_size, convert_to_dense=False
-            ):
-                csr = _ensure_csr(block)
-                col_nnz += np.bincount(csr.indices, minlength=n_vars)
-                total_nnz += csr.nnz
-                pbar.update(1)
-    finally:
-        backed.file.close()
-
-    # Empty matrix edge case.
-    if total_nnz == 0:
-        placeholder = sp.csc_matrix((n_obs, n_vars), dtype=value_dtype)
-        adata = ad.AnnData(placeholder, obs=obs, var=var)
-        adata.write(output_path)
-        return AnnData(output_path)
-
-    # CSC indptr: length n_vars + 1.  Use int64 when NNZ exceeds INT32_MAX.
-    idx_dtype = np.int32 if total_nnz <= np.iinfo(np.int32).max else np.int64
-    indptr = np.zeros(n_vars + 1, dtype=idx_dtype)
-    np.cumsum(col_nnz, out=indptr[1:])
-
-    # Row-index dtype: int32 suffices for up to ~2 billion cells.
-    row_dtype = np.int32 if n_obs <= np.iinfo(np.int32).max else np.int64
-
-    # ------------------------------------------------------------------ Pass 2
-    # Scatter CSR non-zeros into CSC buffers one column band at a time and
-    # write each finished band into the pre-sized output datasets. A band is
-    # as many contiguous columns as fit the memory budget; when the whole
-    # output fits there is a single band.
-    bands = _contiguous_bands(
-        col_nnz,
-        per_item_bytes=value_dtype.itemsize + np.dtype(row_dtype).itemsize,
-        budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb, "convert_to_csc"),
-    )
-    with _replace_on_success(output_path) as partial:
-        _write_sparse_skeleton(
-            partial, obs, var, encoding="csc_matrix", shape=(n_obs, n_vars),
-            indptr=indptr, total_nnz=total_nnz, value_dtype=value_dtype, index_dtype=row_dtype,
-        )
-        _transpose_in_bands(
-            partial, output_path,
-            source_path=source_path, chunks=lambda: _source_chunks(source_path, 0, chunk_size), n_chunks=n_chunks,
-            bands=bands, indptr=indptr, value_dtype=value_dtype, minor_dtype=row_dtype,
-            fn_name="pp.convert_to_csc", band_kind="column", verbose=verbose,
-        )
-
-    _messages.print_done(verbose, "pp.convert_to_csc", f"{n_obs} cells × {n_vars} genes")
-
-    return AnnData(output_path)
 
 
 _TEXT_BLOCK_LINES = 65536  # lines held before a block is written: each also holds small Python objects
@@ -4782,7 +4870,180 @@ def _append_sparse_block(h5: h5py.File, block: sp.spmatrix, key: str = "X") -> N
         sparse_dataset(h5[key]).append(block)
     else:
         block.indptr = block.indptr.astype(np.int64)  # room for over 2**31 non-zeros
-        write_elem(h5, key, block)
+        parent, _, name = key.rpartition("/")  # anndata takes no "/" in a key
+        write_elem(h5[parent] if parent else h5, name, block)
+
+
+class H5adWriter:
+    """An h5ad file written a block of cells at a time, never held whole.
+
+    For cells that arrive in batches -- a model generating them, a
+    simulation, a conversion from another format -- where building the
+    whole matrix in memory before :meth:`anndata.AnnData.write_h5ad` would
+    not fit::
+
+        with cx.H5adWriter("generated.h5ad", var=var) as writer:
+            for x_block, obs_block, counts_block in batches:
+                writer.append(x_block, obs=obs_block, layers={"counts": counts_block})
+
+    Each block (dense or sparse, cells x ``var``) is stored as CSR with its
+    zeros dropped, cast to ``dtype``, and appended to ``X`` on disk; the
+    layers of the first block are the file's, and every later block must
+    have the same ones. ``obs`` is kept in memory (one row per cell) and
+    written, with ``var`` and ``uns``, when the writer closes. The file
+    appears at ``path`` only then: an exception inside the ``with`` block,
+    or a writer never closed, leaves nothing there. Memory: one block and
+    its CSR copy, plus ``obs``. A writer closed with no block appended
+    writes a file of no cells.
+
+    Parameters
+    ----------
+    path
+        The h5ad file to write; an existing file is replaced on close.
+    var
+        The genes (features): every block has one column per row of it.
+    dtype
+        The values' type in ``X`` and every layer.
+    uns
+        Written to ``uns`` on close.
+    verbose
+        Print the cells and genes written on close.
+
+    Methods
+    -------
+    append(X, *, obs=None, layers=None)
+        Add a block of cells. ``obs`` has one row per cell (its index the
+        cell names, which must not repeat over the file); without it the
+        cells are numbered on from the last block.
+    close()
+        Write ``obs``, ``var`` and ``uns`` and put the file in place;
+        returns it as a backed :class:`AnnData`.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        var: pd.DataFrame,
+        dtype: str | np.dtype = "float32",
+        uns: dict | None = None,
+        verbose: int | bool = True,
+    ) -> None:
+        self.path = Path(path)
+        self.var = var.copy()
+        self.var.index = self.var.index.astype(str)
+        self.dtype = np.dtype(dtype)
+        self.uns = dict(uns or {})
+        self.verbose = verbose
+        self._obs: list[pd.DataFrame] = []
+        self._names: set[str] = set()
+        self._layers: tuple[str, ...] | None = None
+        self._n_obs = 0
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._replace = _replace_on_success(self.path)
+        self._partial = self._replace.__enter__()
+        self._h5: h5py.File | None = h5py.File(self._partial, "w")
+        self._h5.attrs["encoding-type"], self._h5.attrs["encoding-version"] = "anndata", "0.1.0"
+        self._evict = _EvictEvery(self._partial)
+
+    def __enter__(self) -> "H5adWriter":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if exc_type is None:
+            self.close()
+        else:
+            self._abort(exc_type, exc, tb)
+
+    def __del__(self) -> None:  # a writer dropped unclosed leaves no partial file
+        if getattr(self, "_h5", None) is not None:
+            try:
+                self._abort(RuntimeError, RuntimeError("H5adWriter dropped without close()"), None)
+            except Exception:
+                pass
+
+    def _abort(self, exc_type, exc, tb) -> None:
+        """Close the partial file and remove it."""
+        if self._h5 is not None:
+            self._h5.close()
+            self._h5 = None
+        self._replace.__exit__(exc_type, exc, tb)
+
+    def _block(self, matrix, what: str) -> sp.csr_matrix:
+        """``matrix`` as a canonical CSR block of ``dtype`` without stored zeros."""
+        if not sp.issparse(matrix):
+            matrix = np.asarray(matrix)
+        if matrix.ndim != 2 or matrix.shape[1] != len(self.var):
+            raise ValueError(
+                f"H5adWriter: {what} has shape {matrix.shape}; every block has {len(self.var)} columns, one per var row"
+            )
+        block = _ensure_csr(matrix, dtype=self.dtype)
+        if block is matrix and (not block.has_canonical_format or not block.data.all()):
+            block = block.copy()  # not the caller's matrix
+        if not block.has_canonical_format:
+            block.sum_duplicates()
+        block.eliminate_zeros()
+        return block
+
+    def append(self, X, *, obs: pd.DataFrame | None = None, layers: dict | None = None) -> None:
+        """Add a block of cells (see the class)."""
+        if self._h5 is None:
+            raise ValueError("H5adWriter: append after close")
+        block = self._block(X, "X")
+        n = block.shape[0]
+        layers = dict(layers or {})
+        if self._layers is None:
+            self._layers = tuple(layers)
+        elif tuple(layers) != self._layers:
+            raise ValueError(f"H5adWriter: a block with layers {list(layers)}; the file's are {list(self._layers)}")
+        layer_blocks = {key: self._block(value, f"layers[{key!r}]") for key, value in layers.items()}
+        for key, value in layer_blocks.items():
+            if value.shape[0] != n:
+                raise ValueError(f"H5adWriter: layers[{key!r}] has {value.shape[0]} rows for {n} cells in X")
+        if obs is None:
+            obs = pd.DataFrame(index=pd.Index([str(i) for i in range(self._n_obs, self._n_obs + n)]))
+        elif len(obs) != n:
+            raise ValueError(f"H5adWriter: obs has {len(obs)} rows for {n} cells in X")
+        obs = obs.copy()
+        obs.index = obs.index.astype(str)
+        names = set(obs.index)
+        repeated = (len(names) < n) or not self._names.isdisjoint(names)
+        if repeated:
+            raise ValueError("H5adWriter: cell names repeat; give each cell its own obs index")
+        if n == 0:
+            return
+        _append_sparse_block(self._h5, block)
+        if layer_blocks and "layers" not in self._h5:
+            group = self._h5.create_group("layers")
+            group.attrs["encoding-type"], group.attrs["encoding-version"] = "dict", "0.1.0"
+        for key, value in layer_blocks.items():
+            _append_sparse_block(self._h5, value, f"layers/{key}")
+        self._evict(sum(b.nnz for b in (block, *layer_blocks.values())) * (self.dtype.itemsize + 4))
+        self._names |= names
+        self._obs.append(obs)
+        self._n_obs += n
+
+    def close(self) -> "AnnData":
+        """Write ``obs``, ``var`` and ``uns`` and put the file at ``path``."""
+        if self._h5 is None:
+            raise ValueError("H5adWriter: already closed")
+        try:
+            if "X" not in self._h5:
+                write_elem(self._h5, "X", sp.csr_matrix((0, len(self.var)), dtype=self.dtype))
+            obs = pd.concat(self._obs) if self._obs else pd.DataFrame(index=pd.Index([], dtype=str))
+            write_elem(self._h5, "obs", obs)
+            write_elem(self._h5, "var", self.var)
+            write_elem(self._h5, "uns", self.uns)
+            self._h5.close()
+            self._h5 = None
+        except BaseException as error:
+            self._abort(type(error), error, error.__traceback__)
+            raise
+        self._replace.__exit__(None, None, None)
+        _messages.print_done(
+            self.verbose, "H5adWriter", f"{self._n_obs:,} cells × {len(self.var):,} genes written to {self.path}",
+        )
+        return AnnData(self.path)
 
 
 def read_text(
@@ -5006,7 +5267,10 @@ def _read_table(
                 write_elem(h5, "var", pd.DataFrame(index=genes))
                 write_elem(h5, "uns", {})
             if transpose:
-                convert_to_csr(work, output_path=partial, memory_limit_gb=memory_limit_gb, verbose=False)
+                _convert_layout(
+                    work, partial, "csr", keys=("X",), carry=True, chunk_size=None,
+                    memory_limit_gb=memory_limit_gb, verbose=False, fn_name=name,
+                )
         finally:
             if scratch is not None:
                 shutil.rmtree(scratch, ignore_errors=True)
@@ -5715,8 +5979,13 @@ def convert_to_csr(
     This also applies to :func:`normalize_total_log1p`'s
     ``format_mismatch_policy="convert"``, which calls this function internally.
 
-    If the input file is already CSR, no file is written; the function returns a
-    backed AnnData pointing to the original file.
+    Every layer is converted the same way, one after another, each within
+    ``memory_limit_gb``; ``obsm``, ``varm``, ``obsp``, ``varp``, ``uns`` and
+    ``.raw`` are copied unchanged. The output is the same file in the other
+    layout.
+
+    If ``X`` and every layer are already CSR, no file is written; the function
+    returns a backed AnnData pointing to the original file.
 
     Parameters
     ----------
@@ -5743,156 +6012,12 @@ def convert_to_csr(
     -------
     AnnData
         Backed (read-only) AnnData pointing to the written CSR h5ad file,
-        or to the source file if it was already CSR.
+        or to the source file if all of it was already CSR.
     """
-    source_path = resolve_data_path(data, require_exists=True)
-
-    # Fast path: input is already CSR — return it directly.
-    fmt = get_matrix_storage_format(source_path)
-    if fmt == "csr":
-        _messages.vprint(verbose, "pp.convert_to_csr", "Already CSR, returning source unchanged")
-        return AnnData(source_path)
-
-    # Resolve output path.
-    if output_path is None:
-        output_path = resolve_output_path(
-            source_path,
-            suffix="csr",
-            output_dir=output_dir,
-            data_name=data_name,
-        )
-    output_path = Path(output_path)
-    _refuse_overwriting_input([source_path], output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    warn_if_disk_space_low(
-        estimate_conversion_bytes(source_path), output_path,
-        context="pp.convert_to_csr",
+    return _convert_file(
+        data, "csr", output_path=output_path, chunk_size=chunk_size, memory_limit_gb=memory_limit_gb,
+        output_dir=output_dir, data_name=data_name, verbose=verbose,
     )
-
-    source_is_csc = fmt == "csc"
-
-    _messages.vprint(verbose, "pp.convert_to_csr", f"{source_path} → {output_path}")
-
-    # Choose the optimal reading axis based on source format.
-    # CSC: column-chunks (axis=1) are fast, row-chunks are O(total_nnz).
-    # Dense / CSR: row-chunks (axis=0) are fast.
-    read_axis = 1 if source_is_csc else 0
-
-    # ------------------------------------------------------------------ Pass 1
-    # Count non-zeros per row and collect metadata.
-    backed = read_backed(source_path)
-    try:
-        n_obs = backed.n_obs
-        n_vars = backed.n_vars
-        if chunk_size is None:
-            chunk_size = calculate_optimal_chunk_size(n_obs, n_vars)
-            _messages.vprint(verbose, "pp.convert_to_csr", f"chunk_size={chunk_size} (auto)")
-        obs = backed.obs.copy()
-        var = backed.var.copy()
-        obs.index = obs.index.astype(str)
-        var.index = var.index.astype(str)
-        # A storage-format change must not change the values: keep the dtype.
-        value_dtype = np.dtype(backed.X.dtype)
-
-        row_nnz = np.zeros(n_obs, dtype=np.int64)
-        total_nnz = 0
-        n_row_chunks = (n_obs + chunk_size - 1) // chunk_size
-        n_col_chunks = (n_vars + chunk_size - 1) // chunk_size
-
-        if source_is_csc:
-            # Column chunks: convert each to CSC, count NNZ per row via indices.
-            with _create_progress_context(n_col_chunks, "pp.convert_to_csr (pass 1)", verbose, unit="chunk") as pbar:
-                for _slc, block in iter_matrix_chunks(
-                    backed, axis=1, chunk_size=chunk_size, convert_to_dense=False
-                ):
-                    if sp.issparse(block):
-                        csc = sp.csc_matrix(block)
-                        row_nnz += np.bincount(csc.indices, minlength=n_obs)
-                        total_nnz += csc.nnz
-                    else:
-                        # Dense column block: count non-zeros per row.
-                        dense = np.asarray(block)
-                        nz_mask = dense != 0
-                        row_nnz += nz_mask.sum(axis=1)
-                        total_nnz += int(nz_mask.sum())
-                    pbar.update(1)
-        else:
-            # Row chunks: convert to CSR, count NNZ per row via indptr diffs.
-            with _create_progress_context(n_row_chunks, "pp.convert_to_csr (pass 1)", verbose, unit="chunk") as pbar:
-                for _slc, block in iter_matrix_chunks(
-                    backed, axis=0, chunk_size=chunk_size, convert_to_dense=False
-                ):
-                    csr = _ensure_csr(block)
-                    row_counts = np.diff(csr.indptr)
-                    row_nnz[_slc] += row_counts
-                    total_nnz += csr.nnz
-                    pbar.update(1)
-    finally:
-        backed.file.close()
-
-    # Empty matrix edge case.
-    if total_nnz == 0:
-        placeholder = sp.csr_matrix((n_obs, n_vars), dtype=value_dtype)
-        adata = ad.AnnData(placeholder, obs=obs, var=var)
-        adata.write(output_path)
-        return AnnData(output_path)
-
-    # CSR indptr: length n_obs + 1.
-    idx_dtype = np.int32 if total_nnz <= np.iinfo(np.int32).max else np.int64
-    indptr = np.zeros(n_obs + 1, dtype=idx_dtype)
-    np.cumsum(row_nnz, out=indptr[1:])
-
-    # Column-index dtype: int32 suffices for up to ~2 billion genes.
-    col_dtype = np.int32 if n_vars <= np.iinfo(np.int32).max else np.int64
-
-    # ------------------------------------------------------------------ Pass 2
-    with _replace_on_success(output_path) as partial:
-        _write_sparse_skeleton(
-            partial, obs, var, encoding="csr_matrix", shape=(n_obs, n_vars),
-            indptr=indptr, total_nnz=total_nnz, value_dtype=value_dtype, index_dtype=col_dtype,
-        )
-        if source_is_csc:
-            # Column-chunk reading (fast on CSC), scattered into CSR buffers one
-            # row band at a time -- the transpose of convert_to_csc's pass 2.
-            bands = _contiguous_bands(
-                row_nnz,
-                per_item_bytes=value_dtype.itemsize + np.dtype(col_dtype).itemsize,
-                budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb, "convert_to_csr"),
-            )
-            _transpose_in_bands(
-                partial, output_path,
-                source_path=source_path, chunks=lambda: _source_chunks(source_path, 1, chunk_size),
-                n_chunks=n_col_chunks,
-                bands=bands, indptr=indptr, value_dtype=value_dtype, minor_dtype=col_dtype,
-                fn_name="pp.convert_to_csr", band_kind="row", verbose=verbose,
-            )
-        else:
-            # Row-chunk reading (dense source): every chunk is already in CSR
-            # order, so it is written straight into the output datasets.
-            backed = read_backed(source_path)
-            try:
-                with h5py.File(partial, "r+") as dest, _create_progress_context(
-                    n_row_chunks, "pp.convert_to_csr (pass 2)", verbose, unit="chunk"
-                ) as pbar:
-                    ds_data, ds_indices = dest["X/data"], dest["X/indices"]
-                    evict = _EvictEvery(partial)
-                    for _slc, block in iter_matrix_chunks(
-                        backed, axis=0, chunk_size=chunk_size, convert_to_dense=False
-                    ):
-                        csr = _ensure_csr(block)
-                        if csr.nnz:
-                            dst_start = int(indptr[_slc.start])
-                            dst_end = dst_start + csr.nnz
-                            ds_data[dst_start:dst_end] = csr.data.astype(value_dtype, copy=False)
-                            ds_indices[dst_start:dst_end] = csr.indices.astype(col_dtype, copy=False)
-                            evict(csr.nnz * (value_dtype.itemsize + np.dtype(col_dtype).itemsize))
-                        pbar.update(1)
-            finally:
-                backed.file.close()
-
-    _messages.print_done(verbose, "pp.convert_to_csr", f"{n_obs} cells × {n_vars} genes")
-
-    return AnnData(output_path)
 
 
 def compress_h5ad(
@@ -6939,6 +7064,11 @@ def sort_by_perturbation(
     For sparse inputs the output is always written in CSR format, since sorting
     benefits row-wise (per-perturbation) access patterns used by NB-GLM. CSC
     files used by Wilcoxon do not need perturbation sorting.
+
+    Every layer is sorted the same way, a dense one kept dense and a sparse
+    one written as CSR; ``obsm`` and ``obsp`` follow the cells' new order
+    and ``varm``/``varp`` are copied. A source ``.raw`` is not copied, with
+    a warning, as in :func:`write_filtered_subset`.
     """
     name = "sort_by_perturbation"
     path = Path(path)
@@ -6986,21 +7116,33 @@ def sort_by_perturbation(
         
         sort_indices = perturbation_sort_order(labels, control_label)
         label_order = [control_label] + sorted(set(labels) - {control_label})
-
-        # Read obs and var
-        obs_sorted = backed.obs.iloc[sort_indices].copy()
-        var = backed.var.copy()
-        
-        # Get uns (convert to regular dict for modification)
+        obs, var = backed.obs.copy(), backed.var.copy()
         uns = dict(backed.uns)
-        
     finally:
         backed.file.close()
-    
+
+    # Everything but the matrices, in the sorted order: obsm and obsp are
+    # held in memory (small beside X), as write_filtered_subset holds them.
+    with h5py.File(path, "r") as handle:
+        slots = {
+            slot: {key: read_elem(handle[slot][key]) for key in handle[slot]}
+            for slot in ("obsm", "varm", "obsp", "varp") if slot in handle
+        }
+        matrices = ["X", *(f"layers/{key}" for key in handle.get("layers", {}))]
+        has_raw = "raw" in handle
+    shell = ad.AnnData(obs=obs, var=var, **slots)[sort_indices].copy()
+    if has_raw:
+        _messages.warn(
+            name,
+            "source AnnData has a `.raw` layer; it is not copied to the sorted output. "
+            "Regenerate it from the source file separately if you need it.",
+        )
+
     uns["sorting_metadata"] = sorting_metadata(
         perturbation_column=perturbation_column, control_label=control_label, original_path=path,
     )
     uns[_PROVENANCE_KEY] = stamp("sorted", fingerprint)
+    shell.uns = uns
     
     # Create output file
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -7011,18 +7153,17 @@ def sort_by_perturbation(
 
     _messages.print_saving(verbose, name, output_path)
 
-    # Check if source is dense or sparse
-    storage_format = get_matrix_storage_format(path)
-    is_dense = storage_format == "dense"
-    
     # Written under a partial name: the provenance lands before the matrix,
     # so a run killed midway must not leave a file that passes for a
     # finished copy.
     with _replace_on_success(output_path) as partial:
-        common = dict(source_path=path, output_path=partial, sort_indices=sort_indices,
-                      obs_sorted=obs_sorted, var=var, uns=uns, chunk_size=chunk_size)
-        writer = _write_sorted_dense if is_dense else _write_sorted_sparse
-        writer(**common, memory_limit_gb=memory_limit_gb, fn_name=name, verbose=verbose)
+        shell.write(partial)
+        for key in matrices:
+            with h5py.File(path, "r") as handle:
+                is_dense = isinstance(handle[key], h5py.Dataset)
+            writer = _write_sorted_dense if is_dense else _write_sorted_sparse
+            writer(path, partial, key, sort_indices, chunk_size, memory_limit_gb=memory_limit_gb,
+                   fn_name=name if key == "X" else f"{name} ({key})", verbose=verbose)
     
     _messages.print_done(
         verbose, name,
@@ -7034,26 +7175,25 @@ def sort_by_perturbation(
 def _write_sorted_dense(
     source_path: Path,
     output_path: Path,
+    key: str,
     sort_indices: np.ndarray,
-    obs_sorted: pd.DataFrame,
-    var: pd.DataFrame,
-    uns: dict,
     chunk_size: int,
     *,
     memory_limit_gb: float | None,
     fn_name: str,
     verbose: int | bool,
 ) -> None:
-    """Write the rows of a dense source in the order ``sort_indices``.
+    """Write the rows of the dense matrix ``key`` of the source in the order
+    ``sort_indices``, at ``key`` of the h5ad ``output_path``.
 
     As for a sparse source, the output rows are split into bands that fit
     half of ``memory_limit_gb``, and each band is filled from one sequential
     pass over the source, every row bound for it copied to its place, then
     written at once.
     """
-    n_cells, n_genes = len(obs_sorted), len(var)
     with h5py.File(source_path, "r") as handle:
-        dtype = handle["X"].dtype
+        dtype = handle[key].dtype
+        n_cells, n_genes = handle[key].shape
     dest = np.empty(n_cells, dtype=np.int64)
     dest[sort_indices] = np.arange(n_cells)
     bands = _contiguous_bands(
@@ -7066,10 +7206,11 @@ def _write_sorted_dense(
             f"the sorted matrix needs {format_bytes(n_cells * n_genes * dtype.itemsize)}; "
             f"writing it in {len(bands)} row bands, one sequential pass over the source each",
         )
-    ad.AnnData(obs=obs_sorted, var=var, uns=uns).write(output_path)
     with h5py.File(source_path, "r") as src, h5py.File(output_path, "r+") as out:
-        x_in = src["X"]
-        x_out = out.create_dataset("X", shape=(n_cells, n_genes), dtype=dtype,
+        x_in = src[key]
+        if key in out:
+            del out[key]
+        x_out = out.create_dataset(key, shape=(n_cells, n_genes), dtype=dtype,
                                    chunks=(max(1, min(chunk_size, n_cells)), n_genes) if n_cells else None)
         x_out.attrs["encoding-type"] = "array"
         x_out.attrs["encoding-version"] = "0.2.0"
@@ -7108,17 +7249,16 @@ def _keyed_by_destination(chunks, dest: np.ndarray, axis: int, n_out: int):
 def _write_sorted_sparse(
     source_path: Path,
     output_path: Path,
+    key: str,
     sort_indices: np.ndarray,
-    obs_sorted: pd.DataFrame,
-    var: pd.DataFrame,
-    uns: dict,
     chunk_size: int,
     *,
     memory_limit_gb: float | None,
     fn_name: str,
     verbose: int | bool,
 ) -> None:
-    """Write the rows of a sparse source in the order ``sort_indices``, as CSR.
+    """Write the rows of the sparse matrix ``key`` of the source in the order
+    ``sort_indices``, as CSR, at ``key`` of the h5ad ``output_path``.
 
     The output's row pointers follow from the source's row lengths, so every
     row's place is known before any value is read. The rows are then placed
@@ -7130,18 +7270,18 @@ def _write_sorted_sparse(
     a compressed source many times over.
     """
     with h5py.File(source_path, "r") as handle:
-        group = handle["X"]
+        group = handle[key]
         encoding = group.attrs.get("encoding-type")
         encoding = encoding.decode() if isinstance(encoding, bytes) else str(encoding)
         value_dtype = group["data"].dtype
+        n_cells, n_genes = (int(n) for n in group.attrs["shape"])
         source_indptr = group["indptr"][...] if encoding == "csr_matrix" else None
-    n_cells, n_genes = len(obs_sorted), len(var)
     axis = 0 if encoding == "csr_matrix" else 1
     if axis == 0:
         row_nnz = np.diff(source_indptr)
     else:
         row_nnz = np.zeros(n_cells, dtype=np.int64)
-        for _major0, chunk in _source_chunks(source_path, 1, chunk_size):
+        for _major0, chunk in _source_chunks(source_path, 1, chunk_size, key):
             row_nnz += np.bincount(chunk.indices, minlength=n_cells)
     out_nnz = row_nnz[sort_indices]
     indptr = np.zeros(n_cells + 1, dtype=np.int64)
@@ -7153,18 +7293,17 @@ def _write_sorted_sparse(
         out_nnz, per_item_bytes=value_dtype.itemsize + minor_dtype.itemsize,
         budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb, fn_name),
     )
-    _write_sparse_skeleton(
-        output_path, obs_sorted, var, encoding="csr_matrix", shape=(n_cells, n_genes), indptr=indptr,
-        total_nnz=int(indptr[-1]), value_dtype=value_dtype, index_dtype=minor_dtype,
-    )
     with h5py.File(output_path, "r+") as dest_file:
-        write_elem(dest_file, "uns", uns)
+        _presized_sparse(
+            dest_file, key, encoding="csr_matrix", shape=(n_cells, n_genes), indptr=indptr,
+            total_nnz=int(indptr[-1]), value_dtype=value_dtype, index_dtype=minor_dtype,
+        )
     _transpose_in_bands(
         output_path, output_path, source_path=source_path,
-        chunks=lambda: _keyed_by_destination(_source_chunks(source_path, axis, chunk_size), dest, axis, n_cells),
+        chunks=lambda: _keyed_by_destination(_source_chunks(source_path, axis, chunk_size, key), dest, axis, n_cells),
         n_chunks=-(-(n_cells if axis == 0 else n_genes) // chunk_size), bands=bands, indptr=indptr,
         value_dtype=value_dtype, minor_dtype=minor_dtype, fn_name=fn_name, band_kind="row", verbose=verbose,
-        label=fn_name,
+        group=key, label=fn_name,
     )
 
 

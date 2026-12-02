@@ -46,19 +46,20 @@ def _write(path: Path, dense: np.ndarray, fmt: str) -> Path:
     return path
 
 
-def _assert_canonical(path: Path, dense: np.ndarray, fmt: str) -> None:
-    """The stored arrays equal scipy's canonical (sorted-index) matrix, byte for byte."""
+def _assert_canonical(path: Path, dense: np.ndarray, fmt: str, key: str = "X") -> None:
+    """The stored arrays of ``key`` equal scipy's canonical (sorted-index) matrix, byte for byte."""
     ref = sp.csc_matrix(dense) if fmt == "csc" else sp.csr_matrix(dense)
     ref.sort_indices()
     with h5py.File(path, "r") as f:
-        encoding = f["X"].attrs["encoding-type"]
+        encoding = f[key].attrs["encoding-type"]
         assert (encoding.decode() if isinstance(encoding, bytes) else encoding) == f"{fmt}_matrix"
-        assert list(f["X"].attrs["shape"]) == list(dense.shape)
-        np.testing.assert_array_equal(f["X/indptr"][:], ref.indptr)
-        np.testing.assert_array_equal(f["X/indices"][:], ref.indices)
-        np.testing.assert_array_equal(f["X/data"][:], ref.data)
-        assert f["X/data"].dtype == dense.dtype
-    assert get_matrix_storage_format(path) == fmt
+        assert list(f[key].attrs["shape"]) == list(dense.shape)
+        np.testing.assert_array_equal(f[f"{key}/indptr"][:], ref.indptr)
+        np.testing.assert_array_equal(f[f"{key}/indices"][:], ref.indices)
+        np.testing.assert_array_equal(f[f"{key}/data"][:], ref.data)
+        assert f[f"{key}/data"].dtype == dense.dtype
+    if key == "X":
+        assert get_matrix_storage_format(path) == fmt
 
 
 @targets
@@ -325,3 +326,69 @@ def test_bands_reread_the_source_where_page_cache_is_free(tmp_path, monkeypatch,
     src = _write(tmp_path / "src.h5ad", dense, OTHER[target])
     CONVERT[target](src, output_path=tmp_path / "out.h5ad", memory_limit_gb=1e-6, verbose=False).close()
     _assert_canonical(tmp_path / "out.h5ad", dense, target)
+
+
+def _full_file(path: Path, dense: np.ndarray, x_fmt: str) -> Path:
+    """X stored as ``x_fmt``; a dense, a CSR and a CSC layer; and every other slot."""
+    a = ad.read_h5ad(_write(path, dense, x_fmt))
+    rng = np.random.default_rng(1)
+    a.layers["dense"] = dense * 2
+    a.layers["csr"] = sp.csr_matrix(dense * 3)
+    a.layers["csc"] = sp.csc_matrix(dense * 4)
+    a.obsm["X_pca"] = rng.random((a.n_obs, 3))
+    a.varm["PCs"] = rng.random((a.n_vars, 3))
+    a.obsp["connectivities"] = sp.random(a.n_obs, a.n_obs, density=0.1, format="csr", random_state=0)
+    a.varp["corr"] = sp.random(a.n_vars, a.n_vars, density=0.1, format="csr", random_state=1)
+    a.uns["note"] = {"text": "kept", "values": np.arange(3)}
+    a.raw = ad.AnnData(sp.csr_matrix(dense + 1), var=a.var)
+    a.write(path)
+    return path
+
+
+@targets
+@pytest.mark.parametrize("memory_limit_gb", [None, 1e-6])
+def test_every_layer_is_converted_and_every_other_slot_kept(tmp_path, target, memory_limit_gb):
+    dense = _dense()
+    src = _full_file(tmp_path / "src.h5ad", dense, OTHER[target])
+    out = tmp_path / "out.h5ad"
+    CONVERT[target](src, output_path=out, chunk_size=7, memory_limit_gb=memory_limit_gb, verbose=False).close()
+    _assert_canonical(out, dense, target)
+    for key, factor in (("dense", 2), ("csr", 3), ("csc", 4)):
+        _assert_canonical(out, dense * factor, target, key=f"layers/{key}")
+    original, converted = ad.read_h5ad(src), ad.read_h5ad(out)
+    pd.testing.assert_frame_equal(converted.obs, original.obs)
+    pd.testing.assert_frame_equal(converted.var, original.var)
+    np.testing.assert_array_equal(converted.obsm["X_pca"], original.obsm["X_pca"])
+    np.testing.assert_array_equal(converted.varm["PCs"], original.varm["PCs"])
+    assert (converted.obsp["connectivities"] != original.obsp["connectivities"]).nnz == 0
+    assert (converted.varp["corr"] != original.varp["corr"]).nnz == 0
+    assert converted.uns["note"]["text"] == "kept"
+    np.testing.assert_array_equal(converted.uns["note"]["values"], np.arange(3))
+    assert (converted.raw.X != original.raw.X).nnz == 0  # .raw as stored: its own layout
+    assert list(converted.raw.var_names) == list(original.raw.var_names)
+
+
+@targets
+def test_a_layer_off_the_target_layout_is_converted_though_x_is_on_it(tmp_path, target):
+    dense = _dense()
+    src = _full_file(tmp_path / "src.h5ad", dense, target)
+    out = tmp_path / "out.h5ad"
+    converted = CONVERT[target](src, output_path=out, verbose=False)
+    converted.close()
+    assert out.exists()
+    _assert_canonical(out, dense, target)
+    _assert_canonical(out, dense * 4 if target == "csr" else dense * 3, target,
+                      key="layers/csc" if target == "csr" else "layers/csr")
+
+
+@targets
+def test_temporary_copies_hold_x_alone(tmp_path, target):
+    """The copies made for one call (stream_on_fast_axis) convert X only."""
+    dense = _dense()
+    src = _full_file(tmp_path / "src.h5ad", dense, OTHER[target])
+    out = tmp_path / "x_only.h5ad"
+    cxd._convert_layout(src, out, target, keys=("X",), carry=False, chunk_size=None, memory_limit_gb=None,
+                        verbose=False, fn_name="test")
+    _assert_canonical(out, dense, target)
+    with h5py.File(out, "r") as f:
+        assert len(f.get("layers", {})) == 0 and len(f.get("obsm", {})) == 0 and "raw" not in f

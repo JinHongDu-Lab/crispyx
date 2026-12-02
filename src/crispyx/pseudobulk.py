@@ -24,10 +24,10 @@ from ._grouping import (
     resolve_group_reference_aliases,
 )
 from .data import (
+    _convert_layout,
     accepts_in_memory,
     AnnData,
     calculate_optimal_chunk_size,
-    convert_to_csc,
     ensure_gene_symbol_column,
     get_matrix_storage_format,
     iter_matrix_chunks,
@@ -1094,7 +1094,8 @@ def _profiles_by_column(bulk: ad.AnnData, path: Path, memory_limit_gb: float | N
         csc_path = Path(tmpdir) / "profiles_csc.h5ad"
         _messages.vprint(verbose, "pb.effects", f"the {bulk.n_obs} CSR profiles exceed the memory budget; "
                                                 "writing a temporary CSC copy")
-        convert_to_csc(path, output_path=csc_path, memory_limit_gb=memory_limit_gb, verbose=False).close()
+        _convert_layout(path, csc_path, "csc", keys=("X",), carry=False, chunk_size=None,
+                        memory_limit_gb=memory_limit_gb, verbose=False, fn_name="pb.effects")
         csc = read_backed(csc_path)
         try:
             yield csc.X

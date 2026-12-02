@@ -37,7 +37,7 @@ SCHEMAS = {
     "pseudobulk": 2,  # 2: profiles named by group key, constant obs columns carried over
     "pseudobulk_effects": 1,
     "batch": 1,
-    "sorted": 2,  # 2: no per-label row map in uns (read off obs)
+    "sorted": 3,  # 2: no per-label row map in uns (read off obs); 3: layers, obsm, obsp, varm, varp kept
     "standardized": 1,
     "concat": 1,
     "residual_effects": 1,
