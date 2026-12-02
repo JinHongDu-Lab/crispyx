@@ -196,3 +196,13 @@ def test_columns_of_a_csc_file_come_in_the_order_asked(tmp_path):
             assert got.format == "csr" and np.array_equal(got.toarray(), x.toarray()[:, columns])
     finally:
         backed.file.close()
+
+
+def test_dense_float16_counts():
+    """scipy.sparse has no float16: dense float16 counts are read as float32."""
+    counts = np.array([[5, 0, 1], [0, 0, 0], [3, 3, 0]])
+    names = ["a", "b", "c"]
+    pd.testing.assert_series_equal(
+        cx.pp.assign_guides(counts.astype(np.float16), names, verbose=False),
+        cx.pp.assign_guides(counts.astype(np.float32), names, verbose=False),
+    )

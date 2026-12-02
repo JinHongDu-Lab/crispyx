@@ -129,3 +129,18 @@ def test_int64_indptr_on_disk_and_the_callers_block_untouched(tmp_path):
     assert block.indptr.dtype == block.indices.dtype == np.int32
     with h5py.File(tmp_path / "w.h5ad", "r") as f:
         assert f["X/indptr"].dtype == f["layers/counts/indptr"].dtype == np.int64
+
+
+def test_obs_columns_checked_and_layers_in_any_order(tmp_path):
+    """A block whose obs columns differ from the first's fails on append, not
+    on close; layers may come in another order."""
+    x = np.eye(2, N_GENES)
+    with pytest.raises(ValueError, match="obs columns"):
+        with cx.H5adWriter(tmp_path / "w.h5ad", var=_var(), verbose=False) as writer:
+            writer.append(x, obs=pd.DataFrame({"label": ["a", "b"]}, index=["c0", "c1"]))
+            writer.append(x)
+    with cx.H5adWriter(tmp_path / "w.h5ad", var=_var(), verbose=False) as writer:
+        writer.append(x, layers={"a": x, "b": 2 * x})
+        writer.append(x, layers={"b": 2 * x, "a": x})
+    out = ad.read_h5ad(tmp_path / "w.h5ad")
+    np.testing.assert_array_equal(out.layers["b"].toarray(), 2 * np.vstack([x, x]))

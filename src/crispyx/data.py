@@ -1617,8 +1617,8 @@ def stream_on_fast_axis(
       (see :func:`resolve_auto_format_mismatch_policy`), then behave as the
       resolved policy below. This is the default everywhere.
     * ``"convert"``: write a temporary fast-axis copy under ``scratch_dir``
-      (:func:`convert_to_csc` / :func:`convert_to_csr`, output buffers bounded
-      by ``memory_limit_gb``), yield its path, and delete it on exit. When the
+      (of ``X`` alone, converted as :func:`convert_to_csc` / :func:`convert_to_csr`
+      do, output buffers bounded by ``memory_limit_gb``), yield its path, and delete it on exit. When the
       free space under ``scratch_dir`` cannot hold that copy, the call falls
       back to ``"warn"`` (one :class:`UserWarning` naming the shortfall) rather
       than failing with ``ENOSPC`` after minutes of I/O.
@@ -1956,7 +1956,8 @@ def _ensure_csr(matrix: np.ndarray | sp.spmatrix, *, dtype: np.dtype | None = No
     elif sp.issparse(matrix):
         csr = matrix.tocsr()
     else:
-        csr = sp.csr_matrix(np.asarray(matrix))
+        dense = np.asarray(matrix)
+        csr = sp.csr_matrix(dense.astype(np.float32) if dense.dtype == np.float16 else dense)  # no float16 in scipy.sparse
     if dtype is not None and csr.dtype != dtype:
         csr = csr.astype(dtype)
     return csr
@@ -3102,10 +3103,9 @@ def normalize_total_log1p(
         * ``"warn"``: proceed but log a single actionable warning.
         * ``"convert"``: always convert the source to CSR in a temporary
           file (bounded-memory two-pass streaming) and stream from that; the
-          temporary file is removed before returning.  This calls
-          :func:`convert_to_csr` internally, which temporarily needs ~2x the
-          source file's size in free disk space and warns automatically if
-          that looks tight.
+          temporary file is removed before returning.  The copy holds ``X``
+          alone and needs about twice ``X``'s data in free disk space; a
+          volume too small for it falls back to ``"warn"``.
         * ``"off"``: proceed silently with no warning.
     verbose
         Print progress information.
@@ -4931,8 +4931,8 @@ class H5adWriter:
 
     Each block (dense or sparse, cells x ``var``) is stored as CSR with its
     zeros dropped, cast to ``dtype``, and appended to ``X`` on disk; the
-    layers of the first block are the file's, and every later block must
-    have the same ones. ``obs`` is kept in memory (one row per cell) and
+    layers and ``obs`` columns of the first block are the file's, and every
+    later block must have the same ones (layers in any order). ``obs`` is kept in memory (one row per cell) and
     written, with ``var`` and ``uns``, when the writer closes. The file
     appears at ``path`` only then: an exception inside the ``with`` block,
     or a writer never closed, leaves nothing there. Memory: one block and
@@ -5037,7 +5037,7 @@ class H5adWriter:
         layers = dict(layers or {})
         if self._layers is None:
             self._layers = tuple(layers)
-        elif tuple(layers) != self._layers:
+        elif set(layers) != set(self._layers):
             raise ValueError(f"H5adWriter: a block with layers {list(layers)}; the file's are {list(self._layers)}")
         layer_blocks = {key: self._block(value, f"layers[{key!r}]") for key, value in layers.items()}
         for key, value in layer_blocks.items():
@@ -5049,6 +5049,9 @@ class H5adWriter:
             raise ValueError(f"H5adWriter: obs has {len(obs)} rows for {n} cells in X")
         obs = obs.copy()
         obs.index = obs.index.astype(str)
+        if self._obs and list(obs.columns) != list(self._obs[0].columns):  # stacked on close
+            raise ValueError(f"H5adWriter: a block with obs columns {list(obs.columns)}; the file's are "
+                             f"{list(self._obs[0].columns)}")
         names = set(obs.index)
         repeated = (len(names) < n) or not self._names.isdisjoint(names)
         if repeated:
@@ -5121,9 +5124,8 @@ def read_text(
     The file's rows are cells unless ``transpose`` is True, which takes them
     as genes, the layout of many published count tables (``.T`` after
     ``sc.read_text``). The genes are then written as columns of a scratch
-    CSC file beside the output and turned into CSR by
-    :func:`convert_to_csr`, which needs about twice the output's size on
-    disk while it runs.
+    CSC file beside the output and turned into CSR as :func:`convert_to_csr`
+    does, which needs about twice the matrix's size on disk while it runs.
 
     The output carries crispyx's provenance: an existing output written by
     the same call on the same file is reused, so a pipeline converts its
@@ -5146,7 +5148,7 @@ def read_text(
         Rows of the file are genes and columns cells.
     memory_limit_gb
         Bounds the block of non-zeros held before it is written, and with
-        ``transpose`` the memory :func:`convert_to_csr` uses (``None``: the
+        ``transpose`` the memory of the conversion to CSR (``None``: the
         memory available).
     verbose
         Print progress.
@@ -5310,6 +5312,7 @@ def _read_table(
                 write_elem(h5, "var", pd.DataFrame(index=genes))
                 write_elem(h5, "uns", {})
             if transpose:
+                warn_if_disk_space_low(_x_copy_bytes(work), partial, context=name)
                 _convert_layout(
                     work, partial, "csr", keys=("X",), carry=True, chunk_size=None,
                     memory_limit_gb=memory_limit_gb, verbose=False, fn_name=name,
@@ -6211,8 +6214,8 @@ def _estimate_shape_for_normalize_total_log1p(
     """Disk-usage resolver for :func:`normalize_total_log1p`.
 
     Only a conversion touches disk beyond the (nnz-bounded, not separately
-    estimated here) streamed output: it calls :func:`convert_to_csr` into a
-    temporary file beside the output. Whether one happens is
+    estimated here) streamed output: a temporary CSR copy of ``X`` beside
+    the output. Whether one happens is
     :func:`scratch_copy_bytes`'s call, exactly as in the real run.
     """
     validate_format_mismatch_policy(format_mismatch_policy)

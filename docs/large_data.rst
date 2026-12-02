@@ -24,8 +24,8 @@ speedup on large screens (Feng-gwsf: 3.35 h → ~11 min):
    # adata_csc is returned immediately and unchanged if input is already CSC.
    # Use adata_csc as input to rank_genes_groups() for fast Wilcoxon.
 
-The function auto-detects whether the source file is already CSC and returns
-it unchanged with no I/O. Every layer is converted along with ``X``, and
+When ``X`` and every layer are already CSC, the function returns the source
+unchanged with no I/O. Every layer is converted along with ``X``, and
 ``obsm``, ``varm``, ``obsp``, ``varp``, ``uns`` and ``.raw`` are copied, so
 the output is the whole file in the other layout. In the benchmark pipeline, CSC conversion is
 bundled inside ``crispyx_de_wilcoxon`` (via ``run_wilcoxon_with_csc``) so
