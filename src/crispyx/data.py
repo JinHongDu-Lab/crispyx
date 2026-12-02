@@ -2731,7 +2731,8 @@ def concat_h5ad(
     join: Literal["inner", "outer"] = "inner",
     shared_cells: Literal["drop", "error"] = "drop",
     label: str | None = None,
-    chunk_size: int = 4096,
+    chunk_size: int | None = None,
+    memory_limit_gb: float | None = None,
     format_mismatch_policy: Literal["auto", "warn", "convert", "off"] = "auto",
     verbose: int | bool = True,
     force: bool = False,
@@ -2770,7 +2771,13 @@ def concat_h5ad(
         file, in the order of ``paths``: the file's stem, or the path as
         given if two files share a stem.
     chunk_size
-        Number of cells read per streaming block.
+        Number of cells read per streaming block. ``None`` (default) sizes it
+        from ``memory_limit_gb`` and the output's genes, up to 4096.
+    memory_limit_gb
+        Memory budget in GB for the blocks read and for any temporary CSR
+        copy (see ``format_mismatch_policy``). ``None`` detects the memory
+        available, capped by the job's allocation when known; pass the
+        run's allowance on a shared machine.
     format_mismatch_policy
         What to do with a file whose ``X`` is CSC, which streaming by rows
         re-reads in full for every chunk; see :func:`stream_on_fast_axis`.
@@ -2921,13 +2928,17 @@ def concat_h5ad(
         )
 
     # ---- one pass over each X: the output's row sizes and the shared-cell check ----
+    if chunk_size is None:
+        chunk_size = calculate_optimal_chunk_size(
+            len(obs), len(genes), available_memory_gb=_resolve_memory_limit_bytes(memory_limit_gb, name) / 1e9,
+        )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     # A CSC X is scanned as it is; for the write, each is streamed from a
     # temporary CSR copy made only while its rows are written.
     x_rows_from = [
         functools.partial(
             stream_on_fast_axis, source, axis=0, policy=format_mismatch_policy, fn_name=name,
-            scratch_dir=output_path.parent, chunk_size=chunk_size, verbose=verbose,
+            scratch_dir=output_path.parent, chunk_size=chunk_size, memory_limit_gb=memory_limit_gb, verbose=verbose,
         )
         for source in sources
     ]
@@ -4657,7 +4668,9 @@ def _convert_layout(
     obs.index, var.index = obs.index.astype(str), var.index.astype(str)
     n_obs, n_vars = len(obs), len(var)
     if chunk_size is None:
-        chunk_size = calculate_optimal_chunk_size(n_obs, n_vars)
+        chunk_size = calculate_optimal_chunk_size(
+            n_obs, n_vars, available_memory_gb=_resolve_memory_limit_bytes(memory_limit_gb, fn_name) / 1e9,
+        )
         _messages.vprint(verbose, fn_name, f"chunk_size={chunk_size} (auto)")
     with _replace_on_success(output_path) as partial:
         ad.AnnData(obs=obs, var=var).write(partial)
@@ -6306,7 +6319,7 @@ def calculate_optimal_chunk_size(
     # Calculate chunk size based on memory
     # Each chunk uses approximately: chunk_size * n_vars * 8 bytes (float64)
     # Multiply by safety_factor for overhead
-    bytes_per_chunk = n_vars * 8 * safety_factor
+    bytes_per_chunk = max(n_vars, 1) * 8 * safety_factor  # a matrix of no genes: any chunk
     max_chunk_from_memory = int((available_memory_gb * 1e9) / bytes_per_chunk)
     
     # Clamp to reasonable range

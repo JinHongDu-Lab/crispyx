@@ -384,3 +384,21 @@ def test_outer_join_stores_a_var_column_with_numbers_and_text_as_text(tmp_path, 
     got = ad.read_h5ad(cx.pp.concat_h5ad(paths, output_path=tmp_path / "all.h5ad", join="outer").path)
     assert "var columns with text in some files and other values in others are stored as text: ['chrom']" in capsys.readouterr().out
     assert got.var["chrom"].astype(str).tolist() == ["1", "2", "X"]
+
+
+def test_memory_limit_sizes_the_chunk_from_the_budget(tmp_path, monkeypatch):
+    """The block is sized from the call's budget, not from the memory the
+    machine reports free, and the result does not depend on it."""
+    import crispyx.data as cxd
+
+    paths, _, _ = _pilot(tmp_path)
+    seen = []
+    real = cxd.calculate_optimal_chunk_size
+    monkeypatch.setattr(cxd, "calculate_optimal_chunk_size",
+                        lambda *a, **k: seen.append(k.get("available_memory_gb")) or real(*a, **k))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        budgeted = cx.pp.concat_h5ad(paths, output_path=tmp_path / "budget.h5ad", memory_limit_gb=2, verbose=False)
+        default = cx.pp.concat_h5ad(paths, output_path=tmp_path / "default.h5ad", chunk_size=3, verbose=False)
+    assert seen and 0 < seen[0] <= 2
+    np.testing.assert_array_equal(ad.read_h5ad(budgeted.path).X.toarray(), ad.read_h5ad(default.path).X.toarray())

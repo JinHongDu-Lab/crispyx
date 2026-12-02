@@ -294,6 +294,11 @@ B batches or strata, k principal components.
        for ``neighbors`` and 6 KB for ``umap`` (50 components, 15
        neighbors; measured).
      - No
+   * - ``ingest``
+     - One chunk of the query's cells and the query's components; the
+       reference's components, ``X_umap``, graph and neighbour index, as
+       ``neighbors`` holds them. Neither ``X`` is held.
+     - Query chunk size
    * - Any function with ``copy=True``
      - The whole file, as Scanpy's ``copy`` does.
      - No
