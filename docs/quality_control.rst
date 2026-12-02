@@ -478,8 +478,9 @@ PCA results are stored in:
 
 * ``adata.obsm['X_pca']``: Cell embeddings (n_cells × n_comps)
 * ``adata.varm['PCs']``: Gene loadings (n_genes × n_comps)
-* ``adata.uns['pca']``: Each gene's mean (what :ref:`ingest <ingest>` projects
-  other cells with), variance info and method metadata
+* ``adata.var['pca_mean']``: Each gene's mean, what :ref:`ingest <ingest>`
+  projects other cells with
+* ``adata.uns['pca']``: Variance info and method metadata
 
 KNN results are stored in:
 

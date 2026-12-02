@@ -7599,24 +7599,30 @@ def _replace_dataframe(path: Path, key: str, df: pd.DataFrame, *, unit: str) -> 
             f"so its {key} table could not be rewritten ({error}); close that handle first."
         ) from error
     with handle as f:
-        _finish_dataframe_swap(f, key)
-        n_rows = _h5_index_length(f[key])
-        if len(df) != n_rows:
-            raise ValueError(f"DataFrame has {len(df)} rows but the file has {n_rows} {unit}.")
-        new, old = f"{key}{_SWAP_NEW}", f"{key}{_SWAP_OLD}"
-        # Text columns with missing values become categoricals, as
-        # AnnData.write stores them; h5ad has no other encoding for them.
-        holder = ad.AnnData(obs=df) if key == "obs" else ad.AnnData(var=df)
-        holder.strings_to_categoricals()
-        try:
-            write_elem(f, new, getattr(holder, key))
-        except BaseException:
-            if new in f:
-                del f[new]
-            raise
-        f.move(key, old)
-        f.move(new, key)
-        del f[old]
+        _swap_dataframe(f, key, df, unit=unit)
+
+
+def _swap_dataframe(f: h5py.File, key: str, df: pd.DataFrame, *, unit: str) -> None:
+    """:func:`_replace_dataframe` on the open, writable file ``f``, for a
+    call that writes the table with its other results in one session."""
+    _finish_dataframe_swap(f, key)
+    n_rows = _h5_index_length(f[key])
+    if len(df) != n_rows:
+        raise ValueError(f"DataFrame has {len(df)} rows but the file has {n_rows} {unit}.")
+    new, old = f"{key}{_SWAP_NEW}", f"{key}{_SWAP_OLD}"
+    # Text columns with missing values become categoricals, as
+    # AnnData.write stores them; h5ad has no other encoding for them.
+    holder = ad.AnnData(obs=df) if key == "obs" else ad.AnnData(var=df)
+    holder.strings_to_categoricals()
+    try:
+        write_elem(f, new, getattr(holder, key))
+    except BaseException:
+        if new in f:
+            del f[new]
+        raise
+    f.move(key, old)
+    f.move(new, key)
+    del f[old]
 
 
 # Names a table takes while :func:`_replace_dataframe` swaps it.

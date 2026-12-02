@@ -63,7 +63,7 @@ def test_query_is_placed_and_labelled(reference, tmp_path):
 
     ref, got = ad.read_h5ad(reference), ad.read_h5ad(path)
     x = got[:, ref.var_names].X.toarray().astype(np.float64)
-    expected = (x - ref.uns["pca"]["mean"]) @ ref.varm["PCs"]
+    expected = (x - ref.var["pca_mean"].to_numpy()) @ ref.varm["PCs"]
     np.testing.assert_allclose(got.obsm["X_pca"], expected, rtol=1e-4, atol=1e-4)
     assert isinstance(got.obs["cell_type"].dtype, pd.CategoricalDtype)
     assert (got.obs["cell_type"].to_numpy() == truth).mean() >= 0.95
@@ -88,8 +88,24 @@ def test_a_missing_gene_or_an_old_pca_is_an_error(reference, tmp_path):
         cx.tl.ingest(query, reference, show_progress=False)
     old = tmp_path / "old.h5ad"
     shutil.copy(reference, old)
-    import h5py
-    with h5py.File(old, "r+") as f:
-        del f["uns/pca/mean"]
+    cx.write_var(old, cx.load_var(old).drop(columns="pca_mean"))
     with pytest.raises(ValueError, match="run cx.pp.pca"):
         cx.tl.ingest(_cells(5, seed=2), old, show_progress=False)
+
+
+def test_a_gene_subset_of_the_reference_keeps_the_means_aligned(reference, tmp_path):
+    """Genes dropped after PCA (those with no loading, and some others): the
+    means follow the loadings, so the query is projected as on the full file."""
+    ref = ad.read_h5ad(reference)
+    keep = np.ones(ref.n_vars, dtype=bool)
+    keep[::7] = False
+    subset = tmp_path / "subset.h5ad"
+    cx.write_filtered_subset(reference, cell_mask=np.ones(ref.n_obs, dtype=bool), gene_mask=keep,
+                             output_path=subset)
+    query = _cells(10, seed=3)
+    cx.tl.ingest(query, subset, embedding_method="pca", show_progress=False)
+    small = ad.read_h5ad(subset)
+    x = query[:, small.var_names].X.toarray().astype(np.float64)
+    expected = (x - small.var["pca_mean"].to_numpy()) @ small.varm["PCs"]
+    np.testing.assert_allclose(query.obsm["X_pca"], expected, rtol=1e-4, atol=1e-4)
+    np.testing.assert_array_equal(small.var["pca_mean"].to_numpy(), ref.var["pca_mean"].to_numpy()[keep])

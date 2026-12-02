@@ -38,6 +38,7 @@ from .data import (
     _close_wrappers_on,
     _results_open_elsewhere,
     iter_matrix_chunks,
+    _swap_dataframe,
     load_obs,
     load_var,
     read_backed,
@@ -344,12 +345,16 @@ def _full_pcs(fit: dict, gene_indices: np.ndarray | None, n_vars_total: int) -> 
     return pcs
 
 
-def _pca_uns(fit: dict, use_highly_variable: bool, method: str, chunk: int,
-             gene_indices: np.ndarray | None, n_vars_total: int) -> dict:
-    mean = np.zeros(n_vars_total, dtype=np.float64)  # as varm['PCs']: every gene, zero outside those used
+def _pca_mean(fit: dict, gene_indices: np.ndarray | None, n_vars_total: int) -> np.ndarray:
+    """``var['pca_mean']``: each gene's mean, zero outside those used, as
+    ``varm['PCs']``. On the gene axis, so a subset of genes keeps it aligned."""
+    mean = np.zeros(n_vars_total, dtype=np.float64)
     mean[slice(None) if gene_indices is None else gene_indices] = fit["mean"]
+    return mean
+
+
+def _pca_uns(fit: dict, use_highly_variable: bool, method: str, chunk: int) -> dict:
     return {
-        "mean": mean,
         "variance": fit["variance"],
         "variance_ratio": fit["variance_ratio"],
         "use_highly_variable": use_highly_variable,
@@ -459,11 +464,13 @@ def pca(
         PCA-transformed data (n_obs × n_comps).
     varm['PCs']
         Principal components (n_vars × n_comps); zero outside the genes used.
+    var['pca_mean']
+        Each gene's mean, zero outside the genes used: with ``varm['PCs']``,
+        what :func:`ingest` projects other cells with.
     uns['pca']
-        Dict with 'mean' (each gene's mean, zero outside the genes used: with
-        ``varm['PCs']``, what :func:`ingest` projects other cells with),
-        'variance' (sample variance of each component), 'variance_ratio',
-        'use_highly_variable', 'method', 'n_comps' and 'chunk_size'. Components follow scikit-learn's sign convention: each
+        Dict with 'variance' (sample variance of each component),
+        'variance_ratio', 'use_highly_variable', 'method', 'n_comps' and
+        'chunk_size'. Components follow scikit-learn's sign convention: each
         one's largest loading is positive.
 
     Examples
@@ -525,7 +532,9 @@ def pca(
                     out.attrs["encoding-type"] = "array"
                     out.attrs["encoding-version"] = "0.2.0"
                 f.close()
-                # One write session, after every pass: X_pca, PCs and uns together.
+                var_table = load_var(path)
+                var_table["pca_mean"] = _pca_mean(fit, gene_indices, n_vars_total)
+                # One write session, after every pass: X_pca, PCs, the means and uns together.
                 try:
                     dst = h5py.File(path, "r+")
                 except OSError as err:
@@ -536,8 +545,8 @@ def pca(
                         del obsm["X_pca"]
                     obsm.copy(tmp["X_pca"], "X_pca")
                     write_varm_to_h5ad(dst, "PCs", _full_pcs(fit, gene_indices, n_vars_total))
-                    write_uns_dict_to_h5ad(dst, "pca", _pca_uns(
-                        fit, use_highly_variable, selected_method, fit_chunk, gene_indices, n_vars_total))
+                    _swap_dataframe(dst, "var", var_table, unit="genes")
+                    write_uns_dict_to_h5ad(dst, "pca", _pca_uns(fit, use_highly_variable, selected_method, fit_chunk))
             finally:
                 scratch.unlink(missing_ok=True)
         else:
@@ -553,7 +562,8 @@ def pca(
         return None
     adata.obsm["X_pca"] = X_pca
     adata.varm["PCs"] = _full_pcs(fit, gene_indices, n_vars_total)
-    adata.uns["pca"] = _pca_uns(fit, use_highly_variable, selected_method, fit_chunk, gene_indices, n_vars_total)
+    adata.var["pca_mean"] = _pca_mean(fit, gene_indices, n_vars_total)
+    adata.uns["pca"] = _pca_uns(fit, use_highly_variable, selected_method, fit_chunk)
     logger.info(f"PCA complete: {n_comps} components, variance explained: {explained}")
     return adata if copy else None
 
@@ -1178,9 +1188,9 @@ def ingest(
     ref_path = adata_ref.path if isinstance(adata_ref, CrispyxAnnData) else adata_ref
     ref = read_backed(ref_path) if isinstance(ref_path, (str, Path)) else ref_path
     try:
-        if "pca" not in ref.uns or "mean" not in ref.uns["pca"] or "PCs" not in ref.varm:
+        if "pca_mean" not in ref.var.columns or "PCs" not in ref.varm:
             raise ValueError(
-                "the reference has no PCA with its genes' means (uns['pca']['mean'], from crispyx 0.2.16): "
+                "the reference has no PCA with its genes' means (var['pca_mean'], from crispyx 0.2.16): "
                 "run cx.pp.pca on it"
             )
         if neighbors_key not in ref.uns:
@@ -1200,7 +1210,7 @@ def ingest(
         pcs = np.asarray(ref.varm["PCs"], dtype=np.float64)
         used = np.flatnonzero((pcs != 0).any(axis=1))  # a gene with no loading adds nothing
         genes = ref.var_names[used]
-        fit = {"mean": np.asarray(ref.uns["pca"]["mean"], dtype=np.float64)[used], "components": pcs[used].T}
+        fit = {"mean": ref.var["pca_mean"].to_numpy(dtype=np.float64)[used], "components": pcs[used].T}
         n_pcs = int(params.get("n_pcs") or pcs.shape[1])
         if "umap" in methods or labels:
             distances = ref.obsp[graph.get("distances_key", "distances")]
@@ -1223,6 +1233,8 @@ def ingest(
     if stream:
         if isinstance(adata, CrispyxAnnData):
             adata.close()
+        _close_wrappers_on(query_path)
+        _check_results_writable(query_path, None, "tl.ingest", "pass an in-memory AnnData to get them in memory")
         query_genes, query_cells = load_var(query_path).index, load_obs(query_path).index
     else:
         query_genes, query_cells = adata.var_names, adata.obs_names
@@ -1240,10 +1252,11 @@ def ingest(
     try:
         matrix = _open_x(f) if stream else adata.X
         if chunk_size is None:
-            chunk_size, _ = _pca_chunk_size(
-                genes.size, pcs.shape[1], read_row_bytes=_input_row_bytes(matrix), method="incremental",
-                memory_limit_gb=memory_limit_gb,
-            )
+            # Held: the scores of every cell, and per cell of a chunk its row as read, its PCA
+            # genes (dense at worst) and its scores in float64.
+            room = 0.5 * _resolve_memory_limit_bytes(memory_limit_gb, "tl.ingest") - 4.0 * matrix.shape[0] * pcs.shape[1]
+            per_cell = _input_row_bytes(matrix) + 8.0 * (genes.size + pcs.shape[1])
+            chunk_size = int(np.clip(room // per_cell, 256, 4096))
         x_pca = np.empty((matrix.shape[0], pcs.shape[1]), dtype=np.float32)
         _project(matrix, fit, chunk_size, columns, x_pca, show_progress)
     finally:
@@ -1266,15 +1279,15 @@ def ingest(
     results = {**({"X_pca": x_pca} if "pca" in methods else {}),
                **({"X_umap": np.asarray(mapped.obsm["X_umap"])} if "umap" in methods else {})}
     if stream:
+        table = load_obs(query_path) if labels else None
+        for label in labels:
+            table[label] = mapped.obs[label].values
         _close_wrappers_on(query_path)
-        _check_results_writable(query_path, None, "tl.ingest", "pass an in-memory AnnData to get them in memory")
-        for key, value in results.items():
-            write_obsm_to_h5ad(query_path, key, value)
-        if labels:
-            table = load_obs(query_path)
-            for label in labels:
-                table[label] = mapped.obs[label].values
-            write_obs(query_path, table)
+        with h5py.File(query_path, "r+") as dst:  # one session: the results land together
+            for key, value in results.items():
+                write_obsm_to_h5ad(dst, key, value)
+            if labels:
+                _swap_dataframe(dst, "obs", table, unit="cells")
     else:
         for key, value in results.items():
             adata.obsm[key] = value
