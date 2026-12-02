@@ -1222,7 +1222,9 @@ def ingest(
                 "onto; ingest needs a graph on X_pca"
             )
         if "umap" in methods and ("X_umap" not in ref.obsm or "umap" not in ref.uns):
-            raise ValueError("the reference has no obsm['X_umap']: run cx.tl.umap on it, or leave out 'umap'")
+            missing = " and ".join(key for key, present in (("obsm['X_umap']", "X_umap" in ref.obsm),
+                                                           ("uns['umap']", "umap" in ref.uns)) if not present)
+            raise ValueError(f"the reference has no {missing}: run cx.tl.umap on it, or leave out 'umap'")
         missing_labels = [label for label in labels if label not in ref.obs.columns]
         if missing_labels:
             raise ValueError(f"the reference's obs has no column {missing_labels}")

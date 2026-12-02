@@ -2930,7 +2930,9 @@ def concat_h5ad(
     # ---- one pass over each X: the output's row sizes and the shared-cell check ----
     if chunk_size is None:
         chunk_size = calculate_optimal_chunk_size(
-            len(obs), len(genes), available_memory_gb=_resolve_memory_limit_bytes(memory_limit_gb, name) / 1e9,
+            # a band is read at the width of its source, which can exceed the output's
+            len(obs), max(len(genes), *(len(meta["var_names"]) for meta in metas)),
+            available_memory_gb=_resolve_memory_limit_bytes(memory_limit_gb, name) / 1e9,
         )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     # A CSC X is scanned as it is; for the write, each is streamed from a
@@ -5127,8 +5129,12 @@ class H5adWriter:
             for col in obs.columns:  # categories of every block, not object
                 if isinstance(self._obs[0][col].dtype, pd.CategoricalDtype):
                     obs[col] = pd.api.types.union_categoricals([block[col] for block in self._obs])
-            write_elem(self._h5, "obs", obs)
-            write_elem(self._h5, "var", self.var)
+            # Text columns with missing values become categoricals, as
+            # AnnData.write stores them; h5ad has no other encoding for them.
+            holder = ad.AnnData(obs=obs, var=self.var)
+            holder.strings_to_categoricals()
+            write_elem(self._h5, "obs", holder.obs)
+            write_elem(self._h5, "var", holder.var)
             write_elem(self._h5, "uns", self.uns)
             self._h5.close()
             self._h5 = None

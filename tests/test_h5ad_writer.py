@@ -171,3 +171,17 @@ def test_obs_column_kinds_checked_on_append_and_categories_merged(tmp_path):
     assert isinstance(obs["g"].dtype, pd.CategoricalDtype)
     assert list(obs["g"]) == ["x", "y", "z", "z"] and set(obs["g"].cat.categories) == {"x", "y", "z"}
     np.testing.assert_array_equal(obs["n"], [1, 2, 0.5, 1.5])
+
+
+def test_text_with_missing_values_is_written_as_anndata_writes_it(tmp_path):
+    """Missing text, in a block of its own or among strings, as in obs and var."""
+    x = np.eye(2, N_GENES)
+    var = _var()
+    var.loc["g0", "symbol"] = None
+    with cx.H5adWriter(tmp_path / "w.h5ad", var=var, verbose=False) as writer:
+        writer.append(x, obs=pd.DataFrame({"label": ["a", "b"]}, index=["c0", "c1"]))
+        writer.append(x, obs=pd.DataFrame({"label": [None, "c"]}, index=["c2", "c3"]))
+    got = ad.read_h5ad(tmp_path / "w.h5ad")
+    assert got.obs["label"].isna().tolist() == [False, False, True, False]
+    assert list(got.obs["label"].dropna()) == ["a", "b", "c"]
+    assert got.var["symbol"].isna().tolist() == [True] + [False] * (N_GENES - 1)
