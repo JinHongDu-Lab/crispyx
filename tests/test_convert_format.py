@@ -410,9 +410,36 @@ def test_a_raw_linked_to_another_file_is_copied_as_data(tmp_path, target):
         src.copy(src["raw"], dest, name="raw")
         del dest["raw/X"]
         dest["raw/X"] = h5py.ExternalLink("source.h5ad", "/raw/X")
+    with h5py.File(source, "r") as f:  # the disk check counts the linked data
+        raw_bytes = sum(f["raw/X"][k].id.get_storage_size() for k in f["raw/X"])
+    assert cxd._converted_file_bytes(linked) >= 2 * raw_bytes
     out = tmp_path / "elsewhere" / "out.h5ad"
     out.parent.mkdir()
     CONVERT[target](linked, output_path=out, verbose=False).close()
     with h5py.File(out, "r") as f:
         assert not isinstance(f["raw"].get("X", getlink=True), h5py.ExternalLink)
     np.testing.assert_array_equal(ad.read_h5ad(out).raw.X.toarray(), dense + 1)
+
+
+def test_copies_large_datasets_in_blocks_with_their_storage(tmp_path):
+    """A dataset over ``block_bytes`` is copied a block of rows at a time,
+    each block counted for eviction, its compression and attributes kept."""
+    values = np.arange(10_000, dtype=np.float32).reshape(1000, 10)
+    with h5py.File(tmp_path / "src.h5", "w") as f:
+        g = f.create_group("g")
+        g.attrs["encoding-type"] = "dict"
+        d = g.create_dataset("big", data=values, chunks=(100, 10), compression="gzip", compression_opts=4)
+        d.attrs["unit"] = "counts"
+        g.create_dataset("small", data=np.arange(3))
+        g["scalar"] = "s"
+    moved = []
+    with h5py.File(tmp_path / "src.h5", "r") as src, h5py.File(tmp_path / "dst.h5", "w") as dst:
+        cxd._copy_h5_object(src["g"], dst, "g", moved.append, block_bytes=4_000)
+    with h5py.File(tmp_path / "dst.h5", "r") as f:
+        big = f["g/big"]
+        np.testing.assert_array_equal(big[()], values)
+        assert (big.compression, big.compression_opts, big.chunks) == ("gzip", 4, (100, 10))
+        assert big.attrs["unit"] == "counts" and f["g"].attrs["encoding-type"] == "dict"
+        np.testing.assert_array_equal(f["g/small"][()], np.arange(3))
+        assert f["g/scalar"][()] == b"s"
+    assert moved.count(4_000) == 10  # the big dataset, in blocks of 100 rows

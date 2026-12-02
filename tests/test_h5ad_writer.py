@@ -115,3 +115,10 @@ def test_a_writer_dropped_unclosed_leaves_nothing(tmp_path):
     writer.append(np.ones((2, N_GENES)))
     del writer
     assert list(tmp_path.iterdir()) == []
+
+
+def test_the_callers_block_is_left_untouched(tmp_path):
+    block = sp.csr_matrix(np.eye(3, N_GENES, dtype=np.float32))
+    with cx.H5adWriter(tmp_path / "w.h5ad", var=_var(), verbose=False) as writer:
+        writer.append(block, layers={"counts": block})
+    assert block.indptr.dtype == block.indices.dtype == np.int32

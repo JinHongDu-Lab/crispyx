@@ -116,7 +116,8 @@ class TestEstimateDiskUsage:
         result = estimate_disk_usage(
             "convert_to_csc", path, chunk_size=4096, verbose=False,
         )
-        assert result["output"].required_bytes == pytest.approx(2 * path.stat().st_size)
+        from crispyx.data import h5ad_data_bytes  # the data, linked or not, not the file's size
+        assert result["output"].required_bytes == pytest.approx(2 * h5ad_data_bytes(path))
 
     def test_wilcoxon_reports_the_output_location(self, tmp_path):
         path = _make_normalised_h5ad(tmp_path)

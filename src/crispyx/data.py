@@ -701,6 +701,37 @@ def _write_pairwise_matrix_to_h5ad(
         grp.create_dataset("indptr", data=csr.indptr)
 
 
+def _copy_h5_object(obj: h5py.Group | h5py.Dataset, dest: h5py.Group, name: str, evict: _EvictEvery,
+                    *, block_bytes: int = 64 << 20) -> None:
+    """Copy the HDF5 group or dataset ``obj`` to ``dest[name]`` with its
+    attributes and storage settings, links followed (a standardized file's
+    ``raw/X`` is copied as the data it points to). A dataset larger than
+    ``block_bytes`` is copied a block of rows at a time through ``evict``,
+    so a copy of tens of GB keeps its pages out of a job's charged page
+    cache, as the streaming writers do."""
+    if isinstance(obj, h5py.Group):
+        group = dest.create_group(name)
+        group.attrs.update(obj.attrs)
+        for key in obj:
+            _copy_h5_object(obj[key], group, key, evict, block_bytes=block_bytes)
+        return
+    if obj.shape is None or obj.ndim == 0 or obj.nbytes <= block_bytes:
+        obj.file.copy(obj, dest, name=name)
+        evict(obj.nbytes if obj.shape is not None else 0)
+        return
+    out = dest.create_dataset(
+        name, shape=obj.shape, dtype=obj.dtype, maxshape=obj.maxshape, chunks=obj.chunks,
+        compression=obj.compression, compression_opts=obj.compression_opts, shuffle=obj.shuffle,
+        fletcher32=obj.fletcher32, scaleoffset=obj.scaleoffset,
+    )
+    out.attrs.update(obj.attrs)
+    step = max(1, block_bytes * obj.shape[0] // obj.nbytes)
+    for start in range(0, obj.shape[0], step):
+        block = obj[start:start + step]
+        out[start:start + step] = block
+        evict(block.nbytes)
+
+
 def _copy_extra_slots(
     output_path: "str | Path",
     *,
@@ -771,12 +802,13 @@ def _copy_slots_unchanged(
     through here. Layers are copied as HDF5 objects, so no value is
     re-serialised."""
     if layer_keys:
+        evict = _EvictEvery(dest, source_path)
         with h5py.File(source_path, "r") as src, h5py.File(dest, "r+") as dst:
             dst_layers = dst.require_group("layers")
             for key in layer_keys:
                 if key in dst_layers:
                     del dst_layers[key]
-                src.copy(src[f"layers/{key}"], dst_layers, name=key)
+                _copy_h5_object(src[f"layers/{key}"], dst_layers, key, evict)
     if obsm_keys or varm_keys or obsp_keys or varp_keys:
         backed = read_backed(source_path)
         try:
@@ -4620,14 +4652,13 @@ def _convert_layout(
         _messages.vprint(verbose, fn_name, f"chunk_size={chunk_size} (auto)")
     with _replace_on_success(output_path) as partial:
         ad.AnnData(obs=obs, var=var).write(partial)
+        evict = _EvictEvery(partial, source_path)
         for key in keys:
             if formats[key] == target:
                 with h5py.File(source_path, "r") as src, h5py.File(partial, "r+") as dest:
                     if key in dest:
                         del dest[key]
-                    if "/" in key:
-                        dest.require_group(key.rsplit("/", 1)[0])
-                    src.copy(src[key], dest, name=key, expand_soft=True, expand_external=True)
+                    _copy_h5_object(src[key], dest, key, evict)
             else:
                 _convert_matrix(
                     source_path, partial, output_path, key, formats[key], target, n_obs=n_obs, n_vars=n_vars,
@@ -4638,8 +4669,8 @@ def _convert_layout(
                 for slot in _CARRIED_SLOTS:
                     if slot in dest:
                         del dest[slot]
-                    if slot in src:  # links (a standardized file's raw/X) copied as the data they point to
-                        src.copy(src[slot], dest, name=slot, expand_soft=True, expand_external=True)
+                    if slot in src:
+                        _copy_h5_object(src[slot], dest, slot, evict)
     return n_obs, n_vars
 
 
@@ -4751,7 +4782,7 @@ def _convert_file(
     output_path = Path(output_path)
     _refuse_overwriting_input([source_path], output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    warn_if_disk_space_low(estimate_conversion_bytes(source_path), output_path, context=name)
+    warn_if_disk_space_low(_converted_file_bytes(source_path), output_path, context=name)
     _messages.vprint(verbose, name, f"{source_path} → {output_path}")
     n_obs, n_vars = _convert_layout(
         source_path, output_path, target, keys=keys, carry=True, chunk_size=chunk_size,
@@ -4871,7 +4902,8 @@ def _append_sparse_block(h5: h5py.File, block: sp.spmatrix, key: str = "X") -> N
     if key in h5:
         sparse_dataset(h5[key]).append(block)
     else:
-        block.indptr = block.indptr.astype(np.int64)  # room for over 2**31 non-zeros
+        # int64 indptr: room for over 2**31 non-zeros; a new matrix leaves the caller's untouched
+        block = type(block)((block.data, block.indices, block.indptr.astype(np.int64)), shape=block.shape)
         parent, _, name = key.rpartition("/")  # anndata takes no "/" in a key
         write_elem(h5[parent] if parent else h5, name, block)
 
@@ -5907,6 +5939,7 @@ def read_10x_h5(
         if (len(indptr) != n_cells + 1 or indptr[0] != 0 or (row_nnz < 0).any()
                 or indptr[-1] != data.shape[0] or indptr[-1] != indices.shape[0]):
             raise ValueError(f"{name}: {path} has inconsistent indptr, data and indices: the file is damaged")
+        warn_if_disk_space_low(estimate_sparse_output_bytes(int(indptr[-1])), output_path, context=name)
         n_genes = int(keep.sum())
         index_dtype = np.dtype(np.int32 if n_genes <= np.iinfo(np.int32).max else np.int64)
         gene_map = None if keep.all() else np.where(keep, np.cumsum(keep) - 1, -1).astype(index_dtype)
@@ -5980,8 +6013,8 @@ def convert_to_csr(
     files coexist until the caller deletes the source, so this temporarily
     requires roughly 2x the source file's size in free disk space.  A warning
     is emitted automatically if the output filesystem looks too tight for that.
-    This also applies to :func:`normalize_total_log1p`'s
-    ``format_mismatch_policy="convert"``, which calls this function internally.
+    The temporary copy a ``format_mismatch_policy="convert"`` call makes needs
+    the same, though it holds ``X`` alone.
 
     Every layer is converted the same way, one after another, each within
     ``memory_limit_gb``; ``obsm``, ``varm``, ``obsp``, ``varp``, ``uns`` and
@@ -6154,9 +6187,9 @@ def _estimate_shape_for_conversion(path: str | Path, **_ignored) -> dict[str, fl
     """Shared resolver for :func:`convert_to_csc` and :func:`convert_to_csr`.
 
     Neither function has any groups to resolve -- the estimate is just the
-    same ``estimate_conversion_bytes`` call used by their automatic warning.
+    same estimate their automatic warning uses.
     """
-    return {"output": estimate_conversion_bytes(path)}
+    return {"output": _converted_file_bytes(path)}
 
 
 def _estimate_shape_for_normalize_total_log1p(
@@ -6752,6 +6785,14 @@ def h5ad_data_bytes(path: str | Path) -> int:
     return total
 
 
+def _converted_file_bytes(path: str | Path) -> float:
+    """Disk a whole-file conversion (:func:`convert_to_csr`,
+    :func:`convert_to_csc`) needs: :func:`~crispyx._disk.estimate_conversion_bytes`'s
+    two copies, of the data :func:`h5ad_data_bytes` counts, since the
+    converters write a standardized file's linked matrices as data."""
+    return 2.0 * float(h5ad_data_bytes(path))
+
+
 def _write_linked_h5ad(source: Path, dest: Path, *, obs: pd.DataFrame, var: pd.DataFrame, uns: dict) -> None:
     """Write an h5ad at ``dest`` with its own ``obs``, ``var`` and ``uns`` whose
     matrices -- ``X``, each layer, and ``raw/X`` -- are HDF5 external links
@@ -7124,6 +7165,7 @@ def sort_by_perturbation(
         uns = dict(backed.uns)
     finally:
         backed.file.close()
+    del backed  # its obsm/obsp, loaded in memory, are read again below
 
     # Everything but the matrices, in the sorted order: obsm and obsp are
     # held in memory (small beside X), as write_filtered_subset holds them.
@@ -7135,6 +7177,7 @@ def sort_by_perturbation(
         matrices = ["X", *(f"layers/{key}" for key in handle.get("layers", {}))]
         has_raw = "raw" in handle
     shell = ad.AnnData(obs=obs, var=var, **slots)[sort_indices].copy()
+    del slots
     if has_raw:
         _messages.warn(
             name,
