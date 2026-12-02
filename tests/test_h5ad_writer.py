@@ -208,3 +208,12 @@ def test_var_or_uns_h5ad_cannot_hold_fails_before_any_block(tmp_path):
     with pytest.raises(Exception):
         cx.H5adWriter(tmp_path / "w.h5ad", var=_var(), uns={"run": {1, 2}}, verbose=False)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_layer_name_with_a_slash_is_refused_before_anything_is_written(tmp_path):
+    x = np.eye(2, N_GENES)
+    writer = cx.H5adWriter(tmp_path / "w.h5ad", var=_var(), verbose=False)
+    with pytest.raises(ValueError, match="cannot hold '/'"):
+        writer.append(x, layers={"a/b": x})
+    writer.append(x)
+    assert writer.close().shape == (2, N_GENES)

@@ -109,3 +109,14 @@ def test_a_gene_subset_of_the_reference_keeps_the_means_aligned(reference, tmp_p
     expected = (x - small.var["pca_mean"].to_numpy()) @ small.varm["PCs"]
     np.testing.assert_allclose(query.obsm["X_pca"], expected, rtol=1e-4, atol=1e-4)
     np.testing.assert_array_equal(small.var["pca_mean"].to_numpy(), ref.var["pca_mean"].to_numpy()[keep])
+
+
+def test_pca_alone_needs_no_graph(tmp_path):
+    path = tmp_path / "pca_only.h5ad"
+    _cells(30, seed=0).write(path)
+    cx.pp.pca(path, n_comps=5, use_highly_variable=False, show_progress=False)
+    query = _cells(5, seed=4)
+    cx.tl.ingest(query, path, embedding_method="pca", show_progress=False)
+    assert query.obsm["X_pca"].shape == (15, 5)
+    with pytest.raises(ValueError, match="no neighbour graph"):
+        cx.tl.ingest(_cells(5, seed=4), path, show_progress=False)

@@ -5090,6 +5090,8 @@ class H5adWriter:
         block = self._block(X, "X")
         n = block.shape[0]
         layers = dict(layers or {})
+        if any("/" in str(key) for key in layers):
+            raise ValueError(f"H5adWriter: layer names cannot hold '/' (an HDF5 path separator): {list(layers)}")
         if self._layers is not None and set(layers) != set(self._layers):
             raise ValueError(f"H5adWriter: a block with layers {list(layers)}; the file's are {list(self._layers)}")
         layer_blocks = {key: self._block(value, f"layers[{key!r}]") for key, value in layers.items()}
@@ -5959,8 +5961,9 @@ def read_10x_h5(
     "gene_ids"``), ``feature_types`` and every other feature column of the
     file: ``genome``, and for guides ``pattern``, ``read``, ``sequence``,
     ``target_gene_id`` and ``target_gene_name``. A probe-barcode matrix's
-    probes are in ``probe_ids``; its ``filtered_barcodes`` flag is a column
-    of ``obs``. A Cell Ranger 2 file holds gene expression alone: its
+    probes are in ``probe_ids`` and its ``gene_ids`` are the genes (Scanpy
+    puts the probe IDs there), so ``var_names="gene_ids"`` names a feature
+    by its gene; its ``filtered_barcodes`` flag is a column of ``obs``. A Cell Ranger 2 file holds gene expression alone: its
     ``var`` has no ``feature_types``, and ``gex_only`` has nothing to drop.
     Unlike Scanpy's reader, repeated gene symbols are made unique by
     default, as :func:`read_10x_mtx` does.

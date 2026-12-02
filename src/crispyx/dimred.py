@@ -1152,9 +1152,9 @@ def ingest(
     For a query that should not move the reference's axes: cells mapped onto
     an atlas or a published embedding, generated cells beside measured ones,
     a new screen beside an earlier one. The reference needs :func:`pca`
-    (crispyx 0.2.16 or later, which stores each gene's mean),
-    :func:`neighbors` on ``X_pca`` and, for ``"umap"``, :func:`umap`; it is
-    not changed. ``adata`` must be normalised as the reference was.
+    (crispyx 0.2.16 or later, which stores each gene's mean); for
+    ``"umap"`` or ``obs`` also :func:`neighbors` on ``X_pca``, and for
+    ``"umap"`` :func:`umap`. It is not changed. ``adata`` must be normalised as the reference was.
 
     1. ``X_pca``: ``(x - mean) @ PCs`` over the reference's PCA genes, a
        chunk of cells at a time. The query's genes are matched by name, in
@@ -1212,11 +1212,12 @@ def ingest(
                 "the reference has no PCA with its genes' means (var['pca_mean'], from crispyx 0.2.16): "
                 "run cx.pp.pca on it"
             )
-        if neighbors_key not in ref.uns:
+        needs_graph = "umap" in methods or bool(labels)  # placing on UMAP and carrying labels use the graph
+        if needs_graph and neighbors_key not in ref.uns:
             raise ValueError(f"the reference has no neighbour graph uns[{neighbors_key!r}]: run cx.pp.neighbors on it")
-        graph = dict(ref.uns[neighbors_key])
+        graph = dict(ref.uns[neighbors_key]) if needs_graph else {}
         params = dict(graph.get("params", {}))
-        if params.get("use_rep", "X_pca") != "X_pca":
+        if needs_graph and params.get("use_rep", "X_pca") != "X_pca":
             raise ValueError(
                 f"the reference's graph is built on {params['use_rep']!r}, which the query cannot be projected "
                 "onto; ingest needs a graph on X_pca"
@@ -1233,7 +1234,7 @@ def ingest(
         genes = ref.var_names[used]
         fit = {"mean": ref.var["pca_mean"].to_numpy(dtype=np.float64)[used], "components": pcs[used].T}
         n_pcs = int(params.get("n_pcs") or pcs.shape[1])
-        if "umap" in methods or labels:
+        if needs_graph:
             distances = ref.obsp[graph.get("distances_key", "distances")]
             ref_light = anndata.AnnData(
                 obs=ref.obs[labels].copy(),
