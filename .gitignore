@@ -214,6 +214,7 @@ AGENTS.md
 .vscode/
 
 tutorial_outputs/
+docs/notebooks/tutorial_outputs
 # benchmarking/ lives on another branch; keep it out of this one even if
 # regenerated locally.
 /benchmarking/

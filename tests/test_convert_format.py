@@ -392,3 +392,27 @@ def test_temporary_copies_hold_x_alone(tmp_path, target):
     _assert_canonical(out, dense, target)
     with h5py.File(out, "r") as f:
         assert len(f.get("layers", {})) == 0 and len(f.get("obsm", {})) == 0 and "raw" not in f
+
+
+@targets
+def test_a_raw_linked_to_another_file_is_copied_as_data(tmp_path, target):
+    """A standardized file's raw/X is an external link relative to its own
+    folder; the converted file, written elsewhere, holds the data itself."""
+    dense = _dense()
+    source = tmp_path / "cache" / "source.h5ad"
+    source.parent.mkdir()
+    a = ad.read_h5ad(_write(source, dense, "csr"))
+    a.raw = ad.AnnData(sp.csr_matrix(dense + 1), var=a.var)
+    a.write(source)
+    linked = tmp_path / "cache" / "linked.h5ad"
+    _write(linked, dense, OTHER[target])
+    with h5py.File(source, "r") as src, h5py.File(linked, "r+") as dest:
+        src.copy(src["raw"], dest, name="raw")
+        del dest["raw/X"]
+        dest["raw/X"] = h5py.ExternalLink("source.h5ad", "/raw/X")
+    out = tmp_path / "elsewhere" / "out.h5ad"
+    out.parent.mkdir()
+    CONVERT[target](linked, output_path=out, verbose=False).close()
+    with h5py.File(out, "r") as f:
+        assert not isinstance(f["raw"].get("X", getlink=True), h5py.ExternalLink)
+    np.testing.assert_array_equal(ad.read_h5ad(out).raw.X.toarray(), dense + 1)

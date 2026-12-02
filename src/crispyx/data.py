@@ -4529,7 +4529,9 @@ def _transpose_in_bands(
 
         band_of = np.repeat(np.arange(n_bands, dtype=np.int32), [hi - lo for lo, hi in bands])
         _sweep_stale_scratch_copies(spill_dir, fn_name=fn_name, verbose=verbose)
-        scratch = Path(tempfile.mkdtemp(prefix=f"{_SCRATCH_PREFIX}{fn_name}_{_os.getpid()}-{_HOST_TAG}_",
+        # fn_name may name a matrix ("... (layers/counts)"): no "/" or space in a file name.
+        stem = _re.sub(r"[^\w.-]+", "_", fn_name)
+        scratch = Path(tempfile.mkdtemp(prefix=f"{_SCRATCH_PREFIX}{stem}_{_os.getpid()}-{_HOST_TAG}_",
                                         dir=spill_dir))
         paths = [scratch / f"band{b}" for b in range(n_bands)]
         spill_evict = _EvictEvery(*paths[1:])
@@ -4625,7 +4627,7 @@ def _convert_layout(
                         del dest[key]
                     if "/" in key:
                         dest.require_group(key.rsplit("/", 1)[0])
-                    src.copy(src[key], dest, name=key)
+                    src.copy(src[key], dest, name=key, expand_soft=True, expand_external=True)
             else:
                 _convert_matrix(
                     source_path, partial, output_path, key, formats[key], target, n_obs=n_obs, n_vars=n_vars,
@@ -4636,8 +4638,8 @@ def _convert_layout(
                 for slot in _CARRIED_SLOTS:
                     if slot in dest:
                         del dest[slot]
-                    if slot in src:
-                        src.copy(src[slot], dest, name=slot)
+                    if slot in src:  # links (a standardized file's raw/X) copied as the data they point to
+                        src.copy(src[slot], dest, name=slot, expand_soft=True, expand_external=True)
     return n_obs, n_vars
 
 
@@ -5717,9 +5719,11 @@ def read_10x_mtx(
         raise FileNotFoundError(f"{name}: no {wanted} (as it is or .gz) in {folder}")
 
     matrix, barcode_file, feature_file = find("matrix.mtx"), find("barcodes.tsv"), find("features.tsv", "genes.tsv")
+    params = {"var_names": var_names, "make_unique": bool(make_unique), "gex_only": bool(gex_only)}
+    if var_names == "gene_ids" and make_unique:  # made unique since 0.2.16: rebuild outputs of earlier versions
+        params["unique_ids"] = True
     fingerprint = run_fingerprint(
-        matrix, params={"var_names": var_names, "make_unique": bool(make_unique), "gex_only": bool(gex_only)},
-        inputs=[_file_identity(barcode_file), _file_identity(feature_file)],
+        matrix, params=params, inputs=[_file_identity(barcode_file), _file_identity(feature_file)],
     )
 
     def names() -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray | None]:
@@ -7163,7 +7167,7 @@ def sort_by_perturbation(
                 is_dense = isinstance(handle[key], h5py.Dataset)
             writer = _write_sorted_dense if is_dense else _write_sorted_sparse
             writer(path, partial, key, sort_indices, chunk_size, memory_limit_gb=memory_limit_gb,
-                   fn_name=name if key == "X" else f"{name} ({key})", verbose=verbose)
+                   fn_name=name, verbose=verbose)
     
     _messages.print_done(
         verbose, name,
@@ -7216,7 +7220,8 @@ def _write_sorted_dense(
         x_out.attrs["encoding-version"] = "0.2.0"
         evict = _EvictEvery(output_path, source_path)
         n_chunks = -(-n_cells // chunk_size)
-        with _create_progress_context(n_chunks * len(bands), fn_name, verbose, unit="chunk") as pbar:
+        label = fn_name if key == "X" else f"{fn_name} ({key})"
+        with _create_progress_context(n_chunks * len(bands), label, verbose, unit="chunk") as pbar:
             for lo, hi in bands:
                 band = np.empty((hi - lo, n_genes), dtype=dtype)
                 for start in _releasing(range(0, n_cells, chunk_size)):
@@ -7303,7 +7308,7 @@ def _write_sorted_sparse(
         chunks=lambda: _keyed_by_destination(_source_chunks(source_path, axis, chunk_size, key), dest, axis, n_cells),
         n_chunks=-(-(n_cells if axis == 0 else n_genes) // chunk_size), bands=bands, indptr=indptr,
         value_dtype=value_dtype, minor_dtype=minor_dtype, fn_name=fn_name, band_kind="row", verbose=verbose,
-        group=key, label=fn_name,
+        group=key, label=fn_name if key == "X" else f"{fn_name} ({key})",
     )
 
 

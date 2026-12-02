@@ -42,7 +42,7 @@ SCHEMAS = {
     "concat": 1,
     "residual_effects": 1,
     "text": 1,  # read_text / read_csv
-    "mtx": 2,  # read_mtx / read_10x_mtx; 2: make_unique applies to gene IDs too
+    "mtx": 1,  # read_mtx / read_10x_mtx
     "10x_h5": 1,  # read_10x_h5
 }
 

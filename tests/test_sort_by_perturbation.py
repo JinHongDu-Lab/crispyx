@@ -150,11 +150,14 @@ def test_t_test_on_a_subset_reads_only_its_rows_of_a_sorted_file(tmp_path, monke
 
 
 @pytest.mark.parametrize("fmt", ["csr", "csc", "dense"])
-@pytest.mark.parametrize("bands", ["one", "several"])
+@pytest.mark.parametrize("bands", ["one", "several", "spilled"])
 def test_layers_and_cell_slots_follow_the_cells(tmp_path, monkeypatch, fmt, bands):
     path, counts, labels = _screen(tmp_path, fmt)
-    if bands == "several":
+    if bands != "one":
         monkeypatch.setattr(crispyx.data, "_conversion_buffer_budget_bytes", lambda _limit, _name=None: 2_000)
+    if bands == "spilled":  # as in a Slurm job: the later bands spilled to a scratch folder named for the layer
+        monkeypatch.setattr(crispyx.data, "_page_cache_is_charged", lambda: True)
+        monkeypatch.setattr(crispyx.data, "_spill_dir", lambda *args: tmp_path)
     a = ad.read_h5ad(path)
     rng = np.random.default_rng(5)
     a.layers["dense"] = counts.toarray() * 2
