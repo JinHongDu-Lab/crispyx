@@ -885,6 +885,7 @@ class _ToolsNamespace:
         n_components: int = 2,
         neighbors_key: str = "neighbors",
         random_state: int = 0,
+        n_jobs: int | None = None,
         copy: bool = False,
         key_added: str | None = None,
     ) -> ad.AnnData | None:
@@ -904,6 +905,9 @@ class _ToolsNamespace:
             Key in .uns for neighbor graph. Default 'neighbors'.
         random_state
             Random seed.
+        n_jobs
+            Threads for the layout; ``None`` (default) uses every available
+            CPU. A seeded run is reproducible only with ``n_jobs=1``.
         copy
             Return copy with results instead of in-place.
         key_added
@@ -925,6 +929,7 @@ class _ToolsNamespace:
                 n_components=n_components,
                 neighbors_key=neighbors_key,
                 random_state=random_state,
+                n_jobs=n_jobs,
                 copy=copy,
                 key_added=key_added,
             )

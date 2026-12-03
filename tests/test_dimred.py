@@ -335,6 +335,21 @@ def test_neighbors_without_pca_raises():
         neighbors(ad.AnnData(sparse.random(50, 20, density=0.3, format="csr", random_state=0)), n_neighbors=10)
 
 
+def test_connectivities_are_scanpys_fuzzy_graph():
+    """The weights are UMAP's fuzzy simplicial set, as Scanpy builds it on
+    the same neighbours: no self-edges, symmetric, at most 1."""
+    import scanpy as sc
+
+    adata = _embedded()
+    neighbors(adata, n_neighbors=10, method="sklearn", show_progress=False)
+    expected = adata.copy()
+    sc.pp.neighbors(expected, n_neighbors=10, use_rep="X_pca", transformer="sklearn")
+    connectivities = adata.obsp["connectivities"]
+    np.testing.assert_allclose(connectivities.toarray(), expected.obsp["connectivities"].toarray(), atol=1e-5)  # distances in float32 there
+    assert connectivities.diagonal().max() == 0 and connectivities.max() <= 1
+    assert abs(connectivities - connectivities.T).max() == 0
+
+
 # ---------------------------------------------------------------------------
 # UMAP
 # ---------------------------------------------------------------------------
@@ -351,6 +366,26 @@ def test_umap_embedding(n_components):
     assert result.obsm["X_umap"].shape == (adata.n_obs, n_components)
     assert np.isfinite(result.obsm["X_umap"]).all()
     assert "umap" in result.uns
+
+
+def test_umap_on_threads_keeps_the_graphs_neighbours():
+    """n_jobs > 1 lays the graph out on threads: not the serial embedding to
+    the bit, but as faithful to the graph."""
+    rng = np.random.default_rng(0)
+    n = 3000
+    branch, t = rng.integers(0, 4, n), rng.uniform(0, 1, n)
+    latent = t[:, None] * rng.normal(size=(4, 3))[branch] * 5 + rng.normal(scale=0.05, size=(n, 3))
+    adata = ad.AnnData(sparse.csr_matrix((n, 5)), obsm={"X_pca": (latent @ rng.normal(size=(3, 20))).astype(np.float32)})
+    neighbors(adata, n_neighbors=15, method="sklearn", show_progress=False)
+    graph = _neighbor_sets(adata.obsp["distances"])
+
+    def kept(embedding):
+        found = NearestNeighbors(n_neighbors=15).fit(embedding).kneighbors(embedding, return_distance=False)
+        return np.mean([len(set(row) & cell) / 15 for row, cell in zip(found, graph)])
+
+    serial = umap(adata, n_jobs=1, copy=True).obsm["X_umap"]
+    threaded = umap(adata, n_jobs=4, copy=True).obsm["X_umap"]
+    assert np.isfinite(threaded).all() and abs(kept(threaded) - kept(serial)) < 0.03
 
 
 def test_umap_without_neighbors_raises():
@@ -778,8 +813,18 @@ def test_umap_takes_the_graph_as_scanpy_would(tmp_path):
     sc.pp.neighbors(on_x, n_neighbors=10)  # 30 genes: Scanpy takes X, and records no representation
     expected = on_x.copy()
     sc.tl.umap(expected, random_state=0)
-    umap(on_x)
+    umap(on_x, n_jobs=1)
     np.testing.assert_allclose(on_x.obsm["X_umap"], expected.obsm["X_umap"], atol=1e-5)
+    # On a file, a graph crispyx built on X_pca, with Scanpy's record.
+    embedded = _embedded(n_obs=200)
+    neighbors(embedded, n_neighbors=10, method="sklearn", show_progress=False)
+    expected = embedded.copy()
+    sc.tl.umap(expected, random_state=0)
+    embedded.write_h5ad(tmp_path / "embedded.h5ad")
+    cx.tl.umap(tmp_path / "embedded.h5ad", n_jobs=1)
+    stored = ad.read_h5ad(tmp_path / "embedded.h5ad")
+    np.testing.assert_array_equal(stored.obsm["X_umap"], expected.obsm["X_umap"])
+    assert stored.uns["umap"]["params"] == expected.uns["umap"]["params"]
     gone = ad.AnnData(rng.normal(size=(200, 80)).astype(np.float32),
                       obsm={"X_alt": rng.normal(size=(200, 6)).astype(np.float32)})
     neighbors(gone, n_neighbors=10, method="sklearn", use_rep="X_alt", show_progress=False)

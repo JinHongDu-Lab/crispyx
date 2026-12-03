@@ -6,6 +6,7 @@ determining optimal batch sizes for parallel processing.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import gc
 import logging
@@ -17,6 +18,7 @@ import time
 from pathlib import Path
 
 import joblib
+import numba
 import psutil
 
 from . import _messages
@@ -33,6 +35,20 @@ def _resolve_n_jobs(n_jobs: int | None) -> int:
     """
     cpus = joblib.cpu_count()
     return min(joblib.effective_n_jobs(-1 if n_jobs is None else n_jobs), cpus)
+
+
+@contextlib.contextmanager
+def _numba_threads(n_jobs: int | None):
+    """Run numba's parallel kernels on ``n_jobs`` threads (as
+    :func:`_resolve_n_jobs` reads it, and at most ``NUMBA_NUM_THREADS``),
+    yielding that count; the previous count is restored on exit."""
+    threads = max(1, min(_resolve_n_jobs(n_jobs), numba.config.NUMBA_NUM_THREADS))
+    previous = numba.get_num_threads()
+    numba.set_num_threads(threads)
+    try:
+        yield threads
+    finally:
+        numba.set_num_threads(previous)
 
 
 @functools.lru_cache(maxsize=None)
