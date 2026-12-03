@@ -139,6 +139,17 @@ answers below.
    cx.write_obs("data/counts.h5ad", obs)
    # then map guide names to targets: normalise_perturbation_labels(target_pattern=...)
 
+When the guide counts share a matrix with the genes, as in Cell Ranger's
+output read with ``gex_only=False``, ``feature_type`` takes the guide columns
+by ``var["feature_types"]``; the calls are indexed by the same cells:
+
+.. code-block:: python
+
+   guide = cx.pp.assign_guides("data/combined.h5ad", feature_type="CRISPR Guide Capture")
+
+The rule runs on the sparse counts. A CSR file is streamed a block of cells
+at a time; of a CSC file only the guide columns are read.
+
 Check the file before analysis
 ------------------------------
 
@@ -467,6 +478,8 @@ PCA results are stored in:
 
 * ``adata.obsm['X_pca']``: Cell embeddings (n_cells × n_comps)
 * ``adata.varm['PCs']``: Gene loadings (n_genes × n_comps)
+* ``adata.var['pca_mean']``: Each gene's mean, what :ref:`ingest <ingest>`
+  projects other cells with
 * ``adata.uns['pca']``: Variance info and method metadata
 
 KNN results are stored in:
@@ -480,6 +493,31 @@ or given as a path, PCA, neighbors and UMAP write their results into the h5ad
 file. PCA writes ``X_pca`` a chunk at a time, so its memory grows with the
 number of cells only by a CSR file's 8-byte row index. ``copy=True`` instead loads the whole file into memory
 and returns it, as Scanpy's ``copy`` does.
+
+.. _ingest:
+
+Placing new cells on an existing embedding
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When new cells should not move the axes (a query mapped onto an atlas or a
+published embedding, generated cells beside measured ones, a new screen beside
+an earlier one), place them on the reference's embedding instead of
+recomputing it on the union. Call :func:`crispyx.dimred.ingest` on a
+reference with PCA, neighbors and UMAP, and a query normalised the same way:
+
+.. code-block:: python
+
+   cx.tl.ingest("query.h5ad", "reference.h5ad", obs="cell_type")
+
+The query gets ``obsm['X_pca']`` (its cells projected onto the reference's
+components with the reference's gene means), ``obsm['X_umap']`` and
+``obs['cell_type']`` (the label most of each cell's nearest reference cells
+carry). The query's genes are matched by name; a reference PCA gene the query
+lacks is an error, since a gene filled with zeros would move its cells. The
+query's matrix is read a chunk at a time and the reference's never; the
+reference is not changed. Placement and labels are Scanpy's ``sc.tl.ingest``,
+given the components the projection made, so a query is centred on the
+reference's means, not its own.
 
 Gene-set scores and cell-cycle phase
 ------------------------------------

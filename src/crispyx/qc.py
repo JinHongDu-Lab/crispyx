@@ -24,6 +24,7 @@ from ._memory import (
 )
 from ._checkpoint import _create_progress_context
 from ._disk import estimate_bytes, warn_if_disk_space_low
+from ._kernels import _dominant_guide_csr
 from .data import (
     accepts_in_memory,
     h5ad_data_bytes,
@@ -31,6 +32,7 @@ from .data import (
     _detect_backed_sparse_format,
     _ensure_csr,
     _open_matrix,
+    _selected_columns,
     _replace_on_success,
     check_sparse_layout,
     detect_gene_symbol_column,
@@ -2564,20 +2566,15 @@ def control_guide_correlation(
 # =============================================================================
 
 
-def _dominant_guide(counts: np.ndarray, *, min_umi: int, min_ratio: float) -> np.ndarray:
-    """Column of the dominant guide per row of a dense cells x guides block,
-    or -1 where no guide dominates."""
-    counts = np.asarray(counts)
-    if counts.shape[1] == 1:
-        top = counts[:, 0]
-        second = np.zeros(len(counts), dtype=counts.dtype)
-        idx = np.zeros(len(counts), dtype=np.int64)
-    else:
-        part = np.partition(counts, counts.shape[1] - 2, axis=1)
-        top, second = part[:, -1], part[:, -2]
-        idx = counts.argmax(axis=1)
-    ok = (top >= min_umi) & (top >= min_ratio * second) & (top > second)
-    return np.where(ok, idx, -1)
+def _guide_calls(block, *, min_umi: int, min_ratio: float) -> np.ndarray:
+    """:func:`~crispyx._kernels._dominant_guide_csr` of a dense or sparse
+    cells x guides block, its duplicate entries summed first (on a copy) as
+    the dense matrix would hold them."""
+    csr = _ensure_csr(block)
+    if not csr.has_canonical_format:
+        csr = csr.copy()
+        csr.sum_duplicates()
+    return _dominant_guide_csr(csr.indptr, csr.indices, csr.data, min_umi, float(min_ratio))
 
 
 def _check_guide_names(names: np.ndarray, n_guides: int) -> None:
@@ -2589,10 +2586,27 @@ def _check_guide_names(names: np.ndarray, n_guides: int) -> None:
         raise ValueError(f"{len(names)} guide names for {n_guides} columns")
 
 
+def _feature_columns(var: pd.DataFrame, feature_type: str) -> np.ndarray:
+    """Positions of the ``var`` rows whose ``feature_types`` is ``feature_type``."""
+    if "feature_types" not in var.columns:
+        raise ValueError(
+            f"pp.assign_guides: feature_type={feature_type!r} selects rows by var['feature_types'], which this "
+            f"file does not have (columns: {_examples(var.columns, 8)}); add it with cx.write_var"
+        )
+    types = var["feature_types"].astype(str).to_numpy()
+    columns = np.flatnonzero(types == feature_type)
+    if not columns.size:
+        raise ValueError(
+            f"pp.assign_guides: no var row has feature_types {feature_type!r}; present: {_examples(pd.unique(types))}"
+        )
+    return columns
+
+
 def assign_guides(
     guide_counts: "str | Path | ad.AnnData | AnnData | np.ndarray | sp.spmatrix",
     guide_names: "Iterable[str] | None" = None,
     *,
+    feature_type: str | None = None,
     min_umi: int = 3,
     min_ratio: float = 2.0,
     chunk_size: int = 4096,
@@ -2607,24 +2621,35 @@ def assign_guides(
     whether such cells may join the controls is
     :func:`compare_controls`'s question.
 
+    The rule runs on the sparse counts; no block is densified.
+
     Parameters
     ----------
     guide_counts
         The cells x guides UMI matrix: a dense or sparse array, an AnnData
         whose ``X`` is that matrix (its ``var_names`` are the guides), or a
-        path to such an h5ad, which is streamed in blocks of ``chunk_size``
-        cells. Guide-capture counts from Cell Ranger are the ``CRISPR Guide
-        Capture`` features of its filtered matrix.
+        path to such an h5ad. With ``feature_type``, an AnnData or h5ad whose
+        ``X`` also holds other features, such as Cell Ranger's matrix read
+        with ``gex_only=False``. A CSR or dense h5ad is streamed in blocks of
+        ``chunk_size`` cells; of a CSC one only the guide columns are read,
+        and held (about 24 bytes per guide non-zero at the conversion to
+        CSR). An in-memory CSC matrix is converted to CSR once, its guide
+        columns only.
     guide_names
-        The guides, one per column. Required for a bare array; taken from
-        ``var_names`` otherwise.
+        The guides, one per guide column. Required for a bare array; taken
+        from ``var_names`` otherwise.
+    feature_type
+        Take as guides only the columns whose ``var["feature_types"]`` is this
+        value, e.g. ``"CRISPR Guide Capture"`` (Cell Ranger's name). ``None``:
+        every column is a guide. For a file that marks its guides another
+        way, set ``feature_types`` with :func:`crispyx.write_var`.
     min_umi
         Fewest UMIs the top guide needs. Default 3.
     min_ratio
         Smallest ratio of the top guide's UMIs to the runner-up's. Default 2.
         A tie never dominates, whatever the ratio.
     chunk_size
-        Cells per streamed block when ``guide_counts`` is a path.
+        Cells per block when ``guide_counts`` is streamed or in memory.
     verbose
         Print how many cells were assigned.
 
@@ -2639,38 +2664,53 @@ def assign_guides(
     if not (min_ratio >= 1):
         raise ValueError("min_ratio must be at least 1")
 
+    def guides_of(var: pd.DataFrame, n_vars: int) -> tuple[np.ndarray | None, np.ndarray]:
+        """The guide columns (None: all) and their names, checked."""
+        columns = None if feature_type is None else _feature_columns(var, feature_type)
+        if guide_names is not None:
+            names = np.asarray(list(guide_names), dtype=object)
+        else:
+            names = np.asarray(var.index if columns is None else var.index[columns], dtype=object)
+        _check_guide_names(names, n_vars if columns is None else columns.size)
+        return columns, names
+
+    def rule(block) -> np.ndarray:
+        return _guide_calls(block, min_umi=min_umi, min_ratio=min_ratio)
+
     if isinstance(guide_counts, (str, Path, AnnData)) or (
         isinstance(guide_counts, ad.AnnData) and guide_counts.isbacked
     ):
         backed = read_backed(resolve_data_path(guide_counts))
         try:
-            names = np.asarray(backed.var_names, dtype=object) if guide_names is None else np.asarray(list(guide_names), dtype=object)
+            columns, names = guides_of(backed.var, backed.n_vars)
             index = backed.obs_names.copy()
-            _check_guide_names(names, backed.n_vars)
-            calls = np.empty(backed.n_obs, dtype=np.int64)
-            row = 0
-            for _, block in iter_matrix_chunks(backed, axis=0, chunk_size=chunk_size, convert_to_dense=True):
-                calls[row:row + block.shape[0]] = _dominant_guide(block, min_umi=min_umi, min_ratio=min_ratio)
-                row += block.shape[0]
+            if _detect_backed_sparse_format(backed.X) == "csc":
+                calls = rule(_selected_columns(backed.X, np.arange(backed.n_vars) if columns is None else columns))
+            else:
+                calls = np.empty(backed.n_obs, dtype=np.int64)
+                for rows, block in iter_matrix_chunks(backed, axis=0, chunk_size=chunk_size, convert_to_dense=False):
+                    calls[rows] = rule(block if columns is None else block[:, columns])
         finally:
             backed.file.close()
     else:
         if isinstance(guide_counts, ad.AnnData):
             matrix = guide_counts.X
             index = guide_counts.obs_names.copy()
-            names = np.asarray(guide_counts.var_names, dtype=object) if guide_names is None else np.asarray(list(guide_names), dtype=object)
+            columns, names = guides_of(guide_counts.var, guide_counts.n_vars)
         else:
-            matrix = guide_counts
-            index = pd.RangeIndex(matrix.shape[0])
+            if feature_type is not None:
+                raise ValueError("feature_type selects columns by var['feature_types']; a bare array has no var")
             if guide_names is None:
                 raise ValueError("guide_names is required when guide_counts is a bare array")
-            names = np.asarray(list(guide_names), dtype=object)
-        _check_guide_names(names, matrix.shape[1])
+            matrix = guide_counts
+            index = pd.RangeIndex(matrix.shape[0])
+            columns, names = guides_of(pd.DataFrame(index=pd.RangeIndex(matrix.shape[1])), matrix.shape[1])
+        if sp.issparse(matrix) and matrix.format == "csc":  # a row slice of CSC scans every non-zero
+            matrix, columns = (matrix if columns is None else matrix[:, columns]).tocsr(), None
         calls = np.empty(matrix.shape[0], dtype=np.int64)
         for start in _releasing(range(0, matrix.shape[0], chunk_size)):
             block = matrix[start:start + chunk_size]
-            block = block.toarray() if sp.issparse(block) else np.asarray(block)
-            calls[start:start + block.shape[0]] = _dominant_guide(block, min_umi=min_umi, min_ratio=min_ratio)
+            calls[start:start + block.shape[0]] = rule(block if columns is None else block[:, columns])
 
     assigned = calls >= 0
     values = names[np.maximum(calls, 0)].astype(object)

@@ -18,7 +18,7 @@ except ModuleNotFoundError:  # pragma: no cover - executed when benchmarks unava
 
 
 from crispyx.glm import NBGLMBatchFitter, build_design_matrix
-from crispyx.de import nb_glm_test
+from crispyx.de import nb_glm_test, shrink_lfc
 
 
 def _generate_nb_counts(rng, mu, alpha):
@@ -1219,3 +1219,32 @@ def test_check_full_rank_names_each_column_spanned_by_earlier_ones():
         check_full_rank(design, ["1", "a", "b", "a+2b", "3a"], "test")
     check_full_rank(design[:, :3], ["1", "a", "b"], "test")
     check_full_rank(np.empty((5, 0)), [], "test")
+
+
+def test_shrink_lfc_full_refuses_a_result_fitted_with_covariates(tmp_path):
+    """Its refit is ~ perturbation: beside fold changes adjusted for a
+    confounded batch it turned every significant one the other way (as
+    DESeq2's lfcShrink on counts other than the test's, its issue #136).
+    The in-fit apeGLM shrinks on the design with the batch and keeps signs."""
+    rng = np.random.default_rng(0)
+    n, n_genes = 800, 40
+    pert = np.arange(n) >= n // 2
+    batch = rng.random(n) < np.where(pert, 0.9, 0.1)
+    affected = np.arange(n_genes) < n_genes // 2
+    mu = 5.0 * np.exp((1.5 * batch[:, None] - 0.5 * pert[:, None]) * affected[None, :])
+    counts = rng.negative_binomial(5, 5 / (5 + mu)).astype(np.float32)
+    obs = pd.DataFrame({"perturbation": np.where(pert, "KO", "control"), "batch": np.where(batch, "b1", "b0")},
+                       index=[f"c{i}" for i in range(n)])
+    path = tmp_path / "confounded.h5ad"
+    ad.AnnData(sp.csr_matrix(counts), obs=obs, var=pd.DataFrame(index=[f"g{i}" for i in range(n_genes)])).write(path)
+    common = dict(perturbation_column="perturbation", control_label="control", covariates=["batch"], verbose=False)
+    result = tmp_path / "nb.h5ad"
+    nb_glm_test(path, output_path=result, **common)
+    with pytest.raises(ValueError, match=r"fitted with covariates \['batch'\]"):
+        shrink_lfc(result, method="full", verbose=False)
+    nb_glm_test(path, output_path=tmp_path / "ape.h5ad", lfc_shrinkage_type="apeglm", **common)
+    shrunk = ad.read_h5ad(tmp_path / "ape.h5ad")
+    significant = shrunk.layers["pvalue_adj"].ravel() < 0.05
+    assert significant.sum() >= 15
+    mle, posterior = shrunk.layers["logfoldchange_raw"].ravel(), np.asarray(shrunk.X).ravel()
+    assert (np.sign(mle) == np.sign(posterior))[significant].all()

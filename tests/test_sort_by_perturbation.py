@@ -84,11 +84,11 @@ def test_sorted_copy_of_an_older_layout_is_rewritten(tmp_path):
 
     path, _, _ = _screen(tmp_path, "csr")
     out = sort_by_perturbation(path, "perturbation", "ctrl", output_path=tmp_path / "sorted.h5ad", verbose=False)
-    with h5py.File(out, "r+") as handle:  # as a 0.2.6 copy: sorted layout 1
-        handle["uns/crispyx/schema"][()] = 1
+    with h5py.File(out, "r+") as handle:  # as a 0.2.15 copy, which had no layers: sorted layout 2
+        handle["uns/crispyx/schema"][()] = 2
     sort_by_perturbation(path, "perturbation", "ctrl", output_path=out, verbose=False)
     with h5py.File(out, "r") as handle:
-        assert handle["uns/crispyx/schema"][()] == 2
+        assert handle["uns/crispyx/schema"][()] == 3
 
 
 def test_filtering_a_file_sorted_by_an_earlier_release_drops_its_row_map():
@@ -147,3 +147,56 @@ def test_t_test_on_a_subset_reads_only_its_rows_of_a_sorted_file(tmp_path, monke
         for result in (on_scattered, full):
             np.testing.assert_allclose(on_sorted[label].statistic, result[label].statistic, rtol=1e-10)
             np.testing.assert_allclose(on_sorted[label].pvalue, result[label].pvalue, rtol=1e-10)
+
+
+@pytest.mark.parametrize("fmt", ["csr", "csc", "dense"])
+@pytest.mark.parametrize("bands", ["one", "several", "spilled"])
+def test_layers_and_cell_slots_follow_the_cells(tmp_path, monkeypatch, fmt, bands):
+    path, counts, labels = _screen(tmp_path, fmt)
+    if bands != "one":
+        monkeypatch.setattr(crispyx.data, "_conversion_buffer_budget_bytes", lambda _limit, _name=None: 2_000)
+    if bands == "spilled":  # as in a Slurm job: the later bands spilled to a scratch folder named for the layer
+        monkeypatch.setattr(crispyx.data, "_page_cache_is_charged", lambda: True)
+        monkeypatch.setattr(crispyx.data, "_spill_dir", lambda *args: tmp_path)
+    a = ad.read_h5ad(path)
+    rng = np.random.default_rng(5)
+    a.layers["dense"] = counts.toarray() * 2
+    a.layers["csc"] = sp.csc_matrix(counts * 3)
+    a.layers["csr"] = sp.csr_matrix(counts * 4)
+    a.obsm["X_pca"] = rng.random((a.n_obs, 3))
+    a.obsm["frame"] = pd.DataFrame({"u": np.arange(a.n_obs)}, index=a.obs_names)
+    a.obsp["distances"] = sp.random(a.n_obs, a.n_obs, density=0.01, format="csr", random_state=6)
+    a.varm["PCs"] = rng.random((a.n_vars, 3))
+    a.raw = a.copy()
+    a.write_h5ad(path)
+    with pytest.warns(UserWarning, match="`.raw`"):
+        out = sort_by_perturbation(path, "perturbation", "ctrl", output_path=tmp_path / "s.h5ad", chunk_size=64,
+                                   verbose=False)
+    order = perturbation_sort_order(labels, "ctrl")
+    got = ad.read_h5ad(out)
+    assert list(got.obs_names) == list(a.obs_names[order])
+    assert isinstance(got.layers["dense"], np.ndarray)
+    np.testing.assert_array_equal(got.layers["dense"], a.layers["dense"][order])
+    for key in ("csc", "csr"):
+        assert sp.issparse(got.layers[key]) and got.layers[key].format == "csr"
+        np.testing.assert_array_equal(got.layers[key].toarray(), a.layers[key].toarray()[order])
+    np.testing.assert_array_equal(got.X.toarray() if sp.issparse(got.X) else got.X, counts.toarray()[order])
+    np.testing.assert_array_equal(got.obsm["X_pca"], a.obsm["X_pca"][order])
+    assert list(got.obsm["frame"]["u"]) == list(order)
+    np.testing.assert_array_equal(got.obsp["distances"].toarray(), a.obsp["distances"].toarray()[order][:, order])
+    np.testing.assert_array_equal(got.varm["PCs"], a.varm["PCs"])
+    assert got.raw is None
+
+
+def test_unused_categories_are_kept(tmp_path):
+    obs = pd.DataFrame(
+        {"perturbation": pd.Categorical(["A", "ctrl", "B", "ctrl"], categories=["ctrl", "A", "B", "C"])},
+        index=[f"c{i}" for i in range(4)],
+    )
+    source = tmp_path / "s.h5ad"
+    ad.AnnData(sp.csr_matrix(np.eye(4, 3, dtype=np.float32)), obs=obs).write(source)
+    out = sort_by_perturbation(source, perturbation_column="perturbation", control_label="ctrl",
+                               output_path=tmp_path / "sorted.h5ad", verbose=False)
+    sorted_obs = ad.read_h5ad(out).obs
+    assert list(sorted_obs["perturbation"].cat.categories) == ["ctrl", "A", "B", "C"]
+    assert list(sorted_obs["perturbation"])[:2] == ["ctrl", "ctrl"]

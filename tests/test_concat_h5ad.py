@@ -69,7 +69,8 @@ def _expected(first, second):
 @pytest.mark.parametrize("dense_second", [False, True], ids=["csr", "dense"])
 def test_concat_keeps_one_copy_of_shared_cells(tmp_path, dense_second, capsys):
     paths, first, second = _pilot(tmp_path, dense_second=dense_second)
-    result = cx.pp.concat_h5ad(paths, output_path=tmp_path / "pilot.h5ad", label="source")
+    with pytest.warns(UserWarning, match=r"not carried over: \['layers/only_here'\]"):
+        result = cx.pp.concat_h5ad(paths, output_path=tmp_path / "pilot.h5ad", label="source")
     out = capsys.readouterr().out
     got = ad.read_h5ad(result.path)
     expected, n_shared = _expected(first, second)
@@ -85,7 +86,7 @@ def test_concat_keeps_one_copy_of_shared_cells(tmp_path, dense_second, capsys):
     expected = expected[:, got.var_names]
     np.testing.assert_array_equal(got.X.toarray(), _dense(expected.X))
     np.testing.assert_array_equal(got.layers["counts"].toarray(), _dense(expected.layers["counts"]))
-    assert "only_here" not in got.layers and "layers/only_here" in out
+    assert "only_here" not in got.layers
     np.testing.assert_array_equal(got.obsm["X_pca"], expected.obsm["X_pca"])
     assert got.obs["source"].tolist() == ["pilot_a"] * first.n_obs + ["pilot_b"] * 4
     assert isinstance(got.obs["batch"].dtype, pd.CategoricalDtype)
@@ -123,6 +124,7 @@ def test_obs_compared_by_value_not_dtype(tmp_path):
     paths, first, second = _pilot(tmp_path)
     first.obs["n"] = np.arange(first.n_obs)
     second.obs["n"] = np.arange(second.n_obs).astype(np.float64)
+    del second.layers["only_here"]  # the one slot not carried over, which is a warning
     first.write(paths[0])
     second.write(paths[1])
     with warnings.catch_warnings():
@@ -382,3 +384,21 @@ def test_outer_join_stores_a_var_column_with_numbers_and_text_as_text(tmp_path, 
     got = ad.read_h5ad(cx.pp.concat_h5ad(paths, output_path=tmp_path / "all.h5ad", join="outer").path)
     assert "var columns with text in some files and other values in others are stored as text: ['chrom']" in capsys.readouterr().out
     assert got.var["chrom"].astype(str).tolist() == ["1", "2", "X"]
+
+
+def test_memory_limit_sizes_the_chunk_from_the_budget(tmp_path, monkeypatch):
+    """The block is sized from the call's budget, not from the memory the
+    machine reports free, and the result does not depend on it."""
+    import crispyx.data as cxd
+
+    paths, _, _ = _pilot(tmp_path)
+    seen = []
+    real = cxd.calculate_optimal_chunk_size
+    monkeypatch.setattr(cxd, "calculate_optimal_chunk_size",
+                        lambda *a, **k: seen.append(k.get("available_memory_gb")) or real(*a, **k))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        budgeted = cx.pp.concat_h5ad(paths, output_path=tmp_path / "budget.h5ad", memory_limit_gb=2, verbose=False)
+        default = cx.pp.concat_h5ad(paths, output_path=tmp_path / "default.h5ad", chunk_size=3, verbose=False)
+    assert seen and 0 < seen[0] <= 2
+    np.testing.assert_array_equal(ad.read_h5ad(budgeted.path).X.toarray(), ad.read_h5ad(default.path).X.toarray())

@@ -46,19 +46,20 @@ def _write(path: Path, dense: np.ndarray, fmt: str) -> Path:
     return path
 
 
-def _assert_canonical(path: Path, dense: np.ndarray, fmt: str) -> None:
-    """The stored arrays equal scipy's canonical (sorted-index) matrix, byte for byte."""
+def _assert_canonical(path: Path, dense: np.ndarray, fmt: str, key: str = "X") -> None:
+    """The stored arrays of ``key`` equal scipy's canonical (sorted-index) matrix, byte for byte."""
     ref = sp.csc_matrix(dense) if fmt == "csc" else sp.csr_matrix(dense)
     ref.sort_indices()
     with h5py.File(path, "r") as f:
-        encoding = f["X"].attrs["encoding-type"]
+        encoding = f[key].attrs["encoding-type"]
         assert (encoding.decode() if isinstance(encoding, bytes) else encoding) == f"{fmt}_matrix"
-        assert list(f["X"].attrs["shape"]) == list(dense.shape)
-        np.testing.assert_array_equal(f["X/indptr"][:], ref.indptr)
-        np.testing.assert_array_equal(f["X/indices"][:], ref.indices)
-        np.testing.assert_array_equal(f["X/data"][:], ref.data)
-        assert f["X/data"].dtype == dense.dtype
-    assert get_matrix_storage_format(path) == fmt
+        assert list(f[key].attrs["shape"]) == list(dense.shape)
+        np.testing.assert_array_equal(f[f"{key}/indptr"][:], ref.indptr)
+        np.testing.assert_array_equal(f[f"{key}/indices"][:], ref.indices)
+        np.testing.assert_array_equal(f[f"{key}/data"][:], ref.data)
+        assert f[f"{key}/data"].dtype == dense.dtype
+    if key == "X":
+        assert get_matrix_storage_format(path) == fmt
 
 
 @targets
@@ -325,3 +326,176 @@ def test_bands_reread_the_source_where_page_cache_is_free(tmp_path, monkeypatch,
     src = _write(tmp_path / "src.h5ad", dense, OTHER[target])
     CONVERT[target](src, output_path=tmp_path / "out.h5ad", memory_limit_gb=1e-6, verbose=False).close()
     _assert_canonical(tmp_path / "out.h5ad", dense, target)
+
+
+def _full_file(path: Path, dense: np.ndarray, x_fmt: str) -> Path:
+    """X stored as ``x_fmt``; a dense, a CSR and a CSC layer; and every other slot."""
+    a = ad.read_h5ad(_write(path, dense, x_fmt))
+    rng = np.random.default_rng(1)
+    a.layers["dense"] = dense * 2
+    a.layers["csr"] = sp.csr_matrix(dense * 3)
+    a.layers["csc"] = sp.csc_matrix(dense * 4)
+    a.obsm["X_pca"] = rng.random((a.n_obs, 3))
+    a.varm["PCs"] = rng.random((a.n_vars, 3))
+    a.obsp["connectivities"] = sp.random(a.n_obs, a.n_obs, density=0.1, format="csr", random_state=0)
+    a.varp["corr"] = sp.random(a.n_vars, a.n_vars, density=0.1, format="csr", random_state=1)
+    a.uns["note"] = {"text": "kept", "values": np.arange(3)}
+    a.raw = ad.AnnData(sp.csr_matrix(dense + 1), var=a.var)
+    a.write(path)
+    return path
+
+
+@targets
+@pytest.mark.parametrize("memory_limit_gb", [None, 1e-6])
+def test_every_layer_is_converted_and_every_other_slot_kept(tmp_path, target, memory_limit_gb):
+    dense = _dense()
+    src = _full_file(tmp_path / "src.h5ad", dense, OTHER[target])
+    out = tmp_path / "out.h5ad"
+    CONVERT[target](src, output_path=out, chunk_size=7, memory_limit_gb=memory_limit_gb, verbose=False).close()
+    _assert_canonical(out, dense, target)
+    for key, factor in (("dense", 2), ("csr", 3), ("csc", 4)):
+        _assert_canonical(out, dense * factor, target, key=f"layers/{key}")
+    original, converted = ad.read_h5ad(src), ad.read_h5ad(out)
+    pd.testing.assert_frame_equal(converted.obs, original.obs)
+    pd.testing.assert_frame_equal(converted.var, original.var)
+    np.testing.assert_array_equal(converted.obsm["X_pca"], original.obsm["X_pca"])
+    np.testing.assert_array_equal(converted.varm["PCs"], original.varm["PCs"])
+    assert (converted.obsp["connectivities"] != original.obsp["connectivities"]).nnz == 0
+    assert (converted.varp["corr"] != original.varp["corr"]).nnz == 0
+    assert converted.uns["note"]["text"] == "kept"
+    np.testing.assert_array_equal(converted.uns["note"]["values"], np.arange(3))
+    assert (converted.raw.X != original.raw.X).nnz == 0  # .raw as stored: its own layout
+    assert list(converted.raw.var_names) == list(original.raw.var_names)
+
+
+@targets
+def test_a_layer_off_the_target_layout_is_converted_though_x_is_on_it(tmp_path, target):
+    dense = _dense()
+    src = _full_file(tmp_path / "src.h5ad", dense, target)
+    out = tmp_path / "out.h5ad"
+    converted = CONVERT[target](src, output_path=out, verbose=False)
+    converted.close()
+    assert out.exists()
+    _assert_canonical(out, dense, target)
+    _assert_canonical(out, dense * 4 if target == "csr" else dense * 3, target,
+                      key="layers/csc" if target == "csr" else "layers/csr")
+
+
+@targets
+def test_temporary_copies_hold_x_alone(tmp_path, target):
+    """The copies made for one call (stream_on_fast_axis) convert X only."""
+    dense = _dense()
+    src = _full_file(tmp_path / "src.h5ad", dense, OTHER[target])
+    out = tmp_path / "x_only.h5ad"
+    cxd._convert_layout(src, out, target, keys=("X",), carry=False, chunk_size=None, memory_limit_gb=None,
+                        verbose=False, fn_name="test")
+    _assert_canonical(out, dense, target)
+    with h5py.File(out, "r") as f:
+        assert len(f.get("layers", {})) == 0 and len(f.get("obsm", {})) == 0 and "raw" not in f
+
+
+@targets
+def test_a_raw_linked_to_another_file_is_copied_as_data(tmp_path, target):
+    """A standardized file's raw/X is an external link relative to its own
+    folder; the converted file, written elsewhere, holds the data itself."""
+    dense = _dense()
+    source = tmp_path / "cache" / "source.h5ad"
+    source.parent.mkdir()
+    a = ad.read_h5ad(_write(source, dense, "csr"))
+    a.raw = ad.AnnData(sp.csr_matrix(dense + 1), var=a.var)
+    a.write(source)
+    linked = tmp_path / "cache" / "linked.h5ad"
+    _write(linked, dense, OTHER[target])
+    with h5py.File(source, "r") as src, h5py.File(linked, "r+") as dest:
+        src.copy(src["raw"], dest, name="raw")
+        del dest["raw/X"]
+        dest["raw/X"] = h5py.ExternalLink("source.h5ad", "/raw/X")
+    with h5py.File(source, "r") as f:  # the disk check counts the linked data
+        raw_bytes = sum(f["raw/X"][k].id.get_storage_size() for k in f["raw/X"])
+    assert cxd._converted_file_bytes(linked) >= 2 * raw_bytes
+    out = tmp_path / "elsewhere" / "out.h5ad"
+    out.parent.mkdir()
+    CONVERT[target](linked, output_path=out, verbose=False).close()
+    with h5py.File(out, "r") as f:
+        assert not isinstance(f["raw"].get("X", getlink=True), h5py.ExternalLink)
+    np.testing.assert_array_equal(ad.read_h5ad(out).raw.X.toarray(), dense + 1)
+
+
+def test_copies_large_datasets_in_blocks_with_their_storage(tmp_path):
+    """A dataset over ``block_bytes`` is copied a block of rows at a time,
+    each block counted for eviction, its compression and attributes kept."""
+    values = np.arange(10_000, dtype=np.float32).reshape(1000, 10)
+    with h5py.File(tmp_path / "src.h5", "w") as f:
+        g = f.create_group("g")
+        g.attrs["encoding-type"] = "dict"
+        d = g.create_dataset("big", data=values, chunks=(100, 10), compression="gzip", compression_opts=4,
+                             fillvalue=-1)
+        d.attrs["unit"] = "counts"
+        g.create_dataset("small", data=np.arange(3))
+        g["scalar"] = "s"
+    moved = []
+    with h5py.File(tmp_path / "src.h5", "r") as src, h5py.File(tmp_path / "dst.h5", "w") as dst:
+        cxd._copy_h5_object(src["g"], dst, "g", moved.append, block_bytes=4_000)
+    with h5py.File(tmp_path / "dst.h5", "r") as f:
+        big = f["g/big"]
+        np.testing.assert_array_equal(big[()], values)
+        assert (big.compression, big.compression_opts, big.chunks, big.fillvalue) == ("gzip", 4, (100, 10), -1)
+        assert big.attrs["unit"] == "counts" and f["g"].attrs["encoding-type"] == "dict"
+        np.testing.assert_array_equal(f["g/small"][()], np.arange(3))
+        assert f["g/scalar"][()] == b"s"
+    assert moved.count(4_000) == 10  # the big dataset, in blocks of 100 rows
+
+
+@targets
+def test_the_source_provenance_stamp_is_not_copied(tmp_path, target):
+    """A converted copy is not the output of the call that made its source:
+    a sorted file's stamp would let sort_by_perturbation reuse the copy."""
+    from crispyx._provenance import KEY
+
+    source = _write(tmp_path / "source.h5ad", _dense(), OTHER[target])
+    with h5py.File(source, "r+") as f:
+        f["uns"].create_group(KEY).attrs["kind"] = "sorted"
+        f["uns"]["note"] = "kept"
+    out = CONVERT[target](source, output_path=tmp_path / "out.h5ad", verbose=False)
+    out.close()
+    with h5py.File(tmp_path / "out.h5ad", "r") as f:
+        assert KEY not in f["uns"] and f["uns/note"][()] == b"kept"
+
+
+@targets
+def test_dense_float16_is_written_as_float32(tmp_path, target):
+    dense = _dense()
+    source = tmp_path / "f16.h5ad"
+    ad.AnnData(dense.astype(np.float16)).write(source)
+    out = CONVERT[target](source, output_path=tmp_path / "out.h5ad", verbose=False)
+    out.close()
+    x = ad.read_h5ad(tmp_path / "out.h5ad").X
+    assert x.dtype == np.float32
+    np.testing.assert_array_equal(x.toarray(), dense.astype(np.float16).astype(np.float32))
+
+
+def test_auto_chunk_counts_columns_of_a_csc_source_against_its_cells(tmp_path, monkeypatch):
+    """A CSC source is read by columns, each as long as there are cells: the
+    automatic chunk is sized for that, rows for a CSR source."""
+    calls = []
+    real = cxd.calculate_optimal_chunk_size
+    monkeypatch.setattr(cxd, "calculate_optimal_chunk_size",
+                        lambda n_read, n_across, **kw: calls.append((n_read, n_across)) or real(n_read, n_across, **kw))
+    dense = _dense()
+    convert_to_csr(_write(tmp_path / "csc.h5ad", dense, "csc"), output_path=tmp_path / "a.h5ad", verbose=False).close()
+    convert_to_csc(_write(tmp_path / "csr.h5ad", dense, "csr"), output_path=tmp_path / "b.h5ad", verbose=False).close()
+    assert calls == [(30, 50), (50, 30)]
+
+
+@targets
+def test_a_file_of_layers_without_x_is_reported_as_such(tmp_path, target, capsys):
+    dense = _dense()
+    src = tmp_path / "src.h5ad"
+    holder = ad.AnnData(obs=pd.DataFrame(index=[f"c{i}" for i in range(50)]),
+                        var=pd.DataFrame(index=[f"g{j}" for j in range(30)]))
+    holder.layers["a"] = {"csc": sp.csr_matrix, "csr": sp.csc_matrix}[target](dense)
+    holder.layers["b"] = {"csc": sp.csr_matrix, "csr": sp.csc_matrix}[target](dense * 2)
+    holder.write(src)
+    CONVERT[target](src, output_path=tmp_path / "out.h5ad").close()
+    assert f"2 layers as {target.upper()}" in capsys.readouterr().out
+    _assert_canonical(tmp_path / "out.h5ad", dense * 2, target, key="layers/b")

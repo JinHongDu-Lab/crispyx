@@ -297,7 +297,7 @@ def test_a_small_limit_runs_with_the_real_footprint(tmp_path, monkeypatch):
                           verbose=False)
     back.close()
     assert (ad.read_h5ad(tmp_path / "csr.h5ad").X != x).nnz == 0
-    with pytest.raises(MemoryError, match="^convert_to_csc: memory_limit_gb=.* leaves nothing to work with"):
+    with pytest.raises(MemoryError, match=r"^pp\.convert_to_csc: memory_limit_gb=.* leaves nothing to work with"):
         convert_to_csc(path, output_path=tmp_path / "refused.h5ad", memory_limit_gb=footprint / 1e9 * 0.9,
                        verbose=False)
 

@@ -13,14 +13,13 @@ from crispyx._disk import (
     DiskEstimate,
     assess_bytes,
     estimate_bytes,
-    estimate_conversion_bytes,
     estimate_sparse_output_bytes,
     warn_if_disk_space_low,
 )
 
 
 # ---------------------------------------------------------------------------
-# estimate_bytes / estimate_sparse_output_bytes / estimate_conversion_bytes
+# estimate_bytes / estimate_sparse_output_bytes
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
@@ -49,18 +48,6 @@ def test_estimate_bytes(args, kwargs, expected):
 )
 def test_estimate_sparse_output_bytes(nnz, kwargs, expected):
     assert estimate_sparse_output_bytes(nnz, **kwargs) == pytest.approx(expected)
-
-
-class TestEstimateConversionBytes:
-    def test_conversion_bytes_is_double_the_source(self, tmp_path):
-        f = tmp_path / "source.h5ad"
-        f.write_bytes(b"0" * 10_000)
-        assert estimate_conversion_bytes(f) == 20_000
-
-    def test_accepts_str_path(self, tmp_path):
-        f = tmp_path / "source.h5ad"
-        f.write_bytes(b"0" * 500)
-        assert estimate_conversion_bytes(str(f)) == 1000
 
 
 # ---------------------------------------------------------------------------

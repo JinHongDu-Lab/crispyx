@@ -116,7 +116,8 @@ class TestEstimateDiskUsage:
         result = estimate_disk_usage(
             "convert_to_csc", path, chunk_size=4096, verbose=False,
         )
-        assert result["output"].required_bytes == pytest.approx(2 * path.stat().st_size)
+        from crispyx.data import _matrix_shape_and_nbytes  # X's uncompressed data, linked or not
+        assert result["output"].required_bytes == pytest.approx(2 * _matrix_shape_and_nbytes(path)[1])
 
     def test_wilcoxon_reports_the_output_location(self, tmp_path):
         path = _make_normalised_h5ad(tmp_path)
@@ -135,7 +136,8 @@ class TestEstimateDiskUsage:
             format_mismatch_policy="convert",
         )
         assert result.keys() == {"output", "scratch"}
-        assert result["scratch"].required_bytes == pytest.approx(2 * path.stat().st_size)
+        from crispyx.data import _matrix_shape_and_nbytes  # X's data, linked or not
+        assert result["scratch"].required_bytes == pytest.approx(2 * _matrix_shape_and_nbytes(path)[1])
 
         without_conversion = estimate_disk_usage(
             "wilcoxon_test", path,

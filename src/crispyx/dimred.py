@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import logging
 import os
+import warnings
 from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Sequence
 
 import h5py
 import numpy as np
+import pandas as pd
 from anndata.io import sparse_dataset
 from scipy import sparse
 from scipy.linalg import eigh
@@ -36,7 +38,10 @@ from .data import (
     _close_wrappers_on,
     _results_open_elsewhere,
     iter_matrix_chunks,
+    _swap_dataframe,
     load_obs,
+    load_var,
+    read_backed,
     resolve_path_to_update,
     write_obs,
     write_obsm_to_h5ad,
@@ -340,6 +345,14 @@ def _full_pcs(fit: dict, gene_indices: np.ndarray | None, n_vars_total: int) -> 
     return pcs
 
 
+def _pca_mean(fit: dict, gene_indices: np.ndarray | None, n_vars_total: int) -> np.ndarray:
+    """``var['pca_mean']``: each gene's mean, zero outside those used, as
+    ``varm['PCs']``. On the gene axis, so a subset of genes keeps it aligned."""
+    mean = np.zeros(n_vars_total, dtype=np.float64)
+    mean[slice(None) if gene_indices is None else gene_indices] = fit["mean"]
+    return mean
+
+
 def _pca_uns(fit: dict, use_highly_variable: bool, method: str, chunk: int) -> dict:
     return {
         "variance": fit["variance"],
@@ -451,6 +464,9 @@ def pca(
         PCA-transformed data (n_obs × n_comps).
     varm['PCs']
         Principal components (n_vars × n_comps); zero outside the genes used.
+    var['pca_mean']
+        Each gene's mean, zero outside the genes used: with ``varm['PCs']``,
+        what :func:`ingest` projects other cells with.
     uns['pca']
         Dict with 'variance' (sample variance of each component),
         'variance_ratio', 'use_highly_variable', 'method', 'n_comps' and
@@ -516,7 +532,9 @@ def pca(
                     out.attrs["encoding-type"] = "array"
                     out.attrs["encoding-version"] = "0.2.0"
                 f.close()
-                # One write session, after every pass: X_pca, PCs and uns together.
+                var_table = load_var(path)
+                var_table["pca_mean"] = _pca_mean(fit, gene_indices, n_vars_total)
+                # One write session, after every pass: X_pca, PCs, the means and uns together.
                 try:
                     dst = h5py.File(path, "r+")
                 except OSError as err:
@@ -527,6 +545,7 @@ def pca(
                         del obsm["X_pca"]
                     obsm.copy(tmp["X_pca"], "X_pca")
                     write_varm_to_h5ad(dst, "PCs", _full_pcs(fit, gene_indices, n_vars_total))
+                    _swap_dataframe(dst, "var", var_table, unit="genes")
                     write_uns_dict_to_h5ad(dst, "pca", _pca_uns(fit, use_highly_variable, selected_method, fit_chunk))
             finally:
                 scratch.unlink(missing_ok=True)
@@ -543,6 +562,7 @@ def pca(
         return None
     adata.obsm["X_pca"] = X_pca
     adata.varm["PCs"] = _full_pcs(fit, gene_indices, n_vars_total)
+    adata.var["pca_mean"] = _pca_mean(fit, gene_indices, n_vars_total)
     adata.uns["pca"] = _pca_uns(fit, use_highly_variable, selected_method, fit_chunk)
     logger.info(f"PCA complete: {n_comps} components, variance explained: {explained}")
     return adata if copy else None
@@ -1067,6 +1087,235 @@ def _params_on_x(params) -> dict:
     would compute a PCA of ``X`` and store it, and with a key that is not in
     ``obsm`` it fails."""
     return {**{k: v for k, v in dict(params).items() if k != "n_pcs"}, "use_rep": "X"}
+
+
+def _graph_without_self(distances, n_neighbors: int) -> sparse.csr_matrix:
+    """The reference's graph as Scanpy stores it, each cell's
+    ``n_neighbors - 1`` nearest other cells, from crispyx's, which lists the
+    cell itself among its ``n_neighbors``. Scanpy's :class:`~scanpy.tl.Ingest`
+    seeds its neighbour index with it."""
+    distances = sparse.csr_matrix(distances)
+    n = distances.shape[0]
+    width = n_neighbors - 1
+    counts = np.diff(distances.indptr)
+    if n and (counts.min() < width or (counts != counts[0]).any()):
+        raise ValueError(
+            "the reference's neighbour graph does not list the same number of neighbours for every cell; "
+            "rerun cx.pp.neighbors on it"
+        )
+    m = int(counts[0]) if n else width
+    cols, vals = distances.indices.reshape(n, m), distances.data.reshape(n, m)
+    order = np.argsort(np.where(cols == np.arange(n)[:, None], np.inf, vals), axis=1, kind="stable")[:, :width]
+    # Only which cells are neighbours is read: a distance of 0 (a duplicate cell) is kept as an entry.
+    vals = np.maximum(np.take_along_axis(vals, order, axis=1), np.finfo(np.float32).tiny)
+    return sparse.csr_matrix(
+        (vals.ravel(), (np.repeat(np.arange(n), width), np.take_along_axis(cols, order, axis=1).ravel())),
+        shape=(n, n),
+    )
+
+
+def _ingest_class():
+    """Scanpy's :class:`~scanpy.tl.Ingest`, its neighbour index built as Scanpy
+    1.12 builds it. Scanpy 1.11 (the newest for Python 3.10 and 3.11) then
+    rebuilds pynndescent's search forest with a call pynndescent 0.7 changed,
+    and fails; the index needs no such rebuild. Drop with Python 3.11."""
+    import scanpy as sc
+
+    class Ingest(sc.tl.Ingest):
+        def _init_pynndescent(self, distances):
+            from pynndescent import NNDescent
+
+            init_indices = np.hstack((np.arange(distances.shape[0])[:, None], np.stack(distances.tolil().rows)))
+            self._nnd_idx = NNDescent(
+                data=self._rep, metric=self._metric, metric_kwds=self._metric_kwds,
+                n_neighbors=self._n_neighbors, init_graph=init_indices, random_state=self._neigh_random_state,
+            )
+
+    return Ingest
+
+
+def ingest(
+    adata: "str | Path | AnnData",
+    adata_ref: "str | Path | AnnData",
+    *,
+    obs: str | Sequence[str] | None = None,
+    embedding_method: str | Sequence[str] = ("umap", "pca"),
+    neighbors_key: str | None = None,
+    chunk_size: int | None = None,
+    memory_limit_gb: float | None = None,
+    show_progress: bool = True,
+) -> None:
+    """Place the cells of ``adata`` on the embedding of ``adata_ref`` without
+    recomputing it, as Scanpy's ``sc.tl.ingest``, reading ``adata``'s matrix
+    from disk.
+
+    For a query that should not move the reference's axes: cells mapped onto
+    an atlas or a published embedding, generated cells beside measured ones,
+    a new screen beside an earlier one. The reference needs :func:`pca`
+    (crispyx 0.2.16 or later, which stores each gene's mean); for
+    ``"umap"`` or ``obs`` also :func:`neighbors` on ``X_pca``, and for
+    ``"umap"`` :func:`umap`. It is not changed. ``adata`` must be normalised as the reference was.
+
+    1. ``X_pca``: ``(x - mean) @ PCs`` over the reference's PCA genes, a
+       chunk of cells at a time. The query's genes are matched by name, in
+       any order; a PCA gene the query lacks is an error, since a gene
+       filled with zeros would move its cells.
+    2. Each query cell's nearest reference cells, on the reference's
+       neighbour graph's components and metric.
+    3. ``X_umap``: umap-learn's ``transform`` of the reference's embedding,
+       and ``obs`` columns of the reference: the label most of those
+       neighbours carry. Both by Scanpy's :class:`~scanpy.tl.Ingest`, given
+       the reference's ``X_pca``, ``X_umap`` and graph rather than its
+       ``X``.
+
+    Parameters
+    ----------
+    adata
+        The query: a path or a crispyx :class:`~crispyx.AnnData`, whose file
+        the results are written to, or an in-memory AnnData, changed in
+        place.
+    adata_ref
+        The reference: a path or an AnnData, read but never changed.
+    obs
+        ``obs`` column(s) of the reference to transfer to the query.
+    embedding_method
+        ``"pca"`` writes ``obsm["X_pca"]``, ``"umap"`` ``obsm["X_umap"]``.
+    neighbors_key
+        The reference's graph in ``uns``; ``None`` takes ``"neighbors"``.
+    chunk_size
+        Query cells per chunk; ``None`` sizes it within ``memory_limit_gb``.
+    memory_limit_gb
+        Memory budget in GB for the query's chunks. ``None`` detects the
+        memory available.
+    show_progress
+        Show a progress bar over the query's cells.
+
+    Notes
+    -----
+    Memory: one chunk of the query, the query's components, and the
+    reference's components, ``X_umap``, graph and neighbour index (built
+    from its components, as in :func:`neighbors`); never either ``X``.
+    """
+    import anndata
+
+    methods = [embedding_method] if isinstance(embedding_method, str) else list(embedding_method)
+    if set(methods) - {"pca", "umap"}:
+        raise ValueError(f"embedding_method takes 'pca' and 'umap'; received {methods}")
+    labels = [obs] if isinstance(obs, str) else list(obs or [])
+    neighbors_key = neighbors_key or "neighbors"
+
+    ref_path = adata_ref.path if isinstance(adata_ref, CrispyxAnnData) else adata_ref
+    ref = read_backed(ref_path) if isinstance(ref_path, (str, Path)) else ref_path
+    try:
+        if "pca_mean" not in ref.var.columns or "PCs" not in ref.varm:
+            raise ValueError(
+                "the reference has no PCA with its genes' means (var['pca_mean'], from crispyx 0.2.16): "
+                "run cx.pp.pca on it"
+            )
+        needs_graph = "umap" in methods or bool(labels)  # placing on UMAP and carrying labels use the graph
+        if needs_graph and neighbors_key not in ref.uns:
+            raise ValueError(f"the reference has no neighbour graph uns[{neighbors_key!r}]: run cx.pp.neighbors on it")
+        graph = dict(ref.uns[neighbors_key]) if needs_graph else {}
+        params = dict(graph.get("params", {}))
+        if needs_graph and params.get("use_rep", "X_pca") != "X_pca":
+            raise ValueError(
+                f"the reference's graph is built on {params['use_rep']!r}, which the query cannot be projected "
+                "onto; ingest needs a graph on X_pca"
+            )
+        if "umap" in methods and ("X_umap" not in ref.obsm or "umap" not in ref.uns):
+            missing = " and ".join(key for key, present in (("obsm['X_umap']", "X_umap" in ref.obsm),
+                                                           ("uns['umap']", "umap" in ref.uns)) if not present)
+            raise ValueError(f"the reference has no {missing}: run cx.tl.umap on it, or leave out 'umap'")
+        missing_labels = [label for label in labels if label not in ref.obs.columns]
+        if missing_labels:
+            raise ValueError(f"the reference's obs has no column {missing_labels}")
+        pcs = np.asarray(ref.varm["PCs"], dtype=np.float64)
+        used = np.flatnonzero((pcs != 0).any(axis=1))  # a gene with no loading adds nothing
+        genes = ref.var_names[used]
+        fit = {"mean": ref.var["pca_mean"].to_numpy(dtype=np.float64)[used], "components": pcs[used].T}
+        n_pcs = int(params.get("n_pcs") or pcs.shape[1])
+        if needs_graph:
+            distances = ref.obsp[graph.get("distances_key", "distances")]
+            ref_light = anndata.AnnData(
+                obs=ref.obs[labels].copy(),
+                obsm={"X_pca": np.asarray(ref.obsm["X_pca"])[:, :n_pcs],
+                      **({"X_umap": np.asarray(ref.obsm["X_umap"])} if "umap" in methods else {})},
+                obsp={"distances": _graph_without_self(distances, int(params["n_neighbors"]))},
+                uns={neighbors_key: {"distances_key": "distances", "connectivities_key": "connectivities",
+                                     "params": {"n_neighbors": int(params["n_neighbors"]), "metric": params["metric"],
+                                                "use_rep": "X_pca", "random_state": params.get("random_state", 0)}},
+                     **({"umap": dict(ref.uns["umap"])} if "umap" in methods else {})},
+            )
+    finally:
+        if ref is not ref_path and ref.isbacked:
+            ref.file.close()
+
+    query_path = adata.path if isinstance(adata, CrispyxAnnData) else adata
+    stream = isinstance(query_path, (str, Path))
+    if stream:
+        if isinstance(adata, CrispyxAnnData):
+            adata.close()
+        _close_wrappers_on(query_path)
+        _check_results_writable(query_path, None, "tl.ingest", "pass an in-memory AnnData to get them in memory")
+        query_genes, query_cells = load_var(query_path).index, load_obs(query_path).index
+    else:
+        query_genes, query_cells = adata.var_names, adata.obs_names
+    if not query_genes.is_unique:
+        raise ValueError("the query's var_names repeat: genes are matched by name")
+    columns = query_genes.get_indexer(genes)
+    if (columns < 0).any():
+        lacking = genes[columns < 0]
+        raise ValueError(
+            f"the query lacks {lacking.size} of the reference's {genes.size} PCA genes ({list(lacking[:5])}"
+            f"{', ...' if lacking.size > 5 else ''}); cells would be placed as if they had none of them"
+        )
+
+    f = h5py.File(query_path, "r") if stream else None
+    try:
+        matrix = _open_x(f) if stream else adata.X
+        if chunk_size is None:
+            # Held: the scores of every cell, and per cell of a chunk its row as read, its PCA
+            # genes (dense at worst) and its scores in float64.
+            room = 0.5 * _resolve_memory_limit_bytes(memory_limit_gb, "tl.ingest") - 4.0 * matrix.shape[0] * pcs.shape[1]
+            per_cell = _input_row_bytes(matrix) + 8.0 * (genes.size + pcs.shape[1])
+            chunk_size = int(np.clip(room // per_cell, 256, 4096))
+        x_pca = np.empty((matrix.shape[0], pcs.shape[1]), dtype=np.float32)
+        _project(matrix, fit, chunk_size, columns, x_pca, show_progress)
+    finally:
+        if f is not None:
+            f.close()
+
+    mapped = None
+    if "umap" in methods or labels:
+        with warnings.catch_warnings():  # the reference's seed fixes one thread: umap-learn says so each call
+            warnings.filterwarnings("ignore", message="n_jobs value", category=UserWarning)
+            ingest_ = _ingest_class()(ref_light, neighbors_key=neighbors_key)
+            ingest_.fit(anndata.AnnData(obs=pd.DataFrame(index=query_cells), obsm={"X_pca": x_pca[:, :n_pcs]}))
+            ingest_.neighbors()
+            if "umap" in methods:
+                ingest_.map_embedding("umap")
+            for label in labels:
+                ingest_.map_labels(label, "knn")
+            mapped = ingest_.to_adata()
+
+    results = {**({"X_pca": x_pca} if "pca" in methods else {}),
+               **({"X_umap": np.asarray(mapped.obsm["X_umap"])} if "umap" in methods else {})}
+    if stream:
+        table = load_obs(query_path) if labels else None
+        for label in labels:
+            table[label] = mapped.obs[label].values
+        _close_wrappers_on(query_path)
+        with h5py.File(query_path, "r+") as dst:  # one session: the results land together
+            for key, value in results.items():
+                write_obsm_to_h5ad(dst, key, value)
+            if labels:
+                _swap_dataframe(dst, "obs", table, unit="cells")
+    else:
+        for key, value in results.items():
+            adata.obsm[key] = value
+        for label in labels:
+            adata.obs[label] = mapped.obs[label].values
+    logger.info(f"Ingest complete: {len(query_cells)} cells placed on the reference ({', '.join(results) or 'labels'})")
 
 
 def harmony_integrate(

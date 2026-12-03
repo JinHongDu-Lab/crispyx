@@ -4988,7 +4988,10 @@ def shrink_lfc(
         - ``"full"``: Full model re-fitting with L-BFGS-B per gene. Re-loads
           original count data. Note: May produce different results for lowly
           expressed genes due to min_mu clamping differences. Use "stats" for
-          consistent shrinkage behavior.
+          consistent shrinkage behavior. The refit's design is
+          ``~ perturbation``, so a result fitted with ``covariates`` is
+          refused (``nb_glm_test(..., lfc_shrinkage_type="apeglm")`` shrinks
+          on the design with them).
     prior_scale_mode
         How to estimate the Cauchy prior scale parameter:
         
@@ -5101,6 +5104,15 @@ def shrink_lfc(
             raise ValueError(
                 "method='full' refits the NB-GLM on its design; an nb_offset_test result has none. "
                 "Use method='stats'."
+            )
+        covariates = [str(c) for c in np.ravel(read_elem(uns["covariates"]))] if "covariates" in uns else []
+        if covariates and method == "full":
+            # Its refit is ~ perturbation: the fold changes and p-values it
+            # sits beside are adjusted for the covariates, so a confounded
+            # covariate would turn the shrunk fold change the other way.
+            raise ValueError(
+                f"method='full' refits ~ perturbation, but the result was fitted with covariates {covariates}; "
+                "use method='stats', or nb_glm_test(..., lfc_shrinkage_type='apeglm'), which refits on its design."
             )
         control_label = _uns_value(uns, "control_label", "control")
         perturbation_column = _uns_value(uns, "perturbation_column", "perturbation")

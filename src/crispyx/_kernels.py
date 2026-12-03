@@ -2482,3 +2482,34 @@ def _nmf_hals(indptr, indices, data, squared_norm, W, Ht, max_iter, tol, window,
         if iteration >= window and losses[iteration - window] - losses[iteration] <= tol * losses[iteration]:
             return iteration, True
     return max_iter, False
+
+
+# =============================================================================
+# Guide assignment
+# =============================================================================
+
+
+@nb.njit(cache=True, nogil=True)
+def _dominant_guide_csr(indptr, indices, data, min_umi, min_ratio):
+    """Column of the dominant guide in each row of a cells x guides CSR
+    matrix in canonical format (no duplicate entries), or -1 where none
+    dominates: the top value is at least ``min_umi``, at least ``min_ratio``
+    times the runner-up and above it. A row's runner-up is 0 when it has
+    fewer than two non-zeros, as in the dense matrix."""
+    n = indptr.size - 1
+    out = np.full(n, -1, dtype=np.int64)
+    for i in range(n):
+        top = 0.0
+        second = 0.0
+        col = -1
+        for k in range(indptr[i], indptr[i + 1]):
+            value = float(data[k])
+            if value > top:
+                second = top
+                top = value
+                col = indices[k]
+            elif value > second:
+                second = value
+        if col >= 0 and top >= min_umi and top >= min_ratio * second and top > second:
+            out[i] = col
+    return out

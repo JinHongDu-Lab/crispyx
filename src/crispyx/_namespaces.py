@@ -531,7 +531,8 @@ class _PreprocessingNamespace:
         join: Literal["inner", "outer"] = "inner",
         shared_cells: Literal["drop", "error"] = "drop",
         label: str | None = None,
-        chunk_size: int = 4096,
+        chunk_size: int | None = None,
+        memory_limit_gb: float | None = None,
         format_mismatch_policy: Literal["auto", "warn", "convert", "off"] = "auto",
         verbose: int | bool = True,
         force: bool = False,
@@ -548,6 +549,7 @@ class _PreprocessingNamespace:
             shared_cells=shared_cells,
             label=label,
             chunk_size=chunk_size,
+            memory_limit_gb=memory_limit_gb,
             format_mismatch_policy=format_mismatch_policy,
             verbose=verbose,
             force=force,
@@ -926,6 +928,16 @@ class _ToolsNamespace:
                 copy=copy,
                 key_added=key_added,
             )
+
+    def ingest(self, data, reference, **kwargs) -> None:
+        """Place the cells of ``data`` on the embedding of ``reference``
+        without recomputing it, reading ``data``'s matrix from disk.
+
+        See :func:`crispyx.dimred.ingest`.
+        """
+        from .dimred import ingest as _ingest
+
+        return _ingest(data, reference, **kwargs)
 
     def leiden(self, data, resolution: float = 1.0, **kwargs) -> None:
         """Leiden clusters of the stored neighbour graph, written to ``obs``.
