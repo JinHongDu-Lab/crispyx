@@ -388,6 +388,20 @@ Scanpy does; ``use_raw=False`` for ``X``):
 
    cx.pl.dotplot(adata_norm, {"T cells": ["CD3E", "IL7R"], "B cells": ["MS4A1"]}, "leiden")
 
+:func:`crispyx.tl.umap` lays the graph out on every CPU the process may use
+(``n_jobs=None``), capped by its affinity mask and cgroup quota (a Slurm job's
+CPUs) and by ``NUMBA_NUM_THREADS``:
+
+.. code-block:: python
+
+   cx.tl.umap(adata_norm)             # all available CPUs
+   cx.tl.umap(adata_norm, n_jobs=1)   # one thread: Scanpy's embedding, the same on every run
+
+Threads update the layout concurrently, so two seeded runs on several threads
+place the clusters differently, though they keep as much of the graph. For an
+embedding that a rerun must reproduce, pass ``n_jobs=1``. A run on several
+threads records their number in ``uns["umap"]["params"]["n_jobs"]``.
+
 When samples or batches dominate the components, correct them with Harmony
 and build a second graph on the result. ``key_added`` (Scanpy's names) keeps
 the first graph, embedding and clusters in the file beside the new ones:
@@ -485,7 +499,8 @@ PCA results are stored in:
 KNN results are stored in:
 
 * ``adata.obsp['distances']``: Sparse distance matrix
-* ``adata.obsp['connectivities']``: Sparse connectivity matrix (UMAP-style)
+* ``adata.obsp['connectivities']``: UMAP's fuzzy simplicial set on those
+  neighbours, Scanpy's connectivities for the same neighbours
 * ``adata.uns['neighbors']``: Parameters dict
 
 **Results go to the file**: on a file opened with ``cx.read_h5ad_ondisk()``,

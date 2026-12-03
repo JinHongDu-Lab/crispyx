@@ -1,6 +1,26 @@
 Changelog
 =========
 
+Version 0.2.17
+--------------
+
+*Unreleased.* UMAP's layout on every available CPU. ``cx.pp.neighbors`` builds UMAP's own neighbour graph, Scanpy's for the same neighbours.
+
+**Added**
+
+* ``n_jobs`` in ``cx.tl.umap``: the layout runs on that many threads, by default every CPU the process may use (its affinity mask and cgroup quota, as for the DE tests, and at most ``NUMBA_NUM_THREADS``); Scanpy runs umap-learn's layout on one thread. On a Mac with 32 cores, the 65,282 cells of the Adamson screen (50 components, 15 neighbours) took 6.6 s, against 26 s on one thread (11 s on 4, 8.3 s on 8), at the same peak memory (0.5 GB). Threads update the layout concurrently, so seeded runs on several threads place clusters differently, but keep as much of the graph (on the same cells, 0.093 of each cell's 15 graph neighbours among its 15 nearest in the embedding and a correlation of 0.341 with the distances between cells in PCA space, against 0.094 and 0.343 on one thread, means of 3 seeds); ``n_jobs=1`` gives Scanpy's embedding to the bit.
+
+**Changed**
+
+* ``cx.pp.neighbors`` stores UMAP's fuzzy simplicial set as ``obsp["connectivities"]``, built by umap-learn from the neighbours found as :func:`scanpy.pp.neighbors` builds it, so the same neighbours give Scanpy's connectivities. It stored ``exp(-d / s)`` with one bandwidth ``s`` for every cell (the mean distance to the k-th neighbour), each cell's edge to itself at weight 1, and the mean of the two directions; UMAP gives each cell its own bandwidth above its nearest neighbour's distance, no edge to itself, and joins the directions by the fuzzy union. On the Adamson screen, the embedding keeps as many graph neighbours (0.094 against 0.095) and more of the distances in PCA space (correlation 0.343 against 0.313). Leiden clusters, UMAP and anything else read from ``connectivities`` change: rerun ``cx.pp.neighbors`` on graphs of earlier versions. ``obsp["distances"]`` is unchanged.
+* By default ``cx.tl.umap`` runs on every available CPU (above), so a seeded embedding is no longer the same on every run; pass ``n_jobs=1`` for that. A run on several threads records their number in ``uns["umap"]["params"]["n_jobs"]``.
+* ``cx.tl.umap`` calls umap-learn's layout directly, with the arguments :func:`scanpy.tl.umap` gives it, and stores what Scanpy stores; on a file it no longer reads ``obsp["distances"]``, which the layout does not use. It starts on the representation Scanpy would (``X`` for a graph Scanpy built with ``n_pcs=0``), and, as Scanpy, raises when that representation now has fewer columns than the graph was built on (PCA rerun with fewer components: rerun ``cx.pp.neighbors``). When the representation is no longer at hand (removed from ``obsm``, or ``X`` of a file, which is not read), the start is random, where Scanpy reads ``X`` or computes a PCA. umap-learn 0.5.6 or later, which Scanpy 1.11 already requires, is listed as a dependency.
+
+**Documentation**
+
+* :doc:`quality_control`, "Dimension reduction": ``n_jobs`` and reproducibility in ``cx.tl.umap``; ``obsp["connectivities"]`` is UMAP's fuzzy simplicial set.
+* :doc:`notebooks/basics_2_qc_embedding` rerun on the new graph (7 Leiden clusters where there were 8).
+
 Version 0.2.16
 --------------
 

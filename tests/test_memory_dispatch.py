@@ -119,3 +119,21 @@ def test_memory_limit_does_not_change_the_result(log_screen, tmp_path, fn):
                 assert getattr(other, field) is None
                 continue
             np.testing.assert_allclose(getattr(other, field), getattr(results[0], field), atol=1e-10, err_msg=field)
+
+
+def test_numba_threads_are_set_and_restored():
+    """``_numba_threads`` runs numba on the CPUs ``n_jobs`` asks for, at most
+    ``NUMBA_NUM_THREADS``, and restores the count, also after an error."""
+    import numba
+
+    from crispyx._memory import _numba_threads, _resolve_n_jobs
+
+    before = numba.get_num_threads()
+    with _numba_threads(1) as threads:
+        assert threads == 1 == numba.get_num_threads()
+    assert numba.get_num_threads() == before
+    with pytest.raises(RuntimeError, match="inside"):
+        with _numba_threads(10**6) as threads:
+            assert threads == min(_resolve_n_jobs(None), numba.config.NUMBA_NUM_THREADS) == numba.get_num_threads()
+            raise RuntimeError("inside")
+    assert numba.get_num_threads() == before
