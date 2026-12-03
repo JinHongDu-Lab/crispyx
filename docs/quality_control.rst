@@ -399,7 +399,8 @@ CPUs) and by ``NUMBA_NUM_THREADS``:
 
 Threads update the layout concurrently, so two seeded runs on several threads
 place the clusters differently, though they keep as much of the graph. For an
-embedding that a rerun must reproduce, pass ``n_jobs=1``.
+embedding that a rerun must reproduce, pass ``n_jobs=1``. A run on several
+threads records their number in ``uns["umap"]["params"]["n_jobs"]``.
 
 When samples or batches dominate the components, correct them with Harmony
 and build a second graph on the result. ``key_added`` (Scanpy's names) keeps

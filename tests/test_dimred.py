@@ -11,6 +11,7 @@ from pathlib import Path
 
 import anndata as ad
 import h5py
+import numba
 import numpy as np
 import pytest
 from scipy import sparse
@@ -18,6 +19,7 @@ from sklearn.decomposition import PCA
 from sklearn.neighbors import NearestNeighbors
 
 import crispyx as cx
+from crispyx import _memory
 from crispyx.data import (
     write_obsm_to_h5ad,
     write_obsp_to_h5ad,
@@ -368,9 +370,12 @@ def test_umap_embedding(n_components):
     assert "umap" in result.uns
 
 
+@pytest.mark.skipif(
+    min(_memory._resolve_n_jobs(None), numba.config.NUMBA_NUM_THREADS) < 2, reason="one thread: nothing runs in parallel"
+)
 def test_umap_on_threads_keeps_the_graphs_neighbours():
     """n_jobs > 1 lays the graph out on threads: not the serial embedding to
-    the bit, but as faithful to the graph."""
+    the bit, but as faithful to the graph, and the record says so."""
     rng = np.random.default_rng(0)
     n = 3000
     branch, t = rng.integers(0, 4, n), rng.uniform(0, 1, n)
@@ -383,8 +388,10 @@ def test_umap_on_threads_keeps_the_graphs_neighbours():
         found = NearestNeighbors(n_neighbors=15).fit(embedding).kneighbors(embedding, return_distance=False)
         return np.mean([len(set(row) & cell) / 15 for row, cell in zip(found, graph)])
 
-    serial = umap(adata, n_jobs=1, copy=True).obsm["X_umap"]
-    threaded = umap(adata, n_jobs=4, copy=True).obsm["X_umap"]
+    serial = umap(adata, n_jobs=1, copy=True)
+    threaded = umap(adata, n_jobs=4, copy=True)
+    assert "n_jobs" not in serial.uns["umap"]["params"] and threaded.uns["umap"]["params"]["n_jobs"] > 1
+    serial, threaded = serial.obsm["X_umap"], threaded.obsm["X_umap"]
     assert np.isfinite(threaded).all() and abs(kept(threaded) - kept(serial)) < 0.03
 
 
@@ -832,6 +839,23 @@ def test_umap_takes_the_graph_as_scanpy_would(tmp_path):
     umap(gone)
     assert list(gone.obsm) == ["X_umap"] and "pca" not in gone.uns  # no PCA of X on the way
     assert gone.uns["neighbors"]["params"]["use_rep"] == "X_alt"
+    # n_pcs=0, Scanpy's older way of asking for X, on more than 50 genes
+    wide = ad.AnnData(rng.normal(size=(200, 80)).astype(np.float32))
+    sc.pp.neighbors(wide, n_neighbors=10, n_pcs=0)
+    expected = wide.copy()
+    sc.tl.umap(expected, random_state=0)
+    umap(wide, n_jobs=1)
+    np.testing.assert_allclose(wide.obsm["X_umap"], expected.obsm["X_umap"], atol=1e-5)
+
+
+def test_umap_refuses_a_representation_narrower_than_its_graph():
+    """PCA rerun with fewer components after the graph: the spectral start
+    would not be on the graph's representation, so umap raises, as Scanpy."""
+    adata = _embedded(n_obs=200)
+    neighbors(adata, n_neighbors=10, method="sklearn", show_progress=False)
+    adata.obsm["X_pca"] = adata.obsm["X_pca"][:, :3]
+    with pytest.raises(ValueError, match="rerun cx.pp.neighbors"):
+        umap(adata)
 
 
 def test_graph_and_embedding_are_written_with_the_file_open_in_another_object(tmp_path):

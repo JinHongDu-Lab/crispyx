@@ -849,7 +849,8 @@ def umap(
         process may use (its affinity mask and cgroup quota, at most
         ``NUMBA_NUM_THREADS``); ``1`` runs Scanpy's single-threaded layout.
         Threads update the layout concurrently, so a seeded run gives the
-        same embedding twice only with ``n_jobs=1``.
+        same embedding twice only with ``n_jobs=1``; a run on more threads
+        records their number in ``uns['umap']['params']['n_jobs']``.
     copy
         If True, return a copy with results. Otherwise modify in place.
     key_added
@@ -883,7 +884,10 @@ def umap(
     -----
     The layout is umap-learn's, called as :func:`scanpy.tl.umap` calls it
     (same ``a``, ``b``, epochs and spectral start on the representation the
-    graph was built on), so ``n_jobs=1`` gives Scanpy's embedding. The
+    graph was built on), so ``n_jobs=1`` gives Scanpy's embedding, as long
+    as that representation is still in ``obsm`` (or is ``X`` of an object in
+    memory): otherwise the start is random, where Scanpy reads ``X`` or
+    computes a PCA. The
     neighbor graph must be computed first using cx.pp.neighbors(). Memory
     requirements scale linearly with the number of cells: about 6 KB per
     cell (50 components, 15 neighbors).
@@ -930,8 +934,6 @@ def umap(
     connectivities = adata.obsp[graph.get("connectivities_key", "connectivities")]
     connectivities = connectivities.tocsr() if sparse.issparse(connectivities) else sparse.csr_matrix(connectivities)
     representation = _graph_representation(adata, params, read_x=not stream)
-    if representation is None:
-        logger.info(f"{params.get('use_rep')} not read, using random initialization for UMAP")
     if stream:
         path = adata.path
         # Before the embedding, not after it: every crispyx AnnData on the
@@ -966,16 +968,26 @@ def _graph_representation(adata, params: dict, read_x: bool):
     """The representation a graph was built on, as Scanpy picks it for UMAP's
     spectral start: ``obsm[use_rep]`` (its first ``n_pcs`` columns), ``X``
     when ``use_rep`` is ``"X"``, or, for a graph Scanpy built without
-    ``use_rep``, ``X`` when it has at most 50 genes and ``X_pca`` otherwise.
-    ``None`` when that is not at hand (removed from ``obsm``, or ``X`` with
-    ``read_x`` false: a file's matrix is not read), and the start is random."""
-    rep = params.get("use_rep")
+    ``use_rep``, ``X`` when ``n_pcs`` is 0 or it has at most 50 genes and
+    ``X_pca`` otherwise. ``None`` when that is not at hand (removed from
+    ``obsm``, or ``X`` with ``read_x`` false: a file's matrix is not read),
+    and the start is random: Scanpy would read ``X``, or compute a PCA for a
+    missing ``X_pca``. Raises, as Scanpy does, when the representation now
+    has fewer columns than the graph used."""
+    rep, n_pcs = params.get("use_rep"), params.get("n_pcs")
     if rep is None:
-        rep = "X" if adata.n_vars <= 50 else "X_pca"
+        rep = "X" if n_pcs == 0 or adata.n_vars <= 50 else "X_pca"
     if rep in adata.obsm:
-        return _in_memory(adata.obsm[rep])[:, : params.get("n_pcs")]
+        width = adata.obsm[rep].shape[1]
+        if n_pcs is not None and n_pcs > width:
+            raise ValueError(
+                f"The graph was built on {n_pcs} columns of obsm[{rep!r}], which now has {width}: "
+                "rerun cx.pp.neighbors on it."
+            )
+        return _in_memory(adata.obsm[rep])[:, :n_pcs]
     if rep == "X" and read_x:
         return _in_memory(adata.X)
+    logger.info(f"{rep} not read, using random initialization for UMAP")
     return None
 
 
@@ -1018,6 +1030,8 @@ def _embed(
             parallel=threads > 1,
         )
     record = {"a": a, "b": b, **({"random_state": random_state} if random_state != 0 else {})}
+    if threads > 1:  # a run a seed does not reproduce says so
+        record["n_jobs"] = threads
     return embedding, {"params": record}
 
 
