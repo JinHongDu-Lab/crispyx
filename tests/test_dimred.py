@@ -499,6 +499,8 @@ def test_uns_text_arrays_are_written_and_other_object_arrays_refused(tmp_path):
     assert list(stored["names"]) == ["a", "b"] and list(stored["codes"]) == ["x", "y"]
     with pytest.raises(TypeError, match="only when it holds strings"):
         write_uns_dict_to_h5ad(path, "mixed", {"v": np.array([1, None, 2.5], dtype=object)})
+    with pytest.raises(TypeError, match="mixing text and other values"):
+        write_uns_dict_to_h5ad(path, "mixed", {"v": ["a", 1, 2.5]})  # NumPy makes this '<U32', not object
 
 
 def test_pca_fails_before_the_passes_when_the_file_is_open_elsewhere(tmp_path, monkeypatch):

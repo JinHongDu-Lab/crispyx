@@ -345,11 +345,11 @@ class HierarchicalClassifier:
     def _decisions(self, X, var_names) -> list[np.ndarray]:
         models = [model for _, model in self.models()]
         read = [model.classes.size > 1 for model in models]  # a one-class model (a class renamed) reads nothing
-        if var_names is None:
-            if (any(r and not np.array_equal(m.genes, self.root.genes) for m, r in zip(models, read))
-                    or X.shape[1] != self.root.genes.size):
+        if var_names is None:  # the genes of the models that read (a one-class root holds a stand-in gene)
+            genes = [m.genes for m, r in zip(models, read) if r]
+            if not genes or any(not np.array_equal(g, genes[0]) for g in genes) or X.shape[1] != genes[0].size:
                 raise ValueError("HierarchicalClassifier: pass var_names, the genes of X's columns")
-            var_names = self.root.genes
+            var_names = genes[0]
         X = sp.csr_matrix(X)
         out = []
         for model, r in zip(models, read):
@@ -675,7 +675,7 @@ def _train(
                         "expects log1p of counts normalised to 10,000 per cell (cx.pp.normalize_total_log1p). "
                         "check_expression=False skips the check."
                     )
-        if not (np.isfinite(sums).all() and np.isfinite(squares).all()):
+        if not (np.isfinite(sums[0, genes]).all() and np.isfinite(squares[0, genes]).all()):  # mask_var's genes
             raise ValueError(f"{name}: the expression holds NaN or infinite values")
         kept = genes & (squares[0] > 0)  # CellTypist drops genes without counts
         repeated = var.index[kept].astype(str)
@@ -690,6 +690,10 @@ def _train(
         col_map = np.full(n_vars, -1, dtype=np.int64)
         col_map[kept] = np.arange(n_genes)
         cap = mean + _CLIP * sd
+        if (cap < 0).any():  # only signed data: the zeros not stored would escape the cap
+            _messages.warn(name, f"{int((cap < 0).sum())} gene(s) lie mostly below 0 (mean under -10 sd): the "
+                                 "expression looks signed (scaled?), and its zeros escape the cap of 10 sd that "
+                                 "CellTypist applies; train on log1p of normalised counts")
         indptr = np.zeros(n_train + 1, dtype=np.int64)
         np.cumsum(row_nnz, out=indptr[1:])
         nnz = int(indptr[-1])
@@ -1176,7 +1180,10 @@ def _train_hierarchy(data, columns: list[str], *, name: str, **train) -> Hierarc
 
     trained = {cls: _train(data, lab, name=f"{name} (subtypes of {cls!r})", **train)  # in row order
                for cls, (lab, kinds, _) in specs.items() if kinds.size > 1}
-    if root_classes.size == 1 and trained:  # one class at the top ("Immune"): a model of it, probability 1
+    if root_classes.size == 1 and not trained:
+        raise ValueError(f"{name}: no level of {columns} splits the labelled cells into two or more labels; a "
+                         "classifier needs two")
+    if root_classes.size == 1:  # one class at the top ("Immune"): a model of it, probability 1
         root = _one_class(str(root_classes[0]), next(iter(trained.values())))
     else:  # the labels that occur, not a categorical's every category
         root = _train(data, labels[0], name=name, **train)
@@ -1432,6 +1439,10 @@ def celltypist(
         if names is not None:
             reference_obs = _obs_of(reference)
             missing = [c for c in names if c not in reference_obs.columns]
+            twice = sorted({c for c in names if names.count(c) > 1})
+            if not missing and twice and len(names) < len(reference_obs):
+                raise ValueError(f"{name}: labels gives the column(s) {twice[:5]} more than once; a hierarchy takes "
+                                 "each level once, coarse to fine")
             if not missing and len(set(names)) == len(names) < len(reference_obs):  # not one label per cell
                 levels = names
             elif len(missing) < len(names) and len(names) != len(reference_obs):  # not one label per cell

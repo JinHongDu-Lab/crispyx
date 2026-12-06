@@ -607,6 +607,9 @@ def write_uns_dict_to_h5ad(path: "str | Path | h5py.File", key: str, data: dict)
             for sub_k, sub_v in v.items():
                 _write_value(sub, sub_k, sub_v)
         elif isinstance(v, (np.ndarray, list, tuple)):
+            if isinstance(v, (list, tuple)) and any(isinstance(x, str) for x in v) and not all(
+                    isinstance(x, str) for x in v):  # NumPy would make it text: the numbers would come back as strings
+                raise TypeError(f"uns[{k!r}]: a list mixing text and other values is not written")
             arr = np.asarray(v)
             if arr.dtype.kind == "O" and not all(isinstance(x, str) for x in arr.ravel()):
                 # Text only: numbers or None would come back as the strings "1" or "None".

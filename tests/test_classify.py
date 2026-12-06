@@ -842,6 +842,12 @@ def test_a_hierarchy_with_one_class_at_the_top(tree):
     np.testing.assert_array_equal(deeper.classes, model.classes)
     np.testing.assert_allclose(deeper.predict_proba(adata.X, adata.var_names),
                                model.predict_proba(adata.X, adata.var_names), atol=1e-12)
+    # Without var_names: the genes of the models that read (the root's is a stand-in).
+    np.testing.assert_array_equal(deeper.predict(adata.X[:, :-1]), deeper.predict(adata.X, adata.var_names))
+    one.obs["level1"] = "all-again"  # renames only: no level splits the cells
+    one.obs["level2"] = "x"
+    with pytest.raises(ValueError, match="splits the labelled cells into two or more labels"):
+        _train_tree(one, labels=["level0", "level1", "level2"], max_iter=5)
     query = adata.copy()
     cx.tl.celltypist(query, deeper, verbose=False)
     assert (query.obs["predicted_labels_level1"] == "all").all()
@@ -856,6 +862,35 @@ def test_the_users_over_clustering_column_is_left_as_it_is(tree):
     assert query.obs["over_clustering"].dtype == np.int64 and "majority_voting" in query.obs
     cx.tl.celltypist(query, model, verbose=False)
     assert "over_clustering" in query.obs and "majority_voting" not in query.obs
+
+
+def test_a_label_column_given_twice_is_named(tree):
+    adata, _ = tree
+    with pytest.raises(ValueError, match=r"the column\(s\) \['level2'\] more than once"):
+        _train_tree(adata, labels=["level2", "level2"], max_iter=5)
+
+
+def test_non_finite_values_outside_mask_var_are_ignored(reference_path):
+    adata = ad.read_h5ad(reference_path)
+    X = adata.X.toarray()
+    X[::7, 5] = np.nan
+    bad = ad.AnnData(sp.csr_matrix(X), obs=adata.obs, var=adata.var)
+    keep = np.ones(adata.n_vars, bool)
+    keep[5] = False
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        _train(bad, max_iter=5)
+    masked = _train(bad, mask_var=keep, max_iter=20)
+    np.testing.assert_array_equal(masked.coef_, _train(adata, mask_var=keep, max_iter=20).coef_)
+
+
+def test_signed_expression_warns_that_zeros_escape_the_cap(reference_path):
+    adata = ad.read_h5ad(reference_path)
+    X = adata.X.toarray()
+    X[:, 0] = -50.0
+    X[::10, 0] = -49.0  # stored, far below 0: a mean under -10 sd
+    signed = ad.AnnData(sp.csr_matrix(X), obs=adata.obs, var=adata.var)
+    with pytest.warns(UserWarning, match="looks signed"):
+        _train(signed, check_expression=False, max_iter=5)
 
 
 def test_hierarchy_errors_print_plain_names(tree):
