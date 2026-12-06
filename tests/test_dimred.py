@@ -404,6 +404,14 @@ def test_umap_takes_copy_in_scanpys_position():
     assert cx.tl.umap(adata, 0.5, 1.0, 2, "neighbors", 0, True) is not None
 
 
+def test_umap_of_too_few_cells_for_the_spectral_start_starts_at_random():
+    adata = _embedded(n_obs=3)
+    neighbors(adata, n_neighbors=3, method="sklearn", show_progress=False)
+    with pytest.warns(UserWarning, match="too few for the spectral start"):
+        umap(adata, n_jobs=1)
+    assert adata.obsm["X_umap"].shape == (3, 2) and np.isfinite(adata.obsm["X_umap"]).all()
+
+
 def test_umap_without_neighbors_raises():
     with pytest.raises(ValueError, match="not found in adata.uns"):
         umap(_embedded())

@@ -758,6 +758,46 @@ def test_label_columns_as_an_index_and_a_misspelt_one(tree):
         _train_tree(adata, labels=["level1", "levl2"], max_iter=5)
 
 
+@pytest.mark.parametrize("on_disk", [False, True])
+def test_a_new_annotation_removes_the_last_ones_other_columns(tree, tmp_path, on_disk):
+    adata, model = tree
+    flat = _train_tree(adata, labels="level3", max_iter=20)
+    query = adata.copy()
+    query.obs["cluster"] = np.repeat(np.arange(12), 100).astype(str)
+    if on_disk:
+        query.write(tmp_path / "query.h5ad")
+        query = tmp_path / "query.h5ad"
+    read = (lambda: ad.read_h5ad(query).obs) if on_disk else (lambda: query.obs)
+    cx.tl.celltypist(query, flat, majority_voting=True, over_clustering="cluster", verbose=False)
+    assert {"majority_voting", "over_clustering", "cluster"} <= set(read().columns)
+    cx.tl.celltypist(query, model, verbose=False)
+    columns = set(read().columns)
+    assert {"predicted_labels_level1", "predicted_labels_level2", "conf_score_level1"} <= columns
+    assert not {"majority_voting", "over_clustering"} & columns and "cluster" in columns  # the user's: kept
+    cx.tl.celltypist(query, flat, verbose=False)
+    assert not any(c.endswith(("_level1", "_level2")) for c in read().columns)
+    assert {"level1", "level2", "level3", "cluster", "predicted_labels", "conf_score"} <= set(read().columns)
+
+
+def test_numeric_labels_are_sorted_as_numbers(reference_path):
+    adata = ad.read_h5ad(reference_path)
+    adata.obs["number"] = adata.obs["cell_type"].map({"a": 2, "b": 10, "c": 1, "d": 30}).astype(int)
+    model = cx.tl.celltypist(None, reference=adata, labels="number", max_iter=20, verbose=False)
+    np.testing.assert_array_equal(model.classes, ["1", "2", "10", "30"])
+    adata.obs["mixed"] = adata.obs["cell_type"].map({"a": 2, "b": "x", "c": 1, "d": "y"}).astype(object)
+    model = cx.tl.celltypist(None, reference=adata, labels="mixed", max_iter=20, verbose=False)
+    np.testing.assert_array_equal(model.classes, ["1", "2", "x", "y"])
+
+
+def test_a_refined_label_under_two_classes_is_named_as_such(tree):
+    adata, _ = tree
+    shared = adata.copy()
+    leaf = shared.obs["level3"].to_numpy()
+    shared.obs["level2"] = np.where(np.isin(leaf, ["a1", "b"]), "x", np.where(leaf == "a2", "a2", shared.obs["level2"]))
+    with pytest.raises(ValueError, match=r"label 'x' falls under \['a', 'b'\]"):
+        _train_tree(shared, max_iter=5)
+
+
 def test_hierarchy_errors_print_plain_names(tree):
     _, model = tree
     with pytest.raises(ValueError, match=r"class 'a1' is in the models of \['a', 'c'\]"):

@@ -1060,8 +1060,8 @@ def _spectral_start(connectivities, representation, n_components: int, n_epochs:
     would mix the vectors of close eigenvalues. On the graph the layout uses
     (edges below ``1/n_epochs`` of the strongest dropped), scaled and
     jittered as umap-learn does. A graph in several pieces takes umap-learn's
-    own start (a layout of each piece); a solve that fails starts at random,
-    as there."""
+    own start (a layout of each piece); a solve that fails, or a graph of
+    ``n_components + 1`` cells or fewer, starts at random."""
     from scipy.sparse.csgraph import connected_components
     from scipy.sparse.linalg import ArpackError, eigsh
     from umap.spectral import spectral_layout
@@ -1081,6 +1081,11 @@ def _spectral_start(connectivities, representation, n_components: int, n_epochs:
         # umap-learn draws its eigensolver's starting block (unused by its eigsh) before
         # solving: drawn here too, so the layout's seeded stream stays umap-learn's.
         rng.normal(size=(n_obs, n_components + 1))
+        if n_obs <= n_components + 1:  # ARPACK needs more cells than vectors (umap-learn's raises)
+            warnings.warn(f"tl.umap: {n_obs} cells are too few for the spectral start; starting at random.",
+                          stacklevel=4)
+            return noisy_scale_coords(rng.uniform(low=-10.0, high=10.0, size=(n_obs, n_components)), rng,
+                                      max_coord=10, noise=0.0001)
         try:
             values, vectors = eigsh(scale @ graph @ scale, n_components + 1, which="LA",
                                     tol=1e-8, v0=np.ones(n_obs), maxiter=5 * n_obs)

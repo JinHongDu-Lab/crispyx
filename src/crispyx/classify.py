@@ -477,16 +477,22 @@ def _column(values, frame: pd.DataFrame, what: str, name: str) -> pd.Series:
 
 def _label_codes(labels, obs: pd.DataFrame, name: str) -> tuple[np.ndarray, np.ndarray]:
     """Each cell's class (``-1`` unlabelled: NaN) and the classes: a
-    categorical's categories, else the labels' sorted values."""
+    categorical's categories, else the labels' sorted values (numbers as
+    numbers, as scikit-learn and CellTypist; mixed types as text)."""
     values = _column(labels, obs, "labels", name)
     if isinstance(values.dtype, pd.CategoricalDtype):
         classes = values.cat.categories.astype(str)
         codes = values.cat.codes.to_numpy(dtype=np.int64)
     else:
         missing = values.isna().to_numpy()
-        text = values.astype(str).to_numpy()
-        classes = pd.Index(np.unique(text[~missing]))
-        codes = np.where(missing, -1, classes.get_indexer(text)).astype(np.int64)
+        raw = values.to_numpy()
+        try:
+            kinds = pd.Index(np.unique(raw[~missing]))
+        except TypeError:  # unorderable mixed types: sorted as text
+            raw = values.astype(str).to_numpy()
+            kinds = pd.Index(np.unique(raw[~missing]))
+        codes = np.where(missing, -1, kinds.get_indexer(raw)).astype(np.int64)
+        classes = kinds.astype(str)
     if classes.has_duplicates:
         raise ValueError(f"{name}: two classes have the same name once written as text")
     return codes, np.asarray(classes, dtype=str)
@@ -974,7 +980,7 @@ def _majority_vote(predicted: np.ndarray, clusters: np.ndarray, min_prop: float)
 def _annotate(
     data, model: "LogisticClassifier | HierarchicalClassifier", *, mode: str, p_thres: float, majority_voting: bool,
     clusters: pd.Series | None, min_prop: float, prefix: str, use_raw: bool, layer: str | None, chunk_size: int | None,
-    n_jobs: int | None, verbose, name: str,
+    n_jobs: int | None, verbose, name: str, users_column: str | None = None,
 ) -> None:
     """The annotation half of :func:`celltypist`: decision values streamed in
     row chunks, labels, majority voting, and the results written to ``data``.
@@ -1056,13 +1062,20 @@ def _annotate(
               "min_prop": float(min_prop), "crispyx_version": __version__}
     if hierarchical:  # the tree: every class, the class it refines ("" at the top) and its level
         params.update(nodes=model._nodes, parents=model._parents, levels=model._node_level)
+    # The obs columns this run wrote; the next run under this prefix removes those it does not
+    # write again (majority voting, a hierarchy's levels), so none is left from another model.
+    # The over_clustering column the user named is theirs, never removed.
+    params["columns"] = np.array([c for c in table.columns if c != users_column], dtype=str)
+    stale = [c for c in _previous_columns(data, path, f"{prefix}celltypist")
+             if c not in table.columns and c != users_column]
     if in_memory:
+        data.obs.drop(columns=[c for c in stale if c in data.obs.columns], inplace=True)
         for column in table.columns:
             data.obs[column] = table[column].array  # in order, categoricals kept
         data.obsm[f"{prefix}celltypist_probability"] = probability
         data.uns[f"{prefix}celltypist"] = params
         return
-    full = load_obs(path)
+    full = load_obs(path).drop(columns=stale, errors="ignore")
     for column in table.columns:
         full[column] = table[column].array
     _close_wrappers_on(path)
@@ -1070,6 +1083,20 @@ def _annotate(
         write_obsm_to_h5ad(dst, f"{prefix}celltypist_probability", probability)
         write_uns_dict_to_h5ad(dst, f"{prefix}celltypist", params)
         _swap_dataframe(dst, "obs", full, unit="cells")
+
+
+def _previous_columns(data, path: Path | None, key: str) -> list[str]:
+    """The obs columns the last annotation under ``key`` wrote: ``uns[key]["columns"]``."""
+    if path is None:
+        entry = data.uns.get(key)
+        columns = entry.get("columns") if hasattr(entry, "get") else None
+    else:
+        with h5py.File(path, "r") as f:
+            node = f.get(f"uns/{key}/columns")
+            columns = node[()] if isinstance(node, h5py.Dataset) else None
+    if columns is None:
+        return []
+    return [c.decode() if isinstance(c, bytes) else str(c) for c in np.atleast_1d(columns)]
 
 
 def _obs_of(data) -> pd.DataFrame:
@@ -1092,7 +1119,13 @@ def _train_hierarchy(data, columns: list[str], *, name: str, **train) -> Hierarc
         labels.append(np.where(values.isna().to_numpy(), None, values.astype(str).to_numpy()).astype(object))
     specs: dict[str, tuple[np.ndarray, np.ndarray, int]] = {}  # class -> (its subtypes' labels, the subtypes, level)
 
-    def split(cls: str, cells: np.ndarray, at: int) -> None:
+    parent_of: dict[str, str] = {}
+
+    def split(cls: str, cells: np.ndarray, at: int, parent: str) -> None:
+        if parent_of.setdefault(cls, parent) != parent:  # before its subtypes would be taken twice
+            raise ValueError(f"{name}: label {cls!r} falls under "
+                             f"{[k or 'the top level' for k in (parent_of[cls], parent)]}; a label may sit under one "
+                             "class only (rename the others)")
         for d in range(at + 1, len(columns)):
             kinds = np.unique(labels[d][cells & pd.notna(labels[d])].astype(str))
             if kinds.size == 0 or (kinds.size == 1 and kinds[0] == cls):  # no label, or its own: look finer
@@ -1103,7 +1136,7 @@ def _train_hierarchy(data, columns: list[str], *, name: str, **train) -> Hierarc
             for kind in kinds:
                 members = cells & (labels[d] == kind)
                 if kind != cls:
-                    split(str(kind), members, d)
+                    split(str(kind), members, d, cls)
                     continue
                 # A subtype named as its class is a leaf: finer labels of its cells would be lost.
                 finer = sorted({str(v) for e in range(d + 1, len(columns))
@@ -1115,7 +1148,7 @@ def _train_hierarchy(data, columns: list[str], *, name: str, **train) -> Hierarc
 
     root_classes = np.unique(labels[0][pd.notna(labels[0])].astype(str))
     for kind in root_classes:
-        split(str(kind), labels[0] == kind, 0)
+        split(str(kind), labels[0] == kind, 0, "")
     holders: dict[str, list[str]] = {}
     for key, kinds in [("", root_classes)] + [(cls, kinds) for cls, (_, kinds, _) in specs.items()]:
         for kind in kinds:
@@ -1324,7 +1357,11 @@ def celltypist(
         An over-cluster whose top label holds a smaller share is called
         ``Heterogeneous``.
     prefix
-        Prefix of every name written to the query.
+        Prefix of every name written to the query. ``uns[prefix +
+        "celltypist"]["columns"]`` lists the ``obs`` columns written; a later
+        run with the same prefix removes those it does not write again (say,
+        ``majority_voting`` from a run with it), so every column is of the
+        latest model. The ``over_clustering`` column given is never removed.
     use_raw, layer
         Use ``raw`` or ``layers[layer]`` instead of ``X`` (CellTypist uses
         ``X``), in the reference and the query alike.
@@ -1413,6 +1450,6 @@ def celltypist(
         _annotate(
             data, model, mode=mode, p_thres=p_thres, majority_voting=majority_voting, clusters=clusters,
             min_prop=min_prop, prefix=prefix, use_raw=use_raw, layer=layer, chunk_size=chunk_size, n_jobs=n_jobs,
-            verbose=verbose, name=name,
+            verbose=verbose, name=name, users_column=over_clustering if isinstance(over_clustering, str) else None,
         )
     return model
