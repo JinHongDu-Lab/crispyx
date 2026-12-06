@@ -2513,3 +2513,128 @@ def _dominant_guide_csr(indptr, indices, data, min_umi, min_ratio):
         if col >= 0 and top >= min_umi and top >= min_ratio * second and top > second:
             out[i] = col
     return out
+
+
+# =============================================================================
+# Logistic regression (cell-type annotation)
+# =============================================================================
+
+
+@nb.njit(cache=True, nogil=True)
+def _count_kept_rows(indptr, indices, data, row_dest, col_map, counts):
+    """Add to ``counts[row_dest[i]]`` the non-zero entries of CSR row ``i``
+    in a column with ``col_map[column] >= 0``; rows with ``row_dest < 0``
+    are skipped. Sizes the compact copy :func:`_fill_kept_rows` writes."""
+    for row in range(row_dest.shape[0]):
+        dest = row_dest[row]
+        if dest < 0:
+            continue
+        for entry in range(indptr[row], indptr[row + 1]):
+            if col_map[indices[entry]] >= 0 and data[entry] != 0:
+                counts[dest] += 1
+
+
+@nb.njit(cache=True, nogil=True)
+def _fill_kept_rows(indptr, indices, data, row_dest, col_map, cap, out_indptr, out_indices, out_data, base):
+    """Write CSR row ``i``'s entries counted by :func:`_count_kept_rows` to
+    row ``row_dest[i]`` of the compact CSR (``out_indptr``; ``out_indices``
+    and ``out_data`` start at entry ``base`` of it): the column renumbered by
+    ``col_map``, the value capped at ``cap`` of its new column, as float32."""
+    for row in range(row_dest.shape[0]):
+        dest = row_dest[row]
+        if dest < 0:
+            continue
+        position = out_indptr[dest] - base
+        for entry in range(indptr[row], indptr[row + 1]):
+            column = col_map[indices[entry]]
+            value = data[entry]
+            if column >= 0 and value != 0:
+                out_indices[position] = column
+                out_data[position] = min(np.float64(value), cap[column])
+                position += 1
+
+
+@nb.njit(parallel=True, cache=True, nogil=True)
+def _logistic_loss_grad(indptr, indices, data, y, w, V, b, bounds, multinomial, G, gb, losses):
+    """Add each row block's weighted loss, gradient ``Xᵀ R`` and intercept
+    gradient ``Σ R`` into ``losses[t]``, ``G[t]`` (genes x classes) and
+    ``gb[t]``, block ``t`` being rows ``bounds[t]`` to ``bounds[t + 1]`` of
+    the CSR (one block per thread, summed by the caller in block order, so
+    a fixed split gives the same bits every time).
+
+    A row's logits are ``x V + b``. ``multinomial``: the cross-entropy of a
+    softmax over the classes (log-sum-exp from the row maximum); otherwise
+    one-vs-rest, the sum over classes of the binary log-loss of a sigmoid
+    (``log1p(exp(-|z|))`` form). ``R`` is ``w (p - onehot(y))`` either way.
+    Accumulated in float64 whatever the dtype of ``data``; the matrix is
+    read once per call."""
+    n_classes = V.shape[1]
+    for t in nb.prange(bounds.shape[0] - 1):
+        z = np.empty(n_classes)
+        g_t = G[t]
+        gb_t = gb[t]
+        loss = 0.0
+        for row in range(bounds[t], bounds[t + 1]):
+            for k in range(n_classes):
+                z[k] = b[k]
+            for entry in range(indptr[row], indptr[row + 1]):
+                value = np.float64(data[entry])
+                column = indices[entry]
+                for k in range(n_classes):
+                    z[k] += value * V[column, k]
+            weight = w[row]
+            label = y[row]
+            if multinomial:
+                top = z[0]
+                for k in range(1, n_classes):
+                    if z[k] > top:
+                        top = z[k]
+                own = z[label] - top
+                total = 0.0
+                for k in range(n_classes):
+                    z[k] = math.exp(z[k] - top)
+                    total += z[k]
+                loss += weight * (math.log(total) - own)
+                for k in range(n_classes):
+                    z[k] = weight * (z[k] / total - (1.0 if k == label else 0.0))
+            else:
+                for k in range(n_classes):
+                    value = z[k]
+                    softplus = max(value, 0.0) + math.log1p(math.exp(-abs(value)))
+                    if value >= 0.0:
+                        p = 1.0 / (1.0 + math.exp(-value))
+                    else:
+                        e = math.exp(value)
+                        p = e / (1.0 + e)
+                    if k == label:
+                        loss += weight * (softplus - value)
+                        z[k] = weight * (p - 1.0)
+                    else:
+                        loss += weight * softplus
+                        z[k] = weight * p
+            for k in range(n_classes):
+                gb_t[k] += z[k]
+            for entry in range(indptr[row], indptr[row + 1]):
+                value = np.float64(data[entry])
+                column = indices[entry]
+                for k in range(n_classes):
+                    g_t[column, k] += value * z[k]
+        losses[t] += loss
+
+
+@nb.njit(parallel=True, cache=True, nogil=True)
+def _logistic_decision(indptr, indices, data, col_map, cap, V, b, out):
+    """``out[i] = b + Σ min(x, cap) V`` over CSR row ``i``'s entries in a
+    column with ``col_map[column] >= 0`` (the model's gene it maps to):
+    the decision values of a query's rows, in parallel over rows."""
+    n_classes = V.shape[1]
+    for row in nb.prange(out.shape[0]):
+        for k in range(n_classes):
+            out[row, k] = b[k]
+        for entry in range(indptr[row], indptr[row + 1]):
+            gene = col_map[indices[entry]]
+            if gene < 0:
+                continue
+            value = min(np.float64(data[entry]), cap[gene])
+            for k in range(n_classes):
+                out[row, k] += value * V[gene, k]

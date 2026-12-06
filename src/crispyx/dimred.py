@@ -1395,9 +1395,6 @@ def leiden(
         import igraph  # noqa: F401
     except ImportError as err:
         raise ImportError("cx.tl.leiden needs igraph: pip install 'crispyx[leiden]'") from err
-    import anndata as ad
-    import pandas as pd
-    import scanpy as sc
     from anndata.io import read_elem
 
     path = resolve_path_to_update(data, "obs", has_inplace=False)
@@ -1413,6 +1410,27 @@ def leiden(
         neighbors = read_elem(f["uns"][neighbors_key])
         graph_key = neighbors.get("connectivities_key", "connectivities")
         graph = read_elem(f["obsp"][graph_key])
+    labels, params = _leiden_on_graph(
+        graph, neighbors, resolution, neighbors_key=neighbors_key, key_added=key_added, n_iterations=n_iterations,
+        random_state=random_state,
+    )
+    obs = load_obs(path)
+    obs[key_added] = labels
+    write_obs(path, obs)
+    write_uns_dict_to_h5ad(path, key_added, params)
+
+
+def _leiden_on_graph(
+    graph, neighbors: dict, resolution: float, *, neighbors_key: str = "neighbors", key_added: str = "leiden",
+    n_iterations: int = 2, random_state: int = 0,
+) -> tuple[pd.Categorical, dict]:
+    """:func:`scanpy.tl.leiden` (``flavor="igraph"``, undirected) of the
+    connectivities ``graph`` described by ``neighbors`` (its ``uns`` entry),
+    without a file: the clusters and their ``uns`` parameters."""
+    import anndata as ad
+    import scanpy as sc
+
+    graph_key = neighbors.get("connectivities_key", "connectivities")
     holder = ad.AnnData(
         obs=pd.DataFrame(index=np.arange(graph.shape[0]).astype(str)),
         obsp={graph_key: graph}, uns={neighbors_key: neighbors},
@@ -1421,7 +1439,4 @@ def leiden(
         holder, resolution, flavor="igraph", directed=False, n_iterations=n_iterations,
         random_state=random_state, neighbors_key=neighbors_key, key_added=key_added,
     )
-    obs = load_obs(path)
-    obs[key_added] = holder.obs[key_added].values
-    write_obs(path, obs)
-    write_uns_dict_to_h5ad(path, key_added, holder.uns[key_added])
+    return holder.obs[key_added].values, holder.uns[key_added]

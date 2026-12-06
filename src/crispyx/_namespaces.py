@@ -944,6 +944,26 @@ class _ToolsNamespace:
 
         return _ingest(data, reference, **kwargs)
 
+    def celltypist_train(self, data, labels, **kwargs):
+        """Train a cell-type classifier by CellTypist's method on the sparse
+        matrix, in parallel.
+
+        See :func:`crispyx.classify.celltypist_train`.
+        """
+        from .classify import celltypist_train as _celltypist_train
+
+        return _celltypist_train(data, labels, **kwargs)
+
+    def celltypist(self, data, model, **kwargs):
+        """Annotate cells with a classifier from ``celltypist_train``, by
+        CellTypist's method.
+
+        See :func:`crispyx.classify.celltypist`.
+        """
+        from .classify import celltypist as _celltypist
+
+        return _celltypist(data, model, **kwargs)
+
     def leiden(self, data, resolution: float = 1.0, **kwargs) -> None:
         """Leiden clusters of the stored neighbour graph, written to ``obs``.
 
