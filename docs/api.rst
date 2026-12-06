@@ -178,6 +178,21 @@ Gene-set scores
    :members: score_genes, score_genes_cell_cycle, cell_cycle_genes
    :show-inheritance:
 
+Cell-type annotation
+~~~~~~~~~~~~~~~~~~~~
+
+CellTypist's training and annotation (Domínguez Conde et al., Science 2022;
+`github.com/Teichlab/celltypist <https://github.com/Teichlab/celltypist>`_),
+reimplemented from CellTypist 1.7.1 and fitted on the sparse matrix in
+parallel. crispyx is independent of the CellTypist authors and reads none of
+their model files. Cell types at several levels are annotated by a tree of
+classifiers, the coarse call gating the fine one; this is a crispyx addition
+(CellTypist trains one flat model per level).
+
+.. automodule:: crispyx.classify
+   :members: celltypist, LogisticClassifier, HierarchicalClassifier
+   :show-inheritance:
+
 Expression programmes
 ~~~~~~~~~~~~~~~~~~~~~
 

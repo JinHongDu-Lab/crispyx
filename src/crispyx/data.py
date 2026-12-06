@@ -606,14 +606,14 @@ def write_uns_dict_to_h5ad(path: "str | Path | h5py.File", key: str, data: dict)
             sub = grp.create_group(k)
             for sub_k, sub_v in v.items():
                 _write_value(sub, sub_k, sub_v)
-        elif isinstance(v, np.ndarray):
-            ds = grp.create_dataset(k, data=v)
-            ds.attrs["encoding-type"] = "array"
-            ds.attrs["encoding-version"] = "0.2.0"
-        elif isinstance(v, (list, tuple)):
-            arr = np.array(v)
-            ds = grp.create_dataset(k, data=arr)
-            ds.attrs["encoding-type"] = "array"
+        elif isinstance(v, (np.ndarray, list, tuple)):
+            arr = np.asarray(v)
+            if arr.dtype.kind in "UO":  # text: anndata's string array, variable-length UTF-8
+                ds = grp.create_dataset(k, data=arr.astype(str).astype(object), dtype=str_dtype)
+                ds.attrs["encoding-type"] = "string-array"
+            else:
+                ds = grp.create_dataset(k, data=arr)
+                ds.attrs["encoding-type"] = "array"
             ds.attrs["encoding-version"] = "0.2.0"
         elif isinstance(v, str):
             ds = grp.create_dataset(k, data=v, dtype=str_dtype)

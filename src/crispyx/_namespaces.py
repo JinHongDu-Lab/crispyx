@@ -944,6 +944,17 @@ class _ToolsNamespace:
 
         return _ingest(data, reference, **kwargs)
 
+    def celltypist(self, data, model=None, **kwargs):
+        """Cell-type annotation by CellTypist's method: train on a labelled
+        ``reference``, annotate ``data``, or both; returns the model (a
+        hierarchy of classifiers for several label columns).
+
+        See :func:`crispyx.classify.celltypist`.
+        """
+        from .classify import celltypist as _celltypist
+
+        return _celltypist(data, model, **kwargs)
+
     def leiden(self, data, resolution: float = 1.0, **kwargs) -> None:
         """Leiden clusters of the stored neighbour graph, written to ``obs``.
 
