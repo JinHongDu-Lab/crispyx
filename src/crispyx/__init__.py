@@ -22,7 +22,6 @@ from ._version import __version__
 # ---------------------------------------------------------------------------
 
 from .batch import BatchReducer, BatchStatistic, batch_process
-from .classify import LogisticClassifier
 from .data import (
     AnnData,
     OverlapResult,
@@ -170,8 +169,6 @@ __all__ = [
     "compute_normalized_effects",
     "residual_effects",
     "compute_pseudobulk_effects",
-    # Cell-type annotation
-    "LogisticClassifier",
     # Generic batch statistics
     "BatchReducer",
     "BatchStatistic",

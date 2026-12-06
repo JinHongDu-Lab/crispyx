@@ -1,4 +1,4 @@
-"""tl.celltypist_train and tl.celltypist: CellTypist's method, fitted on the sparse matrix."""
+"""tl.celltypist: CellTypist's training and annotation, fitted on the sparse matrix."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from crispyx import classify
 from crispyx._kernels import _logistic_loss_grad
 
 # Fits cut short on purpose warn that they did not converge.
-pytestmark = pytest.mark.filterwarnings("ignore:tl.celltypist_train. L-BFGS stopped:UserWarning")
+pytestmark = pytest.mark.filterwarnings("ignore:tl.celltypist. L-BFGS stopped:UserWarning")
 
 N_GENES, CLASSES = 40, np.array(list("abcd"))
 
@@ -61,7 +61,9 @@ def _exact(Z, y, multi_class, weights=None):
 
 
 def _train(data, **kwargs):
-    return cx.tl.celltypist_train(data, "cell_type", **{"tol": 1e-10, "max_iter": 10000, "verbose": False, **kwargs})
+    """Train only: no query."""
+    return cx.tl.celltypist(None, reference=data, labels="cell_type",
+                            **{"tol": 1e-10, "max_iter": 10000, "verbose": False, **kwargs})
 
 
 @pytest.fixture
@@ -92,7 +94,7 @@ def test_kernel_loss_and_gradient(multinomial):
         loss = (w[:, None] * (np.logaddexp(0, Z) - onehot * Z)).sum()
         R = w[:, None] * (1 / (1 + np.exp(-Z)) - onehot)
     for bounds in (np.array([0, 200]), np.array([0, 13, 90, 200])):
-        G, gb, losses = np.zeros((bounds.size - 1, 15, 3)), np.zeros((bounds.size - 1, 3)), np.zeros(bounds.size - 1)
+        G, gb, losses = np.zeros((bounds.size - 1, 15, 3)), np.zeros((bounds.size - 1, 3)), np.zeros((bounds.size - 1, 3))
         _logistic_loss_grad(X.indptr, X.indices, X.data, y, w, V, b, bounds, multinomial, G, gb, losses)
         np.testing.assert_allclose(losses.sum(), loss, rtol=1e-12)
         np.testing.assert_allclose(G.sum(axis=0), X.T.toarray() @ R, rtol=1e-10, atol=1e-12)
@@ -102,29 +104,24 @@ def test_kernel_loss_and_gradient(multinomial):
 @pytest.mark.parametrize("multinomial", [False, True])
 def test_objective_gradient_matches_finite_differences(multinomial):
     """The centred-coordinate gradient of the training objective (the chain
-    through ``c - m W``) agrees with finite differences."""
+    through ``c - m W``) agrees with finite differences; for one-vs-rest the
+    sum of the classes' binary objectives, whose gradient stacks theirs."""
     adata = _reference(n=200)
     X = adata.X.tocsr()
     sd = np.asarray(X.toarray().std(axis=0)) + 0.5
     mean = np.asarray(X.mean(axis=0)).ravel()
     rows = classify._Rows(X.indptr.astype(np.int64), False, None)
     rows.data[:], rows.indices[:] = X.data, X.indices
-    captured = {}
+    y = adata.obs["cell_type"].cat.codes.to_numpy().astype(np.int64)
+    evaluate = classify._objective(rows, y, np.linspace(0.5, 1.5, 200), mean, sd, 1.0, multinomial, 2)
 
-    def capture(objective, x0, **kwargs):
-        captured["f"] = objective
-        return optimize.OptimizeResult(x=x0, status=0, nit=0, jac=x0, message="")
+    def f(theta):
+        terms, grad_W, grad_c = evaluate(theta[:N_GENES * 4].reshape(N_GENES, 4), theta[N_GENES * 4:])
+        return float(terms.sum()), np.concatenate([grad_W.ravel(), grad_c])
 
-    original = classify.optimize.minimize
-    classify.optimize.minimize = capture
-    try:
-        classify._fit(rows, adata.obs["cell_type"].cat.codes.to_numpy(), np.arange(4), np.ones(200), mean, sd, 1.0,
-                      multinomial, 10, 1e-4, 2)
-    finally:
-        classify.optimize.minimize = original
     theta = np.random.default_rng(3).normal(0, 0.3, N_GENES * 4 + 4)
-    error = optimize.check_grad(lambda t: captured["f"](t)[0], lambda t: captured["f"](t)[1], theta, epsilon=1e-7)
-    assert error < 1e-5 * max(1.0, np.linalg.norm(captured["f"](theta)[1]))
+    error = optimize.check_grad(lambda t: f(t)[0], lambda t: f(t)[1], theta, epsilon=1e-7)
+    assert error < 1e-5 * max(1.0, np.linalg.norm(f(theta)[1]))
 
 
 # --- training -----------------------------------------------------------------
@@ -198,13 +195,13 @@ def test_unlabelled_cells_and_scale_cells():
     adata.obs["partial"] = labels
     labelled = adata[labels.notna().to_numpy()].copy()
     labelled.obs["partial"] = labelled.obs["partial"].astype(str)
-    a = cx.tl.celltypist_train(adata, "partial", verbose=False, tol=1e-10, max_iter=10000)
-    b = cx.tl.celltypist_train(labelled, "partial", verbose=False, tol=1e-10, max_iter=10000)
+    a = cx.tl.celltypist(None, reference=adata, labels="partial", verbose=False, tol=1e-10, max_iter=10000)
+    b = cx.tl.celltypist(None, reference=labelled, labels="partial", verbose=False, tol=1e-10, max_iter=10000)
     np.testing.assert_array_equal(a.coef_, b.coef_)
-    c = cx.tl.celltypist_train(adata, "partial", scale_cells="all", verbose=False, max_iter=5)
+    c = cx.tl.celltypist(None, reference=adata, labels="partial", scale_cells="all", verbose=False, max_iter=5)
     np.testing.assert_allclose(c.mean, adata.X.toarray()[:, :-1].astype(np.float64).mean(axis=0), rtol=1e-10)
     with pytest.raises(ValueError, match="two"):
-        cx.tl.celltypist_train(adata, np.where(labels.notna(), "a", None), verbose=False)
+        cx.tl.celltypist(None, reference=adata, labels=np.where(labels.notna(), "a", None), verbose=False)
 
 
 def test_mask_var_restricts_the_genes(reference_path):
@@ -263,7 +260,7 @@ def test_default_max_iter_is_celltypists():
 def test_save_and_load_round_trip(reference_path, tmp_path):
     model = _train(reference_path, max_iter=20)
     model.save(tmp_path / "model.npz")
-    loaded = cx.LogisticClassifier.load(tmp_path / "model.npz")
+    loaded = classify.LogisticClassifier.load(tmp_path / "model.npz")
     adata = ad.read_h5ad(reference_path)
     np.testing.assert_array_equal(loaded.predict_proba(adata.X, adata.var_names),
                                   model.predict_proba(adata.X, adata.var_names))
@@ -294,7 +291,7 @@ def test_annotation_written_to_the_file(reference_path, tmp_path):
     query = tmp_path / "query.h5ad"
     adata = ad.read_h5ad(reference_path)
     adata.write(query)
-    cx.tl.celltypist(query, model, prefix="ct_", verbose=False)
+    assert cx.tl.celltypist(query, model, prefix="ct_", verbose=False) is model
     out = ad.read_h5ad(query)
     np.testing.assert_array_equal(out.X.toarray(), adata.X.toarray())
     proba = model.predict_proba(adata.X, adata.var_names)
@@ -305,22 +302,43 @@ def test_annotation_written_to_the_file(reference_path, tmp_path):
     assert (out.obs["ct_predicted_labels"].astype(str) == adata.obs["cell_type"].astype(str)).mean() > 0.9
 
 
-def test_in_memory_and_not_inplace(reference_path):
-    model = _train(reference_path, max_iter=100)
-    adata = ad.read_h5ad(reference_path)
-    table, proba = cx.tl.celltypist(adata, model, inplace=False, verbose=False)
-    assert "predicted_labels" not in adata.obs
-    cx.tl.celltypist(adata, model, verbose=False)
-    np.testing.assert_array_equal(adata.obs["predicted_labels"], table["predicted_labels"])
-    np.testing.assert_array_equal(adata.obsm["celltypist_probability"], proba)
+def test_one_call_trains_and_annotates(reference_path, tmp_path):
+    """A reference trains and the query is annotated in one call, which
+    returns the model; a saved model annotates the same."""
+    reference = ad.read_h5ad(reference_path)
+    query = reference[:300].copy()
+    model = cx.tl.celltypist(query, reference=reference_path, labels="cell_type", max_iter=100, verbose=False)
+    assert "predicted_labels" in query.obs and "predicted_labels" not in reference.obs
+    model.save(tmp_path / "model.npz")
+    again = reference[:300].copy()
+    loaded = cx.tl.celltypist(again, tmp_path / "model.npz", verbose=False)
+    np.testing.assert_array_equal(loaded.coef_, model.coef_)
+    pd.testing.assert_frame_equal(again.obs, query.obs)
+    np.testing.assert_array_equal(again.obsm["celltypist_probability"], query.obsm["celltypist_probability"])
+
+
+def test_arguments_say_what_to_do(reference_path):
+    model = _train(reference_path, max_iter=5)
+    query = ad.read_h5ad(reference_path)
+    with pytest.raises(ValueError, match="not both"):
+        cx.tl.celltypist(query, model, reference=reference_path, labels="cell_type")
+    with pytest.raises(ValueError, match="not both"):
+        cx.tl.celltypist(query)
+    with pytest.raises(ValueError, match="labels"):
+        cx.tl.celltypist(query, reference=reference_path)
+    with pytest.raises(ValueError, match="labels"):
+        cx.tl.celltypist(query, model, labels="cell_type")
+    with pytest.raises(ValueError, match="nothing to do"):
+        cx.tl.celltypist(None, model)
 
 
 def test_prob_match_joins_labels_and_marks_unassigned(reference_path):
     model = _train(reference_path, max_iter=100)
     adata = ad.read_h5ad(reference_path)
-    table, proba = cx.tl.celltypist(adata, model, mode="prob match", p_thres=0.3, inplace=False, verbose=False)
-    expected = ["|".join(model.classes[row > 0.3]) or "Unassigned" for row in proba.astype(np.float64)]
-    np.testing.assert_array_equal(table["predicted_labels"].astype(str), expected)
+    cx.tl.celltypist(adata, model, mode="prob match", p_thres=0.3, verbose=False)
+    proba = adata.obsm["celltypist_probability"].astype(np.float64)
+    expected = ["|".join(model.classes[row > 0.3]) or "Unassigned" for row in proba]
+    np.testing.assert_array_equal(adata.obs["predicted_labels"].astype(str), expected)
 
 
 def test_majority_voting_on_given_clusters(reference_path):
@@ -330,8 +348,8 @@ def test_majority_voting_on_given_clusters(reference_path):
     adata = ad.read_h5ad(reference_path)
     clusters = np.repeat(np.arange(9), 100).astype(str)
     adata.obs["cluster"] = clusters
-    table, _ = cx.tl.celltypist(adata, model, majority_voting=True, over_clustering="cluster", min_prop=0.5,
-                                inplace=False, verbose=False)
+    cx.tl.celltypist(adata, model, majority_voting=True, over_clustering="cluster", min_prop=0.5, verbose=False)
+    table = adata.obs
     predicted = table["predicted_labels"].astype(str).to_numpy()
     for cluster in np.unique(clusters):
         values, counts = np.unique(predicted[clusters == cluster], return_counts=True)

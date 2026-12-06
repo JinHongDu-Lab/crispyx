@@ -4,10 +4,11 @@ Changelog
 Version 0.2.17
 --------------
 
-*Unreleased.* UMAP's layout on every available CPU. ``cx.pp.neighbors`` builds UMAP's own neighbour graph, Scanpy's for the same neighbours.
+*Unreleased.* UMAP's layout on every available CPU. ``cx.pp.neighbors`` builds UMAP's own neighbour graph, Scanpy's for the same neighbours. CellTypist's cell-type annotation, trained on the sparse matrix in parallel.
 
 **Added**
 
+* ``cx.tl.celltypist``: CellTypist's cell-type annotation (Domínguez Conde et al., Science 2022; a reimplementation of its 1.7.1 training and annotation, independent of its authors), in one function. Given a labelled ``reference`` and its ``labels`` it trains a classifier; given a query it writes ``obs["predicted_labels"]``, ``obs["conf_score"]``, ``obsm["celltypist_probability"]`` and ``uns["celltypist"]``; it returns the model, which :meth:`~crispyx.classify.LogisticClassifier.save` writes without pickle and ``model=`` takes back. CellTypist's defaults: genes without counts dropped, z-scores capped at 10, one-vs-rest L2 logistic regression with ``C=1``, its ``max_iter`` rule, ``best match`` and ``prob match``, majority voting over Leiden over-clusters at its resolutions. The z-scores are never formed: the scaling is folded into the coefficients and the centring into the intercepts, and each evaluation of the loss and gradient is one pass of a numba kernel over the sparse matrix on ``n_jobs`` threads, all classes in the same pass. A reference too large for memory is fitted from a scratch file. On the tutorial's K562 cells it gives CellTypist's labels for every cell. Additions: ``multi_class="multinomial"``, ``sample_weight``, ``mask_var`` and ``scale_cells``. Not reproduced: CellTypist's SGD, mini-batch and GPU training, ``feature_selection``, and its published models
 * ``n_jobs`` in ``cx.tl.umap``: the layout runs on that many threads, by default every CPU the process may use (its affinity mask and cgroup quota, as for the DE tests, and at most ``NUMBA_NUM_THREADS``); Scanpy runs umap-learn's layout on one thread. On a Mac with 32 cores, the 65,282 cells of the Adamson screen (50 components, 15 neighbours) took 6.6 s, against 26 s on one thread (11 s on 4, 8.3 s on 8), at the same peak memory (0.5 GB). Threads update the layout concurrently, so seeded runs on several threads place clusters differently, but keep as much of the graph (on the same cells, 0.093 of each cell's 15 graph neighbours among its 15 nearest in the embedding and a correlation of 0.341 with the distances between cells in PCA space, against 0.094 and 0.343 on one thread, means of 3 seeds); ``n_jobs=1`` gives Scanpy's embedding to the bit.
 
 **Changed**
@@ -16,10 +17,15 @@ Version 0.2.17
 * By default ``cx.tl.umap`` runs on every available CPU (above), so a seeded embedding is no longer the same on every run; pass ``n_jobs=1`` for that. A run on several threads records their number in ``uns["umap"]["params"]["n_jobs"]``.
 * ``cx.tl.umap`` calls umap-learn's layout directly, with the arguments :func:`scanpy.tl.umap` gives it, and stores what Scanpy stores; on a file it no longer reads ``obsp["distances"]``, which the layout does not use. It starts on the representation Scanpy would (``X`` for a graph Scanpy built with ``n_pcs=0``), and, as Scanpy, raises when that representation now has fewer columns than the graph was built on (PCA rerun with fewer components: rerun ``cx.pp.neighbors``). When the representation is no longer at hand (removed from ``obsm``, or ``X`` of a file, which is not read), the start is random, where Scanpy reads ``X`` or computes a PCA. umap-learn 0.5.6 or later, which Scanpy 1.11 already requires, is listed as a dependency.
 
+**Fixed**
+
+* ``write_uns_dict_to_h5ad`` writes an array or list of text as a string array; it raised on NumPy's fixed-width text
+
 **Documentation**
 
 * :doc:`quality_control`, "Dimension reduction": ``n_jobs`` and reproducibility in ``cx.tl.umap``; ``obsp["connectivities"]`` is UMAP's fuzzy simplicial set.
 * :doc:`notebooks/basics_2_qc_embedding` rerun on the new graph (7 Leiden clusters where there were 8).
+* :doc:`notebooks/basics_2_qc_embedding`: ``cx.tl.celltypist`` learns the reference's clusters and labels the downsampled cells. :doc:`api`: a "Cell-type annotation" section; :doc:`large_data`: its memory.
 
 Version 0.2.16
 --------------

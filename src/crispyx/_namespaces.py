@@ -944,19 +944,9 @@ class _ToolsNamespace:
 
         return _ingest(data, reference, **kwargs)
 
-    def celltypist_train(self, data, labels, **kwargs):
-        """Train a cell-type classifier by CellTypist's method on the sparse
-        matrix, in parallel.
-
-        See :func:`crispyx.classify.celltypist_train`.
-        """
-        from .classify import celltypist_train as _celltypist_train
-
-        return _celltypist_train(data, labels, **kwargs)
-
-    def celltypist(self, data, model, **kwargs):
-        """Annotate cells with a classifier from ``celltypist_train``, by
-        CellTypist's method.
+    def celltypist(self, data, model=None, **kwargs):
+        """Cell-type annotation by CellTypist's method: train on a labelled
+        ``reference``, annotate ``data``, or both; returns the model.
 
         See :func:`crispyx.classify.celltypist`.
         """

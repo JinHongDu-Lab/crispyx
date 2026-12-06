@@ -2557,8 +2557,9 @@ def _fill_kept_rows(indptr, indices, data, row_dest, col_map, cap, out_indptr, o
 @nb.njit(parallel=True, cache=True, nogil=True)
 def _logistic_loss_grad(indptr, indices, data, y, w, V, b, bounds, multinomial, G, gb, losses):
     """Add each row block's weighted loss, gradient ``Xᵀ R`` and intercept
-    gradient ``Σ R`` into ``losses[t]``, ``G[t]`` (genes x classes) and
-    ``gb[t]``, block ``t`` being rows ``bounds[t]`` to ``bounds[t + 1]`` of
+    gradient ``Σ R`` into ``losses[t]`` (per class for one-vs-rest, all in
+    column 0 for multinomial), ``G[t]`` (genes x classes) and ``gb[t]``,
+    block ``t`` being rows ``bounds[t]`` to ``bounds[t + 1]`` of
     the CSR (one block per thread, summed by the caller in block order, so
     a fixed split gives the same bits every time).
 
@@ -2573,7 +2574,7 @@ def _logistic_loss_grad(indptr, indices, data, y, w, V, b, bounds, multinomial, 
         z = np.empty(n_classes)
         g_t = G[t]
         gb_t = gb[t]
-        loss = 0.0
+        loss_t = losses[t]
         for row in range(bounds[t], bounds[t + 1]):
             for k in range(n_classes):
                 z[k] = b[k]
@@ -2594,7 +2595,7 @@ def _logistic_loss_grad(indptr, indices, data, y, w, V, b, bounds, multinomial, 
                 for k in range(n_classes):
                     z[k] = math.exp(z[k] - top)
                     total += z[k]
-                loss += weight * (math.log(total) - own)
+                loss_t[0] += weight * (math.log(total) - own)
                 for k in range(n_classes):
                     z[k] = weight * (z[k] / total - (1.0 if k == label else 0.0))
             else:
@@ -2607,10 +2608,10 @@ def _logistic_loss_grad(indptr, indices, data, y, w, V, b, bounds, multinomial, 
                         e = math.exp(value)
                         p = e / (1.0 + e)
                     if k == label:
-                        loss += weight * (softplus - value)
+                        loss_t[k] += weight * (softplus - value)
                         z[k] = weight * (p - 1.0)
                     else:
-                        loss += weight * softplus
+                        loss_t[k] += weight * softplus
                         z[k] = weight * p
             for k in range(n_classes):
                 gb_t[k] += z[k]
@@ -2619,7 +2620,6 @@ def _logistic_loss_grad(indptr, indices, data, y, w, V, b, bounds, multinomial, 
                 column = indices[entry]
                 for k in range(n_classes):
                     g_t[column, k] += value * z[k]
-        losses[t] += loss
 
 
 @nb.njit(parallel=True, cache=True, nogil=True)
