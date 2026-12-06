@@ -664,3 +664,57 @@ def test_a_model_saved_under_any_name_loads_from_it(reference_path, tree, tmp_pa
     query = ad.read_h5ad(reference_path)
     query.obs = pd.DataFrame(index=query.obs_names)
     assert isinstance(cx.tl.celltypist(query, tmp_path / "tree", verbose=False), classify.HierarchicalClassifier)
+
+
+# --- second review ------------------------------------------------------------
+
+
+def test_var_names_must_name_every_column(reference_path, tree):
+    """The kernel indexes the gene map by column without a bounds check."""
+    model = _train(reference_path, max_iter=20)
+    adata = ad.read_h5ad(reference_path)
+    with pytest.raises(ValueError, match="columns for"):
+        model.predict(adata.X, adata.var_names[:-5])
+    tree_data, hierarchy = tree
+    with pytest.raises(ValueError, match="columns for"):
+        hierarchy.predict_proba(tree_data.X, tree_data.var_names[:-5])
+
+
+def test_hierarchy_on_repeated_cell_names(tree):
+    adata, model = tree
+    repeated = adata.copy()
+    repeated.obs_names = ["cell"] * repeated.n_obs
+    again = _train_tree(repeated)
+    for (_, a), (_, b) in zip(model.models(), again.models()):
+        np.testing.assert_array_equal(a.coef_, b.coef_)
+
+
+def test_hierarchy_refuses_finer_labels_under_a_subtype_of_its_class_name(tree):
+    adata, _ = tree
+    finer = adata.copy()
+    finer.obs["level3"] = np.where(finer.obs["level2"] == "b", "b-naive", finer.obs["level3"])
+    with pytest.raises(ValueError, match="subtype of its own name"):
+        _train_tree(finer, max_iter=5)
+
+
+def test_a_gene_whose_squares_underflow_trains_as_dropped(reference_path):
+    """Pass 1 sizes the rows before the kept genes are known; a gene counted
+    there but dropped after (every square underflows to 0) leaves zeroed
+    slots, which change nothing."""
+    adata = ad.read_h5ad(reference_path)
+    X = adata.X.toarray().astype(np.float64)
+    without = X.copy()
+    without[:, 0] = 0
+    tiny = without.copy()
+    tiny[::3, 0] = 1e-170
+    kwargs = dict(labels="cell_type", check_expression=False, tol=1e-10, max_iter=10000, verbose=False)
+    a = cx.tl.celltypist(None, reference=ad.AnnData(sp.csr_matrix(tiny), obs=adata.obs, var=adata.var), **kwargs)
+    b = cx.tl.celltypist(None, reference=ad.AnnData(sp.csr_matrix(without), obs=adata.obs, var=adata.var), **kwargs)
+    assert "g0" not in a.genes
+    np.testing.assert_array_equal(a.coef_, b.coef_)
+
+
+def test_fewer_threads_for_memory_warns(reference_path, monkeypatch):
+    monkeypatch.setattr(classify, "_BUFFER_FRACTION", 1e-12)
+    with pytest.warns(UserWarning, match="training on 1 of 2 threads"):
+        _train(reference_path, max_iter=5, n_jobs=2)

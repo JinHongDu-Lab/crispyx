@@ -395,6 +395,15 @@ def test_umap_on_threads_keeps_the_graphs_neighbours():
     assert np.isfinite(threaded).all() and abs(kept(threaded) - kept(serial)) < 0.03
 
 
+def test_umap_takes_copy_in_scanpys_position():
+    """``n_jobs`` came after scanpy's arguments, so ``copy`` keeps its place."""
+    adata = _embedded()
+    neighbors(adata, n_neighbors=10, method="sklearn", show_progress=False)
+    out = umap(adata, 0.5, 1.0, 2, "neighbors", 0, True)
+    assert out is not adata and "X_umap" in out.obsm and "X_umap" not in adata.obsm
+    assert cx.tl.umap(adata, 0.5, 1.0, 2, "neighbors", 0, True) is not None
+
+
 def test_umap_without_neighbors_raises():
     with pytest.raises(ValueError, match="not found in adata.uns"):
         umap(_embedded())

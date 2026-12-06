@@ -408,6 +408,8 @@ class _QueryPlan:
             self.b = np.where(np.isneginf(model.intercept_), -np.inf, model.intercept_ - shift)
 
     def decision(self, block: sp.csr_matrix, out: np.ndarray) -> None:
+        if block.shape[1] != self.col_map.size:  # the kernel indexes col_map by column, unchecked
+            raise ValueError(f"the matrix has {block.shape[1]} columns for {self.col_map.size} var_names")
         _logistic_decision(block.indptr, block.indices, block.data, self.col_map, self.cap, self.V, self.b, out)
 
 
@@ -529,9 +531,12 @@ class _Rows:
         self.nnz = int(indptr[-1])
         self.file = None
         self._path: Path | None = None
+        # Zeroed: rows are sized before the kept genes are known (pass 1), so a slot
+        # left unwritten (a gene dropped, every square underflowing) must stay a
+        # harmless explicit zero in column 0, not a stray column index.
         if not on_disk:
-            self.data = np.empty(self.nnz, dtype=np.float32)
-            self.indices = np.empty(self.nnz, dtype=np.int32)
+            self.data = np.zeros(self.nnz, dtype=np.float32)
+            self.indices = np.zeros(self.nnz, dtype=np.int32)
             return
         fd, name = tempfile.mkstemp(prefix=".cx_celltypist_", suffix=".bin", dir=scratch_dir)
         self.file = os.fdopen(fd, "w+b")
@@ -671,8 +676,12 @@ def _train(
 
         budget = _resolve_memory_limit_bytes(memory_limit_gb, name)
         gradient_bytes = 8.0 * n_genes * n_classes
-        with _numba_threads(n_jobs) as threads:
-            threads = int(max(1, min(threads, _BUFFER_FRACTION * budget // max(gradient_bytes, 1))))
+        with _numba_threads(n_jobs) as requested:
+            threads = int(max(1, min(requested, _BUFFER_FRACTION * budget // max(gradient_bytes, 1))))
+            if threads < requested:  # the block split, and so the rounding, follows the thread count
+                _messages.warn(name, f"training on {threads} of {requested} threads: their gradients "
+                                     f"({gradient_bytes / 1e6:,.0f} MB each) would take over a quarter of the "
+                                     "memory budget; the coefficients differ by rounding from a run on more threads")
             fixed = 24.0 * n_train + threads * gradient_bytes + 28 * gradient_bytes
             on_disk = 8.0 * nnz + fixed > _BUDGET_FRACTION * budget
             where = _scratch_root(8.0 * nnz, path.parent if path is not None else Path.cwd()) if on_disk else None
@@ -685,7 +694,7 @@ def _train(
                         continue
                     lo, hi = int(indptr[dest[0]]), int(indptr[dest[-1] + 1])
                     if on_disk:
-                        data_out, indices_out = np.empty(hi - lo, np.float32), np.empty(hi - lo, np.int32)
+                        data_out, indices_out = np.zeros(hi - lo, np.float32), np.zeros(hi - lo, np.int32)
                     else:
                         data_out, indices_out = rows.data[lo:hi], rows.indices[lo:hi]
                     _fill_kept_rows(block.indptr, block.indices, block.data, row_dest[slc], col_map, cap, indptr,
@@ -1052,7 +1061,6 @@ def _train_hierarchy(data, columns: list[str], *, name: str, **train) -> Hierarc
     without a label there left out), or, for one label, a one-class model:
     the class renamed, with its probability."""
     obs = _obs_of(data)
-    index = obs.index
     labels = []
     for column in columns:
         values = _column(column, obs, "labels", name)
@@ -1068,8 +1076,16 @@ def _train_hierarchy(data, columns: list[str], *, name: str, **train) -> Hierarc
                 raise ValueError(f"{name}: {cls!r} is refined at two levels under the same name; rename it at one")
             specs[cls] = (np.where(cells, labels[d], None), kinds, d + 1)
             for kind in kinds:
-                if kind != cls:  # a subtype named as its class is a leaf
-                    split(str(kind), cells & (labels[d] == kind), d)
+                members = cells & (labels[d] == kind)
+                if kind != cls:
+                    split(str(kind), members, d)
+                    continue
+                # A subtype named as its class is a leaf: finer labels of its cells would be lost.
+                finer = sorted({str(v) for e in range(d + 1, len(columns))
+                                for v in labels[e][members & pd.notna(labels[e])] if v != kind})
+                if finer:
+                    raise ValueError(f"{name}: {cls!r} has a subtype of its own name, whose cells carry finer "
+                                     f"labels ({finer[:5]}); a subtype named as its class is a leaf, so rename it")
             return
 
     root_classes = np.unique(labels[0][pd.notna(labels[0])].astype(str))
@@ -1090,7 +1106,7 @@ def _train_hierarchy(data, columns: list[str], *, name: str, **train) -> Hierarc
         if kinds.size == 1:
             children[cls] = _one_class(str(kinds[0]), root)
         else:
-            children[cls] = _train(data, pd.Series(lab, index=index), name=f"{name} (subtypes of {cls!r})", **train)
+            children[cls] = _train(data, lab, name=f"{name} (subtypes of {cls!r})", **train)  # in row order
     return HierarchicalClassifier(root, children, {cls: level for cls, (_, _, level) in specs.items()})
 
 
@@ -1291,7 +1307,9 @@ def celltypist(
     n_jobs
         Threads; ``None`` uses every CPU the process may use. A given
         ``n_jobs`` gives the same coefficients every time; another one
-        differs by rounding. Run several trainings in separate processes,
+        differs by rounding. So does a run on fewer threads, which happens
+        (with a warning) when their gradients would take over a quarter of
+        the memory budget. Run several trainings in separate processes,
         not threads: numba's default threading layer runs one parallel
         region at a time.
     memory_limit_gb

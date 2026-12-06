@@ -814,9 +814,9 @@ def umap(
     n_components: int = 2,
     neighbors_key: str = "neighbors",
     random_state: int = 0,
-    n_jobs: int | None = None,
     copy: bool = False,
     key_added: str | None = None,
+    n_jobs: int | None = None,
 ) -> "AnnData" | None:
     """Compute UMAP embedding from pre-computed neighbor graph.
     
@@ -844,6 +844,12 @@ def umap(
         Key in .uns where neighbor information is stored. Default 'neighbors'.
     random_state
         Random seed for reproducibility.
+    copy
+        If True, return a copy with results. Otherwise modify in place.
+    key_added
+        Store the embedding in ``obsm[key_added]`` and its parameters in
+        ``uns[key_added]``, as Scanpy does, beside any other embedding in
+        the file; ``None`` stores ``obsm["X_umap"]`` and ``uns["umap"]``.
     n_jobs
         Threads for the layout. ``None`` (default) uses every CPU the
         process may use (its affinity mask and cgroup quota, at most
@@ -851,13 +857,7 @@ def umap(
         Threads update the layout concurrently, so a seeded run gives the
         same embedding twice only with ``n_jobs=1``; a run on more threads
         records their number in ``uns['umap']['params']['n_jobs']``.
-    copy
-        If True, return a copy with results. Otherwise modify in place.
-    key_added
-        Store the embedding in ``obsm[key_added]`` and its parameters in
-        ``uns[key_added]``, as Scanpy does, beside any other embedding in
-        the file; ``None`` stores ``obsm["X_umap"]`` and ``uns["umap"]``.
-    
+
     Returns
     -------
     adata : AnnData | None
