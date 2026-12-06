@@ -395,7 +395,7 @@ CPUs) and by ``NUMBA_NUM_THREADS``:
 .. code-block:: python
 
    cx.tl.umap(adata_norm)             # all available CPUs
-   cx.tl.umap(adata_norm, n_jobs=1)   # one thread: Scanpy's embedding, the same on every run
+   cx.tl.umap(adata_norm, n_jobs=1)   # one thread: the same embedding on every run
 
 Threads update the layout concurrently, so two seeded runs on several threads
 place the clusters differently, though they keep as much of the graph. For an

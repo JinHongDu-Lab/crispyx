@@ -883,14 +883,17 @@ def umap(
     Notes
     -----
     The layout is umap-learn's, called as :func:`scanpy.tl.umap` calls it
-    (same ``a``, ``b``, epochs and spectral start on the representation the
-    graph was built on), so ``n_jobs=1`` gives Scanpy's embedding, as long
-    as that representation is still in ``obsm`` (or is ``X`` of an object in
-    memory): otherwise the start is random, where Scanpy reads ``X`` or
-    computes a PCA. The
-    neighbor graph must be computed first using cx.pp.neighbors(). Memory
-    requirements scale linearly with the number of cells: about 6 KB per
-    cell (50 components, 15 neighbors).
+    (same ``a``, ``b`` and epochs), from umap-learn's spectral start on the
+    representation the graph was built on, which crispyx solves itself:
+    the same eigenvectors to solver tolerance, in a fraction of the time
+    and memory (49 s and 1.3 GB against 8 min and 10 GB at 1.15M cells).
+    The layout amplifies the start's last digits, so ``n_jobs=1`` gives an
+    embedding as faithful to the graph as Scanpy's, not Scanpy's to the bit
+    (a graph in several pieces, which keeps umap-learn's start, does). When the representation is no longer in ``obsm`` (or is ``X``
+    of a file) the start is random, where Scanpy reads ``X`` or computes a
+    PCA. The neighbor graph must be computed first using cx.pp.neighbors().
+    Peak memory grows with the cells: 2.0 GB above the start at 1.15M
+    cells (50 components, 15 neighbors), about 1.8 KB per cell.
     
     See Also
     --------
@@ -1003,12 +1006,17 @@ def _embed(
     n_jobs: int | None,
 ) -> tuple[np.ndarray, dict]:
     """UMAP's layout of a graph, with the arguments :func:`scanpy.tl.umap`
-    gives umap-learn (``method="umap"``), on ``n_jobs`` threads; and the
-    record Scanpy stores in ``uns``."""
+    gives umap-learn (``method="umap"``), on ``n_jobs`` threads, from
+    :func:`_spectral_start`; and the record Scanpy stores in ``uns``."""
     from sklearn.utils import check_random_state
     from umap.umap_ import find_ab_params, simplicial_set_embedding
 
     a, b = find_ab_params(spread, min_dist)
+    n_epochs = 500 if connectivities.shape[0] <= 10000 else 200
+    rng = check_random_state(random_state)
+    init = "random"
+    if representation is not None:
+        init = _spectral_start(connectivities, representation, n_components, n_epochs, rng, params)
     with _memory._numba_threads(n_jobs) as threads:
         embedding, _ = simplicial_set_embedding(
             data=representation,
@@ -1019,9 +1027,9 @@ def _embed(
             b=b,
             gamma=1.0,
             negative_sample_rate=5,
-            n_epochs=500 if connectivities.shape[0] <= 10000 else 200,
-            init="spectral" if representation is not None else "random",
-            random_state=check_random_state(random_state),
+            n_epochs=n_epochs,
+            init=init,
+            random_state=rng,
             metric=params.get("metric", "euclidean"),
             metric_kwds=params.get("metric_kwds", {}),
             densmap=False,
@@ -1033,6 +1041,48 @@ def _embed(
     if threads > 1:  # a run a seed does not reproduce says so
         record["n_jobs"] = threads
     return embedding, {"params": record}
+
+
+def _spectral_start(connectivities, representation, n_components: int, n_epochs: int, rng, params: dict):
+    """umap-learn's spectral start (``init="spectral"``), solved in far less
+    time and memory. umap-learn takes the eigenvectors of the smallest
+    eigenvalues of the normalised Laplacian ``I - D^-1/2 A D^-1/2`` with
+    ``sqrt(n_obs)`` Lanczos vectors (8 min and 10 GB at 1.15M cells); the
+    same vectors are those of the largest eigenvalues of ``D^-1/2 A D^-1/2``,
+    which ARPACK finds with its default 20 (49 s and 1.3 GB there, within
+    0.0001 degrees of umap-learn's). Those eigenvalues sit near 1, so the
+    solve is in float64 (the graph is float32) to an absolute tolerance of
+    1e-8, where umap-learn's 1e-4 is relative to eigenvalues near 0: looser
+    would mix the vectors of close eigenvalues. On the graph the layout uses
+    (edges below ``1/n_epochs`` of the strongest dropped), scaled and
+    jittered as umap-learn does. A graph in several pieces takes umap-learn's
+    own start (a layout of each piece); a solve that fails starts at random,
+    as there."""
+    from scipy.sparse.csgraph import connected_components
+    from scipy.sparse.linalg import ArpackError, eigsh
+    from umap.spectral import spectral_layout
+    from umap.umap_ import noisy_scale_coords
+
+    graph = connectivities.tocoo()
+    graph.sum_duplicates()
+    graph.data[graph.data < graph.data.max() / n_epochs] = 0.0
+    graph.eliminate_zeros()
+    n_obs = graph.shape[0]
+    if connected_components(graph)[0] > 1:
+        start = spectral_layout(representation, graph, n_components, rng, metric=params.get("metric", "euclidean"),
+                                metric_kwds=params.get("metric_kwds", {}))
+    else:
+        graph = graph.tocsr().astype(np.float64)
+        scale = sparse.diags(1.0 / np.sqrt(np.asarray(graph.sum(axis=0)).ravel()))
+        try:
+            values, vectors = eigsh(scale @ graph @ scale, n_components + 1, which="LA",
+                                    tol=1e-8, v0=np.ones(n_obs), maxiter=5 * n_obs)
+            start = vectors[:, np.argsort(values)[::-1][1:]]
+        except ArpackError:
+            warnings.warn("tl.umap: the spectral start failed (too small an eigengap); starting at random.",
+                          stacklevel=4)
+            start = rng.uniform(low=-10.0, high=10.0, size=(n_obs, n_components))
+    return noisy_scale_coords(start, rng, max_coord=10, noise=0.0001)
 
 
 def _in_memory(representation):

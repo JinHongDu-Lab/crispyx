@@ -809,43 +809,73 @@ def test_harmony_without_harmonypy_says_how_to_install(tmp_path, monkeypatch):
         cx.pp.harmony_integrate(path, "batch")
 
 
-def test_umap_takes_the_graph_as_scanpy_would(tmp_path):
-    """In memory: a graph Scanpy built on X is embedded as Scanpy embeds it;
-    one whose obsm representation is gone starts at random, adding nothing
-    to the object but the embedding."""
+def _starts(monkeypatch) -> list:
+    """The representations :func:`crispyx.dimred._spectral_start` is given."""
+    from crispyx import dimred
+
+    seen, start = [], dimred._spectral_start
+    monkeypatch.setattr(dimred, "_spectral_start", lambda graph, rep, *args: seen.append(rep) or start(graph, rep, *args))
+    return seen
+
+
+def test_spectral_start_is_umap_learns():
+    """On a connected graph, the eigenvectors umap-learn's spectral start
+    takes, to solver tolerance, whatever their sign."""
+    from scipy.linalg import subspace_angles
+    from umap.spectral import spectral_layout
+
+    from crispyx.dimred import _spectral_start
+
+    rng = np.random.default_rng(0)
+    n = 2000
+    branch, t = rng.integers(0, 4, n), rng.uniform(0, 1, n)
+    pcs = (t[:, None] * rng.normal(size=(4, 3))[branch] * 5 + rng.normal(scale=0.05, size=(n, 3))) @ rng.normal(size=(3, 20))
+    adata = ad.AnnData(sparse.csr_matrix((n, 5)), obsm={"X_pca": pcs.astype(np.float32)})
+    neighbors(adata, n_neighbors=15, method="sklearn", show_progress=False)
+    graph = adata.obsp["connectivities"].tocoo()
+    graph.data[graph.data < graph.data.max() / 200] = 0
+    graph.eliminate_zeros()
+    expected = spectral_layout(pcs, graph, 2, np.random.RandomState(0))
+    start = _spectral_start(adata.obsp["connectivities"], pcs, 2, 200, np.random.RandomState(0), {})
+    assert np.degrees(subspace_angles(expected, start)).max() < 0.1
+
+
+def test_umap_takes_the_graph_as_scanpy_would(tmp_path, monkeypatch):
+    """A graph in pieces is embedded as Scanpy embeds it, in memory and on a
+    file; the spectral start of any graph is on the representation Scanpy
+    takes; one whose obsm representation is gone starts at random, adding
+    nothing to the object but the embedding."""
     import scanpy as sc
 
     rng = np.random.default_rng(0)
-    on_x = ad.AnnData(rng.normal(size=(200, 30)).astype(np.float32))
-    sc.pp.neighbors(on_x, n_neighbors=10)  # 30 genes: Scanpy takes X, and records no representation
-    expected = on_x.copy()
+    pieces = ad.AnnData(sparse.csr_matrix((200, 5)), obsm={
+        "X_pca": (rng.normal(size=(200, 8)) + np.repeat([[0.0], [100.0]], 100, axis=0)).astype(np.float32)})
+    neighbors(pieces, n_neighbors=10, method="sklearn", show_progress=False)
+    expected = pieces.copy()
     sc.tl.umap(expected, random_state=0)
-    umap(on_x, n_jobs=1)
-    np.testing.assert_allclose(on_x.obsm["X_umap"], expected.obsm["X_umap"], atol=1e-5)
-    # On a file, a graph crispyx built on X_pca, with Scanpy's record.
-    embedded = _embedded(n_obs=200)
-    neighbors(embedded, n_neighbors=10, method="sklearn", show_progress=False)
-    expected = embedded.copy()
-    sc.tl.umap(expected, random_state=0)
-    embedded.write_h5ad(tmp_path / "embedded.h5ad")
-    cx.tl.umap(tmp_path / "embedded.h5ad", n_jobs=1)
-    stored = ad.read_h5ad(tmp_path / "embedded.h5ad")
+    pieces.write_h5ad(tmp_path / "pieces.h5ad")
+    umap(pieces, n_jobs=1)
+    np.testing.assert_array_equal(pieces.obsm["X_umap"], expected.obsm["X_umap"])
+    cx.tl.umap(tmp_path / "pieces.h5ad", n_jobs=1)
+    stored = ad.read_h5ad(tmp_path / "pieces.h5ad")
     np.testing.assert_array_equal(stored.obsm["X_umap"], expected.obsm["X_umap"])
     assert stored.uns["umap"]["params"] == expected.uns["umap"]["params"]
+    seen = _starts(monkeypatch)
+    on_x = ad.AnnData(rng.normal(size=(200, 30)).astype(np.float32))
+    sc.pp.neighbors(on_x, n_neighbors=10)  # 30 genes: Scanpy takes X, and records no representation
+    umap(on_x, n_jobs=1)
+    wide = ad.AnnData(rng.normal(size=(200, 80)).astype(np.float32))
+    sc.pp.neighbors(wide, n_neighbors=10, n_pcs=0)  # Scanpy's older way of asking for X, on more than 50 genes
+    umap(wide, n_jobs=1)
+    assert len(seen) == 2 and np.array_equal(seen[0], on_x.X) and np.array_equal(seen[1], wide.X)
     gone = ad.AnnData(rng.normal(size=(200, 80)).astype(np.float32),
                       obsm={"X_alt": rng.normal(size=(200, 6)).astype(np.float32)})
     neighbors(gone, n_neighbors=10, method="sklearn", use_rep="X_alt", show_progress=False)
     del gone.obsm["X_alt"]
     umap(gone)
+    assert len(seen) == 2  # a random start
     assert list(gone.obsm) == ["X_umap"] and "pca" not in gone.uns  # no PCA of X on the way
     assert gone.uns["neighbors"]["params"]["use_rep"] == "X_alt"
-    # n_pcs=0, Scanpy's older way of asking for X, on more than 50 genes
-    wide = ad.AnnData(rng.normal(size=(200, 80)).astype(np.float32))
-    sc.pp.neighbors(wide, n_neighbors=10, n_pcs=0)
-    expected = wide.copy()
-    sc.tl.umap(expected, random_state=0)
-    umap(wide, n_jobs=1)
-    np.testing.assert_allclose(wide.obsm["X_umap"], expected.obsm["X_umap"], atol=1e-5)
 
 
 def test_umap_refuses_a_representation_narrower_than_its_graph():
