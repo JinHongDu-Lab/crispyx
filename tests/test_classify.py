@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import tempfile
 import warnings
 
@@ -374,3 +375,191 @@ def test_majority_voting_over_clusters_the_graph(reference_path):
 def test_over_clustering_resolution_is_celltypists():
     sizes = (4_999, 5_000, 19_999, 39_999, 99_999, 199_999, 200_000)
     assert [classify._over_clustering_resolution(n) for n in sizes] == [5, 10, 10, 15, 20, 25, 30]
+
+
+# --- hierarchy ----------------------------------------------------------------
+
+# a split only at level 3; b refined into b and b2; b2 renamed b2x at level 3
+LEAVES = np.array(["a1", "a2", "b", "b2x", "c1", "c2"])
+LEVEL1 = np.array(["a", "a", "b", "b", "c", "c"])
+LEVEL2 = np.array(["a", "a", "b", "b2", "c1", "c2"])
+
+
+def _tree_reference(n=1200, seed=1):
+    """Log1p of counts per 10,000 of six leaves under three classes, each
+    class and each leaf with a gene up; the last gene has no counts."""
+    rng = np.random.default_rng(seed)
+    s = rng.integers(0, LEAVES.size, n)
+    lam = np.full((n, N_GENES), 0.5)
+    lam[np.arange(n), s // 2] += 3
+    lam[np.arange(n), 3 + s] += 2
+    counts = rng.poisson(lam)
+    counts[:, -1] = 0
+    X = np.log1p(counts / counts.sum(axis=1, keepdims=True) * 1e4).astype(np.float32)
+    obs = pd.DataFrame({"level1": LEVEL1[s], "level2": LEVEL2[s], "level3": LEAVES[s]},
+                       index=[f"c{i}" for i in range(n)])
+    return ad.AnnData(sp.csr_matrix(X), obs=obs, var=pd.DataFrame(index=[f"g{i}" for i in range(N_GENES)]))
+
+
+def _train_tree(data, **kwargs):
+    return cx.tl.celltypist(None, reference=data, labels=["level1", "level2", "level3"],
+                            **{"tol": 1e-10, "max_iter": 10000, "verbose": False, **kwargs})
+
+
+@pytest.fixture(scope="module")
+def tree():
+    adata = _tree_reference()
+    return adata, _train_tree(adata)
+
+
+def test_hierarchy_from_label_columns(tree):
+    adata, model = tree
+    assert isinstance(model, classify.HierarchicalClassifier)
+    assert sorted(model.children) == ["a", "b", "b2", "c"]
+    assert model.levels == {"a": 3, "b": 2, "b2": 3, "c": 2}
+    np.testing.assert_array_equal(model.classes, LEAVES)
+    np.testing.assert_array_equal(model.children["b2"].classes, ["b2x"])  # renamed: one class
+    assert model.n_levels == 3 and all(m.multi_class == "multinomial" for _, m in model.models())
+
+
+def _path_product(model, X, names):
+    """Each leaf's probability as the product of every model's own
+    probabilities along its path."""
+    prob = {}
+    for key, node in model.models():  # parents first; a subtype named as its class replaces it once used
+        p = node.predict_proba(X, names) * (prob[key][:, None] if key else 1)
+        prob.update({cls: p[:, j] for j, cls in enumerate(node.classes)})
+    return np.column_stack([prob[cls] for cls in model.classes])
+
+
+def test_hierarchy_leaf_is_the_product_along_its_path(tree):
+    """P(leaf) = P(class) P(leaf | class) ...: leaves sum to 1, a class's
+    subtypes to the class's probability, a renamed class keeps it."""
+    adata, model = tree
+    leaf = model.predict_proba(adata.X, adata.var_names)
+    np.testing.assert_allclose(leaf.sum(axis=1), 1, atol=1e-12)
+    np.testing.assert_allclose(leaf, _path_product(model, adata.X, adata.var_names), rtol=1e-10)
+    root = model.root.predict_proba(adata.X, adata.var_names)
+    for i, cls in enumerate(model.root.classes):
+        np.testing.assert_allclose(leaf[:, LEVEL1 == cls].sum(axis=1), root[:, i], rtol=1e-10)
+    b2 = model.children["b"].predict_proba(adata.X, adata.var_names)[:, 1] * root[:, 1]
+    np.testing.assert_allclose(leaf[:, list(model.classes).index("b2x")], b2, rtol=1e-10)
+
+
+def test_hierarchy_nodes_equal_models_trained_on_their_cells(tree):
+    """Each subtype model is the flat model trained on its class's cells only;
+    models trained separately and put together give the same hierarchy."""
+    adata, model = tree
+    cells = adata[adata.obs["level1"] == "c"].copy()
+    alone = cx.tl.celltypist(None, reference=cells, labels="level2", multi_class="multinomial", tol=1e-10,
+                             max_iter=10000, verbose=False)
+    np.testing.assert_array_equal(model.children["c"].coef_, alone.coef_)
+    np.testing.assert_array_equal(model.children["c"].mean, alone.mean)
+    composed = classify.HierarchicalClassifier(model.root, {**model.children, "c": alone}, model.levels)
+    np.testing.assert_array_equal(composed.predict_proba(adata.X, adata.var_names),
+                                  model.predict_proba(adata.X, adata.var_names))
+
+
+def test_hierarchy_annotation_levels(tree):
+    adata, model = tree
+    query = adata.copy()
+    cx.tl.celltypist(query, model, verbose=False)
+    leaf = model.predict_proba(adata.X, adata.var_names)
+    obs = query.obs
+    np.testing.assert_allclose(query.obsm["celltypist_probability"], leaf, rtol=1e-6)
+    np.testing.assert_array_equal(obs["predicted_labels"].astype(str), model.classes[leaf.argmax(axis=1)])
+    np.testing.assert_allclose(obs["conf_score"], leaf.max(axis=1))
+    for level, names in ((1, LEVEL1), (2, LEVEL2)):  # a level's class: the sum of its leaves
+        groups = pd.Index(names)
+        p = np.column_stack([leaf[:, groups == g].sum(axis=1) for g in groups.unique()])
+        np.testing.assert_array_equal(obs[f"predicted_labels_level{level}"].astype(str),
+                                      groups.unique()[p.argmax(axis=1)])
+        np.testing.assert_allclose(obs[f"conf_score_level{level}"], p.max(axis=1), rtol=1e-10)
+    assert "predicted_labels_level3" not in obs
+    uns = query.uns["celltypist"]
+    np.testing.assert_array_equal(uns["nodes"], ["a", "a1", "a2", "b", "b", "b2", "b2x", "c", "c1", "c2"])
+    np.testing.assert_array_equal(uns["parents"], ["", "a", "a", "", "b", "b", "b2", "", "c", "c"])
+    np.testing.assert_array_equal(uns["levels"], [1, 3, 3, 1, 2, 2, 3, 1, 2, 2])
+
+
+def test_hierarchy_is_as_accurate_as_a_flat_model_of_the_leaves(tree):
+    adata, model = tree
+    flat = cx.tl.celltypist(None, reference=adata, labels="level3", multi_class="multinomial", tol=1e-10,
+                            max_iter=10000, verbose=False)
+    held_out = _tree_reference(seed=7)
+    truth = held_out.obs["level3"].to_numpy()
+    tree_accuracy = (model.predict(held_out.X, held_out.var_names) == truth).mean()
+    flat_accuracy = (flat.predict(held_out.X, held_out.var_names) == truth).mean()
+    assert tree_accuracy > 1 / LEAVES.size + 0.3 and abs(tree_accuracy - flat_accuracy) < 0.05
+
+
+def test_hierarchy_prob_match_abstains(tree):
+    adata, model = tree
+    query = adata.copy()
+    cx.tl.celltypist(query, model, mode="prob match", p_thres=0.99, verbose=False)
+    leaf = query.obsm["celltypist_probability"].astype(np.float64)
+    expected = np.where(leaf.max(axis=1) > 0.99, model.classes[leaf.argmax(axis=1)], "Unassigned")
+    np.testing.assert_array_equal(query.obs["predicted_labels"].astype(str), expected)
+    assert 0 < (expected == "Unassigned").mean() < 1
+
+
+def test_hierarchy_reads_each_models_genes_by_name(tree):
+    """The query's gene order and extra genes do not matter; a gene the query
+    lacks is taken at each model's own training mean, as in a flat model."""
+    adata, model = tree
+    X = adata.X[:100].toarray().astype(np.float64)
+    order = [i for i in reversed(range(N_GENES)) if i != 5]
+    query = np.column_stack([X[:, order], np.ones(100)])
+    names = [f"g{i}" for i in order] + ["extra"]
+    np.testing.assert_allclose(model.predict_proba(query, names), _path_product(model, query, names), rtol=1e-10)
+    np.testing.assert_allclose(model.predict_proba(X[:, ::-1], [f"g{i}" for i in reversed(range(N_GENES))]),
+                               model.predict_proba(X, adata.var_names), rtol=1e-12)
+
+
+def test_hierarchy_save_load_and_file_annotation(tree, tmp_path):
+    adata, model = tree
+    model.save(tmp_path / "tree.npz")
+    loaded = classify.HierarchicalClassifier.load(tmp_path / "tree.npz")
+    np.testing.assert_array_equal(loaded.predict_proba(adata.X, adata.var_names),
+                                  model.predict_proba(adata.X, adata.var_names))
+    assert loaded.levels == model.levels
+    with pytest.raises(ValueError, match="HierarchicalClassifier.load"):
+        classify.LogisticClassifier.load(tmp_path / "tree.npz")
+    path = tmp_path / "query.h5ad"
+    adata.write(path)
+    assert isinstance(cx.tl.celltypist(path, tmp_path / "tree.npz", prefix="h_", verbose=False),
+                      classify.HierarchicalClassifier)
+    out = ad.read_h5ad(path)
+    expected = adata.copy()
+    cx.tl.celltypist(expected, model, prefix="h_", verbose=False)
+    for column in ("h_predicted_labels", "h_predicted_labels_level1", "h_predicted_labels_level2"):
+        np.testing.assert_array_equal(out.obs[column].astype(str), expected.obs[column].astype(str))
+    np.testing.assert_array_equal(out.uns["h_celltypist"]["nodes"], expected.uns["h_celltypist"]["nodes"])
+
+
+def test_hierarchy_rejects_what_is_not_a_tree(tree):
+    adata, model = tree
+    H = classify.HierarchicalClassifier
+    flat = cx.tl.celltypist(None, reference=adata, labels="level2", max_iter=50, verbose=False)  # one-vs-rest
+    with pytest.raises(ValueError, match="multinomial"):
+        H(flat, {})
+    with pytest.raises(ValueError, match="multinomial"):
+        _train_tree(adata, multi_class="ovr", max_iter=5)
+    with pytest.raises(ValueError, match="no other model"):
+        H(model.root, {"zzz": model.children["c"]})
+    with pytest.raises(ValueError, match="only once"):  # c1, c2 under both a and c
+        H(model.root, {"a": model.children["c"], "c": model.children["c"]})
+    sub = model.children["c"]
+    p_q, r_s = dataclasses.replace(sub, classes=np.array(["p", "q"])), dataclasses.replace(sub, classes=np.array(["r", "s"]))
+    with pytest.raises(ValueError, match="cannot be reached"):  # each refines a class of the other
+        H(model.root, {"r": p_q, "p": r_s})
+    with pytest.raises(ValueError, match="not below"):
+        H(model.root, dict(model.children), {"c": 1})
+    with pytest.raises(ValueError, match="var_names"):
+        model.predict_proba(np.zeros((2, N_GENES)))
+    bad = adata.copy()
+    bad.obs["level2"] = np.where(bad.obs["level3"] == "a1", "c1", bad.obs["level2"])  # c1 under a and c
+    with pytest.raises(ValueError, match="under one class only"):
+        cx.tl.celltypist(None, reference=bad, labels=["level1", "level2"], verbose=False)
+    with pytest.raises(ValueError, match="two or more"):
+        cx.tl.celltypist(None, reference=adata, labels=["level1"], verbose=False)

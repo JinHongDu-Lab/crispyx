@@ -229,12 +229,15 @@ B batches or strata, k principal components.
        and O(n) labels and weights. Above 80% of the budget the copy goes to a scratch file in the temporary directory
        (else beside the input), read back a GB at a time each L-BFGS
        evaluation and dropped from the page cache under a cgroup limit; a
-       CSC file is first read into memory as CSR.
+       CSC file is first read into memory as CSR. A hierarchy trains one
+       model at a time, each on its class's cells, reading the reference
+       twice per model.
      - Memory or scratch file; threads, when the gradients would take over a
        quarter of the budget
    * - ``celltypist`` (annotation)
      - One chunk of cells; the decision values and probabilities, 8 + 4
-       bytes per cell and class.
+       bytes per cell and class (for a hierarchy, every class of every
+       level).
      - No
    * - ``infercnv``
      - A chunk of cells dense over the placed genes (about 32 bytes per

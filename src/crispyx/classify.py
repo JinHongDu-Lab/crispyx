@@ -10,8 +10,10 @@ annotation as CellTypist 1.7.1 does them -- the scaling, the one-vs-rest model,
 no CellTypist code is copied. It differs in how the fit is computed: the
 matrix is never centred or densified, every L-BFGS evaluation is one pass of
 a numba kernel over it on all cores, and the model is saved without pickle.
-crispyx is independent of the CellTypist authors and reads none of their
-model files.
+Cell types at several levels are annotated by a tree of multinomial models
+(:class:`HierarchicalClassifier`), which CellTypist does not have: it trains
+one flat model per level. crispyx is independent of the CellTypist authors
+and reads none of their model files.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 from scipy import optimize
-from scipy.special import expit, softmax
+from scipy.special import expit, log_softmax, softmax
 
 from . import _messages
 from ._checkpoint import _create_progress_context
@@ -122,22 +124,33 @@ class LogisticClassifier:
 
     def save(self, path: str | Path) -> None:
         """Write the model to ``path`` (``.npz``, no pickle)."""
-        np.savez(
-            path, classes=self.classes.astype(str), genes=self.genes.astype(str), coef_=self.coef_,
-            intercept_=self.intercept_, mean=self.mean, sd=self.sd, multi_class=np.str_(self.multi_class),
-            C=np.float64(self.C), n_iter=np.int64(self.n_iter), converged=np.bool_(self.converged),
-            version=np.str_(self.version),
-        )
+        np.savez(path, **self._arrays())
 
     @classmethod
     def load(cls, path: str | Path) -> "LogisticClassifier":
         """Read a model written by :meth:`save`."""
         with np.load(path, allow_pickle=False) as z:
-            return cls(
-                classes=z["classes"], genes=z["genes"], coef_=z["coef_"], intercept_=z["intercept_"], mean=z["mean"],
-                sd=z["sd"], multi_class=str(z["multi_class"]), C=float(z["C"]), n_iter=int(z["n_iter"]),
-                converged=bool(z["converged"]), version=str(z["version"]),
-            )
+            if "refines" in z.files:
+                raise ValueError(f"{path} holds a HierarchicalClassifier; read it with HierarchicalClassifier.load")
+            return cls._from_arrays(z)
+
+    def _arrays(self, prefix: str = "") -> dict[str, np.ndarray]:
+        fields = {
+            "classes": self.classes.astype(str), "genes": self.genes.astype(str), "coef_": self.coef_,
+            "intercept_": self.intercept_, "mean": self.mean, "sd": self.sd, "multi_class": np.str_(self.multi_class),
+            "C": np.float64(self.C), "n_iter": np.int64(self.n_iter), "converged": np.bool_(self.converged),
+            "version": np.str_(self.version),
+        }
+        return {f"{prefix}{key}": value for key, value in fields.items()}
+
+    @classmethod
+    def _from_arrays(cls, z, prefix: str = "") -> "LogisticClassifier":
+        return cls(
+            classes=z[f"{prefix}classes"], genes=z[f"{prefix}genes"], coef_=z[f"{prefix}coef_"],
+            intercept_=z[f"{prefix}intercept_"], mean=z[f"{prefix}mean"], sd=z[f"{prefix}sd"],
+            multi_class=str(z[f"{prefix}multi_class"]), C=float(z[f"{prefix}C"]), n_iter=int(z[f"{prefix}n_iter"]),
+            converged=bool(z[f"{prefix}converged"]), version=str(z[f"{prefix}version"]),
+        )
 
     def decision_function(self, X, var_names: Sequence[str] | None = None) -> np.ndarray:
         """Decision values (cells x classes) of an in-memory matrix.
@@ -167,6 +180,197 @@ class LogisticClassifier:
 
     def _probabilities(self, decision: np.ndarray) -> np.ndarray:
         return expit(decision) if self.multi_class == "ovr" else softmax(decision, axis=1)
+
+
+@dataclass(frozen=True, eq=False)
+class HierarchicalClassifier:
+    """Cell types at several levels: a tree of multinomial classifiers, as
+    :func:`celltypist` returns it for several label columns.
+
+    ``root`` gives ``P(class | x)`` over the coarsest classes, and
+    ``children[c]`` gives ``P(subtype | c, x)`` over the classes that refine
+    ``c`` (a class of the root or of another child), trained on the cells of
+    ``c`` only. A leaf's probability is the product along its path,
+    ``P(leaf | x) = P(c | x) P(leaf | c, x)``, deeper levels multiplying in
+    the same way. The leaves' probabilities therefore sum to 1, and a class's
+    subtypes sum to the class's own probability: a cell that is probably not
+    ``c`` cannot be confidently one of its subtypes. A class without a child
+    model is a leaf. Each model reads the query's genes by name, with
+    :class:`LogisticClassifier`'s rule for genes the query lacks.
+
+    The models may be trained separately, each on its own reference
+    (``cx.tl.celltypist(None, reference=..., labels=..., multi_class=
+    "multinomial")``), and put together here.
+
+    This is a crispyx addition. CellTypist has no hierarchical model: it
+    ships one flat model per level (``Immune_All_High`` and
+    ``Immune_All_Low``), each applied to every cell on its own, so its
+    coarse and fine calls need not agree and the coarse call does not gate
+    the fine one.
+
+    Attributes
+    ----------
+    root
+        The model of the coarsest classes (level 1).
+    children
+        The model refining each class that has subtypes, keyed by that class.
+    levels
+        The level of each child model's classes, keyed as ``children``.
+        ``None``, or a class missing: one level below its parent. At a level
+        above its subtypes' own, a class is called by its own name. A model
+        of one class (probability 1) renames a class at a finer level.
+
+    Every model must be multinomial, so that a class's subtypes share out
+    its probability. A class name may appear only once in the tree, or once
+    more among its own subtypes (as in CellTypist's encyclopedia, where
+    "B cells" are refined into "B cells", "Memory B cells", ...); that
+    subtype is a leaf.
+    """
+
+    root: LogisticClassifier
+    children: dict[str, LogisticClassifier]
+    levels: dict[str, int] | None = None
+
+    def __post_init__(self):
+        name = "HierarchicalClassifier"
+        models = {"": self.root, **dict(self.children)}
+        not_multinomial = [key or "root" for key, model in models.items() if model.multi_class != "multinomial"]
+        if not_multinomial:
+            raise ValueError(f"{name}: every model must be multinomial (multi_class='multinomial'), so that a class's "
+                             f"subtypes share out its probability; these are not: {not_multinomial}")
+        holders: dict[str, list[str]] = {}
+        for key, model in models.items():
+            for cls in model.classes.astype(str):
+                holders.setdefault(cls, []).append(key)
+        for cls, keys_ in holders.items():
+            # Once, or also among its own subtypes ("B cells" refined into "B cells", "Memory B cells", ...).
+            if len(keys_) > 1 and not (len(keys_) == 2 and keys_.count(cls) == 1):
+                raise ValueError(f"{name}: class {cls!r} is in the models of {[k or 'root' for k in keys_]}; a class "
+                                 "name may appear only once in the tree, or once more among its own subtypes")
+        unknown = sorted(key for key in self.children if not any(k != key for k in holders.get(key, [])))
+        if unknown:
+            raise ValueError(f"{name}: children refine classes that no other model has: {unknown}")
+        given = dict(self.levels or {})
+        if set(given) - set(self.children):
+            raise ValueError(f"{name}: levels has keys that are not keys of children: {sorted(set(given) - set(self.children))}")
+
+        keys, model_level, key_node, columns = [""], {"": 1}, {"": -1}, {}
+        nodes, parents, parent_index, node_level, leaf = [], [], [], [], []
+
+        def visit(key: str) -> None:  # preorder: a class, then its subtypes
+            columns[key] = []
+            for cls in models[key].classes.astype(str):
+                columns[key].append(len(nodes))
+                nodes.append(cls)
+                parents.append(key)
+                parent_index.append(key_node[key])
+                node_level.append(model_level[key])
+                refined = cls in self.children and cls != key  # a subtype named as its parent is a leaf
+                leaf.append(not refined)
+                if refined:
+                    level = int(given.get(cls, model_level[key] + 1))
+                    if level <= model_level[key]:
+                        raise ValueError(f"{name}: the subtypes of {cls!r} are at level {level}, not below its own "
+                                         f"level {model_level[key]}")
+                    model_level[cls], key_node[cls] = level, len(nodes) - 1
+                    keys.append(cls)
+                    visit(cls)
+
+        visit("")
+        unreachable = sorted(set(self.children) - set(keys))
+        if unreachable:
+            raise ValueError(f"{name}: the models of {unreachable} cannot be reached from the root")
+        set_ = lambda attr, value: object.__setattr__(self, attr, value)  # noqa: E731 (frozen)
+        set_("_keys", keys)  # parents before their subtypes
+        set_("_key_node", key_node)  # the node each model refines (-1: the root)
+        set_("_columns", {key: np.array(cols, dtype=np.int64) for key, cols in columns.items()})
+        set_("_nodes", np.array(nodes, dtype=str))
+        set_("_parents", np.array(parents, dtype=str))
+        set_("_parent_index", np.array(parent_index, dtype=np.int64))
+        set_("_node_level", np.array(node_level, dtype=np.int64))
+        set_("_leaf", np.array(leaf))
+
+    @property
+    def classes(self) -> np.ndarray:
+        """The leaves, in the tree's order: the order of :meth:`predict_proba`'s columns."""
+        return self._nodes[self._leaf]
+
+    @property
+    def n_levels(self) -> int:
+        """The number of levels: the level of the deepest classes."""
+        return int(self._node_level.max())
+
+    def models(self) -> list[tuple[str, LogisticClassifier]]:
+        """``(class refined, model)`` pairs, parents first; ``""`` for the root."""
+        return [(key, self.root if key == "" else self.children[key]) for key in self._keys]
+
+    def save(self, path: str | Path) -> None:
+        """Write the hierarchy to ``path`` (one ``.npz``, no pickle)."""
+        arrays = {"refines": np.array(self._keys, dtype=str),
+                  "levels": np.array([self._node_level[self._columns[key][0]] for key in self._keys], dtype=np.int64)}
+        for i, (_, model) in enumerate(self.models()):
+            arrays.update(model._arrays(f"m{i}_"))
+        np.savez(path, **arrays)
+
+    @classmethod
+    def load(cls, path: str | Path) -> "HierarchicalClassifier":
+        """Read a hierarchy written by :meth:`save`."""
+        with np.load(path, allow_pickle=False) as z:
+            if "refines" not in z.files:
+                raise ValueError(f"{path} holds a LogisticClassifier; read it with LogisticClassifier.load")
+            keys = [str(k) for k in z["refines"]]
+            models = [LogisticClassifier._from_arrays(z, f"m{i}_") for i in range(len(keys))]
+            levels = {key: int(level) for key, level in zip(keys[1:], z["levels"][1:])}
+        return cls(models[0], dict(zip(keys[1:], models[1:])), levels)
+
+    def predict_proba(self, X, var_names: Sequence[str] | None = None) -> np.ndarray:
+        """Leaf probabilities (cells x :attr:`classes`) of an in-memory
+        matrix whose columns are ``var_names`` (``None``: every model's genes,
+        in order, when the models share them)."""
+        return np.exp(self._node_log_proba(self._decisions(X, var_names))[:, self._leaf])
+
+    def predict(self, X, var_names: Sequence[str] | None = None) -> np.ndarray:
+        """The most probable leaf of each cell."""
+        return self.classes[self._node_log_proba(self._decisions(X, var_names))[:, self._leaf].argmax(axis=1)]
+
+    def _decisions(self, X, var_names) -> list[np.ndarray]:
+        models = [model for _, model in self.models()]
+        read = [model.classes.size > 1 for model in models]  # a one-class model (a class renamed) reads nothing
+        if var_names is None:
+            if (any(r and not np.array_equal(m.genes, self.root.genes) for m, r in zip(models, read))
+                    or X.shape[1] != self.root.genes.size):
+                raise ValueError("HierarchicalClassifier: pass var_names, the genes of X's columns")
+            var_names = self.root.genes
+        X = sp.csr_matrix(X)
+        out = []
+        for model, r in zip(models, read):
+            decision = np.zeros((X.shape[0], model.classes.size))
+            if r:
+                _QueryPlan(model, pd.Index(var_names), "HierarchicalClassifier").decision(X, decision)
+            out.append(decision)
+        return out
+
+    def _node_log_proba(self, decisions: list[np.ndarray]) -> np.ndarray:
+        """Log probability of every class of the tree (cells x nodes), from
+        each model's decision values (in :meth:`models` order)."""
+        out = np.empty((decisions[0].shape[0], self._nodes.size))
+        for key, decision in zip(self._keys, decisions):
+            log_p = log_softmax(decision, axis=1)
+            if key:
+                log_p += out[:, [self._key_node[key]]]
+            out[:, self._columns[key]] = log_p
+        return out
+
+    def _level_nodes(self, level: int) -> np.ndarray:
+        """The classes a cell is called at ``level``: on every path, the
+        deepest class at that level or above. They partition the leaves."""
+        chosen = set()
+        for leaf in np.flatnonzero(self._leaf):
+            node = leaf
+            while self._node_level[node] > level:
+                node = self._parent_index[node]
+            chosen.add(int(node))
+        return np.array(sorted(chosen))
 
 
 class _QueryPlan:
@@ -707,12 +911,14 @@ def _majority_vote(predicted: np.ndarray, clusters: np.ndarray, min_prop: float)
 
 
 def _annotate(
-    data, model: LogisticClassifier, *, mode: str, p_thres: float, majority_voting: bool, over_clustering,
-    min_prop: float, prefix: str, use_raw: bool, layer: str | None, chunk_size: int | None, n_jobs: int | None,
-    verbose, name: str,
+    data, model: "LogisticClassifier | HierarchicalClassifier", *, mode: str, p_thres: float, majority_voting: bool,
+    over_clustering, min_prop: float, prefix: str, use_raw: bool, layer: str | None, chunk_size: int | None,
+    n_jobs: int | None, verbose, name: str,
 ) -> None:
     """The annotation half of :func:`celltypist`: decision values streamed in
     row chunks, labels, majority voting, and the results written to ``data``."""
+    hierarchical = isinstance(model, HierarchicalClassifier)
+    models = model.models() if hierarchical else [("", model)]
     in_memory = isinstance(data, ad.AnnData) and not data.isbacked
     if not in_memory:
         target = resolve_path_to_update(data, "obs", has_inplace=False)
@@ -721,15 +927,35 @@ def _annotate(
     with _expression(data, use_raw=use_raw, layer=layer, name=name) as (matrix, obs, var, path):
         if path is not None:
             _messages.print_reading(verbose, name, path)
-        query = _QueryPlan(model, pd.Index(var.index), name)
-        if query.n_missing:
-            _messages.warn(name, f"{query.n_missing} of the model's {model.genes.size} genes are not in the query; "
-                                 "they are taken at their training mean")
-        decision = np.empty((matrix.shape[0], model.classes.size))
+        queries = []
+        for key, node in models:
+            if node.classes.size == 1:  # a class renamed: probability 1, nothing to read
+                queries.append(None)
+                continue
+            query = _QueryPlan(node, pd.Index(var.index), name if not key else f"{name} (subtypes of {key!r})")
+            if query.n_missing:
+                whose = "model's" if not key else f"model of the subtypes of {key!r}'s"
+                _messages.warn(name, f"{query.n_missing} of the {whose} {node.genes.size} genes are not in the "
+                                     "query; they are taken at their training mean")
+            queries.append(query)
+        decisions = [np.zeros((matrix.shape[0], node.classes.size)) for _, node in models]
         with _numba_threads(n_jobs):
             for slc, block in _row_chunks(matrix, chunk_size, "annotating", verbose):
-                query.decision(block, decision[slc])
-    probability = model._probabilities(decision)
+                for query, decision in zip(queries, decisions):
+                    if query is not None:
+                        query.decision(block, decision[slc])
+    levels = {}
+    if hierarchical:
+        log_p = model._node_log_proba(decisions)
+        for level in range(1, model.n_levels):
+            columns = model._level_nodes(level)
+            top = log_p[:, columns].argmax(axis=1)
+            levels[level] = (model._nodes[columns][top], np.exp(log_p[np.arange(len(top)), columns[top]]))
+        decision = log_p[:, model._leaf]  # the leaves' log probabilities: their argmax is the best match
+        probability = np.exp(decision)
+    else:
+        decision = decisions[0]
+        probability = model._probabilities(decision)
     if mode == "best match":
         labels = model.classes[decision.argmax(axis=1)]
     else:
@@ -753,15 +979,20 @@ def _annotate(
             table["over_clustering"] = clusters
             table["majority_voting"] = _majority_vote(table["predicted_labels"].to_numpy(), clusters, min_prop)
     table["conf_score"] = probability.max(axis=1)
-    for column in ("predicted_labels", "over_clustering", "majority_voting"):
-        if column in table:
+    for level, (level_labels, level_score) in levels.items():
+        table[f"predicted_labels_level{level}"] = level_labels
+        table[f"conf_score_level{level}"] = level_score
+    for column in table.columns:
+        if column.startswith(("predicted_labels", "over_clustering", "majority_voting")):
             table[column] = table[column].astype(str).astype("category")
     table.columns = [f"{prefix}{column}" for column in table.columns]
     probability = probability.astype(np.float32)
     _messages.print_done(verbose, name, f"{len(table):,} cells, {table[f'{prefix}predicted_labels'].nunique()} labels")
-    params = {"classes": model.classes.astype(str), "multi_class": model.multi_class, "mode": mode,
-              "p_thres": float(p_thres), "majority_voting": bool(majority_voting), "min_prop": float(min_prop),
-              "crispyx_version": __version__}
+    params = {"classes": model.classes.astype(str), "multi_class": "multinomial" if hierarchical else model.multi_class,
+              "mode": mode, "p_thres": float(p_thres), "majority_voting": bool(majority_voting),
+              "min_prop": float(min_prop), "crispyx_version": __version__}
+    if hierarchical:  # the tree: every class, the class it refines ("" at the top) and its level
+        params.update(nodes=model._nodes, parents=model._parents, levels=model._node_level)
     if in_memory:
         for column in table.columns:
             data.obs[column] = table[column].to_numpy()
@@ -778,16 +1009,82 @@ def _annotate(
         _swap_dataframe(dst, "obs", full, unit="cells")
 
 
+def _train_hierarchy(data, columns: list[str], *, name: str, **train) -> HierarchicalClassifier:
+    """A tree trained from label columns, coarse to fine: the root on the
+    first column; below a class, at the first finer column where its cells
+    hold another label, a model of those labels on its cells (its cells
+    without a label there left out), or, for one label, a one-class model:
+    the class renamed, with its probability."""
+    with _expression(data, use_raw=train["use_raw"], layer=train["layer"], name=name) as (_, obs, _, _):
+        index = obs.index
+        labels = []
+        for column in columns:
+            values = _column(column, obs, "labels", name)
+            labels.append(np.where(values.isna().to_numpy(), None, values.astype(str).to_numpy()).astype(object))
+    specs: dict[str, tuple[np.ndarray, np.ndarray, int]] = {}  # class -> (its subtypes' labels, the subtypes, level)
+
+    def split(cls: str, cells: np.ndarray, at: int) -> None:
+        for d in range(at + 1, len(columns)):
+            kinds = np.unique(labels[d][cells & pd.notna(labels[d])].astype(str))
+            if kinds.size == 0:
+                return
+            if kinds.size == 1 and kinds[0] == cls:  # the same label: not refined at this level
+                continue
+            if cls in specs:
+                raise ValueError(f"{name}: {cls!r} is refined at two levels under the same name; rename it at one")
+            specs[cls] = (np.where(cells, labels[d], None), kinds, d + 1)
+            for kind in kinds:
+                if kind != cls:  # a subtype named as its class is a leaf
+                    split(str(kind), cells & (labels[d] == kind), d)
+            return
+
+    root_classes = np.unique(labels[0][pd.notna(labels[0])].astype(str))
+    for kind in root_classes:
+        split(str(kind), labels[0] == kind, 0)
+    holders: dict[str, list[str]] = {}
+    for key, kinds in [("", root_classes)] + [(cls, kinds) for cls, (_, kinds, _) in specs.items()]:
+        for kind in kinds:
+            holders.setdefault(str(kind), []).append(key)
+    for kind, keys in holders.items():
+        if len(keys) > 1 and not (len(keys) == 2 and keys.count(kind) == 1):
+            raise ValueError(f"{name}: label {kind!r} falls under {[k or 'the top level' for k in keys]}; a label may "
+                             "sit under one class only (rename the others)")
+
+    root = _train(data, columns[0], name=name, **train)
+    children = {}
+    for cls, (lab, kinds, _) in specs.items():
+        if kinds.size == 1:
+            children[cls] = _one_class(str(kinds[0]), root)
+        else:
+            children[cls] = _train(data, pd.Series(lab, index=index), name=f"{name} (subtypes of {cls!r})", **train)
+    return HierarchicalClassifier(root, children, {cls: level for cls, (_, _, level) in specs.items()})
+
+
+def _one_class(label: str, like: LogisticClassifier) -> LogisticClassifier:
+    """A model of one class, probability 1: a class renamed at a finer level."""
+    return LogisticClassifier(
+        classes=np.array([label]), genes=like.genes[:1], coef_=np.zeros((1, 1)), intercept_=np.zeros(1),
+        mean=like.mean[:1], sd=like.sd[:1], multi_class="multinomial", C=like.C, n_iter=0, converged=True,
+        version=__version__,
+    )
+
+
+def _load_model(path) -> "LogisticClassifier | HierarchicalClassifier":
+    with np.load(path, allow_pickle=False) as z:
+        hierarchical = "refines" in z.files
+    return HierarchicalClassifier.load(path) if hierarchical else LogisticClassifier.load(path)
+
+
 def celltypist(
     data: "str | Path | ad.AnnData | None",
-    model: "LogisticClassifier | str | Path | None" = None,
+    model: "LogisticClassifier | HierarchicalClassifier | str | Path | None" = None,
     *,
     reference: "str | Path | ad.AnnData | None" = None,
     labels: str | Sequence | None = None,
     C: float = 1.0,
     max_iter: int | None = None,
     check_expression: bool = True,
-    multi_class: str = "ovr",
+    multi_class: str | None = None,
     sample_weight: str | Sequence[float] | None = None,
     mask_var: str | Sequence[bool] | None = None,
     scale_cells: str = "labelled",
@@ -804,7 +1101,7 @@ def celltypist(
     n_jobs: int | None = None,
     memory_limit_gb: float | None = None,
     verbose: int | bool = True,
-) -> LogisticClassifier:
+) -> "LogisticClassifier | HierarchicalClassifier":
     """Cell-type annotation by CellTypist's method (Domínguez Conde et al.,
     2022), fitted on the sparse matrix in parallel.
 
@@ -845,9 +1142,32 @@ def celltypist(
     (cells x classes, float32, columns in ``model.classes`` order) and
     ``uns["celltypist"]`` (the classes and the arguments).
 
-    crispyx additions: ``multi_class="multinomial"``, ``sample_weight``,
-    ``mask_var``, ``scale_cells``, reference cells without a label (NaN, left
-    out of the fit), and the arguments that say how it runs. Not reproduced:
+    **Hierarchy** (a crispyx addition; CellTypist trains one flat model per
+    level and applies each on its own): ``labels`` as a list of ``obs``
+    columns, coarse to fine, trains a :class:`HierarchicalClassifier`::
+
+        tree = cx.tl.celltypist(None, reference="atlas.h5ad", labels=["level1", "level2", "level3"])
+
+    The first column trains the root. Below each class, at the first finer
+    column where its cells hold a label other than its own, a multinomial
+    model of those labels is trained on its cells; a single other label
+    renames the class there (a one-class model, probability 1), so the leaves
+    carry the finest labels. A leaf's probability is the product of the
+    probabilities along its path, so a confident leaf needs a confident
+    parent. The leaf is written as ``predicted_labels`` and ``conf_score``
+    (``mode``, majority voting and ``prefix`` act on it as on a flat model;
+    ``mode="prob match"`` with ``p_thres=0.99`` abstains below 0.99), each
+    coarser level ``d`` as ``predicted_labels_level{d}`` and
+    ``conf_score_level{d}`` (its most probable class; a class not refined
+    at that level is called by its own name), ``obsm["celltypist_probability"]`` holds
+    the leaves (``model.classes``) and ``uns["celltypist"]`` the tree
+    (``nodes``, ``parents``, ``levels``). Models trained separately, each on
+    its own reference, are put together with :class:`HierarchicalClassifier`.
+
+    crispyx additions: ``multi_class="multinomial"``, the hierarchy,
+    ``sample_weight``, ``mask_var``, ``scale_cells``, reference cells without
+    a label (NaN, left out of the fit), and the arguments that say how it
+    runs. Not reproduced:
     CellTypist's SGD, mini-batch, GPU, ``feature_selection`` and
     ``with_mean=False`` (which exists to avoid densifying); majority voting
     without ``over_clustering`` clusters the query's existing graph
@@ -863,17 +1183,21 @@ def celltypist(
         a crispyx AnnData on one), whose file the results are written to; an
         in-memory AnnData, changed in place; or ``None`` to train only.
     model
-        A trained model, or the ``.npz`` its :meth:`~LogisticClassifier.save`
-        wrote. Give ``model`` or ``reference``, not both.
+        A trained model or hierarchy, or the ``.npz`` its ``save`` wrote.
+        Give ``model`` or ``reference``, not both.
     reference
         Labelled cells to train on: a path to an h5ad file of log1p-normalised
         expression (counts per 10,000), a crispyx or backed AnnData on one,
         or an in-memory AnnData.
     labels
         With ``reference``: its ``obs`` column of cell types, or one label
-        per cell; NaN marks a cell without a label. The classes are a
-        categorical's categories (one without cells gets probability 0),
-        else the sorted labels.
+        per cell (an array or Series); NaN marks a cell without a label. The
+        classes are a categorical's categories (one without cells gets
+        probability 0), else the sorted labels. A list of ``obs`` columns,
+        coarse to fine, trains a hierarchy (above); a label may sit under one
+        class only, or also under a class of its own name. Every node is
+        trained with the other arguments (``sample_weight`` scaled to mean 1
+        over the node's cells; ``scale_cells="labelled"``: the node's cells).
     C
         Inverse regularisation strength, as scikit-learn's: the objective is
         ``Σ wᵢ lossᵢ / Σ wᵢ + ‖coef‖² / (2 C Σ wᵢ)``, intercepts unpenalised.
@@ -887,7 +1211,8 @@ def celltypist(
         ``expm1`` values sum to 10,000 (within 1).
     multi_class
         ``"ovr"`` (CellTypist's: a sigmoid per class; rows need not sum to 1)
-        or ``"multinomial"`` (a softmax over the classes).
+        or ``"multinomial"`` (a softmax over the classes); ``None``:
+        ``"ovr"``, or ``"multinomial"`` for a hierarchy, which needs it.
     sample_weight
         Weight per reference cell, or an ``obs`` column of them; scaled to
         mean 1 over the labelled cells. ``None``: all 1.
@@ -945,9 +1270,10 @@ def celltypist(
 
     Returns
     -------
-    LogisticClassifier
-        The model trained on ``reference``, or the ``model`` given (loaded
-        when a path); :meth:`~LogisticClassifier.save` writes it.
+    LogisticClassifier or HierarchicalClassifier
+        The model trained on ``reference`` (a hierarchy for several label
+        columns), or the ``model`` given (loaded when a path); its ``save``
+        writes it.
 
     References
     ----------
@@ -964,21 +1290,33 @@ def celltypist(
         raise ValueError(f"{name}: nothing to do without data or reference")
     if mode not in _MODES:
         raise ValueError(f"{name}: mode must be one of {_MODES}; received {mode!r}")
+    # A list of column names, coarse to fine, trains a hierarchy.
+    levels = list(labels) if isinstance(labels, (list, tuple)) and all(isinstance(c, str) for c in labels) else None
+    if levels is not None and len(levels) < 2:
+        raise ValueError(f"{name}: a hierarchy needs two or more label columns; give one column as a string")
+    if multi_class is None:
+        multi_class = "multinomial" if levels else "ovr"
     if multi_class not in _MULTI_CLASS:
         raise ValueError(f"{name}: multi_class must be one of {_MULTI_CLASS}; received {multi_class!r}")
+    if levels and multi_class != "multinomial":
+        raise ValueError(f"{name}: a hierarchy needs multi_class='multinomial', so that a class's subtypes share "
+                         "out its probability")
     if scale_cells not in ("labelled", "all"):
         raise ValueError(f"{name}: scale_cells must be 'labelled' or 'all'; received {scale_cells!r}")
     if not C > 0 or not tol > 0:
         raise ValueError(f"{name}: C and tol must be positive")
     if reference is not None:
-        model = _train(
-            reference, labels, C=C, max_iter=max_iter, check_expression=check_expression, multi_class=multi_class,
+        train = dict(
+            C=C, max_iter=max_iter, check_expression=check_expression, multi_class=multi_class,
             sample_weight=sample_weight, mask_var=mask_var, scale_cells=scale_cells, tol=tol, use_raw=use_raw,
             layer=layer, chunk_size=chunk_size, n_jobs=n_jobs, memory_limit_gb=memory_limit_gb, verbose=verbose,
-            name=name,
         )
-    elif not isinstance(model, LogisticClassifier):
-        model = LogisticClassifier.load(model)
+        if levels:
+            model = _train_hierarchy(reference, levels, name=name, **train)
+        else:
+            model = _train(reference, labels, name=name, **train)
+    elif not isinstance(model, (LogisticClassifier, HierarchicalClassifier)):
+        model = _load_model(model)
     if data is not None:
         _annotate(
             data, model, mode=mode, p_thres=p_thres, majority_voting=majority_voting, over_clustering=over_clustering,

@@ -946,7 +946,8 @@ class _ToolsNamespace:
 
     def celltypist(self, data, model=None, **kwargs):
         """Cell-type annotation by CellTypist's method: train on a labelled
-        ``reference``, annotate ``data``, or both; returns the model.
+        ``reference``, annotate ``data``, or both; returns the model (a
+        hierarchy of classifiers for several label columns).
 
         See :func:`crispyx.classify.celltypist`.
         """
