@@ -843,7 +843,9 @@ def umap(
     neighbors_key
         Key in .uns where neighbor information is stored. Default 'neighbors'.
     random_state
-        Random seed for reproducibility.
+        Random seed: the spectral start's noise and the layout's draws. It
+        fixes the embedding only with ``n_jobs=1``; on several threads (the
+        default) the layout's updates race, and two seeded runs differ.
     copy
         If True, return a copy with results. Otherwise modify in place.
     key_added

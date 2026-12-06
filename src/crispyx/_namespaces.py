@@ -904,7 +904,8 @@ class _ToolsNamespace:
         neighbors_key
             Key in .uns for neighbor graph. Default 'neighbors'.
         random_state
-            Random seed.
+            Random seed. It fixes the embedding only with ``n_jobs=1``; on
+            several threads (the default) two seeded runs differ.
         copy
             Return copy with results instead of in-place.
         key_added

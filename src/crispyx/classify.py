@@ -249,7 +249,7 @@ class HierarchicalClassifier:
         holders: dict[str, list[str]] = {}
         for key, model in models.items():
             for cls in model.classes.astype(str):
-                holders.setdefault(cls, []).append(key)
+                holders.setdefault(str(cls), []).append(key)  # str, not np.str_: names print plainly
         for cls, keys_ in holders.items():
             # Once, or also among its own subtypes ("B cells" refined into "B cells", "Memory B cells", ...).
             if len(keys_) > 1 and not (len(keys_) == 2 and keys_.count(cls) == 1):
@@ -267,7 +267,7 @@ class HierarchicalClassifier:
 
         def visit(key: str) -> None:  # preorder: a class, then its subtypes
             columns[key] = []
-            for cls in models[key].classes.astype(str):
+            for cls in map(str, models[key].classes.astype(str)):
                 columns[key].append(len(nodes))
                 nodes.append(cls)
                 parents.append(key)
@@ -907,23 +907,57 @@ def _over_clustering_resolution(n_cells: int) -> int:
     return 30
 
 
-def _neighbour_graph(data, path: Path | None, name: str):
-    """The connectivities and ``uns["neighbors"]`` of the query."""
+def _neighbour_graph(data, path: Path | None, name: str, read: bool = True):
+    """The connectivities and ``uns["neighbors"]`` of the query; with
+    ``read=False``, only checked to be there."""
+    missing = (f"{name}: majority voting needs over_clustering or a neighbour graph in uns['neighbors'] "
+               "(cx.pp.neighbors); CellTypist builds one itself, crispyx does not")
     if path is None:
         if "neighbors" not in data.uns:
-            raise ValueError(f"{name}: majority voting needs over_clustering or a neighbour graph (cx.pp.neighbors)")
+            raise ValueError(missing)
         neighbors = dict(data.uns["neighbors"])
-        return data.obsp[neighbors.get("connectivities_key", "connectivities")], neighbors
+        key = neighbors.get("connectivities_key", "connectivities")
+        if key not in data.obsp:
+            raise ValueError(f"{name}: uns['neighbors'] names obsp[{key!r}], which is not there")
+        return (data.obsp[key], neighbors) if read else None
     from anndata.io import read_elem
 
     with h5py.File(path, "r") as f:
         if "neighbors" not in f.get("uns", {}):
-            raise ValueError(
-                f"{name}: majority voting needs over_clustering or a neighbour graph in uns['neighbors'] "
-                "(cx.pp.neighbors); CellTypist builds one itself, crispyx does not"
-            )
+            raise ValueError(missing)
         neighbors = read_elem(f["uns"]["neighbors"])
-        return read_elem(f["obsp"][neighbors.get("connectivities_key", "connectivities")]), neighbors
+        key = neighbors.get("connectivities_key", "connectivities")
+        if key not in f.get("obsp", {}):
+            raise ValueError(f"{name}: uns['neighbors'] names obsp[{key!r}], which is not there")
+        return (read_elem(f["obsp"][key]), neighbors) if read else None
+
+
+def _check_query(data, *, majority_voting: bool, over_clustering, name: str) -> pd.Series | None:
+    """What annotating ``data`` needs and can be checked without its matrix:
+    that its results can be written, and majority voting's inputs. Run before
+    a reference is trained, so that a fitted model is not lost to them.
+    Returns the over-clusters, if given and used."""
+    if not (isinstance(data, ad.AnnData) and not data.isbacked):
+        target = resolve_path_to_update(data, "obs", has_inplace=False)
+        _close_wrappers_on(target)
+        _check_results_writable(target, None, name, "pass an in-memory AnnData to get them in memory")
+    if not majority_voting:
+        return None
+    obs = _obs_of(data)
+    if len(obs) <= 50:  # CellTypist's rule: too few cells to vote
+        return None
+    if over_clustering is None:
+        from .dimred import _require_igraph
+
+        _require_igraph(f"{name} (majority voting without over_clustering)")
+        in_memory = isinstance(data, ad.AnnData) and not data.isbacked
+        _neighbour_graph(data, None if in_memory else resolve_data_path(data), name, read=False)
+        return None
+    clusters = _column(over_clustering, obs, "over_clustering", name)
+    if clusters.isna().any():
+        raise ValueError(f"{name}: over_clustering has no cluster for {int(clusters.isna().sum()):,} cells; "
+                         "majority voting needs one for every cell")
+    return clusters
 
 
 def _majority_vote(predicted: np.ndarray, clusters: np.ndarray, min_prop: float) -> np.ndarray:
@@ -939,34 +973,25 @@ def _majority_vote(predicted: np.ndarray, clusters: np.ndarray, min_prop: float)
 
 def _annotate(
     data, model: "LogisticClassifier | HierarchicalClassifier", *, mode: str, p_thres: float, majority_voting: bool,
-    over_clustering, min_prop: float, prefix: str, use_raw: bool, layer: str | None, chunk_size: int | None,
+    clusters: pd.Series | None, min_prop: float, prefix: str, use_raw: bool, layer: str | None, chunk_size: int | None,
     n_jobs: int | None, verbose, name: str,
 ) -> None:
     """The annotation half of :func:`celltypist`: decision values streamed in
-    row chunks, labels, majority voting, and the results written to ``data``."""
+    row chunks, labels, majority voting, and the results written to ``data``.
+    :func:`_check_query` has passed (``clusters``: what it returned)."""
     hierarchical = isinstance(model, HierarchicalClassifier)
     models = model.models() if hierarchical else [("", model)]
     in_memory = isinstance(data, ad.AnnData) and not data.isbacked
     if not in_memory:
-        target = resolve_path_to_update(data, "obs", has_inplace=False)
-        _close_wrappers_on(target)
-        _check_results_writable(target, None, name, "pass an in-memory AnnData to get them in memory")
+        _close_wrappers_on(resolve_path_to_update(data, "obs", has_inplace=False))
     with _expression(data, use_raw=use_raw, layer=layer, name=name) as (matrix, obs, var, path):
         if path is not None:
             _messages.print_reading(verbose, name, path)
-        # Majority voting's inputs are checked before the pass over the cells.
-        clusters = graph = None
+        graph = None
         if majority_voting and len(obs) > 50:
-            if over_clustering is None:
-                from .dimred import _require_igraph
-
-                _require_igraph(f"{name} (majority voting without over_clustering)")
+            if clusters is None:
                 graph = _neighbour_graph(data, path, name)
             else:
-                clusters = _column(over_clustering, obs, "over_clustering", name)
-                if clusters.isna().any():
-                    raise ValueError(f"{name}: over_clustering has no cluster for {int(clusters.isna().sum()):,} "
-                                     "cells; majority voting needs one for every cell")
                 clusters = clusters.to_numpy()
         queries = []
         for key, node in models:
@@ -1100,7 +1125,7 @@ def _train_hierarchy(data, columns: list[str], *, name: str, **train) -> Hierarc
             raise ValueError(f"{name}: label {kind!r} falls under {[k or 'the top level' for k in keys]}; a label may "
                              "sit under one class only (rename the others)")
 
-    root = _train(data, columns[0], name=name, **train)
+    root = _train(data, labels[0], name=name, **train)  # the labels that occur, not a categorical's every category
     children = {}
     for cls, (lab, kinds, _) in specs.items():
         if kinds.size == 1:
@@ -1244,9 +1269,10 @@ def celltypist(
         per cell (a Series is matched to the cells by its index); NaN marks a
         cell without a label. The classes are a categorical's categories (one
         without cells gets probability 0), else the sorted labels. A list
-        whose every entry is a column of the reference's ``obs``, coarse to
-        fine, trains a hierarchy (above); a label may sit under one class
-        only, or also under a class of its own name. Every node is
+        (or an Index or array) whose every entry is a column of the
+        reference's ``obs``, coarse to fine, trains a hierarchy (above), of
+        the labels that occur, categorical or not; a label may sit under one
+        class only, or also under a class of its own name. Every node is
         trained with the other arguments (``sample_weight`` scaled to mean 1
         over the node's cells; ``scale_cells="labelled"``: the node's cells).
     C
@@ -1345,9 +1371,16 @@ def celltypist(
         raise ValueError(f"{name}: mode must be one of {_MODES}; received {mode!r}")
     # A list of the reference's obs columns, coarse to fine, trains a hierarchy; other lists are one label per cell.
     levels = None
-    if (reference is not None and isinstance(labels, (list, tuple)) and labels
-            and all(isinstance(c, str) for c in labels) and set(labels) <= set(_obs_of(reference).columns)):
-        levels = list(labels)
+    if reference is not None and isinstance(labels, (list, tuple, pd.Index, np.ndarray)) and len(labels):
+        names = [str(c) for c in labels] if all(isinstance(c, str) for c in labels) else None
+        if names is not None:
+            reference_obs = _obs_of(reference)
+            missing = [c for c in names if c not in reference_obs.columns]
+            if not missing:
+                levels = names
+            elif len(missing) < len(names) and len(names) != len(reference_obs):  # not one label per cell
+                raise ValueError(f"{name}: labels names obs columns of the reference, coarse to fine, but these are "
+                                 f"not columns: {missing[:5]}")
     if levels is not None and len(levels) < 2:
         raise ValueError(f"{name}: a hierarchy needs two or more label columns; give one column as a string")
     if multi_class is None:
@@ -1361,6 +1394,9 @@ def celltypist(
         raise ValueError(f"{name}: scale_cells must be 'labelled' or 'all'; received {scale_cells!r}")
     if not C > 0 or not tol > 0:
         raise ValueError(f"{name}: C and tol must be positive")
+    clusters = None
+    if data is not None:  # before training, so that a fitted model is not lost to the query
+        clusters = _check_query(data, majority_voting=majority_voting, over_clustering=over_clustering, name=name)
     if reference is not None:
         train = dict(
             C=C, max_iter=max_iter, check_expression=check_expression, multi_class=multi_class,
@@ -1375,7 +1411,7 @@ def celltypist(
         model = _load_model(model)
     if data is not None:
         _annotate(
-            data, model, mode=mode, p_thres=p_thres, majority_voting=majority_voting, over_clustering=over_clustering,
+            data, model, mode=mode, p_thres=p_thres, majority_voting=majority_voting, clusters=clusters,
             min_prop=min_prop, prefix=prefix, use_raw=use_raw, layer=layer, chunk_size=chunk_size, n_jobs=n_jobs,
             verbose=verbose, name=name,
         )

@@ -484,6 +484,15 @@ def test_write_helpers_round_trip(tmp_path, slot):
         assert stored["n_comps"] == 10 and stored["method"] == "covariance"
 
 
+def test_uns_text_arrays_are_written_and_other_object_arrays_refused(tmp_path):
+    path = _write(tmp_path / "uns.h5ad", _counts())
+    write_uns_dict_to_h5ad(path, "labels", {"names": np.array(["a", "b"], dtype=object), "codes": ["x", "y"]})
+    stored = ad.read_h5ad(path).uns["labels"]
+    assert list(stored["names"]) == ["a", "b"] and list(stored["codes"]) == ["x", "y"]
+    with pytest.raises(TypeError, match="only when it holds strings"):
+        write_uns_dict_to_h5ad(path, "mixed", {"v": np.array([1, None, 2.5], dtype=object)})
+
+
 def test_pca_fails_before_the_passes_when_the_file_is_open_elsewhere(tmp_path, monkeypatch):
     """The results could not be written while another handle holds the file:
     say so before computing anything, not after."""

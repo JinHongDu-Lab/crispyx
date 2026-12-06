@@ -608,6 +608,9 @@ def write_uns_dict_to_h5ad(path: "str | Path | h5py.File", key: str, data: dict)
                 _write_value(sub, sub_k, sub_v)
         elif isinstance(v, (np.ndarray, list, tuple)):
             arr = np.asarray(v)
+            if arr.dtype.kind == "O" and not all(isinstance(x, str) for x in arr.ravel()):
+                # Text only: numbers or None would come back as the strings "1" or "None".
+                raise TypeError(f"uns[{k!r}]: an object array is written only when it holds strings")
             if arr.dtype.kind in "UO":  # text: anndata's string array, variable-length UTF-8
                 ds = grp.create_dataset(k, data=arr.astype(str).astype(object), dtype=str_dtype)
                 ds.attrs["encoding-type"] = "string-array"

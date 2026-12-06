@@ -402,8 +402,8 @@ def _tree_reference(n=1200, seed=1):
 
 
 def _train_tree(data, **kwargs):
-    return cx.tl.celltypist(None, reference=data, labels=["level1", "level2", "level3"],
-                            **{"tol": 1e-10, "max_iter": 10000, "verbose": False, **kwargs})
+    return cx.tl.celltypist(None, reference=data, **{"labels": ["level1", "level2", "level3"], "tol": 1e-10,
+                                                     "max_iter": 10000, "verbose": False, **kwargs})
 
 
 @pytest.fixture(scope="module")
@@ -718,3 +718,47 @@ def test_fewer_threads_for_memory_warns(reference_path, monkeypatch):
     monkeypatch.setattr(classify, "_BUFFER_FRACTION", 1e-12)
     with pytest.warns(UserWarning, match="training on 1 of 2 threads"):
         _train(reference_path, max_iter=5, n_jobs=2)
+
+
+# --- third review -------------------------------------------------------------
+
+
+def test_hierarchy_of_categoricals_with_unused_categories(tree):
+    """The root is trained on the labels that occur, as every other node."""
+    adata, model = tree
+    shared = pd.CategoricalDtype(sorted({*LEVEL1, *LEVEL2, *LEAVES, "unused"}))
+    cat = adata.copy()
+    for column in ("level1", "level2", "level3"):
+        cat.obs[column] = cat.obs[column].astype(shared)
+    again = _train_tree(cat)
+    np.testing.assert_array_equal(again.classes, model.classes)
+    np.testing.assert_array_equal(again.root.classes, model.root.classes)
+
+
+def test_query_checks_run_before_training(reference_path, monkeypatch):
+    """A fitted model is not lost to a query that cannot be annotated."""
+    def no_training(*args, **kwargs):
+        raise AssertionError("trained before the query was checked")
+
+    monkeypatch.setattr(classify, "_train", no_training)
+    query = ad.read_h5ad(reference_path)
+    with pytest.raises(ValueError, match="neighbour graph"):
+        cx.tl.celltypist(query, reference=reference_path, labels="cell_type", majority_voting=True, verbose=False)
+    query.obs["cluster"] = np.where(np.arange(query.n_obs) < 10, None, "k")
+    with pytest.raises(ValueError, match="no cluster for 10 cells"):
+        cx.tl.celltypist(query, reference=reference_path, labels="cell_type", majority_voting=True,
+                         over_clustering="cluster", verbose=False)
+
+
+def test_label_columns_as_an_index_and_a_misspelt_one(tree):
+    adata, _ = tree
+    again = _train_tree(adata, labels=pd.Index(["level1", "level2", "level3"]), max_iter=5)
+    assert isinstance(again, classify.HierarchicalClassifier)
+    with pytest.raises(ValueError, match=r"not columns: \['levl2'\]"):
+        _train_tree(adata, labels=["level1", "levl2"], max_iter=5)
+
+
+def test_hierarchy_errors_print_plain_names(tree):
+    _, model = tree
+    with pytest.raises(ValueError, match=r"class 'a1' is in the models of \['a', 'c'\]"):
+        classify.HierarchicalClassifier(model.root, {**model.children, "c": model.children["a"]})
