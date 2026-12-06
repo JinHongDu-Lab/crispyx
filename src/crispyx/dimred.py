@@ -887,8 +887,10 @@ def umap(
     representation the graph was built on, which crispyx solves itself:
     the same eigenvectors to solver tolerance, in a fraction of the time
     and memory (49 s and 1.3 GB against 8 min and 10 GB at 1.15M cells).
-    The layout amplifies the start's last digits, so ``n_jobs=1`` gives an
-    embedding as faithful to the graph as Scanpy's, not Scanpy's to the bit
+    The start draws from ``random_state`` what umap-learn's draws, so the
+    layout's random stream is Scanpy's; but the layout amplifies the start's
+    last digits, so ``n_jobs=1`` gives an embedding as faithful to the
+    graph as Scanpy's, not Scanpy's to the bit
     (a graph in several pieces, which keeps umap-learn's start, does). When the representation is no longer in ``obsm`` (or is ``X``
     of a file) the start is random, where Scanpy reads ``X`` or computes a
     PCA. The neighbor graph must be computed first using cx.pp.neighbors().
@@ -1074,6 +1076,9 @@ def _spectral_start(connectivities, representation, n_components: int, n_epochs:
     else:
         graph = graph.tocsr().astype(np.float64)
         scale = sparse.diags(1.0 / np.sqrt(np.asarray(graph.sum(axis=0)).ravel()))
+        # umap-learn draws its eigensolver's starting block (unused by its eigsh) before
+        # solving: drawn here too, so the layout's seeded stream stays umap-learn's.
+        rng.normal(size=(n_obs, n_components + 1))
         try:
             values, vectors = eigsh(scale @ graph @ scale, n_components + 1, which="LA",
                                     tol=1e-8, v0=np.ones(n_obs), maxiter=5 * n_obs)
@@ -1441,10 +1446,7 @@ def leiden(
     random_state
         Random seed.
     """
-    try:
-        import igraph  # noqa: F401
-    except ImportError as err:
-        raise ImportError("cx.tl.leiden needs igraph: pip install 'crispyx[leiden]'") from err
+    _require_igraph("cx.tl.leiden")
     from anndata.io import read_elem
 
     path = resolve_path_to_update(data, "obs", has_inplace=False)
@@ -1468,6 +1470,14 @@ def leiden(
     obs[key_added] = labels
     write_obs(path, obs)
     write_uns_dict_to_h5ad(path, key_added, params)
+
+
+def _require_igraph(what: str) -> None:
+    """Raise crispyx's install hint when ``igraph`` (Leiden's) is missing."""
+    try:
+        import igraph  # noqa: F401
+    except ImportError as err:
+        raise ImportError(f"{what} needs igraph: pip install 'crispyx[leiden]'") from err
 
 
 def _leiden_on_graph(

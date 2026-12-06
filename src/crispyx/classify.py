@@ -29,6 +29,7 @@ from typing import Iterator, Sequence
 
 import anndata as ad
 import h5py
+import numba
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
@@ -80,6 +81,12 @@ _MODES = ("best match", "prob match")
 _MULTI_CLASS = ("ovr", "multinomial")
 
 
+def _save_npz(path: str | Path, arrays: dict[str, np.ndarray]) -> None:
+    """``np.savez`` to ``path`` as named: given a name, NumPy would append ``.npz``."""
+    with open(path, "wb") as handle:
+        np.savez(handle, **arrays)
+
+
 @dataclass(frozen=True, eq=False)
 class LogisticClassifier:
     """A cell-type classifier, as :func:`celltypist` returns it.
@@ -123,8 +130,9 @@ class LogisticClassifier:
     version: str
 
     def save(self, path: str | Path) -> None:
-        """Write the model to ``path`` (``.npz``, no pickle)."""
-        np.savez(path, **self._arrays())
+        """Write the model to ``path``, under that exact name (``.npz``
+        format, no pickle)."""
+        _save_npz(path, self._arrays())
 
     @classmethod
     def load(cls, path: str | Path) -> "LogisticClassifier":
@@ -305,12 +313,13 @@ class HierarchicalClassifier:
         return [(key, self.root if key == "" else self.children[key]) for key in self._keys]
 
     def save(self, path: str | Path) -> None:
-        """Write the hierarchy to ``path`` (one ``.npz``, no pickle)."""
+        """Write the hierarchy to ``path``, under that exact name (one file
+        in ``.npz`` format, no pickle)."""
         arrays = {"refines": np.array(self._keys, dtype=str),
                   "levels": np.array([self._node_level[self._columns[key][0]] for key in self._keys], dtype=np.int64)}
         for i, (_, model) in enumerate(self.models()):
             arrays.update(model._arrays(f"m{i}_"))
-        np.savez(path, **arrays)
+        _save_npz(path, arrays)
 
     @classmethod
     def load(cls, path: str | Path) -> "HierarchicalClassifier":
@@ -446,16 +455,22 @@ def _row_chunks(matrix, chunk_size: int | None, label: str, verbose) -> Iterator
 
 
 def _column(values, frame: pd.DataFrame, what: str, name: str) -> pd.Series:
-    """``frame[values]`` when ``values`` names a column, else ``values`` as a
-    Series aligned with ``frame``'s rows."""
+    """``frame[values]`` when ``values`` names a column; a Series matched to
+    ``frame``'s rows by its index; else one value per row, in order. A
+    categorical keeps its categories."""
     if isinstance(values, str):
         if values not in frame.columns:
             raise KeyError(f"{name}: {what} {values!r} is not a column")
         return frame[values]
-    values = pd.Series(np.asarray(values), index=frame.index) if not isinstance(values, pd.Series) else values
+    if isinstance(values, pd.Series):
+        if values.index.has_duplicates or not frame.index.isin(values.index).all():
+            raise ValueError(f"{name}: {what} is a Series whose index does not name every row once; a Series is "
+                             "matched to the rows by its index (pass .to_numpy() to match them in order)")
+        return values.reindex(frame.index)
+    values = values if isinstance(values, pd.Categorical) else np.asarray(values)
     if len(values) != len(frame):
         raise ValueError(f"{name}: {what} has {len(values)} entries for {len(frame)} rows")
-    return pd.Series(values.to_numpy(), index=frame.index)
+    return pd.Series(values, index=frame.index)
 
 
 def _label_codes(labels, obs: pd.DataFrame, name: str) -> tuple[np.ndarray, np.ndarray]:
@@ -788,6 +803,9 @@ def _objective(rows: _Rows, y, w, mean, sd, C, multinomial, threads):
             buffers[n_classes] = (np.zeros((threads, n_genes, n_classes)), np.zeros((threads, n_classes)),
                                   np.zeros((threads, n_classes)))
         G, gb, losses = buffers[n_classes]
+        # numba's thread count belongs to the calling thread; a one-vs-rest
+        # round is evaluated on whichever run's thread completes it.
+        numba.set_num_threads(threads)
         V = np.ascontiguousarray(W / sd[:, None])
         b = c - centre @ W
         G.fill(0.0)
@@ -927,6 +945,20 @@ def _annotate(
     with _expression(data, use_raw=use_raw, layer=layer, name=name) as (matrix, obs, var, path):
         if path is not None:
             _messages.print_reading(verbose, name, path)
+        # Majority voting's inputs are checked before the pass over the cells.
+        clusters = graph = None
+        if majority_voting and len(obs) > 50:
+            if over_clustering is None:
+                from .dimred import _require_igraph
+
+                _require_igraph(f"{name} (majority voting without over_clustering)")
+                graph = _neighbour_graph(data, path, name)
+            else:
+                clusters = _column(over_clustering, obs, "over_clustering", name)
+                if clusters.isna().any():
+                    raise ValueError(f"{name}: over_clustering has no cluster for {int(clusters.isna().sum()):,} "
+                                     "cells; majority voting needs one for every cell")
+                clusters = clusters.to_numpy()
         queries = []
         for key, node in models:
             if node.classes.size == 1:  # a class renamed: probability 1, nothing to read
@@ -967,15 +999,12 @@ def _annotate(
         if len(obs) <= 50:
             _messages.warn(name, "majority voting is skipped for 50 cells or fewer, as in CellTypist")
         else:
-            if over_clustering is None:
+            if clusters is None:
                 from .dimred import _leiden_on_graph
 
-                graph, neighbors = _neighbour_graph(data, path, name)
-                clusters, _ = _leiden_on_graph(graph, neighbors, _over_clustering_resolution(len(obs)),
+                clusters, _ = _leiden_on_graph(*graph, _over_clustering_resolution(len(obs)),
                                                key_added="over_clustering")
                 clusters = np.asarray(clusters)
-            else:
-                clusters = _column(over_clustering, obs, "over_clustering", name).to_numpy()
             table["over_clustering"] = clusters
             table["majority_voting"] = _majority_vote(table["predicted_labels"].to_numpy(), clusters, min_prop)
     table["conf_score"] = probability.max(axis=1)
@@ -995,18 +1024,25 @@ def _annotate(
         params.update(nodes=model._nodes, parents=model._parents, levels=model._node_level)
     if in_memory:
         for column in table.columns:
-            data.obs[column] = table[column].to_numpy()
+            data.obs[column] = table[column].array  # in order, categoricals kept
         data.obsm[f"{prefix}celltypist_probability"] = probability
         data.uns[f"{prefix}celltypist"] = params
         return
     full = load_obs(path)
     for column in table.columns:
-        full[column] = table[column].to_numpy()
+        full[column] = table[column].array
     _close_wrappers_on(path)
     with h5py.File(path, "r+") as dst:  # one session: the results land together
         write_obsm_to_h5ad(dst, f"{prefix}celltypist_probability", probability)
         write_uns_dict_to_h5ad(dst, f"{prefix}celltypist", params)
         _swap_dataframe(dst, "obs", full, unit="cells")
+
+
+def _obs_of(data) -> pd.DataFrame:
+    """``obs`` of an AnnData or of the h5ad file behind one, without reading its matrix."""
+    if isinstance(data, ad.AnnData) and not data.isbacked:
+        return data.obs
+    return load_obs(resolve_data_path(data))
 
 
 def _train_hierarchy(data, columns: list[str], *, name: str, **train) -> HierarchicalClassifier:
@@ -1015,20 +1051,18 @@ def _train_hierarchy(data, columns: list[str], *, name: str, **train) -> Hierarc
     hold another label, a model of those labels on its cells (its cells
     without a label there left out), or, for one label, a one-class model:
     the class renamed, with its probability."""
-    with _expression(data, use_raw=train["use_raw"], layer=train["layer"], name=name) as (_, obs, _, _):
-        index = obs.index
-        labels = []
-        for column in columns:
-            values = _column(column, obs, "labels", name)
-            labels.append(np.where(values.isna().to_numpy(), None, values.astype(str).to_numpy()).astype(object))
+    obs = _obs_of(data)
+    index = obs.index
+    labels = []
+    for column in columns:
+        values = _column(column, obs, "labels", name)
+        labels.append(np.where(values.isna().to_numpy(), None, values.astype(str).to_numpy()).astype(object))
     specs: dict[str, tuple[np.ndarray, np.ndarray, int]] = {}  # class -> (its subtypes' labels, the subtypes, level)
 
     def split(cls: str, cells: np.ndarray, at: int) -> None:
         for d in range(at + 1, len(columns)):
             kinds = np.unique(labels[d][cells & pd.notna(labels[d])].astype(str))
-            if kinds.size == 0:
-                return
-            if kinds.size == 1 and kinds[0] == cls:  # the same label: not refined at this level
+            if kinds.size == 0 or (kinds.size == 1 and kinds[0] == cls):  # no label, or its own: look finer
                 continue
             if cls in specs:
                 raise ValueError(f"{name}: {cls!r} is refined at two levels under the same name; rename it at one")
@@ -1191,11 +1225,12 @@ def celltypist(
         or an in-memory AnnData.
     labels
         With ``reference``: its ``obs`` column of cell types, or one label
-        per cell (an array or Series); NaN marks a cell without a label. The
-        classes are a categorical's categories (one without cells gets
-        probability 0), else the sorted labels. A list of ``obs`` columns,
-        coarse to fine, trains a hierarchy (above); a label may sit under one
-        class only, or also under a class of its own name. Every node is
+        per cell (a Series is matched to the cells by its index); NaN marks a
+        cell without a label. The classes are a categorical's categories (one
+        without cells gets probability 0), else the sorted labels. A list
+        whose every entry is a column of the reference's ``obs``, coarse to
+        fine, trains a hierarchy (above); a label may sit under one class
+        only, or also under a class of its own name. Every node is
         trained with the other arguments (``sample_weight`` scaled to mean 1
         over the node's cells; ``scale_cells="labelled"``: the node's cells).
     C
@@ -1290,8 +1325,11 @@ def celltypist(
         raise ValueError(f"{name}: nothing to do without data or reference")
     if mode not in _MODES:
         raise ValueError(f"{name}: mode must be one of {_MODES}; received {mode!r}")
-    # A list of column names, coarse to fine, trains a hierarchy.
-    levels = list(labels) if isinstance(labels, (list, tuple)) and all(isinstance(c, str) for c in labels) else None
+    # A list of the reference's obs columns, coarse to fine, trains a hierarchy; other lists are one label per cell.
+    levels = None
+    if (reference is not None and isinstance(labels, (list, tuple)) and labels
+            and all(isinstance(c, str) for c in labels) and set(labels) <= set(_obs_of(reference).columns)):
+        levels = list(labels)
     if levels is not None and len(levels) < 2:
         raise ValueError(f"{name}: a hierarchy needs two or more label columns; give one column as a string")
     if multi_class is None:

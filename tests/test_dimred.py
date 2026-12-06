@@ -835,9 +835,13 @@ def test_spectral_start_is_umap_learns():
     graph = adata.obsp["connectivities"].tocoo()
     graph.data[graph.data < graph.data.max() / 200] = 0
     graph.eliminate_zeros()
-    expected = spectral_layout(pcs, graph, 2, np.random.RandomState(0))
-    start = _spectral_start(adata.obsp["connectivities"], pcs, 2, 200, np.random.RandomState(0), {})
+    from umap.umap_ import noisy_scale_coords
+
+    theirs, ours = np.random.RandomState(0), np.random.RandomState(0)
+    expected = noisy_scale_coords(spectral_layout(pcs, graph, 2, theirs), theirs, max_coord=10, noise=0.0001)
+    start = _spectral_start(adata.obsp["connectivities"], pcs, 2, 200, ours, {})
     assert np.degrees(subspace_angles(expected, start)).max() < 0.1
+    np.testing.assert_array_equal(ours.random_sample(5), theirs.random_sample(5))  # the layout's stream
 
 
 def test_umap_takes_the_graph_as_scanpy_would(tmp_path, monkeypatch):

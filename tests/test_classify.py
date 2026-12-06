@@ -563,3 +563,104 @@ def test_hierarchy_rejects_what_is_not_a_tree(tree):
         cx.tl.celltypist(None, reference=bad, labels=["level1", "level2"], verbose=False)
     with pytest.raises(ValueError, match="two or more"):
         cx.tl.celltypist(None, reference=adata, labels=["level1"], verbose=False)
+
+
+def test_hierarchy_looks_past_a_level_without_labels(tree):
+    """A class whose cells have no label at a middle column is refined at the
+    next column that has them."""
+    adata, _ = tree
+    gap = adata.copy()
+    gap.obs["level2"] = np.where(gap.obs["level1"] == "c", None, gap.obs["level2"])
+    model = _train_tree(gap, max_iter=200)
+    assert model.levels["c"] == 3 and set(model.children["c"].classes) == {"c1", "c2"}
+
+
+def test_hierarchy_reads_only_the_obs_of_the_reference(tree, monkeypatch):
+    adata, _ = tree
+    reads, expression = [], classify._expression
+    monkeypatch.setattr(classify, "_expression", lambda *a, **k: reads.append(1) or expression(*a, **k))
+    model = _train_tree(adata, max_iter=50)
+    assert len(reads) == sum(m.classes.size > 1 for _, m in model.models())  # one per trained model
+
+
+# --- review fixes -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("multi_class", ["ovr", "multinomial"])
+def test_training_runs_on_n_jobs_threads_in_every_thread(reference_path, monkeypatch, multi_class):
+    """numba's thread count is per Python thread: one-vs-rest evaluates on
+    the runs' threads, which must use n_jobs too."""
+    import numba
+
+    if numba.config.NUMBA_NUM_THREADS < 3:
+        pytest.skip("needs three numba threads")
+    seen, kernel = [], classify._logistic_loss_grad
+    monkeypatch.setattr(classify, "_logistic_loss_grad", lambda *a: seen.append(numba.get_num_threads()) or kernel(*a))
+    _train(reference_path, max_iter=5, n_jobs=2, multi_class=multi_class)
+    assert seen and set(seen) == {2}
+
+
+def test_per_cell_labels_as_a_list(reference_path):
+    adata = ad.read_h5ad(reference_path)
+    by_list = cx.tl.celltypist(None, reference=adata, labels=adata.obs["cell_type"].astype(str).tolist(),
+                               max_iter=20, verbose=False)
+    by_column = _train(adata, max_iter=20, tol=1e-4)
+    np.testing.assert_array_equal(by_list.coef_, by_column.coef_)
+
+
+def test_a_series_is_matched_by_its_index_and_keeps_its_categories(reference_path):
+    adata = ad.read_h5ad(reference_path)
+    by_column = _train(adata, max_iter=20, tol=1e-4)
+    shuffled = adata.obs["cell_type"].sample(frac=1.0, random_state=0)
+    by_series = cx.tl.celltypist(None, reference=adata, labels=shuffled, max_iter=20, verbose=False)
+    np.testing.assert_array_equal(by_series.coef_, by_column.coef_)
+    with pytest.raises(ValueError, match="index"):
+        cx.tl.celltypist(None, reference=adata, labels=shuffled.reset_index(drop=True), verbose=False)
+    wider = adata.obs["cell_type"].cat.add_categories(["z"])
+    model = cx.tl.celltypist(None, reference=adata, labels=wider, max_iter=20, verbose=False)
+    assert list(model.classes) == [*CLASSES, "z"]
+    assert (model.predict_proba(adata.X, adata.var_names)[:, -1] == 0).all()
+
+
+def test_majority_voting_refuses_cells_without_a_cluster(reference_path):
+    model = _train(reference_path, max_iter=20)
+    adata = ad.read_h5ad(reference_path)
+    adata.obs["cluster"] = np.where(np.arange(adata.n_obs) < 10, None, "k")
+    with pytest.raises(ValueError, match="no cluster for 10 cells"):
+        cx.tl.celltypist(adata, model, majority_voting=True, over_clustering="cluster", verbose=False)
+    assert "predicted_labels" not in adata.obs
+
+
+def test_majority_voting_without_igraph_says_how_to_install_it(reference_path, monkeypatch):
+    import sys
+
+    model = _train(reference_path, max_iter=20)
+    monkeypatch.setitem(sys.modules, "igraph", None)
+    with pytest.raises(ImportError, match=r"crispyx\[leiden\]"):
+        cx.tl.celltypist(reference_path, model, majority_voting=True, verbose=False)
+
+
+def test_labels_are_written_as_categories(reference_path, tmp_path):
+    model = _train(reference_path, max_iter=20)
+    adata = ad.read_h5ad(reference_path)
+    adata.obs["cluster"] = np.repeat(np.arange(9), 100).astype(str)
+    cx.tl.celltypist(adata, model, majority_voting=True, over_clustering="cluster", verbose=False)
+    path = tmp_path / "query.h5ad"
+    ad.read_h5ad(reference_path).write(path)
+    cx.tl.celltypist(path, model, verbose=False)
+    for obs, columns in ((adata.obs, ("predicted_labels", "over_clustering", "majority_voting")),
+                         (ad.read_h5ad(path).obs, ("predicted_labels",))):
+        assert all(isinstance(obs[c].dtype, pd.CategoricalDtype) for c in columns)
+        assert obs["conf_score"].dtype == np.float64
+
+
+def test_a_model_saved_under_any_name_loads_from_it(reference_path, tree, tmp_path):
+    model = _train(reference_path, max_iter=20)
+    model.save(tmp_path / "model")
+    assert not (tmp_path / "model.npz").exists()
+    np.testing.assert_array_equal(classify.LogisticClassifier.load(tmp_path / "model").coef_, model.coef_)
+    _, hierarchy = tree
+    hierarchy.save(tmp_path / "tree")
+    query = ad.read_h5ad(reference_path)
+    query.obs = pd.DataFrame(index=query.obs_names)
+    assert isinstance(cx.tl.celltypist(query, tmp_path / "tree", verbose=False), classify.HierarchicalClassifier)
