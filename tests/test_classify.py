@@ -798,6 +798,66 @@ def test_a_refined_label_under_two_classes_is_named_as_such(tree):
         _train_tree(shared, max_iter=5)
 
 
+def test_repeated_gene_names_are_refused_where_they_are_ambiguous(reference_path):
+    adata = ad.read_h5ad(reference_path)
+    names = adata.var_names.to_numpy().copy()
+    names[1] = names[0]
+    repeated = adata.copy()
+    repeated.var_names = names
+    with pytest.raises(ValueError, match=r"repeat among the genes kept \(\['g0'\]\)"):
+        _train(repeated, max_iter=5)
+    keep = np.ones(adata.n_vars, bool)
+    keep[1] = False
+    _train(repeated, mask_var=keep, max_iter=5)  # one copy left out: trains
+
+    model = _train(adata, max_iter=20)
+    other = adata.var_names.to_numpy().copy()
+    other[-1] = other[-2] = "not_a_model_gene"  # g38 left out, g39 (no counts) never in the model
+    query = adata.copy()
+    query.var_names = other
+    expected = model.predict_proba(adata[:, :-2].X, adata.var_names[:-2])
+    np.testing.assert_allclose(model.predict_proba(query.X, query.var_names), expected)
+    with pytest.raises(ValueError, match=r"var_names repeat for model genes \(\['g0'\]\)"):
+        model.predict(repeated.X, repeated.var_names)
+    twice = dataclasses.replace(model, genes=np.where(model.genes == "g1", "g0", model.genes))
+    with pytest.raises(ValueError, match="the model's genes repeat"):
+        twice.predict(adata.X, adata.var_names)
+
+
+def test_a_per_cell_list_of_column_names_is_labels(reference_path):
+    adata = ad.read_h5ad(reference_path)
+    for kind in CLASSES:
+        adata.obs[kind] = adata.obs["cell_type"] == kind  # indicator columns named as the types
+    model = cx.tl.celltypist(None, reference=adata, labels=list(adata.obs["cell_type"]), max_iter=20, verbose=False)
+    assert isinstance(model, classify.LogisticClassifier)
+    np.testing.assert_array_equal(model.classes, CLASSES)
+
+
+def test_a_hierarchy_with_one_class_at_the_top(tree):
+    adata, model = tree
+    one = adata.copy()
+    one.obs.insert(0, "level0", "all")
+    deeper = _train_tree(one, labels=["level0", "level1", "level2", "level3"])
+    assert list(deeper.root.classes) == ["all"] and deeper.levels["all"] == 2
+    np.testing.assert_array_equal(deeper.classes, model.classes)
+    np.testing.assert_allclose(deeper.predict_proba(adata.X, adata.var_names),
+                               model.predict_proba(adata.X, adata.var_names), atol=1e-12)
+    query = adata.copy()
+    cx.tl.celltypist(query, deeper, verbose=False)
+    assert (query.obs["predicted_labels_level1"] == "all").all()
+    assert (query.obs["predicted_labels"] == model.predict(adata.X, adata.var_names)).all()
+
+
+def test_the_users_over_clustering_column_is_left_as_it_is(tree):
+    adata, model = tree
+    query = adata.copy()
+    query.obs["over_clustering"] = np.repeat(np.arange(12), 100)
+    cx.tl.celltypist(query, model, majority_voting=True, over_clustering="over_clustering", verbose=False)
+    assert query.obs["over_clustering"].dtype == np.int64 and "majority_voting" in query.obs
+    cx.tl.celltypist(query, model, verbose=False)
+    assert "over_clustering" in query.obs and "majority_voting" not in query.obs
+
+
 def test_hierarchy_errors_print_plain_names(tree):
     _, model = tree
     with pytest.raises(ValueError, match=r"class 'a1' is in the models of \['a', 'c'\]"):

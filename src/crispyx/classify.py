@@ -389,13 +389,21 @@ class _QueryPlan:
     values are ``b + Σ min(x, cap) V`` over the stored entries."""
 
     def __init__(self, model: LogisticClassifier, var_names: pd.Index, name: str):
-        var_names = var_names.astype(str)
-        if var_names.has_duplicates:
-            raise ValueError(f"{name}: var_names repeat; genes are matched to the model's by name")
-        position = var_names.get_indexer(model.genes.astype(str))
+        var_names, genes = var_names.astype(str), pd.Index(model.genes.astype(str))
+        if genes.has_duplicates:
+            raise ValueError(f"{name}: the model's genes repeat ({sorted(set(genes[genes.duplicated()]))[:5]}); "
+                             "each must have one coefficient per class")
+        repeated = var_names.duplicated(keep=False)
+        ambiguous = sorted(set(var_names[repeated & var_names.isin(genes)]))
+        if ambiguous:  # repeats of other genes are never read
+            raise ValueError(f"{name}: var_names repeat for model genes ({ambiguous[:5]}); genes are matched to the "
+                             "model's by name")
+        unique_columns = np.flatnonzero(~repeated)
+        position = pd.Index(var_names[~repeated]).get_indexer(genes)
         found = position >= 0
         if not found.any():
             raise ValueError(f"{name}: none of the model's {model.genes.size} genes is in var_names")
+        position = np.where(found, unique_columns[np.maximum(position, 0)], -1)
         self.n_missing = int((~found).sum())
         self.col_map = np.full(var_names.size, -1, dtype=np.int64)
         self.col_map[position[found]] = np.flatnonzero(found)
@@ -670,6 +678,12 @@ def _train(
         if not (np.isfinite(sums).all() and np.isfinite(squares).all()):
             raise ValueError(f"{name}: the expression holds NaN or infinite values")
         kept = genes & (squares[0] > 0)  # CellTypist drops genes without counts
+        repeated = var.index[kept].astype(str)
+        repeated = sorted(set(repeated[repeated.duplicated()]))
+        if repeated:  # a query gene would match one copy and not the other
+            raise ValueError(f"{name}: var_names repeat among the genes kept ({repeated[:5]}); genes are matched to a "
+                             "query's by name, so make them unique (adata.var_names_make_unique()) or leave the "
+                             "copies out with mask_var")
         n_genes, n_classes = int(kept.sum()), int(present.size)
         mean_all, sd_all = _scale(sums[0], squares[0], int(n_scale[0]))
         mean, sd = mean_all[kept], sd_all[kept]
@@ -1055,6 +1069,8 @@ def _annotate(
         if column.startswith(("predicted_labels", "over_clustering", "majority_voting")):
             table[column] = table[column].astype(str).astype("category")
     table.columns = [f"{prefix}{column}" for column in table.columns]
+    if users_column in table.columns:  # the over-clusters given are the results' column: left as they are
+        table = table.drop(columns=users_column)
     probability = probability.astype(np.float32)
     _messages.print_done(verbose, name, f"{len(table):,} cells, {table[f'{prefix}predicted_labels'].nunique()} labels")
     params = {"classes": model.classes.astype(str), "multi_class": "multinomial" if hierarchical else model.multi_class,
@@ -1158,13 +1174,15 @@ def _train_hierarchy(data, columns: list[str], *, name: str, **train) -> Hierarc
             raise ValueError(f"{name}: label {kind!r} falls under {[k or 'the top level' for k in keys]}; a label may "
                              "sit under one class only (rename the others)")
 
-    root = _train(data, labels[0], name=name, **train)  # the labels that occur, not a categorical's every category
-    children = {}
-    for cls, (lab, kinds, _) in specs.items():
-        if kinds.size == 1:
-            children[cls] = _one_class(str(kinds[0]), root)
-        else:
-            children[cls] = _train(data, lab, name=f"{name} (subtypes of {cls!r})", **train)  # in row order
+    trained = {cls: _train(data, lab, name=f"{name} (subtypes of {cls!r})", **train)  # in row order
+               for cls, (lab, kinds, _) in specs.items() if kinds.size > 1}
+    if root_classes.size == 1 and trained:  # one class at the top ("Immune"): a model of it, probability 1
+        root = _one_class(str(root_classes[0]), next(iter(trained.values())))
+    else:  # the labels that occur, not a categorical's every category
+        root = _train(data, labels[0], name=name, **train)
+    like = root if root.classes.size > 1 else next(iter(trained.values()))
+    children = {cls: trained[cls] if cls in trained else _one_class(str(kinds[0]), like)
+                for cls, (_, kinds, _) in specs.items()}
     return HierarchicalClassifier(root, children, {cls: level for cls, (_, _, level) in specs.items()})
 
 
@@ -1302,10 +1320,11 @@ def celltypist(
         per cell (a Series is matched to the cells by its index); NaN marks a
         cell without a label. The classes are a categorical's categories (one
         without cells gets probability 0), else the sorted labels. A list
-        (or an Index or array) whose every entry is a column of the
-        reference's ``obs``, coarse to fine, trains a hierarchy (above), of
-        the labels that occur, categorical or not; a label may sit under one
-        class only, or also under a class of its own name. Every node is
+        (or an Index or array) of columns of the reference's ``obs``, each
+        once and fewer than the cells, coarse to fine, trains a hierarchy
+        (above), of the labels that occur, categorical or not; the coarsest
+        may hold one class. A label may sit under one class only, or also
+        under a class of its own name. Every node is
         trained with the other arguments (``sample_weight`` scaled to mean 1
         over the node's cells; ``scale_cells="labelled"``: the node's cells).
     C
@@ -1413,7 +1432,7 @@ def celltypist(
         if names is not None:
             reference_obs = _obs_of(reference)
             missing = [c for c in names if c not in reference_obs.columns]
-            if not missing:
+            if not missing and len(set(names)) == len(names) < len(reference_obs):  # not one label per cell
                 levels = names
             elif len(missing) < len(names) and len(names) != len(reference_obs):  # not one label per cell
                 raise ValueError(f"{name}: labels names obs columns of the reference, coarse to fine, but these are "
