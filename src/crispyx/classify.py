@@ -697,6 +697,8 @@ def _train_once(
         train = codes >= 0
         n_train = int(train.sum())
         present = np.unique(codes[train])
+        if fixed is not None and anchored:  # the model's trained classes too, without cells: held by the anchor
+            present = np.union1d(present, np.flatnonzero(np.isfinite(fixed.intercept_)))
         if present.size < 2:
             raise ValueError(f"{name}: the labelled cells hold {present.size} class(es); a classifier needs two")
         weights = _sample_weights(sample_weight, obs, train, name)
@@ -819,7 +821,7 @@ def _train_once(
     n_all = classes.size
     coef_all = np.zeros((n_all, n_genes))
     intercept_all = np.full(n_all, -np.inf)
-    if fixed is not None:  # a class without cells here keeps the model's coefficients
+    if fixed is not None:  # a class not fitted here (without cells, not anchored) keeps the model's coefficients
         coef_all[:fixed.classes.size], intercept_all[:fixed.classes.size] = fixed.coef_, fixed.intercept_
     coef_all[present] = coef.T
     intercept_all[present] = intercept
@@ -1693,7 +1695,10 @@ def refit(
         refitted node by node: refit its models.
     reference, labels
         The cells and their labels, as for :func:`celltypist` (one column).
-        A class with no cell here keeps the model's coefficients.
+        With ``anchor``, a class of the model with no cell here is fitted
+        too, as a class these cells are not: held near the model, it gives
+        way only where they would be taken for it. Without, it keeps the
+        model's coefficients (a penalty toward 0 would erase it).
     anchor
         ``True``: the penalty pulls toward the model's coefficients, not
         toward 0 (``‖coef - model.coef_‖²``, a prior centred on the model),

@@ -49,6 +49,9 @@ Key features
   detected guide join them?
 - **Dimension reduction** — streaming PCA sized from ``memory_limit_gb``;
   KNN and UMAP on the embedding
+- **Cell-type annotation** — CellTypist's method, trained on the sparse
+  matrix in parallel or from disk; its published models; hierarchies of
+  types; a model refitted on a few labelled cells of a new study
 - **Scanpy-compatible API** — familiar namespaces and plotting helpers
 - **HPC-ready** — resume/checkpoint, configurable memory limits, Docker
   and Singularity
@@ -87,6 +90,7 @@ Key features
    notebooks/residual_effects_targeted_feng
    notebooks/stratified_wilcoxon_tutorial
    notebooks/batch_statistics_tutorial
+   notebooks/cell_type_annotation
 
 .. toctree::
    :maxdepth: 2

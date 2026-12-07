@@ -190,7 +190,8 @@ pickle (:meth:`~crispyx.classify.LogisticClassifier.from_celltypist`). Cell
 types at several levels are annotated by a tree of classifiers, the coarse
 call gating the fine one; a model is refitted on a few cells of a new study
 from where it stands (:func:`~crispyx.classify.refit`). Both are crispyx
-additions (CellTypist trains one flat model per level, from scratch).
+additions (CellTypist trains one flat model per level, from scratch). The
+:doc:`notebooks/cell_type_annotation` tutorial runs each of these.
 
 .. automodule:: crispyx.classify
    :members: celltypist, refit, LogisticClassifier, HierarchicalClassifier

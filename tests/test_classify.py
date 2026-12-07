@@ -965,6 +965,14 @@ def test_refit(reference_path):
     np.testing.assert_array_equal(new.mean, model.mean)
     assert np.abs(new.coef_[:4] - model.coef_).max() < 0.5 * np.abs(model.coef_).max()
     assert (new.predict(few.X[:30], few.var_names) == "e").mean() > 0.9
+    # anchored, a known class without cells is fitted too (these cells are not it); unanchored, it is kept
+    only_e = few[:30].copy()
+    only_e.obs["cell_type"] = "e"
+    only_e.obs.loc[only_e.obs_names[:5], "cell_type"] = CLASSES[0]
+    moved = cx.tl.celltypist_refit(model, only_e, "cell_type", check_expression=False, verbose=False)
+    kept = cx.tl.celltypist_refit(model, only_e, "cell_type", anchor=False, check_expression=False, verbose=False)
+    assert not np.array_equal(moved.coef_[1:4], model.coef_[1:4])
+    np.testing.assert_array_equal(kept.coef_[1:4], model.coef_[1:4])
 
 
 def test_feature_selection(reference_path):
@@ -988,3 +996,47 @@ def test_logreg_markers_are_scikit_learns(reference_path, tmp_path):
     assert np.isnan(np.asarray(result.layers["pvalue"])).all()
     # the top marker of each class is its own gene (genes 0-3 are up in classes a-d)
     np.testing.assert_array_equal(scores[:, :N_GENES - 1].argmax(axis=1), np.arange(4))
+    # Scanpy's table of a group reads the coefficients as its scores
+    table = cx.pl.rank_genes_groups_df(tmp_path / "logreg.h5ad", group="a")
+    assert table["names"].iloc[0] == adata.var_names[0]
+    np.testing.assert_allclose(table["scores"].iloc[0], scores[0].max())
+
+
+def test_celltypist_pkl_is_read_without_running_it(reference_path, tmp_path):
+    import pickle
+
+    # a model as celltypist.train writes it: {"Model": LogisticRegression with .features, "Scaler_": StandardScaler}
+    adata = ad.read_h5ad(reference_path)
+    X = adata.X.toarray().astype(np.float64)
+    scaler = StandardScaler().fit(X)
+    Z = np.minimum(scaler.transform(X), 10)  # CellTypist's cap
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        clf = LogisticRegression(C=1.0, max_iter=1000).fit(Z, adata.obs["cell_type"].astype(str))
+    clf.features = adata.var_names.to_numpy()
+    path = tmp_path / "model.pkl"
+    with open(path, "wb") as fh:
+        pickle.dump({"Model": clf, "Scaler_": scaler, "description": {"details": "test"}}, fh)
+    model = classify.LogisticClassifier.from_celltypist(path)
+    assert list(model.classes) == list(clf.classes_) and list(model.genes) == list(adata.var_names)
+    np.testing.assert_allclose(model.decision_function(adata.X, adata.var_names), clf.decision_function(Z),
+                               atol=1e-10)
+    query = adata.copy()
+    cx.tl.celltypist(query, path, check_expression=False, verbose=False)  # model= takes the .pkl itself
+    np.testing.assert_array_equal(query.obs["predicted_labels"].astype(str), clf.predict(Z))
+
+    # anything but scikit-learn's and NumPy's objects is refused, before it runs
+    marker = tmp_path / "ran"
+
+    class Payload:
+        def __reduce__(self):
+            return exec, (f"open({str(marker)!r}, 'w').close()",)
+
+    bad = tmp_path / "bad.pkl"
+    with open(bad, "wb") as fh:
+        pickle.dump({"Model": Payload(), "Scaler_": scaler}, fh)
+    with pytest.raises(pickle.UnpicklingError, match="builtins.exec"):
+        classify.LogisticClassifier.from_celltypist(bad)
+    with pytest.raises(pickle.UnpicklingError):
+        cx.tl.celltypist(adata.copy(), bad, verbose=False)
+    assert not marker.exists()
