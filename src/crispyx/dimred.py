@@ -1015,6 +1015,9 @@ def _embed(
     from sklearn.utils import check_random_state
     from umap.umap_ import find_ab_params, simplicial_set_embedding
 
+    if connectivities.nnz == 0:  # one cell, say: umap-learn's layout reads the strongest edge
+        raise ValueError(f"tl.umap: the neighbour graph of {connectivities.shape[0]} cell(s) has no edges; UMAP "
+                         "lays out a graph's edges, so it needs two or more connected cells")
     a, b = find_ab_params(spread, min_dist)
     n_epochs = 500 if connectivities.shape[0] <= 10000 else 200
     rng = check_random_state(random_state)

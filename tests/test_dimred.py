@@ -410,6 +410,10 @@ def test_umap_of_too_few_cells_for_the_spectral_start_starts_at_random():
     with pytest.warns(UserWarning, match="too few for the spectral start"):
         umap(adata, n_jobs=1)
     assert adata.obsm["X_umap"].shape == (3, 2) and np.isfinite(adata.obsm["X_umap"]).all()
+    single = _embedded(n_obs=1)
+    neighbors(single, n_neighbors=1, method="sklearn", show_progress=False)
+    with pytest.raises(ValueError, match="has no edges"):
+        umap(single, n_jobs=1)
 
 
 def test_umap_without_neighbors_raises():
