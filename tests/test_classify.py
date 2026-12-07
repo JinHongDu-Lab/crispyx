@@ -957,9 +957,9 @@ def test_refit(reference_path):
     # anchored: few cells of a new class leave the known classes near the model, and add the class
     few = adata[:60].copy()
     few.obs["cell_type"] = np.where(np.arange(60) < 30, "e", few.obs["cell_type"].astype(str))
-    few.X = few.X.tolil()
-    few.X[:30, 39] = 5.0  # its marker: the gene without counts in the reference
-    few.X = few.X.tocsr()
+    x = few.X.tolil()  # edited outside the AnnData: newer anndata refuses a LIL X
+    x[:30, 39] = 5.0  # its marker: the gene without counts in the reference
+    few.X = x.tocsr()
     new = cx.tl.celltypist_refit(model, few, "cell_type", check_expression=False, verbose=False)
     assert list(new.classes) == [*CLASSES, "e"] and new.genes.tolist() == model.genes.tolist()
     np.testing.assert_array_equal(new.mean, model.mean)
