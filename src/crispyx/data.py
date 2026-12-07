@@ -606,14 +606,20 @@ def write_uns_dict_to_h5ad(path: "str | Path | h5py.File", key: str, data: dict)
             sub = grp.create_group(k)
             for sub_k, sub_v in v.items():
                 _write_value(sub, sub_k, sub_v)
-        elif isinstance(v, np.ndarray):
-            ds = grp.create_dataset(k, data=v)
-            ds.attrs["encoding-type"] = "array"
-            ds.attrs["encoding-version"] = "0.2.0"
-        elif isinstance(v, (list, tuple)):
-            arr = np.array(v)
-            ds = grp.create_dataset(k, data=arr)
-            ds.attrs["encoding-type"] = "array"
+        elif isinstance(v, (np.ndarray, list, tuple)):
+            if isinstance(v, (list, tuple)) and any(isinstance(x, str) for x in v) and not all(
+                    isinstance(x, str) for x in v):  # NumPy would make it text: the numbers would come back as strings
+                raise TypeError(f"uns[{k!r}]: a list mixing text and other values is not written")
+            arr = np.asarray(v)
+            if arr.dtype.kind == "O" and not all(isinstance(x, str) for x in arr.ravel()):
+                # Text only: numbers or None would come back as the strings "1" or "None".
+                raise TypeError(f"uns[{k!r}]: an object array is written only when it holds strings")
+            if arr.dtype.kind in "UO":  # text: anndata's string array, variable-length UTF-8
+                ds = grp.create_dataset(k, data=arr.astype(str).astype(object), dtype=str_dtype)
+                ds.attrs["encoding-type"] = "string-array"
+            else:
+                ds = grp.create_dataset(k, data=arr)
+                ds.attrs["encoding-type"] = "array"
             ds.attrs["encoding-version"] = "0.2.0"
         elif isinstance(v, str):
             ds = grp.create_dataset(k, data=v, dtype=str_dtype)
@@ -6796,7 +6802,7 @@ def standardize_dataset(
                 f"Perturbation column '{perturbation_column}' not found. "
                 f"Available: {list(obs_df.columns)}"
             )
-        obs_df.rename(columns={perturbation_column: "perturbation"}, inplace=True)
+        obs_df = obs_df.rename(columns={perturbation_column: "perturbation"})
         metadata["column_mappings"]["perturbation"] = perturbation_column
         logger.info(f"  - Renamed '{perturbation_column}' → 'perturbation'")
     

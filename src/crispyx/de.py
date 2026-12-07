@@ -138,6 +138,8 @@ _RESULT_KEYS: dict[str, dict[str, str | None]] = {
     }
     for method in ("t_test", "nb_glm", "nb_offset", "wilcoxon")
 }
+# logreg_test: the coefficients are the scores (X); no p-values (NaN layers)
+_RESULT_KEYS["logreg"] = {**_RESULT_KEYS["t_test"], "statistics": "X", "mean_difference": None}
 
 
 def _is_row_key(key) -> bool:
@@ -5689,3 +5691,142 @@ def _estimate_shape_for_shrink_lfc(path: Path, **_ignored) -> dict[str, float]:
     finally:
         backed.file.close()
     return {"output": estimate_bytes(n_obs, n_vars, n_layers, overhead=1.10)}
+
+
+@accepts_in_memory
+def logreg_test(
+    data: str | Path | AnnData | ad.AnnData,
+    *,
+    perturbation_column: str | None = None,
+    groupby: str | None = None,
+    control_label: str | None = None,
+    reference: str | None = None,
+    gene_name_column: str | None = None,
+    perturbations: Iterable[str] | None = None,
+    C: float = 1.0,
+    max_iter: int = 100,
+    tol: float = 1e-4,
+    chunk_size: int | None = None,
+    data_name: str | None = None,
+    output_path: str | Path | None = None,
+    n_jobs: int | None = None,
+    verbose: int | bool = True,
+    scanpy_format: bool = False,
+    memory_limit_gb: float | None = None,
+    force: bool = False,
+) -> RankGenesGroupsResult:
+    """Marker genes by logistic regression, as Scanpy's
+    ``rank_genes_groups(method="logreg")`` (Ntranos et al., 2019): one
+    multinomial model of the groups on the expression as it is (no scaling),
+    each group's coefficients its genes' scores. Fitted by crispyx's
+    CellTypist trainer on the sparse matrix in parallel (out of core when
+    large): scikit-learn's L-BFGS objective, ``C`` and ``tol`` (Scanpy passes
+    scikit-learn's defaults, ``max_iter=100``).
+
+    ``reference="rest"`` (the default, Scanpy's) fits the groups against one
+    another; a control label adds the control as one more class, and the
+    groups are scored against it. There are no p-values (``pvalues`` and
+    ``pvalues_adj`` are NaN, as Scanpy gives none); ``logfoldchanges`` and
+    ``pts`` are those of :func:`t_test`, from one more pass of the groups'
+    sums. The other arguments are as for :func:`t_test`.
+
+    Returns
+    -------
+    RankGenesGroupsResult
+        ``statistics`` (and ``X``) the coefficients; genes without counts in
+        the fitted cells score 0.
+    """
+    call_args = dict(locals())  # for the result fingerprint, before any other local
+    from .classify import _expression, _row_chunks, _train
+    from ._kernels import _group_moments_csr
+    from .data import load_obs
+
+    perturbation_column, control_label = resolve_group_reference_aliases(
+        perturbation_column=perturbation_column, groupby=groupby, control_label=control_label,
+        reference=reference, fn_name="logreg_test",
+    )
+    if perturbation_column is None:
+        raise ValueError("logreg_test: give the grouping column (perturbation_column or groupby)")
+    control_label = REST if control_label is None else control_label
+    rest = control_label == REST
+    path = resolve_data_path(data)
+    output_path = resolve_output_path(path, suffix="logreg", output_dir=None, data_name=data_name,
+                                      output_path=output_path)
+    fingerprint = _de_fingerprint(
+        path, call_args, method="logreg", perturbation_column=perturbation_column, control_label=control_label,
+    )
+    if (r := _try_load_existing_de_result(output_path, force=force, verbose=verbose, fingerprint=fingerprint)):
+        return r
+
+    obs = load_obs(path)
+    if perturbation_column not in obs:
+        raise ValueError(f"logreg_test: obs has no column {perturbation_column!r}")
+    values = obs[perturbation_column]
+    cells = np.where(values.isna().to_numpy(), None, values.astype(str).to_numpy()).astype(object)
+    present = sorted({str(v) for v in cells if v is not None})
+    if not rest and control_label not in present:
+        raise ValueError(f"logreg_test: no cell of the control {control_label!r} in {perturbation_column!r}")
+    groups = [str(g) for g in perturbations] if perturbations is not None else \
+        [g for g in present if g != control_label]
+    missing = sorted(set(groups) - set(present))
+    if missing:
+        raise ValueError(f"logreg_test: no cell of {missing[:5]} in {perturbation_column!r}")
+    classes = groups + ([] if rest else [control_label])
+    if len(classes) < 2:
+        raise ValueError("logreg_test: a logistic regression needs two or more classes (groups and control)")
+    fitted = np.where(np.isin(cells.astype(str), classes) & (cells != None), cells, None)  # noqa: E711
+    model = _train(
+        path, fitted, C=C, max_iter=max_iter, check_expression=False, multi_class="multinomial",
+        sample_weight=None, mask_var=None, scale_cells="labelled", tol=tol, use_raw=False, layer=None,
+        chunk_size=chunk_size, n_jobs=n_jobs, memory_limit_gb=memory_limit_gb, verbose=verbose,
+        name="logreg_test", standardize=False,
+    )
+
+    # Each class's sums and stored values (and the total, for the rest), in one pass.
+    code_of = {c: i for i, c in enumerate(classes)}
+    codes = np.array([code_of.get(c, -1) if c is not None else -1 for c in fitted], dtype=np.int64)
+    with _expression(path, use_raw=False, layer=None, name="logreg_test") as (matrix, _, var, _):
+        n_vars = matrix.shape[1]
+        sums, squares = np.zeros((len(classes), n_vars)), np.zeros((len(classes), n_vars))
+        stored, counts = np.zeros((len(classes), n_vars), dtype=np.int64), np.zeros(len(classes), dtype=np.int64)
+        for slc, block in _row_chunks(matrix, chunk_size, "group sums", verbose):
+            _group_moments_csr(block.indptr, block.indices, block.data, codes[slc], sums, squares, stored, counts)
+        gene_symbols = (var[gene_name_column] if gene_name_column else var.index).astype(str)
+        var_index = pd.Index(var.index.astype(str))
+    n = counts[:, None].astype(np.float64)
+    mean, pts = sums / n, stored / n
+    if rest:
+        others = counts.sum() - counts[:, None]
+        mean_ref = (sums.sum(axis=0) - sums) / np.maximum(others, 1)
+        pts_ref = (stored.sum(axis=0) - stored) / np.maximum(others, 1)
+    else:
+        mean_ref, pts_ref = mean[-1:], pts[-1:]
+    lfc = np.log2((np.expm1(mean) + 1e-9) / (np.expm1(mean_ref) + 1e-9))
+
+    scores = np.zeros((len(classes), n_vars))
+    scores[:, var_index.get_indexer(model.genes.astype(str))] = model.coef_  # genes without counts: 0
+    rows = np.array([code_of[g] for g in groups])
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    result_obs = _result_obs(groups, perturbation_column)
+    result_var = pd.DataFrame({} if rest else {"pts_rest": pts_ref[0].astype(np.float32)},
+                              index=pd.Index(gene_symbols))
+    run = _resumable_result(
+        output_path, output_path.with_suffix(".progress.json"), fingerprint=_checkpoint_fingerprint(fingerprint),
+        resume=False, obs=result_obs, var=result_var,
+        uns={"method": "logreg", "control_label": control_label, "perturbation_column": perturbation_column,
+             "pvalue_correction": "benjamini-hochberg"},
+        x_dtype=np.float64,
+        layers={"pvalue": np.float64, "pvalue_adj": np.float64, "logfoldchanges": np.float32, "pts": np.float32,
+                **({"pts_rest": np.float32} if rest else {})},
+    )
+    run.file["X"][...] = scores[rows]
+    run.file["layers/pvalue"][...] = np.full((len(groups), n_vars), np.nan)
+    run.file["layers/logfoldchanges"][...] = lfc[rows].astype(np.float32)
+    run.file["layers/pts"][...] = pts[rows].astype(np.float32)
+    if rest:
+        run.file["layers/pts_rest"][...] = pts_ref[rows].astype(np.float32)
+    _messages.print_saving(verbose, "logreg_test", output_path)
+    return _finish_result(
+        run, output_path, obs=result_obs, method="logreg", corr_method="benjamini-hochberg",
+        scanpy_format=scanpy_format, fingerprint=fingerprint,
+    )

@@ -115,7 +115,7 @@ Generic batch statistics
 Differential expression
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-All three DE functions reload an existing output ``.h5ad`` instead of
+The DE functions reload an existing output ``.h5ad`` instead of
 rerunning when it was computed from the same input and arguments; pass
 ``force=True`` to recompute.  See :ref:`auto-reload`.
 
@@ -176,6 +176,25 @@ Gene-set scores
 
 .. automodule:: crispyx.score
    :members: score_genes, score_genes_cell_cycle, cell_cycle_genes
+   :show-inheritance:
+
+Cell-type annotation
+~~~~~~~~~~~~~~~~~~~~
+
+CellTypist's training and annotation (Domínguez Conde et al., Science 2022;
+`github.com/Teichlab/celltypist <https://github.com/Teichlab/celltypist>`_),
+reimplemented from CellTypist 1.7.1 and fitted on the sparse matrix in
+parallel. crispyx is independent of the CellTypist authors and bundles none
+of their models; it reads their published ``.pkl`` models without running the
+pickle (:meth:`~crispyx.classify.LogisticClassifier.from_celltypist`). Cell
+types at several levels are annotated by a tree of classifiers, the coarse
+call gating the fine one; a model is refitted on a few cells of a new study
+from where it stands (:func:`~crispyx.classify.refit`). Both are crispyx
+additions (CellTypist trains one flat model per level, from scratch). The
+:doc:`notebooks/cell_type_annotation` tutorial runs each of these.
+
+.. automodule:: crispyx.classify
+   :members: celltypist, refit, LogisticClassifier, HierarchicalClassifier
    :show-inheritance:
 
 Expression programmes

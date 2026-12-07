@@ -222,6 +222,25 @@ B batches or strata, k principal components.
    * - ``score_genes``, ``score_genes_cell_cycle``
      - O(n + g) arrays.
      - No
+   * - ``celltypist`` (training)
+     - The labelled cells' kept genes, capped, as float32 values and int32
+       indices (8 bytes per stored value), one float64 genes x classes
+       gradient per thread, L-BFGS's history (10 pairs of genes x classes),
+       and O(n) labels and weights. Above 80% of the budget the copy goes to a scratch file in the temporary directory
+       (else beside the input), read back a GB at a time each L-BFGS
+       evaluation and dropped from the page cache under a cgroup limit; a
+       CSC file is first read into memory as CSR. A hierarchy trains one
+       model at a time, each on its class's cells, reading the reference
+       twice per model. Measured on 1.15M cells x 35,649 genes and 11
+       classes: 39 GB in memory; 2.5 GB with ``memory_limit_gb=16``, at 5.6
+       times the time.
+     - Memory or scratch file; threads, when the gradients would take over a
+       quarter of the budget
+   * - ``celltypist`` (annotation)
+     - One chunk of cells; the decision values and probabilities, 8 + 4
+       bytes per cell and class (for a hierarchy, every class of every
+       level). Measured: 0.8 GB for 1.15M cells and 11 classes.
+     - No
    * - ``infercnv``
      - A chunk of cells dense over the placed genes (about 32 bytes per
        cell and gene); a sparse genes x windows weight matrix; with

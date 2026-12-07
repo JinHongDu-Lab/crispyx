@@ -568,41 +568,18 @@ def pca(
     return adata if copy else None
 
 
-def _compute_connectivities_umap(
-    knn_indices: np.ndarray,
-    knn_distances: np.ndarray,
-    n_obs: int,
-    n_neighbors: int,
-) -> sparse.csr_matrix:
-    """Compute UMAP-style connectivities from KNN graph.
-    
-    Follows the UMAP fuzzy simplicial set construction.
-    """
-    from scipy.sparse import coo_matrix
-    
-    # Simple UMAP-style connectivities: 1 / (1 + distance)
-    # More sophisticated version would use local connectivity
-    rows = np.repeat(np.arange(n_obs), n_neighbors)
-    cols = knn_indices.ravel()
-    
-    # Avoid division by zero
-    dists = knn_distances.ravel()
-    dists = np.maximum(dists, 1e-10)
-    
-    # Simple connectivity: exponential decay
-    # sigma = local bandwidth (use mean of k-th neighbor distance)
-    sigma = np.mean(knn_distances[:, -1])
-    sigma = max(sigma, 1e-10)
-    
-    data = np.exp(-dists / sigma)
-    
-    connectivities = coo_matrix((data, (rows, cols)), shape=(n_obs, n_obs))
-    connectivities = connectivities.tocsr()
-    
-    # Symmetrize: (A + A.T) / 2
-    connectivities = (connectivities + connectivities.T) / 2
-    
-    return connectivities
+def _compute_connectivities_umap(knn_indices: np.ndarray, knn_distances: np.ndarray) -> sparse.csr_matrix:
+    """UMAP's fuzzy simplicial set on the neighbours found, as Scanpy builds
+    it (``sc.pp.neighbors(method="umap")``): each cell's distances scaled by
+    its own bandwidth above its nearest neighbour's, its own entry left out,
+    and the two directions joined by the fuzzy union ``A + Aᵀ − A∘Aᵀ``."""
+    from umap.umap_ import fuzzy_simplicial_set
+
+    n_obs, n_neighbors = knn_indices.shape
+    connectivities, _, _ = fuzzy_simplicial_set(
+        sparse.coo_matrix((n_obs, 1)), n_neighbors, None, None, knn_indices=knn_indices, knn_dists=knn_distances,
+    )
+    return connectivities.tocsr()
 
 
 def _compute_distances_sparse(
@@ -682,7 +659,8 @@ def neighbors(
     obsp['distances']
         Sparse distance matrix (n_obs × n_obs).
     obsp['connectivities']
-        Sparse connectivity matrix (n_obs × n_obs).
+        UMAP's fuzzy simplicial set on the neighbours (n_obs × n_obs), as
+        Scanpy builds it: the same connectivities for the same neighbours.
     uns['neighbors']
         Dict with parameters: n_neighbors, method, metric, use_rep.
     
@@ -780,7 +758,7 @@ def neighbors(
     
     # Build sparse matrices
     distances = _compute_distances_sparse(knn_indices, knn_distances, n_obs, n_neighbors)
-    connectivities = _compute_connectivities_umap(knn_indices, knn_distances, n_obs, n_neighbors)
+    connectivities = _compute_connectivities_umap(knn_indices, knn_distances)
     
     # Prepare uns dict
     uns_key = "neighbors" if key_added is None else key_added
@@ -838,6 +816,7 @@ def umap(
     random_state: int = 0,
     copy: bool = False,
     key_added: str | None = None,
+    n_jobs: int | None = None,
 ) -> "AnnData" | None:
     """Compute UMAP embedding from pre-computed neighbor graph.
     
@@ -864,14 +843,23 @@ def umap(
     neighbors_key
         Key in .uns where neighbor information is stored. Default 'neighbors'.
     random_state
-        Random seed for reproducibility.
+        Random seed: the spectral start's noise and the layout's draws. It
+        fixes the embedding only with ``n_jobs=1``; on several threads (the
+        default) the layout's updates race, and two seeded runs differ.
     copy
         If True, return a copy with results. Otherwise modify in place.
     key_added
         Store the embedding in ``obsm[key_added]`` and its parameters in
         ``uns[key_added]``, as Scanpy does, beside any other embedding in
         the file; ``None`` stores ``obsm["X_umap"]`` and ``uns["umap"]``.
-    
+    n_jobs
+        Threads for the layout. ``None`` (default) uses every CPU the
+        process may use (its affinity mask and cgroup quota, at most
+        ``NUMBA_NUM_THREADS``); ``1`` runs Scanpy's single-threaded layout.
+        Threads update the layout concurrently, so a seeded run gives the
+        same embedding twice only with ``n_jobs=1``; a run on more threads
+        records their number in ``uns['umap']['params']['n_jobs']``.
+
     Returns
     -------
     adata : AnnData | None
@@ -896,17 +884,26 @@ def umap(
     
     Notes
     -----
-    This function wraps scanpy.tl.umap. The neighbor graph must be computed
-    first using cx.pp.neighbors(). Memory requirements scale linearly with
-    the number of cells: about 6 KB per cell (50 components, 15 neighbors).
+    The layout is umap-learn's, called as :func:`scanpy.tl.umap` calls it
+    (same ``a``, ``b`` and epochs), from umap-learn's spectral start on the
+    representation the graph was built on, which crispyx solves itself:
+    the same eigenvectors to solver tolerance, in a fraction of the time
+    and memory (49 s and 1.3 GB against 8 min and 10 GB at 1.15M cells).
+    The start draws from ``random_state`` what umap-learn's draws, so the
+    layout's random stream is Scanpy's; but the layout amplifies the start's
+    last digits, so ``n_jobs=1`` gives an embedding as faithful to the
+    graph as Scanpy's, not Scanpy's to the bit
+    (a graph in several pieces, which keeps umap-learn's start, does). When the representation is no longer in ``obsm`` (or is ``X``
+    of a file) the start is random, where Scanpy reads ``X`` or computes a
+    PCA. The neighbor graph must be computed first using cx.pp.neighbors().
+    Peak memory grows with the cells: 2.0 GB above the start at 1.15M
+    cells (50 components, 15 neighbors), about 1.8 KB per cell.
     
     See Also
     --------
     cx.pp.neighbors : Compute k-nearest neighbors graph.
     cx.pl.umap : Plot UMAP embedding.
     """
-    import scanpy as sc
-    
     # Detect if this is a crispyx.AnnData wrapper (backed, with .path)
     is_crispyx_wrapper = isinstance(adata, CrispyxAnnData)
     
@@ -923,149 +920,184 @@ def umap(
             f"'{neighbors_key}' not found in adata.uns. "
             f"Run cx.pp.neighbors() first."
         )
-    if key_added is not None and key_added == dict(dict(adata.uns[neighbors_key]).get("params", {})).get("use_rep"):
+    graph = dict(adata.uns[neighbors_key])
+    params = dict(graph.get("params", {}))
+    if key_added is not None and key_added == params.get("use_rep"):
         raise ValueError(
             f"key_added={key_added!r} is the representation the graph was built on: the embedding would replace "
             "it in obsm. Give the embedding its own key."
         )
     
-    # For backed data, we need to load neighbors into memory
-    if is_crispyx_wrapper and not copy:
+    stream = is_crispyx_wrapper and not copy
+    if copy:
+        if is_crispyx_wrapper:
+            adata = adata.to_memory()
+        elif hasattr(adata, 'file') and adata.file is not None:
+            adata = adata.to_memory()
+        else:
+            adata = adata.copy()
+    
+    # The graph and the representation it was built on, for the spectral start
+    connectivities = adata.obsp[graph.get("connectivities_key", "connectivities")]
+    connectivities = connectivities.tocsr() if sparse.issparse(connectivities) else sparse.csr_matrix(connectivities)
+    representation = _graph_representation(adata, params, read_x=not stream)
+    if stream:
         path = adata.path
-        n_obs = adata.n_obs
-        
-        # Load neighbor graph components into memory
-        neighbors_uns = dict(adata.uns[neighbors_key])
-        connectivities_key = neighbors_uns.get("connectivities_key", "connectivities")
-        distances_key = neighbors_uns.get("distances_key", "distances")
-        connectivities = adata.obsp[connectivities_key]
-        if sparse.issparse(connectivities):
-            connectivities = connectivities.tocsr()
-        else:
-            connectivities = sparse.csr_matrix(connectivities)
-        
-        distances = adata.obsp[distances_key]
-        if sparse.issparse(distances):
-            distances = distances.tocsr()
-        else:
-            distances = sparse.csr_matrix(distances)
-        
-        # Create a minimal in-memory AnnData with the graph and the
-        # representation it was built on (Scanpy looks it up by the graph's
-        # parameters), for spectral initialization
-        import anndata
-        obsm_dict = {}
-        init_pos = "spectral"
-        rep = dict(neighbors_uns.get("params", {})).get("use_rep", "X_pca")
-        if rep in adata.obsm:
-            obsm_dict[rep] = _in_memory(adata.obsm[rep])
-        else:
-            # The representation is not in obsm (or is X, which is not read):
-            # Scanpy would look it up by the graph's parameters and fail, so
-            # they name the placeholder X for the call, and the start is random.
-            init_pos = "random"
-            neighbors_uns["params"] = _params_on_x(neighbors_uns.get("params", {}))
-            logger.info(f"{rep} not read, using random initialization for UMAP")
         # Before the embedding, not after it: every crispyx AnnData on the
         # file closed (each reopens on its next access), and the file writable.
         _close_wrappers_on(path)
         _check_results_writable(path, None, "tl.umap", "pass copy=True to get them in memory")
-        
-        adata_mem = anndata.AnnData(
-            X=sparse.csr_matrix((n_obs, 1)),  # Minimal X (not used)
-            obsp={
-                connectivities_key: connectivities,
-                distances_key: distances,
-            },
-            uns={neighbors_key: neighbors_uns},
-        )
-        
-        # Add obsm separately to avoid shape mismatch issues
-        for key, val in obsm_dict.items():
-            adata_mem.obsm[key] = val
-        
-        logger.info(
-            f"Computing UMAP embedding on {n_obs} cells "
-            f"(min_dist={min_dist}, spread={spread})"
-        )
-        
-        # Run scanpy's UMAP on the minimal AnnData
-        sc.tl.umap(
-            adata_mem,
-            min_dist=min_dist,
-            spread=spread,
-            n_components=n_components,
-            init_pos=init_pos,
-            neighbors_key=neighbors_key,
-            random_state=random_state,
-            key_added=key_added,
-        )
-        
-        # Extract results
-        obsm_key, uns_key = ("X_umap", "umap") if key_added is None else (key_added, key_added)
-        X_umap = adata_mem.obsm[obsm_key]
-        umap_uns = adata_mem.uns.get(uns_key, {
-            "params": {
-                "min_dist": min_dist,
-                "spread": spread,
-                "n_components": n_components,
-                "random_state": random_state,
-            }
-        })
-        
+    
+    logger.info(
+        f"Computing UMAP embedding on {connectivities.shape[0]} cells "
+        f"(min_dist={min_dist}, spread={spread})"
+    )
+    embedding, record = _embed(
+        connectivities, representation, params, min_dist=min_dist, spread=spread,
+        n_components=n_components, random_state=random_state, n_jobs=n_jobs,
+    )
+    obsm_key, uns_key = ("X_umap", "umap") if key_added is None else (key_added, key_added)
+    
+    if stream:
         _close_wrappers_on(path)
-        write_obsm_to_h5ad(path, obsm_key, X_umap)
-        write_uns_dict_to_h5ad(path, uns_key, umap_uns)
-        
-        logger.info(
-            f"UMAP complete: {n_components} components (written to {path})"
-        )
-        
+        write_obsm_to_h5ad(path, obsm_key, embedding)
+        write_uns_dict_to_h5ad(path, uns_key, record)
+        logger.info(f"UMAP complete: {n_components} components (written to {path})")
         return None
     
-    else:
-        # In-memory or copy mode
-        if copy:
-            if is_crispyx_wrapper:
-                adata = adata.to_memory()
-            elif hasattr(adata, 'file') and adata.file is not None:
-                adata = adata.to_memory()
-            else:
-                adata = adata.copy()
-        
-        logger.info(
-            f"Computing UMAP embedding on {adata.n_obs} cells "
-            f"(min_dist={min_dist}, spread={spread})"
-        )
-        
-        # Run scanpy's UMAP. As on a file, a graph whose representation is
-        # no longer in obsm starts from random positions: Scanpy is given
-        # the graph's parameters without it for the call.
-        graph = adata.uns[neighbors_key]
-        rep = dict(dict(graph).get("params", {})).get("use_rep")
-        found = rep is None or rep == "X" or rep in adata.obsm  # Scanpy's own choice, X, or an obsm key
-        if not found:
-            logger.info(f"{rep} not found, using random initialization for UMAP")
-            adata.uns[neighbors_key] = {**dict(graph), "params": _params_on_x(dict(graph).get("params", {}))}
-        try:
-            sc.tl.umap(
-                adata,
-                min_dist=min_dist,
-                spread=spread,
-                n_components=n_components,
-                neighbors_key=neighbors_key,
-                random_state=random_state,
-                key_added=key_added,
-                **({} if found else {"init_pos": "random"}),
+    adata.obsm[obsm_key] = embedding
+    adata.uns[uns_key] = record
+    logger.info(f"UMAP complete: {n_components} components")
+    return adata if copy else None
+
+
+def _graph_representation(adata, params: dict, read_x: bool):
+    """The representation a graph was built on, as Scanpy picks it for UMAP's
+    spectral start: ``obsm[use_rep]`` (its first ``n_pcs`` columns), ``X``
+    when ``use_rep`` is ``"X"``, or, for a graph Scanpy built without
+    ``use_rep``, ``X`` when ``n_pcs`` is 0 or it has at most 50 genes and
+    ``X_pca`` otherwise. ``None`` when that is not at hand (removed from
+    ``obsm``, or ``X`` with ``read_x`` false: a file's matrix is not read),
+    and the start is random: Scanpy would read ``X``, or compute a PCA for a
+    missing ``X_pca``. Raises, as Scanpy does, when the representation now
+    has fewer columns than the graph used."""
+    rep, n_pcs = params.get("use_rep"), params.get("n_pcs")
+    if rep is None:
+        rep = "X" if n_pcs == 0 or adata.n_vars <= 50 else "X_pca"
+    if rep in adata.obsm:
+        width = adata.obsm[rep].shape[1]
+        if n_pcs is not None and n_pcs > width:
+            raise ValueError(
+                f"The graph was built on {n_pcs} columns of obsm[{rep!r}], which now has {width}: "
+                "rerun cx.pp.neighbors on it."
             )
-        finally:
-            adata.uns[neighbors_key] = graph
-        
-        logger.info(f"UMAP complete: {n_components} components")
-        
-        if copy:
-            return adata
-        return None
+        return _in_memory(adata.obsm[rep])[:, :n_pcs]
+    if rep == "X" and read_x:
+        return _in_memory(adata.X)
+    logger.info(f"{rep} not read, using random initialization for UMAP")
+    return None
+
+
+def _embed(
+    connectivities: sparse.csr_matrix,
+    representation,
+    params: dict,
+    *,
+    min_dist: float,
+    spread: float,
+    n_components: int,
+    random_state: int,
+    n_jobs: int | None,
+) -> tuple[np.ndarray, dict]:
+    """UMAP's layout of a graph, with the arguments :func:`scanpy.tl.umap`
+    gives umap-learn (``method="umap"``), on ``n_jobs`` threads, from
+    :func:`_spectral_start`; and the record Scanpy stores in ``uns``."""
+    from sklearn.utils import check_random_state
+    from umap.umap_ import find_ab_params, simplicial_set_embedding
+
+    if connectivities.nnz == 0:  # one cell, say: umap-learn's layout reads the strongest edge
+        raise ValueError(f"tl.umap: the neighbour graph of {connectivities.shape[0]} cell(s) has no edges; UMAP "
+                         "lays out a graph's edges, so it needs two or more connected cells")
+    a, b = find_ab_params(spread, min_dist)
+    n_epochs = 500 if connectivities.shape[0] <= 10000 else 200
+    rng = check_random_state(random_state)
+    init = "random"
+    if representation is not None:
+        init = _spectral_start(connectivities, representation, n_components, n_epochs, rng, params)
+    with _memory._numba_threads(n_jobs) as threads:
+        embedding, _ = simplicial_set_embedding(
+            data=representation,
+            graph=connectivities.tocoo(),
+            n_components=n_components,
+            initial_alpha=1.0,
+            a=a,
+            b=b,
+            gamma=1.0,
+            negative_sample_rate=5,
+            n_epochs=n_epochs,
+            init=init,
+            random_state=rng,
+            metric=params.get("metric", "euclidean"),
+            metric_kwds=params.get("metric_kwds", {}),
+            densmap=False,
+            densmap_kwds={},
+            output_dens=False,
+            parallel=threads > 1,
+        )
+    record = {"a": a, "b": b, **({"random_state": random_state} if random_state != 0 else {})}
+    if threads > 1:  # a run a seed does not reproduce says so
+        record["n_jobs"] = threads
+    return embedding, {"params": record}
+
+
+def _spectral_start(connectivities, representation, n_components: int, n_epochs: int, rng, params: dict):
+    """umap-learn's spectral start (``init="spectral"``), solved in far less
+    time and memory. umap-learn takes the eigenvectors of the smallest
+    eigenvalues of the normalised Laplacian ``I - D^-1/2 A D^-1/2`` with
+    ``sqrt(n_obs)`` Lanczos vectors (8 min and 10 GB at 1.15M cells); the
+    same vectors are those of the largest eigenvalues of ``D^-1/2 A D^-1/2``,
+    which ARPACK finds with its default 20 (49 s and 1.3 GB there, within
+    0.0001 degrees of umap-learn's). Those eigenvalues sit near 1, so the
+    solve is in float64 (the graph is float32) to an absolute tolerance of
+    1e-8, where umap-learn's 1e-4 is relative to eigenvalues near 0: looser
+    would mix the vectors of close eigenvalues. On the graph the layout uses
+    (edges below ``1/n_epochs`` of the strongest dropped), scaled and
+    jittered as umap-learn does. A graph in several pieces takes umap-learn's
+    own start (a layout of each piece); a solve that fails, or a graph of
+    ``n_components + 1`` cells or fewer, starts at random."""
+    from scipy.sparse.csgraph import connected_components
+    from scipy.sparse.linalg import ArpackError, eigsh
+    from umap.spectral import spectral_layout
+    from umap.umap_ import noisy_scale_coords
+
+    graph = connectivities.tocoo()
+    graph.sum_duplicates()
+    graph.data[graph.data < graph.data.max() / n_epochs] = 0.0
+    graph.eliminate_zeros()
+    n_obs = graph.shape[0]
+    if connected_components(graph)[0] > 1:
+        start = spectral_layout(representation, graph, n_components, rng, metric=params.get("metric", "euclidean"),
+                                metric_kwds=params.get("metric_kwds", {}))
+    else:
+        graph = graph.tocsr().astype(np.float64)
+        scale = sparse.diags(1.0 / np.sqrt(np.asarray(graph.sum(axis=0)).ravel()))
+        # umap-learn draws its eigensolver's starting block (unused by its eigsh) before
+        # solving: drawn here too, so the layout's seeded stream stays umap-learn's.
+        rng.normal(size=(n_obs, n_components + 1))
+        if n_obs <= n_components + 1:  # ARPACK needs more cells than vectors (umap-learn's raises)
+            warnings.warn(f"tl.umap: {n_obs} cells are too few for the spectral start; starting at random.",
+                          stacklevel=4)
+            return noisy_scale_coords(rng.uniform(low=-10.0, high=10.0, size=(n_obs, n_components)), rng,
+                                      max_coord=10, noise=0.0001)
+        try:
+            values, vectors = eigsh(scale @ graph @ scale, n_components + 1, which="LA",
+                                    tol=1e-8, v0=np.ones(n_obs), maxiter=5 * n_obs)
+            start = vectors[:, np.argsort(values)[::-1][1:]]
+        except ArpackError:
+            warnings.warn("tl.umap: the spectral start failed (too small an eigengap); starting at random.",
+                          stacklevel=4)
+            start = rng.uniform(low=-10.0, high=10.0, size=(n_obs, n_components))
+    return noisy_scale_coords(start, rng, max_coord=10, noise=0.0001)
 
 
 def _in_memory(representation):
@@ -1079,14 +1111,6 @@ def _is_graph(entry) -> bool:
     """Whether a ``uns`` entry is a neighbour graph's record (a mapping with
     ``connectivities_key``; a string or an array is not)."""
     return hasattr(entry, "keys") and "connectivities_key" in entry.keys()
-
-
-def _params_on_x(params) -> dict:
-    """A graph's parameters with ``X`` named as its representation, for a
-    Scanpy call that should take ``X`` as it is: without ``use_rep`` Scanpy
-    would compute a PCA of ``X`` and store it, and with a key that is not in
-    ``obsm`` it fails."""
-    return {**{k: v for k, v in dict(params).items() if k != "n_pcs"}, "use_rep": "X"}
 
 
 def _graph_without_self(distances, n_neighbors: int) -> sparse.csr_matrix:
@@ -1432,13 +1456,7 @@ def leiden(
     random_state
         Random seed.
     """
-    try:
-        import igraph  # noqa: F401
-    except ImportError as err:
-        raise ImportError("cx.tl.leiden needs igraph: pip install 'crispyx[leiden]'") from err
-    import anndata as ad
-    import pandas as pd
-    import scanpy as sc
+    _require_igraph("cx.tl.leiden")
     from anndata.io import read_elem
 
     path = resolve_path_to_update(data, "obs", has_inplace=False)
@@ -1454,6 +1472,35 @@ def leiden(
         neighbors = read_elem(f["uns"][neighbors_key])
         graph_key = neighbors.get("connectivities_key", "connectivities")
         graph = read_elem(f["obsp"][graph_key])
+    labels, params = _leiden_on_graph(
+        graph, neighbors, resolution, neighbors_key=neighbors_key, key_added=key_added, n_iterations=n_iterations,
+        random_state=random_state,
+    )
+    obs = load_obs(path)
+    obs[key_added] = labels
+    write_obs(path, obs)
+    write_uns_dict_to_h5ad(path, key_added, params)
+
+
+def _require_igraph(what: str) -> None:
+    """Raise crispyx's install hint when ``igraph`` (Leiden's) is missing."""
+    try:
+        import igraph  # noqa: F401
+    except ImportError as err:
+        raise ImportError(f"{what} needs igraph: pip install 'crispyx[leiden]'") from err
+
+
+def _leiden_on_graph(
+    graph, neighbors: dict, resolution: float, *, neighbors_key: str = "neighbors", key_added: str = "leiden",
+    n_iterations: int = 2, random_state: int = 0,
+) -> tuple[pd.Categorical, dict]:
+    """:func:`scanpy.tl.leiden` (``flavor="igraph"``, undirected) of the
+    connectivities ``graph`` described by ``neighbors`` (its ``uns`` entry),
+    without a file: the clusters and their ``uns`` parameters."""
+    import anndata as ad
+    import scanpy as sc
+
+    graph_key = neighbors.get("connectivities_key", "connectivities")
     holder = ad.AnnData(
         obs=pd.DataFrame(index=np.arange(graph.shape[0]).astype(str)),
         obsp={graph_key: graph}, uns={neighbors_key: neighbors},
@@ -1462,7 +1509,4 @@ def leiden(
         holder, resolution, flavor="igraph", directed=False, n_iterations=n_iterations,
         random_state=random_state, neighbors_key=neighbors_key, key_added=key_added,
     )
-    obs = load_obs(path)
-    obs[key_added] = holder.obs[key_added].values
-    write_obs(path, obs)
-    write_uns_dict_to_h5ad(path, key_added, holder.uns[key_added])
+    return holder.obs[key_added].values, holder.uns[key_added]

@@ -887,6 +887,7 @@ class _ToolsNamespace:
         random_state: int = 0,
         copy: bool = False,
         key_added: str | None = None,
+        n_jobs: int | None = None,
     ) -> ad.AnnData | None:
         """Compute UMAP embedding from pre-computed neighbor graph.
 
@@ -903,12 +904,16 @@ class _ToolsNamespace:
         neighbors_key
             Key in .uns for neighbor graph. Default 'neighbors'.
         random_state
-            Random seed.
+            Random seed. It fixes the embedding only with ``n_jobs=1``; on
+            several threads (the default) two seeded runs differ.
         copy
             Return copy with results instead of in-place.
         key_added
             Store the embedding in ``obsm[key_added]`` and its parameters in
             ``uns[key_added]``; ``None`` uses ``"X_umap"`` and ``"umap"``.
+        n_jobs
+            Threads for the layout; ``None`` (default) uses every available
+            CPU. A seeded run is reproducible only with ``n_jobs=1``.
 
         Returns
         -------
@@ -925,6 +930,7 @@ class _ToolsNamespace:
                 n_components=n_components,
                 neighbors_key=neighbors_key,
                 random_state=random_state,
+                n_jobs=n_jobs,
                 copy=copy,
                 key_added=key_added,
             )
@@ -938,6 +944,27 @@ class _ToolsNamespace:
         from .dimred import ingest as _ingest
 
         return _ingest(data, reference, **kwargs)
+
+    def celltypist_refit(self, model, reference, labels, **kwargs):
+        """A trained CellTypist model refitted on labelled cells, from where it
+        stands (few cells of a new study, or the old reference with new cells).
+
+        See :func:`crispyx.classify.refit`.
+        """
+        from .classify import refit as _refit
+
+        return _refit(model, reference, labels, **kwargs)
+
+    def celltypist(self, data, model=None, **kwargs):
+        """Cell-type annotation by CellTypist's method: train on a labelled
+        ``reference``, annotate ``data``, or both; returns the model (a
+        hierarchy of classifiers for several label columns).
+
+        See :func:`crispyx.classify.celltypist`.
+        """
+        from .classify import celltypist as _celltypist
+
+        return _celltypist(data, model, **kwargs)
 
     def leiden(self, data, resolution: float = 1.0, **kwargs) -> None:
         """Leiden clusters of the stored neighbour graph, written to ``obs``.
@@ -1110,6 +1137,7 @@ class _ToolsNamespace:
             "ttest": "t_test",
             "nb-glm": "nb_glm",
             "nb-glm-test": "nb_glm",
+            "logreg": "logreg",
         }
         normalised = method_map.get(method_key, method_key)
         if normalised == "nb_glm" and control_label == REST:
@@ -1219,9 +1247,23 @@ class _ToolsNamespace:
                 raise RuntimeError("t-test did not produce an AnnData result.")
             return result.result
 
+        if normalised == "logreg":
+            allowed = {"C", "max_iter", "tol", "chunk_size", "n_jobs"}
+            unexpected = set(kwargs) - allowed
+            if unexpected:
+                raise TypeError(
+                    "Unexpected keyword arguments for logreg method: %s" % ", ".join(sorted(unexpected))
+                )
+            from .de import logreg_test
+
+            result = logreg_test(data, **base_kwargs, **{key: kwargs[key] for key in allowed if key in kwargs})
+            if result.result is None:
+                raise RuntimeError("logreg did not produce an AnnData result.")
+            return result.result
+
         raise ValueError(
             f"Unsupported differential expression method: {method}. "
-            "Choose from 'wilcoxon', 't-test', or 'nb_glm'."
+            "Choose from 'wilcoxon', 't-test', 'nb_glm' or 'logreg'."
         )
 
     def nb_offset_test(self, data: str | Path | ad.AnnData, **kwargs):

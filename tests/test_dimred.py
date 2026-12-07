@@ -11,6 +11,7 @@ from pathlib import Path
 
 import anndata as ad
 import h5py
+import numba
 import numpy as np
 import pytest
 from scipy import sparse
@@ -18,6 +19,7 @@ from sklearn.decomposition import PCA
 from sklearn.neighbors import NearestNeighbors
 
 import crispyx as cx
+from crispyx import _memory
 from crispyx.data import (
     write_obsm_to_h5ad,
     write_obsp_to_h5ad,
@@ -335,6 +337,21 @@ def test_neighbors_without_pca_raises():
         neighbors(ad.AnnData(sparse.random(50, 20, density=0.3, format="csr", random_state=0)), n_neighbors=10)
 
 
+def test_connectivities_are_scanpys_fuzzy_graph():
+    """The weights are UMAP's fuzzy simplicial set, as Scanpy builds it on
+    the same neighbours: no self-edges, symmetric, at most 1."""
+    import scanpy as sc
+
+    adata = _embedded()
+    neighbors(adata, n_neighbors=10, method="sklearn", show_progress=False)
+    expected = adata.copy()
+    sc.pp.neighbors(expected, n_neighbors=10, use_rep="X_pca", transformer="sklearn")
+    connectivities = adata.obsp["connectivities"]
+    np.testing.assert_allclose(connectivities.toarray(), expected.obsp["connectivities"].toarray(), atol=1e-5)  # distances in float32 there
+    assert connectivities.diagonal().max() == 0 and connectivities.max() <= 1
+    assert abs(connectivities - connectivities.T).max() == 0
+
+
 # ---------------------------------------------------------------------------
 # UMAP
 # ---------------------------------------------------------------------------
@@ -351,6 +368,52 @@ def test_umap_embedding(n_components):
     assert result.obsm["X_umap"].shape == (adata.n_obs, n_components)
     assert np.isfinite(result.obsm["X_umap"]).all()
     assert "umap" in result.uns
+
+
+@pytest.mark.skipif(
+    min(_memory._resolve_n_jobs(None), numba.config.NUMBA_NUM_THREADS) < 2, reason="one thread: nothing runs in parallel"
+)
+def test_umap_on_threads_keeps_the_graphs_neighbours():
+    """n_jobs > 1 lays the graph out on threads: not the serial embedding to
+    the bit, but as faithful to the graph, and the record says so."""
+    rng = np.random.default_rng(0)
+    n = 3000
+    branch, t = rng.integers(0, 4, n), rng.uniform(0, 1, n)
+    latent = t[:, None] * rng.normal(size=(4, 3))[branch] * 5 + rng.normal(scale=0.05, size=(n, 3))
+    adata = ad.AnnData(sparse.csr_matrix((n, 5)), obsm={"X_pca": (latent @ rng.normal(size=(3, 20))).astype(np.float32)})
+    neighbors(adata, n_neighbors=15, method="sklearn", show_progress=False)
+    graph = _neighbor_sets(adata.obsp["distances"])
+
+    def kept(embedding):
+        found = NearestNeighbors(n_neighbors=15).fit(embedding).kneighbors(embedding, return_distance=False)
+        return np.mean([len(set(row) & cell) / 15 for row, cell in zip(found, graph)])
+
+    serial = umap(adata, n_jobs=1, copy=True)
+    threaded = umap(adata, n_jobs=4, copy=True)
+    assert "n_jobs" not in serial.uns["umap"]["params"] and threaded.uns["umap"]["params"]["n_jobs"] > 1
+    serial, threaded = serial.obsm["X_umap"], threaded.obsm["X_umap"]
+    assert np.isfinite(threaded).all() and abs(kept(threaded) - kept(serial)) < 0.03
+
+
+def test_umap_takes_copy_in_scanpys_position():
+    """``n_jobs`` came after scanpy's arguments, so ``copy`` keeps its place."""
+    adata = _embedded()
+    neighbors(adata, n_neighbors=10, method="sklearn", show_progress=False)
+    out = umap(adata, 0.5, 1.0, 2, "neighbors", 0, True)
+    assert out is not adata and "X_umap" in out.obsm and "X_umap" not in adata.obsm
+    assert cx.tl.umap(adata, 0.5, 1.0, 2, "neighbors", 0, True) is not None
+
+
+def test_umap_of_too_few_cells_for_the_spectral_start_starts_at_random():
+    adata = _embedded(n_obs=3)
+    neighbors(adata, n_neighbors=3, method="sklearn", show_progress=False)
+    with pytest.warns(UserWarning, match="too few for the spectral start"):
+        umap(adata, n_jobs=1)
+    assert adata.obsm["X_umap"].shape == (3, 2) and np.isfinite(adata.obsm["X_umap"]).all()
+    single = _embedded(n_obs=1)
+    neighbors(single, n_neighbors=1, method="sklearn", show_progress=False)
+    with pytest.raises(ValueError, match="has no edges"):
+        umap(single, n_jobs=1)
 
 
 def test_umap_without_neighbors_raises():
@@ -431,6 +494,17 @@ def test_write_helpers_round_trip(tmp_path, slot):
         stored = ad.read_h5ad(path).uns["pca"]
         np.testing.assert_array_equal(stored["variance_ratio"], value["variance_ratio"])
         assert stored["n_comps"] == 10 and stored["method"] == "covariance"
+
+
+def test_uns_text_arrays_are_written_and_other_object_arrays_refused(tmp_path):
+    path = _write(tmp_path / "uns.h5ad", _counts())
+    write_uns_dict_to_h5ad(path, "labels", {"names": np.array(["a", "b"], dtype=object), "codes": ["x", "y"]})
+    stored = ad.read_h5ad(path).uns["labels"]
+    assert list(stored["names"]) == ["a", "b"] and list(stored["codes"]) == ["x", "y"]
+    with pytest.raises(TypeError, match="only when it holds strings"):
+        write_uns_dict_to_h5ad(path, "mixed", {"v": np.array([1, None, 2.5], dtype=object)})
+    with pytest.raises(TypeError, match="mixing text and other values"):
+        write_uns_dict_to_h5ad(path, "mixed", {"v": ["a", 1, 2.5]})  # NumPy makes this '<U32', not object
 
 
 def test_pca_fails_before_the_passes_when_the_file_is_open_elsewhere(tmp_path, monkeypatch):
@@ -767,26 +841,87 @@ def test_harmony_without_harmonypy_says_how_to_install(tmp_path, monkeypatch):
         cx.pp.harmony_integrate(path, "batch")
 
 
-def test_umap_takes_the_graph_as_scanpy_would(tmp_path):
-    """In memory: a graph Scanpy built on X is embedded as Scanpy embeds it;
-    one whose obsm representation is gone starts at random, adding nothing
-    to the object but the embedding."""
+def _starts(monkeypatch) -> list:
+    """The representations :func:`crispyx.dimred._spectral_start` is given."""
+    from crispyx import dimred
+
+    seen, start = [], dimred._spectral_start
+    monkeypatch.setattr(dimred, "_spectral_start", lambda graph, rep, *args: seen.append(rep) or start(graph, rep, *args))
+    return seen
+
+
+def test_spectral_start_is_umap_learns():
+    """On a connected graph, the eigenvectors umap-learn's spectral start
+    takes, to solver tolerance, whatever their sign."""
+    from scipy.linalg import subspace_angles
+    from umap.spectral import spectral_layout
+
+    from crispyx.dimred import _spectral_start
+
+    rng = np.random.default_rng(0)
+    n = 2000
+    branch, t = rng.integers(0, 4, n), rng.uniform(0, 1, n)
+    pcs = (t[:, None] * rng.normal(size=(4, 3))[branch] * 5 + rng.normal(scale=0.05, size=(n, 3))) @ rng.normal(size=(3, 20))
+    adata = ad.AnnData(sparse.csr_matrix((n, 5)), obsm={"X_pca": pcs.astype(np.float32)})
+    neighbors(adata, n_neighbors=15, method="sklearn", show_progress=False)
+    graph = adata.obsp["connectivities"].tocoo()
+    graph.data[graph.data < graph.data.max() / 200] = 0
+    graph.eliminate_zeros()
+    from umap.umap_ import noisy_scale_coords
+
+    theirs, ours = np.random.RandomState(0), np.random.RandomState(0)
+    expected = noisy_scale_coords(spectral_layout(pcs, graph, 2, theirs), theirs, max_coord=10, noise=0.0001)
+    start = _spectral_start(adata.obsp["connectivities"], pcs, 2, 200, ours, {})
+    assert np.degrees(subspace_angles(expected, start)).max() < 0.1
+    np.testing.assert_array_equal(ours.random_sample(5), theirs.random_sample(5))  # the layout's stream
+
+
+def test_umap_takes_the_graph_as_scanpy_would(tmp_path, monkeypatch):
+    """A graph in pieces is embedded as Scanpy embeds it, in memory and on a
+    file; the spectral start of any graph is on the representation Scanpy
+    takes; one whose obsm representation is gone starts at random, adding
+    nothing to the object but the embedding."""
     import scanpy as sc
 
     rng = np.random.default_rng(0)
+    pieces = ad.AnnData(sparse.csr_matrix((200, 5)), obsm={
+        "X_pca": (rng.normal(size=(200, 8)) + np.repeat([[0.0], [100.0]], 100, axis=0)).astype(np.float32)})
+    neighbors(pieces, n_neighbors=10, method="sklearn", show_progress=False)
+    expected = pieces.copy()
+    sc.tl.umap(expected, random_state=0)
+    pieces.write_h5ad(tmp_path / "pieces.h5ad")
+    umap(pieces, n_jobs=1)
+    np.testing.assert_array_equal(pieces.obsm["X_umap"], expected.obsm["X_umap"])
+    cx.tl.umap(tmp_path / "pieces.h5ad", n_jobs=1)
+    stored = ad.read_h5ad(tmp_path / "pieces.h5ad")
+    np.testing.assert_array_equal(stored.obsm["X_umap"], expected.obsm["X_umap"])
+    assert stored.uns["umap"]["params"] == expected.uns["umap"]["params"]
+    seen = _starts(monkeypatch)
     on_x = ad.AnnData(rng.normal(size=(200, 30)).astype(np.float32))
     sc.pp.neighbors(on_x, n_neighbors=10)  # 30 genes: Scanpy takes X, and records no representation
-    expected = on_x.copy()
-    sc.tl.umap(expected, random_state=0)
-    umap(on_x)
-    np.testing.assert_allclose(on_x.obsm["X_umap"], expected.obsm["X_umap"], atol=1e-5)
+    umap(on_x, n_jobs=1)
+    wide = ad.AnnData(rng.normal(size=(200, 80)).astype(np.float32))
+    sc.pp.neighbors(wide, n_neighbors=10, n_pcs=0)  # Scanpy's older way of asking for X, on more than 50 genes
+    umap(wide, n_jobs=1)
+    assert len(seen) == 2 and np.array_equal(seen[0], on_x.X) and np.array_equal(seen[1], wide.X)
     gone = ad.AnnData(rng.normal(size=(200, 80)).astype(np.float32),
                       obsm={"X_alt": rng.normal(size=(200, 6)).astype(np.float32)})
     neighbors(gone, n_neighbors=10, method="sklearn", use_rep="X_alt", show_progress=False)
     del gone.obsm["X_alt"]
     umap(gone)
+    assert len(seen) == 2  # a random start
     assert list(gone.obsm) == ["X_umap"] and "pca" not in gone.uns  # no PCA of X on the way
     assert gone.uns["neighbors"]["params"]["use_rep"] == "X_alt"
+
+
+def test_umap_refuses_a_representation_narrower_than_its_graph():
+    """PCA rerun with fewer components after the graph: the spectral start
+    would not be on the graph's representation, so umap raises, as Scanpy."""
+    adata = _embedded(n_obs=200)
+    neighbors(adata, n_neighbors=10, method="sklearn", show_progress=False)
+    adata.obsm["X_pca"] = adata.obsm["X_pca"][:, :3]
+    with pytest.raises(ValueError, match="rerun cx.pp.neighbors"):
+        umap(adata)
 
 
 def test_graph_and_embedding_are_written_with_the_file_open_in_another_object(tmp_path):
