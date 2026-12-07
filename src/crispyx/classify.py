@@ -1216,7 +1216,8 @@ def _annotate(
     stale = [c for c in _previous_columns(data, path, f"{prefix}celltypist")
              if c not in table.columns and c != users_column]
     if in_memory:
-        data.obs.drop(columns=[c for c in stale if c in data.obs.columns], inplace=True)
+        for column in [c for c in stale if c in data.obs.columns]:
+            del data.obs[column]
         for column in table.columns:
             data.obs[column] = table[column].array  # in order, categoricals kept
         data.obsm[f"{prefix}celltypist_probability"] = probability

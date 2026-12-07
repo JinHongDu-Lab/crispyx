@@ -6802,7 +6802,7 @@ def standardize_dataset(
                 f"Perturbation column '{perturbation_column}' not found. "
                 f"Available: {list(obs_df.columns)}"
             )
-        obs_df.rename(columns={perturbation_column: "perturbation"}, inplace=True)
+        obs_df = obs_df.rename(columns={perturbation_column: "perturbation"})
         metadata["column_mappings"]["perturbation"] = perturbation_column
         logger.info(f"  - Renamed '{perturbation_column}' → 'perturbation'")
     
