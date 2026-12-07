@@ -115,7 +115,7 @@ Generic batch statistics
 Differential expression
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-All three DE functions reload an existing output ``.h5ad`` instead of
+The DE functions reload an existing output ``.h5ad`` instead of
 rerunning when it was computed from the same input and arguments; pass
 ``force=True`` to recompute.  See :ref:`auto-reload`.
 
@@ -184,13 +184,16 @@ Cell-type annotation
 CellTypist's training and annotation (Domínguez Conde et al., Science 2022;
 `github.com/Teichlab/celltypist <https://github.com/Teichlab/celltypist>`_),
 reimplemented from CellTypist 1.7.1 and fitted on the sparse matrix in
-parallel. crispyx is independent of the CellTypist authors and reads none of
-their model files. Cell types at several levels are annotated by a tree of
-classifiers, the coarse call gating the fine one; this is a crispyx addition
-(CellTypist trains one flat model per level).
+parallel. crispyx is independent of the CellTypist authors and bundles none
+of their models; it reads their published ``.pkl`` models without running the
+pickle (:meth:`~crispyx.classify.LogisticClassifier.from_celltypist`). Cell
+types at several levels are annotated by a tree of classifiers, the coarse
+call gating the fine one; a model is refitted on a few cells of a new study
+from where it stands (:func:`~crispyx.classify.refit`). Both are crispyx
+additions (CellTypist trains one flat model per level, from scratch).
 
 .. automodule:: crispyx.classify
-   :members: celltypist, LogisticClassifier, HierarchicalClassifier
+   :members: celltypist, refit, LogisticClassifier, HierarchicalClassifier
    :show-inheritance:
 
 Expression programmes

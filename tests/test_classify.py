@@ -897,3 +897,94 @@ def test_hierarchy_errors_print_plain_names(tree):
     _, model = tree
     with pytest.raises(ValueError, match=r"class 'a1' is in the models of \['a', 'c'\]"):
         classify.HierarchicalClassifier(model.root, {**model.children, "c": model.children["a"]})
+
+
+# --- additions before 0.2.17 --------------------------------------------------
+
+
+def test_extra_scores(tree):
+    adata, model = tree
+    query = adata.copy()
+    cx.tl.celltypist(query, model, extra_scores=True, verbose=False)
+    proba = model.predict_proba(adata.X, adata.var_names)
+    p = np.sort(proba, axis=1)
+    np.testing.assert_allclose(query.obs["conf_margin"], p[:, -1] - p[:, -2], atol=1e-6)
+    # the leaf given its parent: over the parent's probability, the sum of the leaves below it
+    under = {"a1": ["a1", "a2"], "a2": ["a1", "a2"], "b": ["b", "b2x"], "b2x": ["b2x"], "c1": ["c1", "c2"],
+             "c2": ["c1", "c2"]}
+    column = {c: i for i, c in enumerate(model.classes)}
+    leaf = query.obs["predicted_labels"].astype(str).to_numpy()
+    above = np.array([proba[i, [column[c] for c in under[x]]].sum() for i, x in enumerate(leaf)])
+    np.testing.assert_allclose(query.obs["conf_score_conditional"], query.obs["conf_score"] / above, rtol=1e-5)
+    flat = _train_tree(adata, labels="level3", max_iter=50)
+    cx.tl.celltypist(query, flat, extra_scores=True, verbose=False)
+    assert "conf_margin" in query.obs and "conf_score_conditional" not in query.obs
+
+
+@pytest.mark.parametrize("multi_class", ["ovr", "multinomial"])
+def test_elastic_net_is_scikit_learns(reference_path, multi_class):
+    adata = ad.read_h5ad(reference_path)
+    Z, _ = _celltypist_features(adata)
+    y = adata.obs["cell_type"].to_numpy()
+    model = _train(reference_path, multi_class=multi_class, l1_ratio=0.7, C=0.05, tol=1e-12)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        if multi_class == "multinomial":
+            ref = LogisticRegression(C=0.05, penalty="elasticnet", l1_ratio=0.7, solver="saga", tol=1e-12,
+                                     max_iter=100000).fit(Z, y).coef_
+        else:
+            ref = np.vstack([LogisticRegression(C=0.05, penalty="elasticnet", l1_ratio=0.7, solver="saga", tol=1e-12,
+                                                max_iter=100000).fit(Z, y == k).coef_ for k in CLASSES])
+    np.testing.assert_allclose(model.coef_, ref, atol=2e-4)
+    assert ((model.coef_ == 0) == (np.abs(ref) < 1e-8)).mean() > 0.97  # the lasso's zeros, exactly
+    assert model.l1_ratio == 0.7
+    assert classify.LogisticClassifier.load(_saved(model)).l1_ratio == 0.7
+
+
+def _saved(model):
+    path = tempfile.mkdtemp() + "/m.npz"
+    model.save(path)
+    return path
+
+
+def test_refit(reference_path):
+    adata = ad.read_h5ad(reference_path)
+    model = _train(adata, max_iter=200)
+    # warm start, penalty toward 0: the fit on the same cells from scratch, in fewer iterations
+    warm = cx.tl.celltypist_refit(model, adata, "cell_type", anchor=False, tol=1e-10, verbose=False)
+    np.testing.assert_allclose(warm.coef_, _train(adata).coef_, atol=1e-5)
+    assert warm.n_iter < _train(adata).n_iter
+    # anchored: few cells of a new class leave the known classes near the model, and add the class
+    few = adata[:60].copy()
+    few.obs["cell_type"] = np.where(np.arange(60) < 30, "e", few.obs["cell_type"].astype(str))
+    few.X = few.X.tolil()
+    few.X[:30, 39] = 5.0  # its marker: the gene without counts in the reference
+    few.X = few.X.tocsr()
+    new = cx.tl.celltypist_refit(model, few, "cell_type", check_expression=False, verbose=False)
+    assert list(new.classes) == [*CLASSES, "e"] and new.genes.tolist() == model.genes.tolist()
+    np.testing.assert_array_equal(new.mean, model.mean)
+    assert np.abs(new.coef_[:4] - model.coef_).max() < 0.5 * np.abs(model.coef_).max()
+    assert (new.predict(few.X[:30], few.var_names) == "e").mean() > 0.9
+
+
+def test_feature_selection(reference_path):
+    model = _train(reference_path, feature_selection=True, top_genes=3, max_iter=200)
+    assert 4 <= model.genes.size <= 12  # the union of each class's 3 genes
+    with pytest.raises(ValueError, match="only"):
+        _train(reference_path, feature_selection=True, top_genes=100)
+
+
+def test_logreg_markers_are_scikit_learns(reference_path, tmp_path):
+    adata = ad.read_h5ad(reference_path)
+    result = cx.tl.rank_genes_groups(reference_path, groupby="cell_type", method="logreg",
+                                     output_path=tmp_path / "logreg.h5ad", tol=1e-10, max_iter=10000, verbose=False)
+    X = adata.X.toarray().astype(np.float64)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        sk = LogisticRegression(C=1.0, tol=1e-12, max_iter=10000).fit(X, adata.obs["cell_type"].astype(str))
+    scores = np.asarray(result.X)
+    assert list(result.obs_names) == list(CLASSES)
+    np.testing.assert_allclose(scores, sk.coef_, atol=1e-4)
+    assert np.isnan(np.asarray(result.layers["pvalue"])).all()
+    # the top marker of each class is its own gene (genes 0-3 are up in classes a-d)
+    np.testing.assert_array_equal(scores[:, :N_GENES - 1].argmax(axis=1), np.arange(4))

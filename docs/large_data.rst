@@ -231,13 +231,15 @@ B batches or strata, k principal components.
        evaluation and dropped from the page cache under a cgroup limit; a
        CSC file is first read into memory as CSR. A hierarchy trains one
        model at a time, each on its class's cells, reading the reference
-       twice per model.
+       twice per model. Measured on 1.15M cells x 35,649 genes and 11
+       classes: 39 GB in memory; 2.5 GB with ``memory_limit_gb=16``, at 5.6
+       times the time.
      - Memory or scratch file; threads, when the gradients would take over a
        quarter of the budget
    * - ``celltypist`` (annotation)
      - One chunk of cells; the decision values and probabilities, 8 + 4
        bytes per cell and class (for a hierarchy, every class of every
-       level).
+       level). Measured: 0.8 GB for 1.15M cells and 11 classes.
      - No
    * - ``infercnv``
      - A chunk of cells dense over the placed genes (about 32 bytes per

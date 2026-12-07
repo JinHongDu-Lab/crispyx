@@ -945,6 +945,16 @@ class _ToolsNamespace:
 
         return _ingest(data, reference, **kwargs)
 
+    def celltypist_refit(self, model, reference, labels, **kwargs):
+        """A trained CellTypist model refitted on labelled cells, from where it
+        stands (few cells of a new study, or the old reference with new cells).
+
+        See :func:`crispyx.classify.refit`.
+        """
+        from .classify import refit as _refit
+
+        return _refit(model, reference, labels, **kwargs)
+
     def celltypist(self, data, model=None, **kwargs):
         """Cell-type annotation by CellTypist's method: train on a labelled
         ``reference``, annotate ``data``, or both; returns the model (a
@@ -1127,6 +1137,7 @@ class _ToolsNamespace:
             "ttest": "t_test",
             "nb-glm": "nb_glm",
             "nb-glm-test": "nb_glm",
+            "logreg": "logreg",
         }
         normalised = method_map.get(method_key, method_key)
         if normalised == "nb_glm" and control_label == REST:
@@ -1236,9 +1247,23 @@ class _ToolsNamespace:
                 raise RuntimeError("t-test did not produce an AnnData result.")
             return result.result
 
+        if normalised == "logreg":
+            allowed = {"C", "max_iter", "tol", "chunk_size", "n_jobs"}
+            unexpected = set(kwargs) - allowed
+            if unexpected:
+                raise TypeError(
+                    "Unexpected keyword arguments for logreg method: %s" % ", ".join(sorted(unexpected))
+                )
+            from .de import logreg_test
+
+            result = logreg_test(data, **base_kwargs, **{key: kwargs[key] for key in allowed if key in kwargs})
+            if result.result is None:
+                raise RuntimeError("logreg did not produce an AnnData result.")
+            return result.result
+
         raise ValueError(
             f"Unsupported differential expression method: {method}. "
-            "Choose from 'wilcoxon', 't-test', or 'nb_glm'."
+            "Choose from 'wilcoxon', 't-test', 'nb_glm' or 'logreg'."
         )
 
     def nb_offset_test(self, data: str | Path | ad.AnnData, **kwargs):

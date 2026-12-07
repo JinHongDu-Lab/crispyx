@@ -13,13 +13,15 @@ a numba kernel over it on all cores, and the model is saved without pickle.
 Cell types at several levels are annotated by a tree of multinomial models
 (:class:`HierarchicalClassifier`), which CellTypist does not have: it trains
 one flat model per level. crispyx is independent of the CellTypist authors
-and reads none of their model files.
+and bundles none of their models; it reads their published ``.pkl`` files
+without running the pickle (:meth:`LogisticClassifier.from_celltypist`).
 """
 
 from __future__ import annotations
 
 import math
 import os
+import pickle
 import tempfile
 import threading
 from contextlib import contextmanager
@@ -111,6 +113,8 @@ class LogisticClassifier:
         ``"ovr"`` (one-vs-rest, CellTypist's) or ``"multinomial"``.
     C
         Inverse regularisation strength, as scikit-learn's.
+    l1_ratio
+        The L1 share of the elastic-net penalty (0: CellTypist's L2).
     n_iter, converged
         L-BFGS iterations, and whether they met ``tol``.
     version
@@ -128,6 +132,7 @@ class LogisticClassifier:
     n_iter: int
     converged: bool
     version: str
+    l1_ratio: float = 0.0
 
     def save(self, path: str | Path) -> None:
         """Write the model to ``path``, under that exact name (``.npz``
@@ -147,9 +152,20 @@ class LogisticClassifier:
             "classes": self.classes.astype(str), "genes": self.genes.astype(str), "coef_": self.coef_,
             "intercept_": self.intercept_, "mean": self.mean, "sd": self.sd, "multi_class": np.str_(self.multi_class),
             "C": np.float64(self.C), "n_iter": np.int64(self.n_iter), "converged": np.bool_(self.converged),
-            "version": np.str_(self.version),
+            "version": np.str_(self.version), "l1_ratio": np.float64(self.l1_ratio),
         }
         return {f"{prefix}{key}": value for key, value in fields.items()}
+
+    @classmethod
+    def from_celltypist(cls, path: str | Path) -> "LogisticClassifier":
+        """A model of CellTypist's (its ``.pkl``, as ``models.download_models``
+        fetches them, or one ``celltypist.train`` wrote): its classes, genes,
+        coefficients, intercepts and scaling, so :func:`celltypist` annotates as
+        CellTypist with it. Read without running the pickle: scikit-learn's
+        objects are taken as their attributes, NumPy's arrays rebuilt, and
+        anything else refused, so a ``.pkl`` from anywhere is safe to read.
+        ``celltypist(model="x.pkl")`` reads it the same way."""
+        return _read_celltypist(path)
 
     @classmethod
     def _from_arrays(cls, z, prefix: str = "") -> "LogisticClassifier":
@@ -158,6 +174,7 @@ class LogisticClassifier:
             intercept_=z[f"{prefix}intercept_"], mean=z[f"{prefix}mean"], sd=z[f"{prefix}sd"],
             multi_class=str(z[f"{prefix}multi_class"]), C=float(z[f"{prefix}C"]), n_iter=int(z[f"{prefix}n_iter"]),
             converged=bool(z[f"{prefix}converged"]), version=str(z[f"{prefix}version"]),
+            l1_ratio=float(z[f"{prefix}l1_ratio"]) if f"{prefix}l1_ratio" in z else 0.0,  # 0 before 0.2.17's
         )
 
     def decision_function(self, X, var_names: Sequence[str] | None = None) -> np.ndarray:
@@ -517,9 +534,15 @@ def _sample_weights(sample_weight, obs: pd.DataFrame, train: np.ndarray, name: s
 
 
 def _gene_mask(mask_var, var: pd.DataFrame, name: str) -> np.ndarray:
-    """Scanpy's ``mask_var``: all genes, a boolean ``var`` column or array."""
+    """Scanpy's ``mask_var``: all genes, a boolean ``var`` column or array;
+    or a list of gene names."""
     if mask_var is None:
         return np.ones(len(var), dtype=bool)
+    if not isinstance(mask_var, str) and len(mask_var) and all(isinstance(g, str) for g in mask_var):  # names
+        mask = var.index.astype(str).isin([str(g) for g in mask_var])
+        if not mask.any():
+            raise ValueError(f"{name}: mask_var names no gene of var_names")
+        return mask
     mask = _column(mask_var, var, "mask_var", name).to_numpy()
     if mask.dtype != bool:
         raise ValueError(f"{name}: mask_var must be boolean")
@@ -634,19 +657,43 @@ def _scale(sums: np.ndarray, squares: np.ndarray, n: int) -> tuple[np.ndarray, n
     return mean, sd
 
 
-def _train(
+def _train(data, labels, *, feature_selection: bool = False, top_genes: int = 300, **train) -> LogisticClassifier:
+    """The training half of :func:`celltypist`; with ``feature_selection``,
+    CellTypist's two rounds: a fit, then a fit on the union of each class's
+    ``top_genes`` genes of largest absolute coefficient."""
+    model = _train_once(data, labels, **train)
+    if not feature_selection:
+        return model
+    if model.genes.size <= top_genes:
+        raise ValueError(f"{train['name']}: feature_selection keeps {top_genes} genes a class (top_genes), but the "
+                         f"model has only {model.genes.size}")
+    fitted = np.isfinite(model.intercept_)  # classes with cells
+    top = np.argsort(-np.abs(model.coef_[fitted]), axis=1, kind="stable")[:, :top_genes]
+    return _train_once(data, labels, **{**train, "mask_var": list(model.genes[np.unique(top)])})
+
+
+def _train_once(
     data, labels, *, C: float, max_iter: int | None, check_expression: bool, multi_class: str, sample_weight,
     mask_var, scale_cells: str, tol: float, use_raw: bool, layer: str | None, chunk_size: int | None,
-    n_jobs: int | None, memory_limit_gb: float | None, verbose, name: str,
+    n_jobs: int | None, memory_limit_gb: float | None, verbose, name: str, l1_ratio: float = 0.0,
+    fixed: "LogisticClassifier | None" = None, anchored: bool = True, standardize: bool = True,
 ) -> LogisticClassifier:
-    """The training half of :func:`celltypist`: two passes over ``data``
-    (the scaling cells' moments and each labelled cell's stored values, then
-    the labelled cells' kept genes into the compact copy), then the fit."""
+    """One fit: two passes over ``data`` (the scaling cells' moments and
+    each labelled cell's stored values, then the labelled cells' kept genes
+    into the compact copy), then the fit. ``fixed``: :func:`refit`'s model,
+    whose genes, scaling and coefficients (the start, and with ``anchored``
+    the penalty's centre) are kept. ``standardize=False``: the values as they
+    are (no scaling, no cap), as scikit-learn's ``LogisticRegression`` on X."""
     with _expression(data, use_raw=use_raw, layer=layer, name=name) as (matrix, obs, var, path):
         if path is not None:
             _messages.print_reading(verbose, name, path)
         n_obs, n_vars = matrix.shape
         codes, classes = _label_codes(labels, obs, name)
+        if fixed is not None:  # the model's classes, then the new ones
+            known = fixed.classes.astype(str)
+            union = np.concatenate([known, np.array([c for c in classes if c not in set(known)], dtype=str)])
+            codes = np.where(codes >= 0, pd.Index(union).get_indexer(classes[np.maximum(codes, 0)]), -1)
+            classes = union
         train = codes >= 0
         n_train = int(train.sum())
         present = np.unique(codes[train])
@@ -654,6 +701,10 @@ def _train(
             raise ValueError(f"{name}: the labelled cells hold {present.size} class(es); a classifier needs two")
         weights = _sample_weights(sample_weight, obs, train, name)
         genes = _gene_mask(mask_var, var, name)
+        if fixed is not None:  # the model's genes, however many of them the cells hold
+            genes = var.index.astype(str).isin(fixed.genes.astype(str))
+            if not genes.any():
+                raise ValueError(f"{name}: none of the model's {fixed.genes.size} genes is in var_names")
 
         # Pass 1: the scaling cells' sums and squares, and each labelled cell's stored values.
         row_dest = np.full(n_obs, -1, dtype=np.int64)
@@ -677,7 +728,7 @@ def _train(
                     )
         if not (np.isfinite(sums[0, genes]).all() and np.isfinite(squares[0, genes]).all()):  # mask_var's genes
             raise ValueError(f"{name}: the expression holds NaN or infinite values")
-        kept = genes & (squares[0] > 0)  # CellTypist drops genes without counts
+        kept = genes if fixed is not None else genes & (squares[0] > 0)  # CellTypist drops genes without counts
         repeated = var.index[kept].astype(str)
         repeated = sorted(set(repeated[repeated.duplicated()]))
         if repeated:  # a query gene would match one copy and not the other
@@ -685,12 +736,23 @@ def _train(
                              "query's by name, so make them unique (adata.var_names_make_unique()) or leave the "
                              "copies out with mask_var")
         n_genes, n_classes = int(kept.sum()), int(present.size)
-        mean_all, sd_all = _scale(sums[0], squares[0], int(n_scale[0]))
-        mean, sd = mean_all[kept], sd_all[kept]
         col_map = np.full(n_vars, -1, dtype=np.int64)
-        col_map[kept] = np.arange(n_genes)
-        cap = mean + _CLIP * sd
-        if (cap < 0).any():  # only signed data: the zeros not stored would escape the cap
+        if fixed is not None:
+            n_genes = fixed.genes.size
+            col_map[kept] = pd.Index(fixed.genes.astype(str)).get_indexer(var.index[kept].astype(str))
+            mean, sd = fixed.mean, fixed.sd
+            found = np.zeros(n_genes, dtype=bool)
+            found[col_map[kept]] = True
+            centre = np.where(found, mean, 0.0)  # a model gene the cells lack: at its mean, z = 0
+        else:
+            mean_all, sd_all = _scale(sums[0], squares[0], int(n_scale[0]))
+            mean, sd = mean_all[kept], sd_all[kept]
+            if not standardize:
+                mean, sd = np.zeros(n_genes), np.ones(n_genes)
+            col_map[kept] = np.arange(n_genes)
+            centre = mean
+        cap = mean + _CLIP * sd if standardize else np.full(n_genes, np.inf)
+        if standardize and (cap < 0).any():  # only signed data: the zeros not stored would escape the cap
             _messages.warn(name, f"{int((cap < 0).sum())} gene(s) lie mostly below 0 (mean under -10 sd): the "
                                  "expression looks signed (scaled?), and its zeros escape the cap of 10 sd that "
                                  "CellTypist applies; train on log1p of normalised counts")
@@ -706,8 +768,8 @@ def _train(
                 _messages.warn(name, f"training on {threads} of {requested} threads: their gradients "
                                      f"({gradient_bytes / 1e6:,.0f} MB each) would take over a quarter of the "
                                      "memory budget; the coefficients differ by rounding from a run on more threads")
-            fixed = 24.0 * n_train + threads * gradient_bytes + 28 * gradient_bytes
-            on_disk = 8.0 * nnz + fixed > _BUDGET_FRACTION * budget
+            fixed_bytes = 24.0 * n_train + threads * gradient_bytes + 28 * gradient_bytes
+            on_disk = 8.0 * nnz + fixed_bytes > _BUDGET_FRACTION * budget
             where = _scratch_root(8.0 * nnz, path.parent if path is not None else Path.cwd()) if on_disk else None
             rows = _Rows(indptr, on_disk, where)
             try:
@@ -730,9 +792,17 @@ def _train(
                     f"{nnz:,} values {'in a scratch file in ' + str(where) if on_disk else 'in memory'}, "
                     f"{threads} threads",
                 )
+                warm = {}
+                if fixed is not None:  # from the model; a new class from 0
+                    old = pd.Index(fixed.classes.astype(str)).get_indexer(classes[present])
+                    W_old = np.where(old >= 0, fixed.coef_.T[:, np.maximum(old, 0)], 0.0)
+                    c_old = np.where(old >= 0, fixed.intercept_[np.maximum(old, 0)], 0.0)
+                    warm = {"start": (W_old, np.where(np.isfinite(c_old), c_old, 0.0)),
+                            "anchor": W_old if anchored else None}
                 coef, intercept, n_iter, failed = _fit(
-                    rows, codes[train], present, weights, mean, sd, C, multi_class == "multinomial",
+                    rows, codes[train], present, weights, centre, sd, C, multi_class == "multinomial",
                     _default_max_iter(n_train) if max_iter is None else int(max_iter), tol, threads,
+                    l1_ratio=l1_ratio, **warm,
                 )
             finally:
                 rows.close()
@@ -748,17 +818,19 @@ def _train(
         )
     n_all = classes.size
     coef_all = np.zeros((n_all, n_genes))
-    coef_all[present] = coef.T
     intercept_all = np.full(n_all, -np.inf)
+    if fixed is not None:  # a class without cells here keeps the model's coefficients
+        coef_all[:fixed.classes.size], intercept_all[:fixed.classes.size] = fixed.coef_, fixed.intercept_
+    coef_all[present] = coef.T
     intercept_all[present] = intercept
     _messages.print_done(
         verbose, name,
         f"{n_classes} classes, {n_genes:,} genes, {n_iter} iterations{'' if converged else ' (not converged)'}",
     )
     return LogisticClassifier(
-        classes=classes, genes=np.asarray(var.index[kept], dtype=str), coef_=coef_all, intercept_=intercept_all,
-        mean=mean, sd=sd, multi_class=multi_class, C=float(C), n_iter=n_iter, converged=converged,
-        version=__version__,
+        classes=classes, genes=fixed.genes if fixed is not None else np.asarray(var.index[kept], dtype=str),
+        coef_=coef_all, intercept_=intercept_all, mean=mean, sd=sd, multi_class=multi_class, C=float(C),
+        n_iter=n_iter, converged=converged, version=__version__, l1_ratio=float(l1_ratio),
     )
 
 
@@ -807,14 +879,15 @@ class _Lockstep:
         self._ready.notify_all()
 
 
-def _objective(rows: _Rows, y, w, mean, sd, C, multinomial, threads):
+def _objective(rows: _Rows, y, w, mean, sd, C, multinomial, threads, l2: float = 1.0, anchor=None):
     """The training objective on CellTypist's features in scikit-learn's
     coordinates: coefficients ``W`` (genes x classes) on the z-scores
     ``(x - mean) / sd`` and the intercepts ``c`` of that centred model.
 
     Returns ``evaluate(W, c) -> (terms, grad_W, grad_c)``: per class (for
     multinomial the data loss is all in class 0's term) the weighted mean
-    loss plus ``‖W_k‖² / (2 C Σ w)``, so the objective is ``terms.sum()``
+    loss plus ``l2 ‖W_k - anchor_k‖² / (2 C Σ w)`` (``anchor`` 0 unless
+    given), so the objective is ``terms.sum()``
     and, for one-vs-rest, class ``k``'s binary objective is ``terms[k]``.
     Each call is one pass of :func:`_logistic_loss_grad` over the stored,
     uncentred values: logits ``x V + c - m W`` with ``V = W / sd`` and
@@ -849,21 +922,29 @@ def _objective(rows: _Rows, y, w, mean, sd, C, multinomial, threads):
             _logistic_loss_grad(indptr, indices, data, y[lo:hi], w[lo:hi], V, b, block_bounds, multinomial, G, gb,
                                 losses)
         residual = gb.sum(axis=0)
-        terms = losses.sum(axis=0) / total + (W * W).sum(axis=0) / (2.0 * C * total)
-        grad_W = (G.sum(axis=0) / sd[:, None] - np.outer(centre, residual)) / total + W / (C * total)
+        D = W if anchor is None else W - anchor
+        terms = losses.sum(axis=0) / total + l2 * (D * D).sum(axis=0) / (2.0 * C * total)
+        grad_W = (G.sum(axis=0) / sd[:, None] - np.outer(centre, residual)) / total + l2 * D / (C * total)
         return terms, grad_W, residual / total
 
     return evaluate
 
 
-def _fit(rows: _Rows, labels, present, weights, mean, sd, C, multinomial, max_iter, tol, threads):
+def _fit(rows: _Rows, labels, present, weights, mean, sd, C, multinomial, max_iter, tol, threads, *,
+         l1_ratio: float = 0.0, anchor: np.ndarray | None = None, start: tuple | None = None):
     """scikit-learn's L-BFGS fit of :func:`_objective`.
 
     Multinomial is one problem. One-vs-rest is one binary problem per class,
-    each its own L-BFGS run from zero with scikit-learn's options, so each
-    follows the path of scikit-learn's own binary fit (and stops where it
-    stops); the runs are evaluated together, one pass for all of them
+    each its own L-BFGS run with scikit-learn's options, so each follows the
+    path of scikit-learn's own binary fit (and stops where it stops); the
+    runs are evaluated together, one pass for all of them
     (:class:`_Lockstep`).
+
+    The penalty is scikit-learn's elastic net on ``D = W - anchor`` (``anchor``
+    0 unless given: :func:`refit`'s prior), ``(l1_ratio ‖D‖₁ + (1 - l1_ratio)
+    ‖D‖² / 2) / (C Σ w)``. With an L1 part, ``D = P - N`` with ``P, N >= 0``
+    (L-BFGS-B's bounds): the same optimum, exact zeros where the bound holds.
+    ``start`` is ``(W, c)`` (default 0).
 
     Returns the coefficients, intercepts, iterations (the most of any run),
     and the runs that did not converge as ``(status, message, largest
@@ -871,27 +952,58 @@ def _fit(rows: _Rows, labels, present, weights, mean, sd, C, multinomial, max_it
     n_genes, n_classes = sd.size, present.size
     y = np.searchsorted(present, labels).astype(np.int64)
     w = np.ascontiguousarray(weights, dtype=np.float64)
-    evaluate = _objective(rows, y, w, mean, sd, C, multinomial, threads)
+    A = np.zeros((n_genes, n_classes)) if anchor is None else np.asarray(anchor, dtype=np.float64)
+    W0, c0 = (np.zeros((n_genes, n_classes)), np.zeros(n_classes)) if start is None else start
+    D0 = np.asarray(W0, dtype=np.float64) - A
+    evaluate = _objective(rows, y, w, mean, sd, C, multinomial, threads, l2=1.0 - l1_ratio,
+                          anchor=None if anchor is None else A)
+    l1 = l1_ratio / (C * float(w.sum()))
     options = {"maxiter": max_iter, "gtol": tol, **_LBFGS_OPTIONS}
+
+    def packed(D: np.ndarray, c) -> np.ndarray:  # D (and c) as the optimiser's vector
+        if not l1:
+            return np.concatenate([D.ravel(), np.atleast_1d(c)])
+        return np.concatenate([np.maximum(D, 0).ravel(), np.maximum(-D, 0).ravel(), np.atleast_1d(c)])
+
+    def bounds(size: int, n_c: int):
+        if not l1:
+            return None
+        return optimize.Bounds(np.r_[np.zeros(2 * size), np.full(n_c, -np.inf)], np.full(2 * size + n_c, np.inf))
+
+    def unpacked(theta: np.ndarray, size: int):  # -> D (flat), c, and the L1 norm
+        if not l1:
+            return theta[:size], theta[size:], 0.0
+        P, N = theta[:size], theta[size:2 * size]
+        return P - N, theta[2 * size:], float(P.sum() + N.sum())
+
+    def gradient(grad_D: np.ndarray, grad_c) -> np.ndarray:
+        if not l1:
+            return np.concatenate([grad_D, np.atleast_1d(grad_c)])
+        return np.concatenate([grad_D + l1, l1 - grad_D, np.atleast_1d(grad_c)])
 
     if multinomial:
         size = n_genes * n_classes
 
         def objective(theta):
-            terms, grad_W, grad_c = evaluate(theta[:size].reshape(n_genes, n_classes), theta[size:])
-            return float(terms.sum()), np.concatenate([grad_W.ravel(), grad_c])
+            D, c, norm = unpacked(theta, size)
+            terms, grad_W, grad_c = evaluate(A + D.reshape(n_genes, n_classes), c)
+            return float(terms.sum()) + l1 * norm, gradient(grad_W.ravel(), grad_c)
 
-        result = optimize.minimize(objective, np.zeros(size + n_classes), method="L-BFGS-B", jac=True, options=options)
+        result = optimize.minimize(objective, packed(D0, c0), method="L-BFGS-B", jac=True, options=options,
+                                   bounds=bounds(size, n_classes))
+        D, c, _ = unpacked(result.x, size)
         failed = [] if result.status == 0 else [(result.status, result.message, float(np.abs(result.jac).max()))]
-        return result.x[:size].reshape(n_genes, n_classes), result.x[size:], int(min(result.nit, max_iter)), failed
+        return A + D.reshape(n_genes, n_classes), c, int(min(result.nit, max_iter)), failed
 
-    W, c = np.zeros((n_genes, n_classes)), np.zeros(n_classes)
+    W, c = A + D0, np.array(c0, dtype=np.float64)
 
     def evaluate_runs(points: dict[int, np.ndarray]) -> dict[int, tuple[float, np.ndarray]]:
+        norms = {}
         for k, theta in points.items():
-            W[:, k], c[k] = theta[:n_genes], theta[n_genes]
+            D, c_k, norms[k] = unpacked(theta, n_genes)
+            W[:, k], c[k] = A[:, k] + D, c_k[0]
         terms, grad_W, grad_c = evaluate(W, c)
-        return {k: (float(terms[k]), np.append(grad_W[:, k], grad_c[k])) for k in points}
+        return {k: (float(terms[k]) + l1 * norms[k], gradient(grad_W[:, k], grad_c[k])) for k in points}
 
     lockstep = _Lockstep(evaluate_runs, n_classes)
     results: list = [None] * n_classes
@@ -899,8 +1011,8 @@ def _fit(rows: _Rows, labels, present, weights, mean, sd, C, multinomial, max_it
 
     def run(k: int) -> None:
         try:
-            results[k] = optimize.minimize(lambda theta: lockstep(k, theta), np.zeros(n_genes + 1), method="L-BFGS-B",
-                                           jac=True, options=options)
+            results[k] = optimize.minimize(lambda theta: lockstep(k, theta), packed(D0[:, k], c[k]), method="L-BFGS-B",
+                                           jac=True, options=options, bounds=bounds(n_genes, 1))
         except BaseException as error:
             errors.append(error)
         finally:
@@ -913,9 +1025,10 @@ def _fit(rows: _Rows, labels, present, weights, mean, sd, C, multinomial, max_it
         worker.join()
     if errors:
         raise errors[0]
-    coef = np.column_stack([r.x[:n_genes] for r in results])
+    fits = [unpacked(r.x, n_genes) for r in results]
+    coef = A + np.column_stack([D for D, _, _ in fits])
     failed = [(r.status, r.message, float(np.abs(r.jac).max())) for r in results if r.status != 0]
-    return coef, np.array([r.x[n_genes] for r in results]), int(max(min(r.nit, max_iter) for r in results)), failed
+    return coef, np.array([c_k[0] for _, c_k, _ in fits]), int(max(min(r.nit, max_iter) for r in results)), failed
 
 
 # ---------------------------------------------------------------------------
@@ -934,8 +1047,10 @@ def _over_clustering_resolution(n_cells: int) -> int:
 def _neighbour_graph(data, path: Path | None, name: str, read: bool = True):
     """The connectivities and ``uns["neighbors"]`` of the query; with
     ``read=False``, only checked to be there."""
-    missing = (f"{name}: majority voting needs over_clustering or a neighbour graph in uns['neighbors'] "
-               "(cx.pp.neighbors); CellTypist builds one itself, crispyx does not")
+    missing = (f"{name}: majority voting needs over_clustering or a neighbour graph in uns['neighbors']; "
+               "CellTypist builds one itself, crispyx leaves it to the pipeline. As CellTypist's (but for its "
+               "scaling): cx.pp.highly_variable_genes(q, flavor='mean_dispersion', n_top_genes=2500, "
+               "cell_mask=None); cx.pp.pca(q, n_comps=50); cx.pp.neighbors(q, n_neighbors=10)")
     if path is None:
         if "neighbors" not in data.uns:
             raise ValueError(missing)
@@ -998,7 +1113,7 @@ def _majority_vote(predicted: np.ndarray, clusters: np.ndarray, min_prop: float)
 def _annotate(
     data, model: "LogisticClassifier | HierarchicalClassifier", *, mode: str, p_thres: float, majority_voting: bool,
     clusters: pd.Series | None, min_prop: float, prefix: str, use_raw: bool, layer: str | None, chunk_size: int | None,
-    n_jobs: int | None, verbose, name: str, users_column: str | None = None,
+    n_jobs: int | None, verbose, name: str, users_column: str | None = None, extra_scores: bool = False,
 ) -> None:
     """The annotation half of :func:`celltypist`: decision values streamed in
     row chunks, labels, majority voting, and the results written to ``data``.
@@ -1066,6 +1181,18 @@ def _annotate(
             table["over_clustering"] = clusters
             table["majority_voting"] = _majority_vote(table["predicted_labels"].to_numpy(), clusters, min_prop)
     table["conf_score"] = probability.max(axis=1)
+    if extra_scores:  # of the best match: how far ahead of the next class, and (a tree) given its parent
+        if probability.shape[1] > 1:
+            top2 = np.partition(probability, probability.shape[1] - 2, axis=1)[:, -2:]
+            table["conf_margin"] = top2[:, 1] - top2[:, 0]
+        else:
+            table["conf_margin"] = probability[:, 0]
+        if hierarchical:
+            rows = np.arange(len(table))
+            best = np.flatnonzero(model._leaf)[decision.argmax(axis=1)]
+            parent = model._parent_index[best]
+            above = np.where(parent >= 0, log_p[rows, np.maximum(parent, 0)], 0.0)
+            table["conf_score_conditional"] = np.exp(log_p[rows, best] - above)
     for level, (level_labels, level_score) in levels.items():
         table[f"predicted_labels_level{level}"] = level_labels
         table[f"conf_score_level{level}"] = level_score
@@ -1203,6 +1330,9 @@ def _one_class(label: str, like: LogisticClassifier) -> LogisticClassifier:
 
 
 def _load_model(path) -> "LogisticClassifier | HierarchicalClassifier":
+    with open(path, "rb") as fh:
+        if fh.read(1) == b"\x80":  # a pickle: CellTypist's .pkl, read without running it
+            return _read_celltypist(path)
     with np.load(path, allow_pickle=False) as z:
         hierarchical = "refines" in z.files
     return HierarchicalClassifier.load(path) if hierarchical else LogisticClassifier.load(path)
@@ -1215,11 +1345,14 @@ def celltypist(
     reference: "str | Path | ad.AnnData | None" = None,
     labels: str | Sequence | None = None,
     C: float = 1.0,
+    l1_ratio: float = 0.0,
     max_iter: int | None = None,
     check_expression: bool = True,
     multi_class: str | None = None,
     sample_weight: str | Sequence[float] | None = None,
     mask_var: str | Sequence[bool] | None = None,
+    feature_selection: bool = False,
+    top_genes: int = 300,
     scale_cells: str = "labelled",
     tol: float = 1e-4,
     mode: str = "best match",
@@ -1227,6 +1360,7 @@ def celltypist(
     majority_voting: bool = False,
     over_clustering: str | Sequence | None = None,
     min_prop: float = 0.0,
+    extra_scores: bool = False,
     prefix: str = "",
     use_raw: bool = False,
     layer: str | None = None,
@@ -1301,13 +1435,15 @@ def celltypist(
     ``sample_weight``, ``mask_var``, ``scale_cells``, reference cells without
     a label (NaN, left out of the fit), and the arguments that say how it
     runs. Not reproduced:
-    CellTypist's SGD, mini-batch, GPU, ``feature_selection`` and
-    ``with_mean=False`` (which exists to avoid densifying); majority voting
+    CellTypist's SGD, mini-batch and GPU training, and ``with_mean=False``
+    for training (which exists to avoid densifying); majority voting
     without ``over_clustering`` clusters the query's existing graph
     (:func:`crispyx.pp.neighbors`) rather than building one; the
     probabilities go to ``obsm`` rather than one ``obs`` column per class;
     the query's expression is not checked. crispyx is independent of the
-    CellTypist authors and reads none of their model files.
+    CellTypist authors and bundles none of their models; ``model`` also
+    takes one of their published ``.pkl`` files, read without running the
+    pickle.
 
     Parameters
     ----------
@@ -1316,8 +1452,8 @@ def celltypist(
         a crispyx AnnData on one), whose file the results are written to; an
         in-memory AnnData, changed in place; or ``None`` to train only.
     model
-        A trained model or hierarchy, or the ``.npz`` its ``save`` wrote.
-        Give ``model`` or ``reference``, not both.
+        A trained model or hierarchy, the ``.npz`` its ``save`` wrote, or a
+        CellTypist ``.pkl`` (such as ``Immune_All_Low.pkl``). Give ``model`` or ``reference``, not both.
     reference
         Labelled cells to train on: a path to an h5ad file of log1p-normalised
         expression (counts per 10,000), a crispyx or backed AnnData on one,
@@ -1339,6 +1475,13 @@ def celltypist(
         ``Σ wᵢ lossᵢ / Σ wᵢ + ‖coef‖² / (2 C Σ wᵢ)``, intercepts unpenalised.
         With weights of mean 1, a penalty ``l2 ‖coef‖²`` on the mean loss is
         ``C = 1 / (2 l2 n)``.
+    l1_ratio
+        The L1 share of scikit-learn's elastic-net penalty, ``(l1_ratio
+        ‖coef‖₁ + (1 - l1_ratio) ‖coef‖² / 2) / (C Σ wᵢ)``: 0 (CellTypist's)
+        is L2, 1 the lasso, whose many coefficients of exactly 0 leave a
+        short list of genes for each class. Fitted by L-BFGS-B on the
+        coefficients' positive and negative parts (where scikit-learn takes
+        SAGA): the same optimum, reached in far fewer passes.
     max_iter
         L-BFGS iterations; ``None`` takes CellTypist's: 1,000 below 50,000
         labelled cells, 500 below 500,000, else 200.
@@ -1354,8 +1497,12 @@ def celltypist(
         mean 1 over the labelled cells. ``None``: all 1.
     mask_var
         Genes to train on: a boolean ``var`` column of the reference (e.g.
-        ``"highly_variable"``) or array; ``None`` takes all genes, as
-        CellTypist.
+        ``"highly_variable"``), a boolean array or a list of gene names;
+        ``None`` takes all genes, as CellTypist.
+    feature_selection, top_genes
+        CellTypist's two rounds: a fit, then a fit on the union of each
+        class's ``top_genes`` genes of largest absolute coefficient (scaled
+        as in the first: the same cells' means and deviations).
     scale_cells
         Reference cells the means and standard deviations come from:
         ``"labelled"`` (CellTypist's: the training cells) or ``"all"`` (also
@@ -1378,10 +1525,29 @@ def celltypist(
         CellTypist) on the query's neighbour graph at CellTypist's
         resolution: 5 below 5,000 cells, 10 below 20,000, 15 below 40,000,
         20 below 100,000, 25 below 200,000, else 30. Needs
-        ``pip install 'crispyx[leiden]'``.
+        ``pip install 'crispyx[leiden]'``. A query without a graph is
+        refused: CellTypist builds one itself (2,500 HVGs, scaled, 50 PCs, 10
+        neighbours) and keeps it nowhere; crispyx leaves the graph to the
+        pipeline, which UMAP and Leiden reuse, and which a file too large for
+        memory is given out of core::
+
+            cx.pp.highly_variable_genes(q, flavor="mean_dispersion", n_top_genes=2500, cell_mask=None)
+            cx.pp.pca(q, n_comps=50)
+            cx.pp.neighbors(q, n_neighbors=10)
+
+        builds CellTypist's but for the scaling: on CellTypist's
+        demonstration query, majority voting over its clusters gave 99.75%
+        of CellTypist's majority labels.
     min_prop
         An over-cluster whose top label holds a smaller share is called
         ``Heterogeneous``.
+    extra_scores
+        Also write two scores of the best match (not CellTypist's):
+        ``obs["conf_margin"]``, its probability less the next class's (small:
+        two classes nearly tied), and, for a hierarchy,
+        ``obs["conf_score_conditional"]``, its probability given its parent
+        class (low under a confident parent: the subtype is unsure, the
+        lineage is not).
     prefix
         Prefix of every name written to the query. ``uns[prefix +
         "celltypist"]["columns"]`` lists the ``obs`` columns written; a later
@@ -1461,6 +1627,10 @@ def celltypist(
         raise ValueError(f"{name}: scale_cells must be 'labelled' or 'all'; received {scale_cells!r}")
     if not C > 0 or not tol > 0:
         raise ValueError(f"{name}: C and tol must be positive")
+    if not 0 <= l1_ratio <= 1:
+        raise ValueError(f"{name}: l1_ratio must be within [0, 1]; received {l1_ratio!r}")
+    if feature_selection and not top_genes >= 1:
+        raise ValueError(f"{name}: top_genes must be a positive count of genes")
     clusters = None
     if data is not None:  # before training, so that a fitted model is not lost to the query
         clusters = _check_query(data, majority_voting=majority_voting, over_clustering=over_clustering, name=name)
@@ -1469,6 +1639,7 @@ def celltypist(
             C=C, max_iter=max_iter, check_expression=check_expression, multi_class=multi_class,
             sample_weight=sample_weight, mask_var=mask_var, scale_cells=scale_cells, tol=tol, use_raw=use_raw,
             layer=layer, chunk_size=chunk_size, n_jobs=n_jobs, memory_limit_gb=memory_limit_gb, verbose=verbose,
+            l1_ratio=l1_ratio, feature_selection=feature_selection, top_genes=int(top_genes),
         )
         if levels:
             model = _train_hierarchy(reference, levels, name=name, **train)
@@ -1481,5 +1652,142 @@ def celltypist(
             data, model, mode=mode, p_thres=p_thres, majority_voting=majority_voting, clusters=clusters,
             min_prop=min_prop, prefix=prefix, use_raw=use_raw, layer=layer, chunk_size=chunk_size, n_jobs=n_jobs,
             verbose=verbose, name=name, users_column=over_clustering if isinstance(over_clustering, str) else None,
+            extra_scores=extra_scores,
         )
     return model
+
+
+def refit(
+    model: "LogisticClassifier | str | Path",
+    reference: "str | Path | ad.AnnData",
+    labels: str | Sequence,
+    *,
+    anchor: bool = True,
+    C: float | None = None,
+    l1_ratio: float | None = None,
+    max_iter: int | None = None,
+    tol: float = 1e-4,
+    sample_weight: str | Sequence[float] | None = None,
+    check_expression: bool = True,
+    use_raw: bool = False,
+    layer: str | None = None,
+    chunk_size: int | None = None,
+    n_jobs: int | None = None,
+    memory_limit_gb: float | None = None,
+    verbose: int | bool = True,
+) -> LogisticClassifier:
+    """A trained model refitted on labelled cells, from where it stands: few
+    cells of a new study (``anchor=True``), or the old reference with new
+    cells added (``anchor=False``). Not CellTypist's.
+
+    The model's genes and scaling are kept, so its coefficients and the new
+    ones are on the same z-scores (a model gene the cells lack counts as at
+    its mean); the fit starts from its coefficients, a class it does not
+    know from 0 (its classes first, then the new ones, sorted).
+
+    Parameters
+    ----------
+    model
+        A :class:`LogisticClassifier` or its ``.npz``. A hierarchy is
+        refitted node by node: refit its models.
+    reference, labels
+        The cells and their labels, as for :func:`celltypist` (one column).
+        A class with no cell here keeps the model's coefficients.
+    anchor
+        ``True``: the penalty pulls toward the model's coefficients, not
+        toward 0 (``‖coef - model.coef_‖²``, a prior centred on the model),
+        so a few cells shift it where they disagree and leave it elsewhere:
+        the cells alone suffice. ``False``: CellTypist's penalty toward 0,
+        warm-started: the optimum is the model fitted from scratch on these
+        cells (pass the old reference with the new cells), reached in fewer
+        iterations.
+    C, l1_ratio
+        The penalty; ``None`` keeps the model's. With ``anchor``, smaller
+        ``C`` keeps the refit closer to the model.
+    max_iter, tol, sample_weight, check_expression, use_raw, layer, chunk_size, n_jobs, memory_limit_gb, verbose
+        As for :func:`celltypist`.
+
+    Returns
+    -------
+    LogisticClassifier
+    """
+    name = "tl.celltypist_refit"
+    if not isinstance(model, LogisticClassifier):
+        model = _load_model(model)
+    if isinstance(model, HierarchicalClassifier):
+        raise TypeError(f"{name}: refit a hierarchy's models one by one (model.root, model.children[...])")
+    C = model.C if C is None else C
+    l1_ratio = model.l1_ratio if l1_ratio is None else l1_ratio
+    if not C > 0 or not tol > 0 or not 0 <= l1_ratio <= 1:
+        raise ValueError(f"{name}: C and tol must be positive, l1_ratio within [0, 1]")
+    return _train(
+        reference, labels, C=C, max_iter=max_iter, check_expression=check_expression, multi_class=model.multi_class,
+        sample_weight=sample_weight, mask_var=None, scale_cells="labelled", tol=tol, use_raw=use_raw, layer=layer,
+        chunk_size=chunk_size, n_jobs=n_jobs, memory_limit_gb=memory_limit_gb, verbose=verbose, name=name,
+        l1_ratio=l1_ratio, fixed=model, anchored=anchor,
+    )
+
+
+class _Inert:
+    """A scikit-learn object of a CellTypist model, read as its attributes:
+    nothing of scikit-learn is imported or run."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __setstate__(self, state):
+        if isinstance(state, tuple):  # (state, slots)
+            state = {**(state[0] or {}), **(state[1] or {})}
+        self.__dict__.update(state or {})
+
+
+class _CellTypistUnpickler(pickle.Unpickler):
+    """Reads a CellTypist ``.pkl`` without executing it: scikit-learn's
+    classes become :class:`_Inert` holders of their attributes, NumPy's array
+    and scalar rebuilders are allowed, anything else is refused (a pickle can
+    otherwise call any function)."""
+
+    _NUMPY = {
+        ("numpy.core.multiarray", "_reconstruct"), ("numpy._core.multiarray", "_reconstruct"),
+        ("numpy.core.multiarray", "scalar"), ("numpy._core.multiarray", "scalar"),
+        ("numpy.core.numeric", "_frombuffer"), ("numpy._core.numeric", "_frombuffer"),
+        ("numpy", "ndarray"), ("numpy", "dtype"),
+    }
+
+    def find_class(self, module: str, name: str):
+        if module.split(".")[0] == "sklearn":
+            return type(name, (_Inert,), {})
+        if (module, name) in self._NUMPY:
+            return super().find_class(module, name)
+        if (module, name) in {("copyreg", "_reconstructor"), ("builtins", "object")}:
+            return super().find_class(module, name)
+        raise pickle.UnpicklingError(f"a CellTypist model does not hold {module}.{name}; refused")
+
+
+def _read_celltypist(path) -> "LogisticClassifier":
+    """A CellTypist ``.pkl`` (``{"Model", "Scaler_", "description"}``) as a
+    :class:`LogisticClassifier`."""
+    with open(path, "rb") as fh:
+        obj = _CellTypistUnpickler(fh).load()
+    if not isinstance(obj, dict) or not {"Model", "Scaler_"} <= set(obj):
+        raise ValueError(f"{path} is not a CellTypist model (a dict with 'Model' and 'Scaler_')")
+    clf, scaler = obj["Model"], obj["Scaler_"]
+    if hasattr(clf, "estimators_") and not hasattr(clf, "coef_"):  # OneVsRestClassifier
+        coef = np.vstack([np.atleast_2d(e.coef_) for e in clf.estimators_])
+        intercept = np.concatenate([np.atleast_1d(e.intercept_) for e in clf.estimators_])
+    else:
+        coef, intercept = np.atleast_2d(np.asarray(clf.coef_, dtype=np.float64)), np.atleast_1d(clf.intercept_)
+    classes = np.asarray(clf.classes_).astype(str)
+    if coef.shape[0] == 1 and classes.size == 2:  # one score s: CellTypist's columns are -s and s
+        coef, intercept = np.vstack([-coef, coef]), np.r_[-intercept, intercept]
+    genes = np.asarray(getattr(clf, "features")).astype(str)
+    mean = np.asarray(scaler.mean_, dtype=np.float64) if getattr(scaler, "with_mean", True) else np.zeros(genes.size)
+    sd = np.asarray(scaler.scale_, dtype=np.float64) if getattr(scaler, "scale_", None) is not None \
+        else np.ones(genes.size)
+    multi = str(getattr(clf, "multi_class", "ovr"))
+    return LogisticClassifier(
+        classes=classes, genes=genes, coef_=np.asarray(coef, dtype=np.float64),
+        intercept_=np.asarray(intercept, dtype=np.float64), mean=mean, sd=sd,
+        multi_class="multinomial" if multi == "multinomial" else "ovr", C=float(getattr(clf, "C", 1.0)),
+        n_iter=int(np.max(getattr(clf, "n_iter_", 0))), converged=True, version=f"CellTypist model ({path})",
+    )
