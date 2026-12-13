@@ -21,10 +21,10 @@ import pandas as pd
 import scipy.sparse as sp
 from anndata.io import read_elem, sparse_dataset, write_elem
 
-from . import _messages
-from ._checkpoint import _create_progress_context
-from ._disk import warn_if_disk_space_low
-from ._memory import _EvictEvery, _releasing, _resolve_memory_limit_bytes
+from ._core import messages as _messages
+from ._core.checkpoint import _create_progress_context
+from ._core.budget import warn_if_disk_space_low
+from ._core.budget import _EvictEvery, _releasing, _resolve_memory_limit_bytes
 from .data import (
     AnnData,
     _append_sparse_block,

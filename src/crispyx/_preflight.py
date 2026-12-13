@@ -19,7 +19,7 @@ from . import data as _data
 from . import de as _de
 from . import pseudobulk as _pseudobulk
 from . import residual as _residual
-from ._disk import DiskEstimate, assess_bytes
+from ._core.budget import DiskEstimate, assess_bytes
 from .data import AnnData, resolve_data_path, resolve_output_path
 
 _RESOLVERS: dict[str, Callable[..., dict[str, float]]] = {

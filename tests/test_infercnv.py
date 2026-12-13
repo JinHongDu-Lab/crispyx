@@ -455,7 +455,7 @@ def test_a_heatmap_first_returns_what_closed_figures_freed(tmp_path, monkeypatch
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    from crispyx import _memory
+    from crispyx._core import budget as _memory
 
     path, _ = _tumour(tmp_path)
     cx.tl.infercnv(path, verbose=False)

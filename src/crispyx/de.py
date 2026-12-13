@@ -7,12 +7,10 @@ import dataclasses
 import logging
 import os
 import shutil
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, Iterable, Literal, Mapping, Sequence, Tuple
+from typing import Callable, Iterable, Literal, Mapping, Sequence
 
 from joblib import Parallel, delayed
 try:
@@ -29,13 +27,12 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 import h5py
-from scipy.stats import norm, rankdata, t as t_dist
+from scipy.stats import norm, t as t_dist
 
 from .data import (
     accepts_in_memory,
     AnnData,
     calculate_optimal_chunk_size,
-    calculate_optimal_gene_chunk_size,
     calculate_wilcoxon_chunk_size,
     ensure_gene_symbol_column,
     get_matrix_storage_format,
@@ -82,25 +79,34 @@ from ._kernels import (
     _wilcoxon_stratified_batch_perts_numba,
     _ZERO_PARTITION_THRESHOLD,
 )
-from ._checkpoint import (
+from ._core.checkpoint import (
     ResumableRun,
     _chunk_rows,
     _column_block_chunks,
     _create_unfilled_array,
     _get_checkpoint_interval,
     _create_progress_context,
-    _DummyProgress,
     _row_blocks,
 )
-from . import _messages
+from ._core import messages as _messages
 from ._version import __version__
-from ._provenance import KEY as _PROVENANCE_KEY, SCHEMAS, call_fingerprint, reusable, stamp, write_stamp
-from ._disk import estimate_bytes, warn_if_disk_space_low
-from ._grouping import (
-    REST, UNLABELLED, canonical_call_args, cell_labels, contiguous_ranges, label_strings, resolve_group_reference_aliases,
+from ._core.checkpoint import KEY as _PROVENANCE_KEY, SCHEMAS, call_fingerprint, reusable, stamp, write_stamp
+from ._core.budget import estimate_bytes, warn_if_disk_space_low
+from ._core.grouping import (
+    REST,
+    UNLABELLED,
+    canonical_call_args,
+    cell_labels,
+    contiguous_ranges,
+    label_strings,
+    resolve_group_reference_aliases,
 )
-from ._memory import (
-    _releasing, _resolve_memory_limit_bytes, _resolve_n_jobs, drop_file_cache, release_freed_memory,
+from ._core.budget import (
+    _releasing,
+    _resolve_memory_limit_bytes,
+    _resolve_n_jobs,
+    drop_file_cache,
+    release_freed_memory,
 )
 from ._irls import ETA_MAX, ETA_MIN
 from ._size_factors import (
@@ -110,18 +116,14 @@ from ._size_factors import (
     _control_geomeans_size_factors,
     _control_reference_size_factors,
 )
+from ._core.grouping import _add_group_moments
 from ._statistics import (
-    _add_group_moments,
-    _tie_correction,
     _adjust_pvalue_matrix,
     _low_expr_in_both_mask,
     _nonestimable_glm_mask,
     _rank_order,
 )
-from ._memory import (
-    _estimate_max_workers,
-    _worker_base_mb,
-)
+from ._core.budget import _estimate_max_workers, _worker_base_mb
 
 logger = logging.getLogger(__name__)
 
@@ -684,7 +686,7 @@ def _de_fingerprint(
     path: Path, call_args: dict, method: str, *, perturbation_column: str, control_label: str | None,
 ) -> dict:
     """Identity of a DE call, stamped into its result: see
-    :func:`~crispyx._provenance.call_fingerprint`. The grouping column and
+    :func:`~crispyx._core.checkpoint.call_fingerprint`. The grouping column and
     control are recorded as resolved from their aliases."""
     call_args = canonical_call_args(
         call_args, perturbation_column=perturbation_column, control_label=control_label,
@@ -5977,7 +5979,7 @@ def logreg_test(
     """
     call_args = dict(locals())  # for the result fingerprint, before any other local
     from .classify import _expression, _row_chunks, _train
-    from ._kernels import _group_moments_csr
+    from ._core.grouping import _group_moments_csr
     from .data import load_obs
 
     perturbation_column, control_label = resolve_group_reference_aliases(

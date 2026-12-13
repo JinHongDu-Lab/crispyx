@@ -9,7 +9,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
-from crispyx import _memory
+from crispyx._core import budget as _memory
 from crispyx.data import iter_matrix_chunks
 
 

@@ -14,7 +14,7 @@ import scipy.sparse as sp
 import anndata as ad
 
 import crispyx as cx
-from crispyx._memory import _resolve_memory_limit_bytes
+from crispyx._core.budget import _resolve_memory_limit_bytes
 from crispyx.data import calculate_optimal_gene_chunk_size, calculate_wilcoxon_chunk_size
 
 # Benchmark dataset shapes: (name, n_groups, n_genes, n_cells)
@@ -126,7 +126,7 @@ def test_numba_threads_are_set_and_restored():
     ``NUMBA_NUM_THREADS``, and restores the count, also after an error."""
     import numba
 
-    from crispyx._memory import _numba_threads, _resolve_n_jobs
+    from crispyx._core.budget import _numba_threads, _resolve_n_jobs
 
     before = numba.get_num_threads()
     with _numba_threads(1) as threads:

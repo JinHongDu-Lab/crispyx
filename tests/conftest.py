@@ -40,7 +40,7 @@ def _empty_process(monkeypatch):
     """An explicit memory_limit_gb reads as the budget it gives: tests pass
     tiny limits to force banded and on-disk paths, which crispyx's import
     footprint (0.3-0.4 GB) would exceed. Tests of that term set it."""
-    from crispyx import _memory
+    from crispyx._core import budget as _memory
 
     monkeypatch.setattr(_memory, "_baseline_bytes", lambda: 0)
 

@@ -219,7 +219,8 @@ def test_scrublet_refuses_a_sample_over_the_memory_limit(tmp_path, monkeypatch):
     """The estimate is checked once the sample is loaded, before Scanpy runs,
     and names the sample; the stored counts' part first, so a sample over the
     budget on it alone is refused before Scrublet's gene selection runs."""
-    from crispyx import _memory, qc
+    from crispyx._core import budget as _memory
+    from crispyx import qc
 
     path, adata = _doublet_data(tmp_path)
     # A late sample over the budget on its counts alone is refused before
@@ -291,7 +292,7 @@ def test_scrublet_estimate_counts_the_dense_genes_scrublet_selects(tmp_path):
     sys.platform != "darwin" and platform.libc_ver()[0] != "glibc", reason="glibc and macOS have a release call"
 )
 def test_the_allocator_release_call_is_found():
-    from crispyx import _memory
+    from crispyx._core import budget as _memory
 
     assert _memory._allocator_release() is not None
     _memory.release_freed_memory()

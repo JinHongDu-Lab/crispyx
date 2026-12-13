@@ -16,7 +16,8 @@ import h5py
 from scipy.stats import norm, rankdata, t as t_dist
 
 from crispyx.data import ensure_gene_symbol_column
-from crispyx.de import _tie_correction, t_test, wilcoxon_test
+from crispyx._statistics import _tie_correction
+from crispyx.de import t_test, wilcoxon_test
 from crispyx.pseudobulk import compute_normalized_effects
 
 

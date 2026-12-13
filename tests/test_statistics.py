@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-from crispyx._statistics import _add_group_moments
+from crispyx._core.grouping import _add_group_moments
 
 
 def _reference(block: sp.csr_matrix, codes: np.ndarray, n_groups: int):

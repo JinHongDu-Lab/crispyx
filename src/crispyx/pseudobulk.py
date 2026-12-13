@@ -14,13 +14,17 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sparse
 
-from . import _messages
-from ._checkpoint import _column_block_chunks, _create_progress_context, _create_unfilled_array, _row_blocks
-from ._provenance import KEY as _PROVENANCE_KEY, call_fingerprint, reusable, stamp
-from ._disk import estimate_bytes, warn_if_disk_space_low
-from ._memory import _releasing, _resolve_memory_limit_bytes
-from ._grouping import (
-    UNLABELLED, _group_seed, canonical_call_args, cell_labels, label_strings,
+from ._core import messages as _messages
+from ._core.checkpoint import _column_block_chunks, _create_progress_context, _create_unfilled_array, _row_blocks
+from ._core.checkpoint import KEY as _PROVENANCE_KEY, call_fingerprint, reusable, stamp
+from ._core.budget import estimate_bytes, warn_if_disk_space_low
+from ._core.budget import _releasing, _resolve_memory_limit_bytes
+from ._core.grouping import (
+    UNLABELLED,
+    _group_seed,
+    canonical_call_args,
+    cell_labels,
+    label_strings,
     resolve_group_reference_aliases,
 )
 from .data import (

@@ -13,7 +13,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 import crispyx as cx  # noqa: E402
 
-from crispyx import t_test
+from crispyx.de import t_test
 from crispyx.plotting import (
     materialize_rank_genes_groups,
     plot_ma,

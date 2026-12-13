@@ -21,7 +21,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
-from crispyx._provenance import SCHEMAS, read_stamp, write_stamp
+from crispyx._core.checkpoint import SCHEMAS, read_stamp, write_stamp
 from crispyx.data import sort_by_perturbation
 
 
@@ -195,7 +195,7 @@ def test_scanpy_format_counts_for_the_result_not_the_checkpoint(tmp_path, capsys
 def test_checkpoint_from_an_older_result_layout_is_not_resumed(monkeypatch):
     """Saved progress is in the layout of the version that wrote it: a run
     interrupted before a schema bump restarts rather than mixing layouts."""
-    from crispyx import _provenance
+    from crispyx._core import checkpoint as _provenance
     from crispyx.de import _checkpoint_fingerprint
 
     fingerprint = {"source": "data.h5ad", "params": {"method": "wilcoxon"}}

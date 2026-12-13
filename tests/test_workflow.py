@@ -11,13 +11,9 @@ from scipy.stats import mannwhitneyu
 
 import crispyx as cx
 
-from crispyx import (
-    compute_normalized_effects,
-    quality_control_summary,
-    t_test,
-    wilcoxon_test,
-    nb_glm_test,
-)
+from crispyx.pseudobulk import compute_normalized_effects
+from crispyx.qc import quality_control_summary
+from crispyx.de import t_test, wilcoxon_test, nb_glm_test
 
 
 def create_test_dataset(tmp_path):

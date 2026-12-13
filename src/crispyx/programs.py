@@ -21,11 +21,11 @@ import pandas as pd
 import scipy.sparse as sp
 from threadpoolctl import threadpool_limits
 
-from . import _messages
-from ._checkpoint import _create_progress_context
-from ._memory import _releasing, _resolve_memory_limit_bytes, _resolve_n_jobs, release_freed_memory
+from ._core import messages as _messages
+from ._core.checkpoint import _create_progress_context
+from ._core.budget import _releasing, _resolve_memory_limit_bytes, _resolve_n_jobs, release_freed_memory
 from ._nmf import BYTES_PER_NONZERO, SparseOperand, nmf
-from ._statistics import _add_group_moments
+from ._core.grouping import _add_group_moments
 from .data import (
     AnnData,
     _ensure_csr,

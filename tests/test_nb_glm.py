@@ -1075,8 +1075,8 @@ def test_nb_glm_finds_the_planted_effects(tmp_path):
 
 
 def test_apeglm_worker_count_fits_the_memory_budget(monkeypatch):
-    import crispyx._memory as memory
-    from crispyx._memory import _resolve_n_jobs
+    import crispyx._core.budget as memory
+    from crispyx._core.budget import _resolve_n_jobs
     from crispyx.de import _apeglm_worker_count
 
     monkeypatch.setattr(memory, "_detected_available_bytes", lambda: 1e15)  # the budget decides

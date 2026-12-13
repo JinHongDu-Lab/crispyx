@@ -59,7 +59,7 @@ def test_sorted_rows_match_the_reference(tmp_path, monkeypatch, fmt, bands):
 
 
 def test_contiguous_ranges_keeps_only_single_runs():
-    from crispyx._grouping import contiguous_ranges
+    from crispyx._core.grouping import contiguous_ranges
 
     assert contiguous_ranges(np.array([], dtype=str)) == {}
     assert contiguous_ranges(np.array(["c", "c", "a", "b", "b"])) == {

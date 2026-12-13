@@ -29,10 +29,10 @@ from sklearn.utils.extmath import svd_flip
 if TYPE_CHECKING:
     import anndata as AnnData
 
-from . import _messages
-from ._checkpoint import _create_progress_context
-from . import _memory
-from ._memory import _given_limit_bytes, _resolve_memory_limit_bytes
+from ._core import messages as _messages
+from ._core.checkpoint import _create_progress_context
+from ._core import budget as _memory
+from ._core.budget import _given_limit_bytes, _resolve_memory_limit_bytes
 from .data import (
     _check_results_writable,
     _close_wrappers_on,

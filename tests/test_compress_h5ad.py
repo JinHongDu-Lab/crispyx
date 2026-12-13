@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx.data as cxm_data
 import crispyx as cx
 from crispyx import _h5codec
 from crispyx.data import compress_h5ad
@@ -233,7 +234,7 @@ def test_reclaims_space_left_by_in_place_rewrites(tmp_path):
     _single_cell(n_obs=1500).write(path)
     rng = np.random.default_rng(0)
     for _ in range(5):  # e.g. rerunning pp.pca on the same file
-        cx.data.write_obsm_to_h5ad(path, "X_pca", rng.standard_normal((1500, 50)).astype(np.float32))
+        cxm_data.write_obsm_to_h5ad(path, "X_pca", rng.standard_normal((1500, 50)).astype(np.float32))
     bloated = path.stat().st_size
     compress_h5ad(path, tmp_path / "clean.h5ad")
     assert (tmp_path / "clean.h5ad").stat().st_size < bloated

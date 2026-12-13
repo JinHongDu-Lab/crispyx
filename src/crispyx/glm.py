@@ -42,7 +42,7 @@ from ._irls import (
     schur_variances,
     solve_spd_2x2,
 )
-from ._memory import _estimate_gene_batch_size_fitter
+from ._core.budget import _estimate_gene_batch_size_fitter
 
 logger = logging.getLogger(__name__)
 

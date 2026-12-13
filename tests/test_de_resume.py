@@ -13,7 +13,7 @@ import pytest
 import scipy.sparse as sp
 
 from crispyx import de
-from crispyx._checkpoint import ResumableRun
+from crispyx._core.checkpoint import ResumableRun
 
 
 class Interrupted(Exception):
@@ -359,7 +359,7 @@ def test_t_test_rejects_a_bad_corr_method_before_reading(screen, tmp_path, monke
 
 
 def test_fingerprint_tells_array_arguments_apart(screen):
-    from crispyx._checkpoint import run_fingerprint
+    from crispyx._core.checkpoint import run_fingerprint
 
     sf = pd.Series(np.linspace(0.5, 2.0, 1000))
     nudged = sf.copy()
@@ -376,7 +376,7 @@ def test_fingerprint_tells_array_arguments_apart(screen):
     [(50, None, 1), (500, None, 10), (5000, None, 50), (500, 3, 3), (500, 0, 1)],
 )
 def test_checkpoint_interval(n_perturbations, requested, expected):
-    from crispyx._checkpoint import _get_checkpoint_interval
+    from crispyx._core.checkpoint import _get_checkpoint_interval
 
     assert _get_checkpoint_interval(n_perturbations, requested) == expected
 
@@ -419,7 +419,8 @@ def test_wilcoxon_writes_column_blocks_and_resumes_in_them(screen, tmp_path, mon
     with h5py.File(reference, "r") as f:
         assert f["X"].chunks[1] == 25  # the gene chunk width _run passes
 
-    from crispyx import _checkpoint, _memory
+    from crispyx._core import checkpoint as _checkpoint
+    from crispyx._core import budget as _memory
 
     monkeypatch.setattr(_memory, "_page_cache_is_charged", lambda: True)  # evict, as in a Slurm job
     monkeypatch.setattr(_checkpoint, "_COLUMN_BLOCK_CHUNK_BYTES", 25 * 8 * 4)  # 4 rows x 25 genes

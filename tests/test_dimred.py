@@ -19,7 +19,7 @@ from sklearn.decomposition import PCA
 from sklearn.neighbors import NearestNeighbors
 
 import crispyx as cx
-from crispyx import _memory
+from crispyx._core import budget as _memory
 from crispyx.data import (
     write_obsm_to_h5ad,
     write_obsp_to_h5ad,
@@ -634,7 +634,7 @@ def test_show_progress_none_means_no_bar(tmp_path):
 def test_pca_refuses_what_does_not_fit_beside_the_footprint(monkeypatch):
     """Nothing held after the import: a forced method that fits the limit but
     not the limit less crispyx's footprint is refused, not run past it."""
-    from crispyx import _memory
+    from crispyx._core import budget as _memory
 
     monkeypatch.setattr(_memory, "_cgroup_limits", lambda: iter([]))
     monkeypatch.setattr(_memory, "_baseline_bytes", lambda: int(0.4e9))
@@ -646,7 +646,7 @@ def test_pca_refuses_what_does_not_fit_beside_the_footprint(monkeypatch):
 def test_pca_scores_over_the_room_say_so(monkeypatch):
     """When the returned scores alone exceed what is free, the advice is
     about them, not about the method or the genes."""
-    from crispyx import _memory
+    from crispyx._core import budget as _memory
 
     monkeypatch.setattr(_memory, "_cgroup_limits", lambda: iter([]))
     monkeypatch.setattr(_memory, "_baseline_bytes", lambda: int(0.4e9))
@@ -658,7 +658,7 @@ def test_pca_scores_over_the_room_say_so(monkeypatch):
 def test_pca_method_and_chunk_take_the_limit_as_given(monkeypatch):
     """They identify the result, so crispyx's own footprint does not move
     them: the same file at the same limit gets the same PCA."""
-    from crispyx import _memory
+    from crispyx._core import budget as _memory
 
     sizes = []
     for footprint in (0, int(0.4e9)):

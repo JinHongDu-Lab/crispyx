@@ -12,7 +12,7 @@ import scanpy as sc
 import pytest
 
 import crispyx as cx
-from crispyx._disk import DiskEstimate
+from crispyx._core.budget import DiskEstimate
 from crispyx._preflight import estimate_disk_usage
 
 

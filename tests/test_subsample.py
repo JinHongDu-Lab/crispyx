@@ -18,6 +18,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx.data as cxm_data
 import crispyx as cx
 from crispyx.data import write_filtered_subset
 
@@ -98,7 +99,7 @@ def test_output_path_equal_to_input_raises_and_keeps_input(tmp_path):
 @pytest.mark.parametrize("name, writer", [
     ("data.h5ad", lambda path: cx.pp.normalize_total_log1p(path, output_path=path, verbose=False)),
     ("data.h5ad", lambda path: cx.pp.convert_to_csc(path, output_path=path, verbose=False)),
-    ("data.h5ad", lambda path: cx.data.sort_by_perturbation(path, perturbation_column="pert",
+    ("data.h5ad", lambda path: cxm_data.sort_by_perturbation(path, perturbation_column="pert",
                                                              control_label="control", output_path=path)),
     # The default output name, given this data_name, is the input's own.
     ("data_cx_log1p.h5ad", lambda path: cx.pp.normalize_total_log1p(

@@ -396,7 +396,7 @@ def test_qc_summary_checks_cache_mode_and_needs_an_output_to_sort(tmp_path):
 def test_filtering_a_sorted_file_keeps_it_sorted(tmp_path, strategy):
     """A filter keeps a sorted file's order, so it keeps the sorted stamp and
     every kept label is still one contiguous run."""
-    from crispyx._grouping import contiguous_ranges
+    from crispyx._core.grouping import contiguous_ranges
     from crispyx.data import sort_by_perturbation
 
     path = sort_by_perturbation(_make_uneven_screen(tmp_path / "raw.h5ad", "csr"), "perturbation", "NTC",

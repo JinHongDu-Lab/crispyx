@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from crispyx._disk import (
+from crispyx._core.budget import (
     DiskEstimate,
     assess_bytes,
     estimate_bytes,

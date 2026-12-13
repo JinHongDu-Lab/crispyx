@@ -1,4 +1,4 @@
-"""Tests for the shared verbose-print/warning formatting in crispyx._messages."""
+"""Tests for the shared verbose-print/warning formatting in crispyx._core.messages."""
 
 from __future__ import annotations
 
@@ -8,15 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from crispyx._disk import DiskEstimate, format_bytes
-from crispyx._messages import (
-    print_disk_estimate,
-    print_done,
-    print_reading,
-    print_saving,
-    vprint,
-    warn,
-)
+from crispyx._core.budget import DiskEstimate
+from crispyx._core.messages import format_bytes
+from crispyx._core.messages import print_disk_estimate, print_done, print_reading, print_saving, vprint, warn
 
 
 def _pretend_public_function():

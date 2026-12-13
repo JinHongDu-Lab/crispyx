@@ -6,13 +6,13 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from ._memory import _releasing
+from ._core.budget import _releasing
 from .data import iter_matrix_chunks, read_backed
 
 if TYPE_CHECKING:

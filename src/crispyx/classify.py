@@ -38,16 +38,11 @@ import scipy.sparse as sp
 from scipy import optimize
 from scipy.special import expit, log_softmax, softmax
 
-from . import _messages
-from ._checkpoint import _create_progress_context
-from ._kernels import (
-    _count_kept_rows,
-    _fill_kept_rows,
-    _group_moments_csr,
-    _logistic_decision,
-    _logistic_loss_grad,
-)
-from ._memory import _numba_threads, _page_cache_is_charged, _resolve_memory_limit_bytes
+from ._core import messages as _messages
+from ._core.checkpoint import _create_progress_context
+from ._kernels import _count_kept_rows, _fill_kept_rows, _logistic_decision, _logistic_loss_grad
+from ._core.grouping import _group_moments_csr
+from ._core.budget import _numba_threads, _page_cache_is_charged, _resolve_memory_limit_bytes
 from ._version import __version__
 from .data import (
     _check_results_writable,
@@ -625,7 +620,7 @@ class _Rows:
 
     def _evict(self) -> None:
         """Drop the file's pages from the page cache where it counts against
-        the job's memory (:func:`~crispyx._memory._page_cache_is_charged`)."""
+        the job's memory (:func:`~crispyx._core.budget._page_cache_is_charged`)."""
         if hasattr(os, "posix_fadvise") and _page_cache_is_charged():
             self.file.flush()
             os.posix_fadvise(self.file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)

@@ -15,6 +15,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx.data as cxm_data
 import crispyx as cx
 
 
@@ -195,7 +196,7 @@ def test_each_matrix_is_read_twice(tmp_path, monkeypatch):
     """One pass sizes the output and checks the shared cells, one writes it."""
     paths, _, _ = _pilot(tmp_path)
     reads = []
-    original = cx.data._segment_blocks
+    original = cxm_data._segment_blocks
 
     def counting(segment, chunk_size):
         reads.append(segment.source_path)
@@ -277,7 +278,7 @@ def test_csc_inputs(tmp_path, monkeypatch, policy):
         adata.write(path)
     out = tmp_path / "out"
     open_copies = []
-    original = cx.data.stream_on_fast_axis
+    original = cxm_data.stream_on_fast_axis
 
     @contextlib.contextmanager
     def counting(*args, **kwargs):

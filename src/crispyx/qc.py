@@ -18,12 +18,17 @@ import pandas as pd
 import scipy.sparse as sp
 from anndata.io import write_elem
 
-from . import _messages
-from ._memory import (
-    _EvictEvery, _granted_bytes, _releasing, _resolve_memory_limit_bytes, drop_file_cache, release_freed_memory,
+from ._core import messages as _messages
+from ._core.budget import (
+    _EvictEvery,
+    _granted_bytes,
+    _releasing,
+    _resolve_memory_limit_bytes,
+    drop_file_cache,
+    release_freed_memory,
 )
-from ._checkpoint import _create_progress_context
-from ._disk import estimate_bytes, warn_if_disk_space_low
+from ._core.checkpoint import _create_progress_context
+from ._core.budget import estimate_bytes, warn_if_disk_space_low
 from ._kernels import _dominant_guide_csr
 from .data import (
     accepts_in_memory,
@@ -181,7 +186,7 @@ class _DiskChunkCache:
     network filesystem read the cache back 1.75x slower end to end -- then
     read back one chunk at a time for the write phase. The files are written
     and read with plain I/O, not mapped, and every GB of traffic their pages
-    are evicted (:class:`~crispyx._memory._EvictEvery`), so
+    are evicted (:class:`~crispyx._core.budget._EvictEvery`), so
     the cache -- as large as the kept cells' matrix -- never accumulates in
     the page cache a cgroup-limited job is charged for.
 

@@ -69,7 +69,7 @@ from .de import (
 )
 from .hvg import highly_variable_genes
 from ._preflight import estimate_disk_usage
-from ._memory import release_freed_memory
+from ._core.budget import release_freed_memory
 from .profiling import (
     Profiler,
     MemoryProfiler,
@@ -253,6 +253,6 @@ __all__ = [
 # it is counted whether or not the caller imported it first.
 import scanpy as _scanpy  # noqa: E402, F401
 
-from . import _memory  # noqa: E402
+from ._core import budget as _memory  # noqa: E402
 
 _memory._record_import_footprint()

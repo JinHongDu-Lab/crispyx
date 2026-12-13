@@ -1,13 +1,4 @@
-"""Shared formatting for crispyx's "[cx] {name}: {message}" verbose
-convention and context-prefixed warnings.
-
-Two independent channels stay as they are: ``logger.debug``/``logger.info``
-remain for developer-oriented detail and are untouched by this module. This
-module only standardizes the user-facing ``print``/``warnings.warn`` side,
-which had drifted (different arrow glyphs, inconsistent Reading/Saving/Done
-structure, print prefixes that didn't track a renamed function) across the
-~44 call sites that used to hand-roll it.
-"""
+"""The messages crispyx prints and warns with, and the byte counts in them."""
 
 from __future__ import annotations
 
@@ -16,10 +7,26 @@ import sys
 import warnings
 from typing import TYPE_CHECKING
 
-from ._disk import format_bytes
+
+def format_bytes(n_bytes: float | None) -> str:
+    """Render a byte count with a unit that keeps it readable.
+
+    Every size the package reports -- a 50 MB subset's matrix as much as a
+    40 GB screen's -- goes through here, so the message is informative at
+    both ends instead of rounding a small file to ``0.0 GB``. Uses decimal
+    units (1 GB = 1e9 bytes), matching :attr:`DiskEstimate.required_gb` and
+    the free space ``shutil.disk_usage`` reports.
+    """
+    if n_bytes is None:
+        return "unknown"
+    value = float(n_bytes)
+    for unit, scale in (("TB", 1e12), ("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+        if abs(value) >= scale:
+            return f"{value / scale:.1f} {unit}"
+    return f"{value:.0f} B"
 
 if TYPE_CHECKING:
-    from ._disk import DiskEstimate
+    from .budget import DiskEstimate
 
 
 def vprint(verbose: int | bool, name: str, message: str, *, level: int = 1) -> None:
@@ -60,7 +67,7 @@ def print_disk_estimate(verbose: int | bool, name: str, estimate: "DiskEstimate"
 
 
 #: Where crispyx's own frames come from; :func:`emit` skips past them.
-_PACKAGE_DIR = os.path.dirname(__file__) + os.sep
+_PACKAGE_DIR = os.path.dirname(os.path.dirname(__file__)) + os.sep  # crispyx/, above _core/
 
 
 def emit(message: str, category: type[Warning] = UserWarning) -> None:

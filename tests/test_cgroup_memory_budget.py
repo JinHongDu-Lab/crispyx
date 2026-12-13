@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from crispyx import _memory
+from crispyx._core import budget as _memory
 from crispyx.data import _conversion_buffer_budget_bytes
 
 GIB = 1024**3

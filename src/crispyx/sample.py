@@ -10,8 +10,8 @@ import anndata as ad
 import numpy as np
 import pandas as pd
 
-from . import _messages
-from ._grouping import _group_seed
+from ._core import messages as _messages
+from ._core.grouping import _group_seed
 from .data import (
     accepts_in_memory,
     AnnData,

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Callable, Iterable, Literal, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 
 import anndata as ad
 import h5py
@@ -19,7 +19,6 @@ from anndata.io import read_elem
 
 from .data import (
     AnnData,
-    OverlapResult,
     _expression_source,
     _open_matrix,
     _selected_columns,
@@ -1622,7 +1621,7 @@ def plot_chromosome_heatmap(
     import scanpy as sc
     from matplotlib.colors import Normalize, TwoSlopeNorm
 
-    from ._memory import release_freed_memory
+    from ._core.budget import release_freed_memory
     from .cnv import _stored_profiles
 
     release_freed_memory()

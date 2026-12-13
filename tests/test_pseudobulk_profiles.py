@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx.pseudobulk as cxm_pseudobulk
 import crispyx as cx
 
 
@@ -281,7 +282,7 @@ def test_unknown_perturbation_still_raises(tmp_path):
     [
         (cx.aggregate_pseudobulk, cx.PseudobulkMethod),
         (cx.compute_pseudobulk_effects, cx.PseudobulkMethod),
-        (cx.compute_normalized_effects, cx.pseudobulk.NormalizedEffectMethod),
+        (cx.compute_normalized_effects, cxm_pseudobulk.NormalizedEffectMethod),
     ],
     ids=["aggregate", "pseudobulk_effects", "normalized_effects"],
 )

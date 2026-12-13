@@ -16,7 +16,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
-from crispyx._grouping import resolve_group_reference_aliases
+from crispyx._core.grouping import resolve_group_reference_aliases
 
 _COLUMN_CONFLICT = "perturbation_column.*groupby|groupby.*perturbation_column"
 _LABEL_CONFLICT = "control_label.*reference|reference.*control_label"

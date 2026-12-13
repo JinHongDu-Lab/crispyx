@@ -16,11 +16,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
-from crispyx._checkpoint import (
-    _find_last_completed_gene_chunk,
-    _pack_bool_matrix,
-    _unpack_bool_matrix,
-)
+from crispyx._core.checkpoint import _find_last_completed_gene_chunk, _pack_bool_matrix, _unpack_bool_matrix
 from crispyx.data import convert_to_csc
 
 
@@ -983,7 +979,7 @@ def test_off_policy_does_not_silence_slow_axis_warning_for_other_callers(tmp_pat
 
 def test_convert_policy_falls_back_to_warn_when_scratch_disk_is_short(tmp_path, monkeypatch):
     import crispyx.data as cxd
-    from crispyx._disk import DiskEstimate
+    from crispyx._core.budget import DiskEstimate
 
     path, *_ = _write_data(tmp_path, sparse=True)  # CSR
     monkeypatch.setattr(

@@ -16,8 +16,8 @@ import pandas as pd
 import scipy.sparse as sp
 from numpy.typing import ArrayLike
 
-from . import _messages
-from ._checkpoint import (
+from ._core import messages as _messages
+from ._core.checkpoint import (
     _create_progress_context,
     _find_last_completed_gene_chunk,
     _get_checkpoint_interval,
@@ -27,10 +27,10 @@ from ._checkpoint import (
     _write_checkpoint_atomic,
     run_fingerprint,
 )
-from ._provenance import KEY as _PROVENANCE_KEY, reusable, reuse_mismatch, stamp
-from ._disk import estimate_bytes, warn_if_disk_space_low
-from ._grouping import resolve_group_reference_aliases
-from ._memory import _resolve_memory_limit_bytes
+from ._core.checkpoint import KEY as _PROVENANCE_KEY, reusable, reuse_mismatch, stamp
+from ._core.budget import estimate_bytes, warn_if_disk_space_low
+from ._core.grouping import resolve_group_reference_aliases
+from ._core.budget import _resolve_memory_limit_bytes
 from .data import (
     AnnData,
     _update_h5ad_dataframe,

@@ -26,22 +26,27 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from . import _messages
-from ._memory import (
-    _EvictEvery, _detected_available_bytes, _is_ram_backed, _page_cache_is_charged,
-    _releasing, _resolve_memory_limit_bytes, _resolve_n_jobs, release_freed_memory,
+from ._core import messages as _messages
+from ._core.budget import (
+    _EvictEvery,
+    _detected_available_bytes,
+    _is_ram_backed,
+    _page_cache_is_charged,
+    _releasing,
+    _resolve_memory_limit_bytes,
+    _resolve_n_jobs,
+    release_freed_memory,
 )
-from ._checkpoint import _create_progress_context, run_fingerprint
-from ._grouping import contiguous_ranges, label_strings
-from ._provenance import KEY as _PROVENANCE_KEY, reusable, reuse_mismatch, stamp, write_stamp
-from ._disk import (
+from ._core.checkpoint import _create_progress_context, run_fingerprint
+from ._core.grouping import contiguous_ranges, label_strings
+from ._core.checkpoint import KEY as _PROVENANCE_KEY, reusable, reuse_mismatch, stamp, write_stamp
+from ._core.budget import (
     _free_bytes_at,
     assess_bytes,
-    estimate_bytes,
     estimate_sparse_output_bytes,
-    format_bytes,
     warn_if_disk_space_low,
 )
+from ._core.messages import format_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -1747,11 +1752,11 @@ def iter_matrix_chunks(
     GIL (a numba kernel), so reading and computing overlap.
 
     A backed file's pages are evicted from the page cache every GB read
-    (:class:`~crispyx._memory._EvictEvery`), so a pass over a file larger
+    (:class:`~crispyx._core.budget._EvictEvery`), so a pass over a file larger
     than the job's memory does not fill its cgroup with cache. The memory
     the caller frees from one chunk to the next is returned to the system as
     the pass starts, every few seconds of it and as it ends
-    (:func:`~crispyx._memory._releasing`), so the resident size follows
+    (:func:`~crispyx._core.budget._releasing`), so the resident size follows
     what the pass holds rather than what it has allocated, and what an
     earlier call freed is not carried into this one.
     """
@@ -4438,7 +4443,7 @@ def _scratch_root(required_bytes: float, fallback: Path) -> Path:
     """Where a scratch file of ``required_bytes`` goes: the temporary
     directory -- node-local on a cluster, off a synced or shared output
     volume on a personal computer -- when it is on disk and has room, else
-    ``fallback``. A RAM-backed one (:func:`~crispyx._memory._is_ram_backed`)
+    ``fallback``. A RAM-backed one (:func:`~crispyx._core.budget._is_ram_backed`)
     would hold the file in memory, charged to the job's limit."""
     tmp = Path(tempfile.gettempdir())
     free = _free_bytes_at(tmp)
@@ -4528,7 +4533,7 @@ def _transpose_in_bands(
 
     With one band the source is read once. With several, each band reads
     the source again -- except where page cache counts against a memory
-    limit (:func:`~crispyx._memory._page_cache_is_charged`, e.g. a Slurm
+    limit (:func:`~crispyx._core.budget._page_cache_is_charged`, e.g. a Slurm
     job). There a re-read cannot come from cache, since the source's pages
     are evicted, so the source is read once where :func:`_spill_dir` finds
     somewhere worth spilling to: the first band is built in memory while the
@@ -7115,7 +7120,7 @@ def sorting_metadata(*, perturbation_column: str, control_label: str, original_p
     """``uns["sorting_metadata"]`` of a file whose cells are in perturbation
     order (controls first): the column, the control and the source. Where
     each label's rows are is read off ``obs``
-    (:func:`~crispyx._grouping.contiguous_ranges`), not stored."""
+    (:func:`~crispyx._core.grouping.contiguous_ranges`), not stored."""
     import datetime
 
     return {

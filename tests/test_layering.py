@@ -9,8 +9,7 @@ PKG = Path(__file__).resolve().parents[1] / "src" / "crispyx"
 
 # Lowest first. A module is placed by its longest matching prefix.
 LAYERS = [
-    ["_version", "profiling", "_messages", "_memory", "_disk", "_checkpoint", "_provenance", "_grouping", "_irls",
-     "_kernels", "_h5codec"],
+    ["_version", "profiling", "_core", "_irls", "_kernels", "_h5codec"],
     ["data"],
     ["_statistics", "_size_factors", "glm", "de"],
     ["qc", "hvg", "dimred", "sample", "pseudobulk", "residual", "batch", "score", "programs", "_nmf", "cnv", "classify"],

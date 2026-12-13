@@ -20,8 +20,8 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from . import _messages
-from ._checkpoint import _create_progress_context
+from ._core import messages as _messages
+from ._core.checkpoint import _create_progress_context
 from .data import (
     AnnData,
     _resolve_axis_mask,

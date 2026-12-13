@@ -322,7 +322,7 @@ Version 0.2.7
 
 **Removed**
 
-* ``crispyx.data.get_perturbation_slice``, which nothing called; ``crispyx._grouping.contiguous_ranges`` gives every contiguous label's rows at once.
+* ``crispyx.data.get_perturbation_slice``, which nothing called; ``crispyx._core.grouping.contiguous_ranges`` gives every contiguous label's rows at once.
 
 Version 0.2.6
 -------------
@@ -1651,7 +1651,7 @@ Version 0.1.3
   and slow-axis message went through a fixed ``GB`` format, so the
   quantified slow-axis warning read ``0.0 GB of data+indices, ~0 GB in
   total`` for anything under a gigabyte -- exactly the messages meant to
-  explain a cost. One ``crispyx._disk.format_bytes`` now scales the unit
+  explain a cost. One ``crispyx._core.messages.format_bytes`` now scales the unit
   (``49.3 MB``, ``40.0 GB``) across ``DiskEstimate``, the disk-space
   warnings, the ``verbose`` disk line, and the slow-axis messages.
 * **``convert_to_csc`` / ``convert_to_csr`` are memory-bounded and

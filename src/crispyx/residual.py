@@ -12,13 +12,13 @@ import numpy as np
 import pandas as pd
 from scipy.special import ndtr
 
-from . import _messages
-from ._grouping import cell_labels
-from ._checkpoint import _create_progress_context
-from ._disk import estimate_bytes, warn_if_disk_space_low
+from ._core import messages as _messages
+from ._core.grouping import cell_labels
+from ._core.checkpoint import _create_progress_context
+from ._core.budget import estimate_bytes, warn_if_disk_space_low
 from ._kernels import _residual_effects_rows
-from ._memory import _resolve_memory_limit_bytes, _resolve_n_jobs
-from ._provenance import KEY as _PROVENANCE_KEY, call_fingerprint, reusable, stamp
+from ._core.budget import _resolve_memory_limit_bytes, _resolve_n_jobs
+from ._core.checkpoint import KEY as _PROVENANCE_KEY, call_fingerprint, reusable, stamp
 from ._statistics import _adjust_pvalue_matrix
 from .data import (
     accepts_in_memory,

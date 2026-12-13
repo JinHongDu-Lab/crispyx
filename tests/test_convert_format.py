@@ -295,7 +295,7 @@ def test_ram_backed_filesystems_are_read_from_the_mount_table(tmp_path, monkeypa
     import builtins
     import io
 
-    from crispyx import _memory
+    from crispyx._core import budget as _memory
 
     table = f"/dev/sda1 / ext4 rw 0 0\ntmpfs {tmp_path} tmpfs rw 0 0\n"
     real_open = builtins.open
@@ -450,7 +450,7 @@ def test_copies_large_datasets_in_blocks_with_their_storage(tmp_path):
 def test_the_source_provenance_stamp_is_not_copied(tmp_path, target):
     """A converted copy is not the output of the call that made its source:
     a sorted file's stamp would let sort_by_perturbation reuse the copy."""
-    from crispyx._provenance import KEY
+    from crispyx._core.checkpoint import KEY
 
     source = _write(tmp_path / "source.h5ad", _dense(), OTHER[target])
     with h5py.File(source, "r+") as f:
