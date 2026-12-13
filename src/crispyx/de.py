@@ -105,7 +105,6 @@ from ._memory import (
 from ._irls import ETA_MAX, ETA_MIN
 from ._size_factors import (
     _OUTSIDE as _OUTSIDE_MASK,
-    _unit_geometric_mean_of,
     _validate_size_factors,
     _library_size_factors,
     _control_geomeans_size_factors,
@@ -3321,7 +3320,7 @@ def nb_offset_test(
             if column is not None and column not in backed.obs.columns:
                 raise KeyError(f"Column '{column}' was not found in adata.obs. Available columns: {list(backed.obs.columns)}")
         if size_factors is not None:
-            size_factors = _validate_size_factors(size_factors, backed.n_obs)
+            size_factors = _validate_size_factors(size_factors, backed.n_obs, cell_mask)
         if size_factors is not None or cell_mask is not None:
             input_labels = backed.obs[perturbation_column].astype(str).to_numpy()
         if dispersion is not None and dispersion.ndim and dispersion.shape != (backed.n_vars,):
@@ -3432,8 +3431,6 @@ def nb_offset_test(
         size_factors = _global_size_factors(
             path, size_factor_method, chunk_size, labels, control_label, cells=cell_mask, genes=gene_columns,
         )
-    elif cell_mask is not None:
-        size_factors = _unit_geometric_mean_of(size_factors, cell_mask)
     size_factors = np.asarray(size_factors, dtype=np.float64)
 
     budget = _resolve_memory_limit_bytes(memory_limit_gb, name)

@@ -7604,8 +7604,10 @@ def write_obs_columns(path: str | Path, columns: "Mapping[str, np.ndarray | pd.S
     space the old one held, so every call grows the file by the table's
     size. This writes only the named columns: the time and the growth
     follow those columns, not the table. Each column is written beside the
-    old one and swapped in by renames; a kill mid-way leaves the file
-    readable, and the next crispyx read or write finishes or undoes the swap.
+    old one and swapped in by renames; after a kill mid-way the next
+    crispyx read or write finishes or undoes the swap. A file that cannot
+    then be opened for writing and lacks a column the swap had moved aside
+    is refused with an error saying so, rather than read without it.
 
     Parameters
     ----------
@@ -7661,7 +7663,8 @@ def rename_obs_categories(path: str | Path, column: str, mapping: "Mapping[str, 
         If the column is missing, or a key of ``mapping`` is not one of its
         categories.
     TypeError
-        If the column is not categorical.
+        If the column is not categorical, or its categories are not text
+        (numbers renamed to text would leave a column of mixed types).
     """
     path = Path(path)
     with _open_to_rewrite(path, "obs") as f:
@@ -7671,7 +7674,13 @@ def rename_obs_categories(path: str | Path, column: str, mapping: "Mapping[str, 
         element = group[column]
         if _attr_str(element.attrs, "encoding-type") != "categorical":
             raise TypeError(f"obs[{column!r}] is not categorical.")
-        categories = np.asarray(read_elem(element["categories"])).astype(str)
+        categories = np.asarray(read_elem(element["categories"]))
+        if categories.dtype.kind not in "OUT" or not all(isinstance(c, str) for c in categories):
+            raise TypeError(
+                f"obs[{column!r}] has {categories.dtype} categories; rename_obs_categories renames text "
+                "categories (write the relabelled column with write_obs_columns)."
+            )
+        categories = categories.astype(str)
         unknown = sorted(set(mapping) - set(categories))
         if unknown:
             raise KeyError(f"obs[{column!r}] has no categories {unknown}.")
@@ -7941,8 +7950,33 @@ def _finish_interrupted_swaps(path: str | Path) -> None:
         with h5py.File(path, "r+") as f:
             for key in ("obs", "var"):
                 _finish_dataframe_swap(f, key)
-    except OSError:
-        pass
+        return
+    except OSError as error:
+        reason = error
+    with h5py.File(path, "r") as f:
+        missing = _missing_members(f)
+    if missing:
+        raise OSError(
+            f"{path}: a column write was interrupted and left {', '.join(missing)} aside; crispyx finishes "
+            f"it on the next read that can open the file for writing, which failed here ({reason})."
+        )
+
+
+def _missing_members(f: h5py.File) -> list[str]:
+    """The members an interrupted :func:`_swap_member` left out of a table
+    read as it is: listed columns, or a categorical's codes or categories."""
+    missing = []
+    for key in ("obs", "var"):
+        name = _table_name(f, key)
+        if name not in f:
+            continue
+        group = f[name]
+        for column in _members_required(group):
+            if column not in group:
+                missing.append(f"{key}[{column!r}]")
+            elif _attr_str(group[column].attrs, "encoding-type") == "categorical":
+                missing += [f"{key}[{column!r}].{m}" for m in _members_required(group[column]) - set(group[column])]
+    return missing
 
 
 def _finish_dataframe_swap(f: h5py.File, key: str) -> str:

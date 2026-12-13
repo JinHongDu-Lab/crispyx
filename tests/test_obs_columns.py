@@ -197,3 +197,43 @@ def test_a_dataframe_of_new_columns_is_written_as_it_is(tmp_path):
     write_obs_columns(path, flags)
     back = load_obs(path)
     assert back["low"].tolist() == flags["low"].tolist() and back["high"].tolist() == flags["high"].tolist()
+
+
+def test_rename_refuses_number_categories(tmp_path):
+    """Integer categories renamed to text would turn every category to text
+    (2 no longer matching 2) or mix types anndata cannot store."""
+    path = _file(tmp_path)
+    write_obs_columns(path, {"k": pd.Categorical(np.arange(2_000) % 3)})
+    with pytest.raises(TypeError, match="int64 categories"):
+        rename_obs_categories(path, "k", {"1": "one"})
+    assert list(load_obs(path)["k"].cat.categories) == [0, 1, 2]
+
+
+def test_a_read_only_file_missing_a_swapped_column_is_refused(tmp_path):
+    """Killed with the old column moved aside, and the file then readable
+    but not writable: an error naming the column, not a table without it."""
+    path = _file(tmp_path)
+    with h5py.File(path, "r+") as f:
+        _scratch_write(f, "/obs/x", np.full(2_000, 7.0))
+        f["obs"].move("x", "x.__old__")
+    path.chmod(0o444)
+    try:
+        if os.access(path, os.W_OK):  # running as root
+            pytest.skip("the file stays writable")
+        with pytest.raises(OSError, match=r"obs\['x'\]"):
+            load_obs(path)
+    finally:
+        path.chmod(0o644)
+    assert np.allclose(load_obs(path)["x"], 7.0)
+
+
+def test_a_read_only_file_with_harmless_leftovers_reads(tmp_path):
+    path = _file(tmp_path)
+    before = load_obs(path)
+    with h5py.File(path, "r+") as f:
+        _scratch_write(f, "/obs/x", np.full(2_000, 7.0))  # killed before any rename
+    path.chmod(0o444)
+    try:
+        pd.testing.assert_frame_equal(load_obs(path), before)
+    finally:
+        path.chmod(0o644)

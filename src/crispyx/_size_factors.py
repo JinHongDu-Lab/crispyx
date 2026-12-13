@@ -23,17 +23,22 @@ logger = logging.getLogger(__name__)
 # The label of cells outside a ``cells`` mask in DESeq2's per-label tables.
 _OUTSIDE = "\x00crispyx: not selected"
 
-def _validate_size_factors(size_factors: "ArrayLike", n_cells: int) -> np.ndarray:
+def _validate_size_factors(
+    size_factors: "ArrayLike", n_cells: int, cells: np.ndarray | None = None,
+) -> np.ndarray:
     """User-provided size factors: one per cell, non-positive or non-finite
-    ones replaced by the median of the others, at geometric mean 1."""
+    ones replaced by the median of the others, at geometric mean 1, all
+    over the ``cells`` selected (NaN for the others)."""
     size_factors_arr = np.asarray(size_factors, dtype=np.float64).reshape(-1)
     if size_factors_arr.shape[0] != n_cells:
         raise ValueError(
             f"Provided size_factors have length {size_factors_arr.shape[0]} but expected {n_cells}"
         )
-    if not np.any(np.isfinite(size_factors_arr) & (size_factors_arr > 0)):
-        raise ValueError("Provided size_factors contain no positive finite values")
-    return _unit_geometric_mean(size_factors_arr)
+    kept = size_factors_arr if cells is None else size_factors_arr[cells]
+    if not np.any(np.isfinite(kept) & (kept > 0)):
+        where = "" if cells is None else " for the cells cell_mask selects"
+        raise ValueError(f"Provided size_factors contain no positive finite values{where}")
+    return _unit_geometric_mean_of(size_factors_arr, cells)
 
 
 def _unit_geometric_mean(size_factors: np.ndarray) -> np.ndarray:

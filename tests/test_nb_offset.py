@@ -598,6 +598,27 @@ def test_masks_give_the_result_of_the_subset_file(tmp_path, method, design):
     np.testing.assert_allclose(got.X, want.X, rtol=1e-6, atol=1e-9, equal_nan=True)
 
 
+def test_given_size_factors_are_cleaned_over_the_kept_cells(tmp_path):
+    """Invalid factors take the kept cells' median, as on the subset file,
+    not the file's; no valid kept factor is an error even if others are."""
+    _screen(tmp_path / "s.h5ad", n_ctrl=1000, n_genes=20)
+    n = len(cx.load_obs(tmp_path / "s.h5ad"))
+    rng = np.random.default_rng(4)
+    cells = rng.random(n) < 0.6
+    factors = rng.uniform(0.5, 1.5, n)
+    factors[~cells] *= 20  # the dropped cells far larger
+    factors[np.flatnonzero(cells)[::7]] = 0.0  # some kept ones invalid
+    sub = _subset(tmp_path / "s.h5ad", tmp_path / "sub.h5ad", cells, np.ones(20, dtype=bool))
+    want = _run(sub, tmp_path / "want.h5ad", size_factors=factors[cells], **NO_FILTERS)
+    got = _run(tmp_path / "s.h5ad", tmp_path / "got.h5ad", cell_mask=cells, size_factors=factors, **NO_FILTERS)
+    np.testing.assert_allclose(got.X, want.X, rtol=1e-6, atol=1e-9, equal_nan=True)
+    np.testing.assert_allclose(got.layers["standard_error"], want.layers["standard_error"], rtol=1e-6,
+                               equal_nan=True)
+    factors[cells] = np.nan
+    with pytest.raises(ValueError, match="cell_mask selects"):
+        _run(tmp_path / "s.h5ad", tmp_path / "bad.h5ad", cell_mask=cells, size_factors=factors)
+
+
 def test_masks_by_name_agree_with_boolean_masks_and_enter_the_fingerprint(tmp_path):
     _screen(tmp_path / "s.h5ad", n_ctrl=800, n_genes=20)
     obs, var = cx.load_obs(tmp_path / "s.h5ad"), cx.load_var(tmp_path / "s.h5ad")
