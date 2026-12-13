@@ -11,7 +11,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import Callable
 
 import anndata as ad
 import h5py
@@ -24,8 +24,6 @@ from .budget import drop_file_cache
 
 logger = logging.getLogger(__name__)
 
-if TYPE_CHECKING:
-    pass
 
 # Check for tqdm availability
 try:

@@ -1691,7 +1691,7 @@ def _group_colors(data: PlotInput, groupby: str):
 
 
 # =============================================================================
-# Overlap heatmap (Feature 5)
+# Overlap heatmap
 # =============================================================================
 
 def plot_overlap_heatmap(

@@ -12,7 +12,7 @@ import pandas as pd
 
 from .._core import messages as _messages
 from .._core.checkpoint import reuse_mismatch, run_fingerprint, stamp, write_stamp
-from ..io.backed import ENSEMBL_PREFIXES, _validate_gene_symbols, read_backed, resolve_control_label, resolve_data_path
+from ..io.backed import AnnData, ENSEMBL_PREFIXES, _validate_gene_symbols, read_backed, resolve_control_label, resolve_data_path
 from ..io.convert import _replace_on_success, _write_linked_h5ad
 from ..io.h5 import load_obs, load_var, write_obs_columns, write_var
 
@@ -176,7 +176,7 @@ def standardize_dataset(
 
 
 # =============================================================================
-# Feature 2 — Gene name standardisation
+# Gene name standardisation
 # =============================================================================
 
 def standardise_gene_names(
@@ -303,7 +303,7 @@ def standardise_gene_names(
 
 
 # =============================================================================
-# Feature 3 — Perturbation label normalisation
+# Perturbation label normalisation
 # =============================================================================
 
 _DEFAULT_CONTROL_ALIASES: frozenset[str] = frozenset({
@@ -428,7 +428,7 @@ def normalise_perturbation_labels(
 
 
 # =============================================================================
-# Feature 4 — Auto-detection of metadata columns
+# Auto-detection of metadata columns
 # =============================================================================
 
 _PERTURBATION_COL_ALIASES: frozenset[str] = frozenset({

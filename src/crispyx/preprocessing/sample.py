@@ -11,8 +11,14 @@ import numpy as np
 import pandas as pd
 
 from .._core import messages as _messages
-from .._core.grouping import _group_seed
-from ..io.backed import AnnData, accepts_in_memory, read_backed, resolve_data_path, resolve_output_path
+from .._core.grouping import _group_seed, groupby_columns
+from ..io.backed import (
+    AnnData,
+    accepts_in_memory,
+    read_backed,
+    resolve_data_path,
+    resolve_output_path,
+)
 from ..io.subset import write_filtered_subset
 
 
@@ -23,20 +29,6 @@ class _StratumOutcome:
     target: int
     kept: int
     status: str  # "sampled" | "dropped" | "kept_in_full"
-
-
-def _normalise_groupby(groupby: str | Sequence[str] | None) -> list[str]:
-    if groupby is None:
-        return []
-    if isinstance(groupby, str):
-        columns = [groupby]
-    else:
-        columns = [str(column) for column in groupby]
-    if any(not column for column in columns):
-        raise ValueError("groupby must contain only non-empty obs column names")
-    if len(set(columns)) != len(columns):
-        raise ValueError("groupby must not contain duplicate column names")
-    return columns
 
 
 @accepts_in_memory
@@ -117,7 +109,7 @@ def subsample(
     if not isinstance(random_state, (int, np.integer)):
         raise TypeError("random_state must be an integer")
 
-    columns = _normalise_groupby(groupby)
+    columns = groupby_columns(groupby)
     path = resolve_data_path(data)
 
     backed = read_backed(path)

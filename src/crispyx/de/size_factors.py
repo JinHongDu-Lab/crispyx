@@ -14,6 +14,7 @@ import pandas as pd
 import scipy.sparse as sp
 
 from .._core.budget import _releasing
+from .._core.grouping import group_indicator
 from ..io.backed import read_backed
 from ..io.stream import iter_matrix_chunks
 
@@ -376,10 +377,7 @@ def _control_reference_size_factors(
             )
             present = csr[:, reference]
             present.data[:] = 1.0
-            n_rows = present.shape[0]
-            onehot = sp.csr_matrix(
-                (np.ones(n_rows), (codes[slc], np.arange(n_rows))), shape=(len(uniques), n_rows)
-            )
+            onehot = group_indicator(codes[slc], len(uniques))
             add = (onehot @ present).tocoo()
             counted[add.row, add.col] += add.data.astype(np.int32)
     finally:

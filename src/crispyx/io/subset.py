@@ -1251,7 +1251,6 @@ def sort_by_perturbation(
     backed = read_backed(path)
     try:
         n_cells = backed.n_obs
-        n_genes = backed.n_vars
         
         # Get perturbation labels
         if perturbation_column not in backed.obs.columns:

@@ -8,7 +8,7 @@ import threading
 import weakref
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence
 
 import anndata as ad
 import h5py
@@ -20,6 +20,9 @@ from anndata.io import read_elem, write_elem
 from .._core.budget import (
     _EvictEvery,
 )
+
+if TYPE_CHECKING:
+    from .backed import AnnData
 
 
 def is_dense_storage(path: str | Path) -> bool:
@@ -384,7 +387,7 @@ class _H5Slots:
 
 
 # =============================================================================
-# Feature 1 — Backed metadata helpers (load/write obs and var without X)
+# Backed metadata helpers (load/write obs and var without X)
 # =============================================================================
 
 def _decode_h5_str_array(arr: np.ndarray) -> np.ndarray:

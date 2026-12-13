@@ -7,6 +7,9 @@ import sys
 import warnings
 from typing import TYPE_CHECKING
 
+if TYPE_CHECKING:
+    from .budget import DiskEstimate
+
 
 def format_bytes(n_bytes: float | None) -> str:
     """Render a byte count with a unit that keeps it readable.
@@ -24,9 +27,6 @@ def format_bytes(n_bytes: float | None) -> str:
         if abs(value) >= scale:
             return f"{value / scale:.1f} {unit}"
     return f"{value:.0f} B"
-
-if TYPE_CHECKING:
-    from .budget import DiskEstimate
 
 
 def vprint(verbose: int | bool, name: str, message: str, *, level: int = 1) -> None:

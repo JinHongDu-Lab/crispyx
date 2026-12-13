@@ -173,7 +173,6 @@ def warn_if_disk_space_low(
     ``verbose``-gated confirmation alongside this unconditional warning
     without re-running the free-space lookup.
     """
-    from . import messages as _messages  # _messages imports this module
 
     estimate = assess_bytes(required_bytes, output_path)
     label = f"{context}: " if context else ""

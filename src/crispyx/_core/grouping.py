@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterable, Sequence
 
 import numba as nb
 import numpy as np
@@ -173,3 +174,43 @@ def _add_group_moments(
         block.indptr, block.indices, block.data, np.asarray(codes, dtype=np.int64),
         sums, sumsq, expr_counts, counts,
     )
+
+
+def perturbation_candidates(labels: np.ndarray, control_label: str, perturbations: Iterable[str] | None) -> list[str]:
+    """The perturbation groups a call computes: ``perturbations`` (as text), or every label of ``labels`` in order
+    of appearance, less the control label and unlabelled cells. An empty selection gives none, so a caller that
+    splits perturbations between calls needs no guard. A file with no group but the control, or a selection
+    naming only the control or unlabelled cells, raises."""
+    if perturbations is None:
+        candidates = [label for label in pd.Index(labels).unique().tolist() if label not in (control_label, UNLABELLED)]
+        if not candidates:
+            raise ValueError(f"No perturbation groups available: every cell is the control '{control_label}' or unlabelled")
+        return candidates
+    requested = [str(p) for p in perturbations]
+    candidates = [p for p in requested if p not in (control_label, UNLABELLED)]
+    if requested and not candidates:
+        raise ValueError(
+            f"No perturbation groups available: the requested perturbations {requested[:5]} are only the control "
+            f"label '{control_label}' or unlabelled cells"
+        )
+    return candidates
+
+
+def groupby_columns(groupby: str | Sequence[str] | None) -> list[str]:
+    """``groupby`` as a list of obs column names, none empty, none repeated; ``None`` gives none."""
+    if groupby is None:
+        return []
+    columns = [groupby] if isinstance(groupby, str) else [str(column) for column in groupby]
+    if any(not column for column in columns):
+        raise ValueError("groupby must contain only non-empty obs column names")
+    if len(set(columns)) != len(columns):
+        raise ValueError("groupby must not contain duplicate column names")
+    return columns
+
+
+def group_indicator(codes: np.ndarray, n_groups: int) -> sp.csr_matrix:
+    """The ``n_groups x len(codes)`` 0/1 matrix whose row ``g`` marks the cells coded ``g`` (a cell coded -1 is in
+    no row): ``group_indicator(codes, n_groups) @ block`` sums ``block``'s rows by group."""
+    codes = np.asarray(codes)
+    cells = np.flatnonzero(codes >= 0)
+    return sp.csr_matrix((np.ones(cells.size), (codes[cells], cells)), shape=(n_groups, codes.size))

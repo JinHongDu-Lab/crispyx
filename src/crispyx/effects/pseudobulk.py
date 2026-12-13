@@ -15,7 +15,12 @@ import pandas as pd
 import scipy.sparse as sparse
 
 from .._core import messages as _messages
-from .._core.budget import _releasing, _resolve_memory_limit_bytes, estimate_bytes, warn_if_disk_space_low
+from .._core.budget import (
+    _releasing,
+    _resolve_memory_limit_bytes,
+    estimate_bytes,
+    warn_if_disk_space_low,
+)
 from .._core.checkpoint import KEY as _PROVENANCE_KEY
 from .._core.checkpoint import (
     _column_block_chunks,
@@ -27,11 +32,13 @@ from .._core.checkpoint import (
     stamp,
 )
 from .._core.grouping import (
-    UNLABELLED,
     _group_seed,
     canonical_call_args,
     cell_labels,
+    group_indicator,
+    groupby_columns,
     label_strings,
+    perturbation_candidates,
     resolve_group_reference_aliases,
 )
 from ..io.backed import (
@@ -45,7 +52,12 @@ from ..io.backed import (
 )
 from ..io.convert import _convert_layout, _replace_on_success
 from ..io.h5 import get_matrix_storage_format
-from ..io.stream import _x_copy_bytes, calculate_optimal_chunk_size, iter_matrix_chunks, read_rows_csc
+from ..io.stream import (
+    _x_copy_bytes,
+    calculate_optimal_chunk_size,
+    iter_matrix_chunks,
+    read_rows_csc,
+)
 from ..io.subset import _resolve_axis_mask
 from ..preprocessing.normalize import _row_seeds, _thin_csr_chunk, normalize_total_block
 
@@ -61,24 +73,6 @@ def _check_method(method: str, allowed, fn_name: str, hint: str = "") -> None:
     if method not in get_args(allowed):
         options = " or ".join(repr(m) for m in get_args(allowed))
         raise ValueError(f"{fn_name}: method must be {options}; received {method!r}.{hint}")
-
-
-def _resolve_candidates(
-    labels: np.ndarray,
-    control_label: str,
-    perturbations: Iterable[str] | None,
-) -> list[str]:
-    if perturbations is None:
-        unique = pd.Index(labels).unique().tolist()
-    else:
-        unique = [str(p) for p in perturbations]
-    candidates = [label for label in unique if label not in (control_label, UNLABELLED)]
-    if perturbations is not None and unique and not candidates:
-        raise ValueError(
-            f"No perturbation groups available: the requested perturbations {unique[:5]} are only the "
-            f"control label '{control_label}' or unlabelled cells"
-        )
-    return candidates
 
 
 def _densify_block(block) -> np.ndarray:
@@ -133,10 +127,7 @@ def _group_sums(
     squares, with ``squares``), and their counts: one indicator matrix serves
     both sums."""
     unique, inverse = np.unique(codes, return_inverse=True)
-    indicator = sparse.csr_matrix(
-        (np.ones(codes.shape[0], dtype=np.float64), (inverse, np.arange(codes.shape[0]))),
-        shape=(unique.shape[0], codes.shape[0]),
-    )
+    indicator = group_indicator(inverse, unique.shape[0])
     sqsums = indicator @ np.square(values) if squares else None
     return unique, indicator @ values, sqsums, np.bincount(inverse, minlength=unique.shape[0])
 
@@ -547,7 +538,7 @@ def compute_normalized_effects(
         labels = label_strings(label_series)
         control_label = resolve_control_label(labels[label_series.notna().to_numpy()], control_label)
         n_genes = backed.n_vars
-        candidates = _resolve_candidates(labels, control_label, perturbations)
+        candidates = perturbation_candidates(labels, control_label, perturbations)
         if not (labels == control_label).any():
             raise ValueError("Control group contains no cells")
         result = _streaming_batch_corrected(
@@ -607,18 +598,6 @@ def compute_normalized_effects(
     with _replace_on_success(resolved_output) as partial:
         adata.write(partial)
     return AnnData(resolved_output)
-
-
-def _normalise_groupby(groupby: str | Sequence[str]) -> list[str]:
-    if isinstance(groupby, str):
-        columns = [groupby]
-    else:
-        columns = [str(column) for column in groupby]
-    if not columns or any(not column for column in columns):
-        raise ValueError("groupby must contain at least one non-empty obs column name")
-    if len(set(columns)) != len(columns):
-        raise ValueError("groupby must not contain duplicate column names")
-    return columns
 
 
 def _matrix_block(matrix, start: int, end: int):
@@ -872,7 +851,9 @@ def aggregate_pseudobulk(
     if counts_per_cell is not None and counts_per_cell < 1:
         raise ValueError("counts_per_cell must be at least 1")
 
-    columns = _normalise_groupby(groupby)
+    columns = groupby_columns(groupby)
+    if not columns:
+        raise ValueError("groupby must name at least one obs column")
     path = resolve_data_path(data)
     cell_mask = _resolve_axis_mask(cell_mask, path, "obs", name="cell_mask")
     gene_mask = _resolve_axis_mask(gene_mask, path, "var", name="gene_mask")
@@ -1503,7 +1484,7 @@ def _estimate_shape_for_normalized_effects(
             label_series = label_series.where(batch_series.notna())
         labels = label_strings(label_series)
         control_label = resolve_control_label(labels[label_series.notna().to_numpy()], control_label)
-        candidates = _resolve_candidates(labels, control_label, perturbations)
+        candidates = perturbation_candidates(labels, control_label, perturbations)
         n_genes = backed.n_vars
         n_outputs = (3 if batch_column is not None else 2) + (2 if with_se else 0)
         if batch_column is None:
@@ -1534,7 +1515,9 @@ def _estimate_shape_for_aggregate_pseudobulk(
     perturbations: Iterable[str] | None = None,
     **_ignored,
 ) -> dict[str, float]:
-    columns = _normalise_groupby(groupby)
+    columns = groupby_columns(groupby)
+    if not columns:
+        raise ValueError("groupby must name at least one obs column")
     backed = read_backed(path)
     try:
         n_vars = backed.n_vars

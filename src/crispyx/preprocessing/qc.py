@@ -148,7 +148,6 @@ class _ChunkCache:
             (filtered_data, filtered_indices, n_cells_in_chunk)
         """
         # Build vectorized index remapping
-        gene_set = set(gene_indices.tolist())
         # Create a dense lookup array: old_idx -> new_idx (or -1 if not kept)
         remap = np.full(self._n_cols, -1, dtype=np.int32)
         remap[gene_indices] = np.arange(len(gene_indices), dtype=np.int32)
@@ -1364,10 +1363,7 @@ def _qc_in_memory(
     
     # Load entire dataset
     adata = ad.read_h5ad(path)
-    original_n_obs = adata.n_obs
     original_n_vars = adata.n_vars
-    original_obs_names = adata.obs_names.to_numpy()
-    original_var_names = adata.var_names.to_numpy()
     
     # Convert to CSR if needed (handles CSC)
     if sp.issparse(adata.X) and not sp.isspmatrix_csr(adata.X):
@@ -1691,7 +1687,6 @@ def _qc_row_oriented(
     backed = read_backed(path)
     try:
         gene_names = ensure_gene_symbol_column(backed, gene_name_column)
-        n_obs, n_vars = backed.n_obs, backed.n_vars
         labels = backed.obs[perturbation_column].astype(str).to_numpy()
     finally:
         backed.file.close()

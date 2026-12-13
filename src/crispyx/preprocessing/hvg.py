@@ -22,6 +22,7 @@ import scipy.sparse as sp
 
 from .._core import messages as _messages
 from .._core.checkpoint import _create_progress_context
+from .._core.grouping import group_indicator
 from ..io.backed import (
     AnnData,
     ensure_gene_symbol_column,
@@ -81,10 +82,7 @@ def _stream_reduce(
                 continue
             if not used.all():
                 block, block_codes = block[used], block_codes[used]
-            indicator = sp.csr_matrix(
-                (np.ones(block_codes.size), (block_codes, np.arange(block_codes.size))),
-                shape=(n_batches, block_codes.size),
-            )
+            indicator = group_indicator(block_codes, n_batches)
             x, x2 = block_fn(block, block_codes, genes)
             out_a[:, genes] += _dense(indicator @ x)
             out_b[:, genes] += _dense(indicator @ x2)

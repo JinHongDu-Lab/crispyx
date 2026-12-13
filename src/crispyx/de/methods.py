@@ -59,6 +59,8 @@ from .._core.grouping import (
     cell_labels,
     contiguous_ranges,
     label_strings,
+    group_indicator,
+    perturbation_candidates,
     resolve_group_reference_aliases,
 )
 from .._version import __version__
@@ -72,7 +74,12 @@ from ..io.backed import (
     resolve_data_path,
     resolve_output_path,
 )
-from ..io.convert import _replace_on_success, scratch_copy_bytes, stream_on_fast_axis, validate_format_mismatch_policy
+from ..io.convert import (
+    _replace_on_success,
+    scratch_copy_bytes,
+    stream_on_fast_axis,
+    validate_format_mismatch_policy,
+)
 from ..io.h5 import _read_h5_1d, _write_columns, get_matrix_storage_format, write_obs
 from ..io.stream import (
     _validate_counts_chunk,
@@ -81,7 +88,12 @@ from ..io.stream import (
     iter_matrix_chunks,
     read_rows_csc,
 )
-from ..io.subset import _resolve_axis_mask, needs_sorting_for_nbglm, perturbation_sort_order, sort_by_perturbation
+from ..io.subset import (
+    _resolve_axis_mask,
+    needs_sorting_for_nbglm,
+    perturbation_sort_order,
+    sort_by_perturbation,
+)
 from .glm import (
     _apeglm_prior_scale_from_blocks,
     _estimate_apeglm_prior_scale,
@@ -114,14 +126,14 @@ from .size_factors import (
     _library_size_factors,
     _validate_size_factors,
 )
-from .statistics import _adjust_pvalue_matrix, _low_expr_in_both_mask, _nonestimable_glm_mask, _rank_order
+from .statistics import (
+    _adjust_pvalue_matrix,
+    _low_expr_in_both_mask,
+    _nonestimable_glm_mask,
+    _rank_order,
+)
 
 logger = logging.getLogger(__name__)
-try:
-    from tqdm.auto import tqdm
-    HAS_TQDM = True
-except ImportError:
-    HAS_TQDM = False
 
 
 #: Where each field of a DE result lives in its h5ad, by method. ``X`` holds
@@ -566,53 +578,6 @@ def _nb_glm_testable_genes(
     )
     valid &= (control_total + pert_total) >= min_total_count
     return valid
-
-
-def _resolve_candidates(
-    labels: np.ndarray,
-    control_label: str,
-    perturbations: Iterable[str] | None,
-) -> list[str]:
-    """Determine which perturbation groups to test.
-
-    Parameters
-    ----------
-    labels : ndarray
-        All perturbation labels from the dataset.
-    control_label : str
-        Control group label to exclude.
-    perturbations : iterable of str or None
-        Explicit subset to test.  ``None`` means test all non-control groups;
-        an empty selection tests nothing, and the caller writes an empty
-        result, so a caller that splits perturbations between estimators
-        needs no guard. A selection that names only the control label or
-        unlabelled cells is a mistake and raises.
-
-    Returns
-    -------
-    list of str
-        Candidate perturbation group names.
-
-    Raises
-    ------
-    ValueError
-        If the file holds no non-control group to test, or a non-empty
-        selection leaves none.
-    """
-    if perturbations is None:
-        unique = pd.Index(labels).unique().tolist()
-        candidates = [label for label in unique if label not in (control_label, UNLABELLED)]
-        if not candidates:
-            raise ValueError("No perturbation groups available for differential expression testing")
-        return candidates
-    requested = [str(p) for p in perturbations]
-    candidates = [p for p in requested if p not in (control_label, UNLABELLED)]
-    if requested and not candidates:
-        raise ValueError(
-            "No perturbation groups available for differential expression testing: the requested "
-            f"perturbations {requested[:5]} are only the control label '{control_label}' or unlabelled cells"
-        )
-    return candidates
 
 
 def _group_row_indices(labels: np.ndarray, groups: Iterable[str]) -> dict[str, np.ndarray]:
@@ -1239,7 +1204,7 @@ def t_test(
         if not rest:
             control_label = resolve_control_label(list(labels), control_label)
         n_genes = backed.n_vars
-        candidates = _resolve_candidates(labels, control_label, perturbations)
+        candidates = perturbation_candidates(labels, control_label, perturbations)
         if rest:
             _check_rest_labels(labels)
         # With the rest as reference, every other labelled cell goes in a last group.
@@ -1985,7 +1950,7 @@ def nb_glm_test(
         labels = label_strings(obs_df[perturbation_column])
         control_label = resolve_control_label(list(labels), control_label)
         n_genes = backed.n_vars
-        candidates = _resolve_candidates(labels, control_label, perturbations)
+        candidates = perturbation_candidates(labels, control_label, perturbations)
         control_mask = labels == control_label
         control_n = int(control_mask.sum())
         if control_n == 0:
@@ -2773,7 +2738,7 @@ def _offset_baseline(
         csr.eliminate_zeros()
         rows = np.asarray(rows)
         b, s = strata[rows], s_all[rows]
-        onehot = sp.csr_matrix((np.ones(rows.size), (b, np.arange(rows.size))), shape=(n_strata, rows.size))
+        onehot = group_indicator(b, n_strata)
         sy += (onehot @ csr).toarray()
         if dispersion is None:
             syy += (onehot @ csr.multiply(csr)).toarray()
@@ -2942,8 +2907,7 @@ def _fit_offset_group(
         mu_w = mu * w
         info += mu_w.sum(axis=0)
         if clusters is not None:
-            n_sl = mu.shape[0]
-            onehot = sp.csr_matrix((np.ones(n_sl), (clusters[sl], np.arange(n_sl))), shape=(n_clusters, n_sl))
+            onehot = group_indicator(clusters[sl], n_clusters)
             score_c += np.asarray((onehot @ y[sl].multiply(w)).todense()) - onehot @ mu_w
             info_c += onehot @ mu_w
     out = {key: np.full(n_genes, np.nan) for key in ("lfc", "se", "intercept")}
@@ -3345,7 +3309,7 @@ def nb_offset_test(
             labels = np.where(cell_mask, labels.astype(object), _OUTSIDE_MASK)
         kept_labels = labels if cell_mask is None else labels[cell_mask]
         control_label = resolve_control_label(list(kept_labels), control_label)
-        candidates = _resolve_candidates(kept_labels, control_label, perturbations)
+        candidates = perturbation_candidates(kept_labels, control_label, perturbations)
         control_mask = labels == control_label
         control_rows = np.flatnonzero(control_mask)
         if control_rows.size == 0:
@@ -4005,7 +3969,6 @@ def _wilcoxon_test_stratified(
             )
 
         # Pooled control cell count per candidate (for LFC/pts, batch-agnostic)
-        control_idx_all = np.where(control_mask)[0]
 
         dtype_checked = False
 
@@ -4580,7 +4543,7 @@ def wilcoxon_test(
         if control_label != REST:
             control_label = resolve_control_label(labels, control_label)
         n_genes = backed.n_vars
-        candidates = _resolve_candidates(labels, control_label, perturbations)
+        candidates = perturbation_candidates(labels, control_label, perturbations)
         if control_label == REST:
             _check_rest_labels(labels)
         elif not (labels == control_label).any():
@@ -4700,10 +4663,7 @@ def _wilcoxon_test_rest(
     n_cells = codes.size
     group_n = np.bincount(codes[codes >= 0], minlength=n_groups).astype(np.float64)[:, None]
     rest_n = n_cells - group_n
-    groups = sp.csr_matrix(
-        (np.ones(int((codes >= 0).sum())), (codes[codes >= 0], np.flatnonzero(codes >= 0))),
-        shape=(n_groups, n_cells),
-    )
+    groups = group_indicator(codes, n_groups)
     n_gene_chunks = -(-n_genes // chunk_size)
     interval = _get_checkpoint_interval(n_gene_chunks, checkpoint_interval)
     _messages.print_disk_estimate(verbose, "wilcoxon_test", warn_if_disk_space_low(
@@ -4860,7 +4820,6 @@ def _wilcoxon_test_standard(
         # Pre-build flat perturbation indices and row offsets once
         # (avoids rebuilding inside the per-chunk stacking loop).
         all_pert_flat_idx = np.concatenate([pert_idx[label] for label in candidates] or [np.empty(0, dtype=np.intp)])
-        total_pert_cells = len(all_pert_flat_idx)
         pert_row_offsets = np.zeros(n_groups + 1, dtype=np.int64)
         for idx, label in enumerate(candidates):
             pert_row_offsets[idx + 1] = pert_row_offsets[idx] + len(pert_idx[label])
@@ -4912,7 +4871,6 @@ def _wilcoxon_test_standard(
                     out=np.zeros_like(control_expr, dtype=float),
                     where=control_n > 0,
                 )
-                chunk_gene_indices = np.arange(slc.start, slc.stop)
 
                 # 2. Pre-compute perturbation expression counts
                 pert_expr_counts = []
@@ -5359,7 +5317,6 @@ def shrink_lfc(
         size_factors_global = read_elem(uns["size_factors"]) if "size_factors" in uns else None
         original_dataset_path = _uns_value(uns, "original_dataset_path")
         candidates = [str(g) for g in _h5_index(handle["obs"])]
-        gene_symbols = pd.Index([str(g) for g in _h5_index(handle["var"])])
         n_groups, n_genes = handle["X"].shape
     if "dispersion" not in layer_names:
         raise ValueError(
@@ -5846,7 +5803,7 @@ def _estimate_shape_for_t_test(
         labels = label_strings(backed.obs[perturbation_column])
         if control_label != REST:
             control_label = resolve_control_label(list(labels), control_label)
-        candidates = _resolve_candidates(labels, control_label, perturbations)
+        candidates = perturbation_candidates(labels, control_label, perturbations)
         n_genes = backed.n_vars
     finally:
         backed.file.close()
@@ -5866,7 +5823,7 @@ def _estimate_shape_for_nb_glm_test(
     try:
         labels = label_strings(backed.obs[perturbation_column])
         control_label = resolve_control_label(list(labels), control_label)
-        candidates = _resolve_candidates(labels, control_label, perturbations)
+        candidates = perturbation_candidates(labels, control_label, perturbations)
         n_genes = backed.n_vars
     finally:
         backed.file.close()
@@ -5896,7 +5853,7 @@ def _estimate_shape_for_wilcoxon_test(
         )
         if control_label != REST:
             control_label = resolve_control_label(labels, control_label)
-        candidates = _resolve_candidates(labels, control_label, perturbations)
+        candidates = perturbation_candidates(labels, control_label, perturbations)
         n_genes = backed.n_vars
         if chunk_size is None:
             # Same resolution the real call makes, so the scratch decision

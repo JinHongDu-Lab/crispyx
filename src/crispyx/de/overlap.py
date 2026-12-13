@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 # =============================================================================
-# Feature 5 — Overlap analysis utilities
+# Overlap analysis utilities
 # =============================================================================
 
 @dataclass

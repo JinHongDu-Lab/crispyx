@@ -1098,7 +1098,6 @@ class NBGLMBatchFitter:
             raise ValueError(f"counts must have shape ({self.n_samples}, n_genes)")
         
         n_genes = Y.shape[1]
-        X = self.design
         n_features = self.n_features
         
         # Initialize outputs
@@ -1820,7 +1819,6 @@ class NBGLMBatchFitter:
         # Vectorized grid search with smaller grid (10 points)
         log_grid = np.linspace(-3, 2, 10)
         alpha_grid = 10.0 ** log_grid
-        n_alpha = len(alpha_grid)
         
         # Pre-compute design matrix quantities
         X = self.design
