@@ -819,7 +819,9 @@ def aggregate_pseudobulk(
         :func:`~crispyx.pp.downsample_counts` does (the same draws for the
         same ``random_state``), without writing the thinned copy: the
         result equals aggregating ``downsample_counts``'s output. With
-        ``gene_mask``, a cell's counts over the kept genes are thinned.
+        masks, it equals that route on the ``write_filtered_subset`` file:
+        a cell's counts over the kept genes are thinned, with the draws of
+        its row there.
         Needs integer counts.
     random_state
         Seed for bootstrap sampling and for thinning.
@@ -997,7 +999,12 @@ def aggregate_pseudobulk(
                 f"counts_per_cell thins raw counts, but the selected {context} contains continuous values. "
                 "Supply a raw-count layer."
             )
-        seeds = None if counts_per_cell is None else _row_seeds(int(random_state), backed.n_obs)
+        seeds = None
+        if counts_per_cell is not None and cell_mask is None:
+            seeds = _row_seeds(int(random_state), backed.n_obs)
+        elif counts_per_cell is not None:  # a kept cell's row in the subset file, as downsample_counts there
+            seeds = np.zeros(backed.n_obs, dtype=np.uint64)
+            seeds[cell_mask] = _row_seeds(int(random_state), int(cell_mask.sum()))
         input_scale = "counts" if all_integer else "log1p"
         if method == "mean_log1p" and all_integer and int(verbose) >= 1:
             print("[cx] pb.aggregate: detected count data; applying log1p before averaging")

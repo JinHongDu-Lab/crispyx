@@ -80,6 +80,22 @@ def test_thinning_equals_downsample_counts_then_aggregate(tmp_path, method, boot
     assert not np.allclose(plain, want)
 
 
+def test_masked_thinning_equals_the_subset_file_route(tmp_path):
+    """With masks, thinning draws as downsample_counts does on the file
+    write_filtered_subset writes, whose rows are numbered afresh."""
+    path, obs = _screen(tmp_path)
+    cells = np.arange(len(obs)) % 3 > 0
+    genes = np.arange(30) % 5 > 0
+    sub, thinned = tmp_path / "sub.h5ad", tmp_path / "thin.h5ad"
+    cx.data.write_filtered_subset(path, cell_mask=cells, gene_mask=genes, output_path=sub)
+    cx.pp.downsample_counts(sub, thinned, counts_per_cell=200, random_state=5, verbose=False)
+    args = dict(method="sum", random_state=5, **AGG)
+    want = _x(cx.pb.aggregate(thinned, output_path=tmp_path / "want.h5ad", **args))[0]
+    got = _x(cx.pb.aggregate(path, cell_mask=cells, gene_mask=genes, counts_per_cell=200, chunk_size=7,
+                             output_path=tmp_path / "got.h5ad", **args))[0]
+    np.testing.assert_array_equal(got, want)
+
+
 def test_thinning_is_recorded_and_refused_on_continuous_values(tmp_path):
     path, _ = _screen(tmp_path)
     result = cx.pb.aggregate(path, method="sum", counts_per_cell=100, output_path=tmp_path / "t.h5ad", **AGG)
