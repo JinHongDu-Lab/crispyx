@@ -49,13 +49,40 @@ The sections below document the underlying modules used by the namespace
 API.  These are useful for advanced usage or for understanding parameter
 details.
 
-Data loading and utilities
+Reading and writing files
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. automodule:: crispyx.io.readers
+   :members:
+   :show-inheritance:
+   :noindex:
+
+.. automodule:: crispyx.io.backed
+   :members:
+   :show-inheritance:
+   :noindex:
+
+.. automodule:: crispyx.io.h5
+   :members:
+   :noindex:
+
+.. automodule:: crispyx.io.subset
+   :members:
+   :noindex:
+
+.. automodule:: crispyx.io.convert
+   :members:
+   :noindex:
+
+Normalisation and metadata
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. automodule:: crispyx.data
+.. automodule:: crispyx.preprocessing.normalize
    :members:
-   :undoc-members:
-   :show-inheritance:
+   :noindex:
+
+.. automodule:: crispyx.preprocessing.metadata
+   :members:
    :noindex:
 
 Disk-usage estimation
@@ -119,10 +146,13 @@ The DE functions reload an existing output ``.h5ad`` instead of
 rerunning when it was computed from the same input and arguments; pass
 ``force=True`` to recompute.  See :ref:`auto-reload`.
 
-.. automodule:: crispyx.de
+.. automodule:: crispyx.de.methods
    :members:
    :undoc-members:
    :show-inheritance:
+
+.. automodule:: crispyx.de.overlap
+   :members:
 
 Covariate-adjusted effects
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -194,8 +224,11 @@ additions (CellTypist trains one flat model per level, from scratch). The
 :doc:`notebooks/cell_type_annotation` tutorial runs each of these.
 
 .. automodule:: crispyx.singlecell.classify
-   :members: celltypist, refit, LogisticClassifier, HierarchicalClassifier
+   :members: celltypist, refit, HierarchicalClassifier
    :show-inheritance:
+
+.. autoclass:: crispyx.de.logistic.LogisticClassifier
+   :members:
 
 Expression programmes
 ~~~~~~~~~~~~~~~~~~~~~

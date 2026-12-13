@@ -967,8 +967,6 @@ def read_10x_mtx(
 
     matrix, barcode_file, feature_file = find("matrix.mtx"), find("barcodes.tsv"), find("features.tsv", "genes.tsv")
     params = {"var_names": var_names, "make_unique": bool(make_unique), "gex_only": bool(gex_only)}
-    if var_names == "gene_ids" and make_unique:  # made unique since 0.2.16: rebuild outputs of earlier versions
-        params["unique_ids"] = True
     fingerprint = run_fingerprint(
         matrix, params=params, inputs=[_file_identity(barcode_file), _file_identity(feature_file)],
     )

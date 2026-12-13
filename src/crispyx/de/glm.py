@@ -1076,7 +1076,7 @@ class NBGLMBatchFitter:
         gene_batch_size
             Number of genes to process per batch. If "auto", calculated based
             on memory constraints (~100 MB per batch). If None, process all
-            genes at once (legacy behavior).
+            genes at once.
         use_numba
             Whether to use Numba-accelerated IRLS for 2-feature models.
             Default True for better memory efficiency.

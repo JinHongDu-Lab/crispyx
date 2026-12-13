@@ -201,7 +201,6 @@ class _PreprocessingNamespace:
         chunk_size: int = 2048,
         data_name: str | None = None,
         output_path: str | Path | None = None,
-        output_dir: str | Path | None = None,  # deprecated; use output_path; will be removed in next major version
         cache_mode: Literal['memory', 'disk', 'none'] = 'disk',
         memory_limit_gb: float | None = None,
         sort_by_perturbation: bool = False,
@@ -216,7 +215,6 @@ class _PreprocessingNamespace:
             control_label=control_label,
             gene_name_column=gene_name_column,
             chunk_size=chunk_size,
-            output_dir=output_dir,
             data_name=data_name,
             output_path=output_path,
             cache_mode=cache_mode,
@@ -293,7 +291,6 @@ class _PreprocessingNamespace:
         output_path: str | Path | None = None,
         chunk_size: int | None = None,
         memory_limit_gb: float | None = None,
-        output_dir: str | Path | None = None,
         data_name: str | None = None,
         verbose: int | bool = True,
     ) -> AnnData:
@@ -304,15 +301,13 @@ class _PreprocessingNamespace:
         data
             Path to h5ad file or backed AnnData.
         output_path
-            Explicit output path.  If None, derived from output_dir/data_name.
+            Explicit output path.  If None, named from data_name (or the input) beside the input.
         chunk_size
             Rows per streaming chunk.  Default auto.
         memory_limit_gb
             Memory budget in GB for the output buffers (half of it); larger
             matrices are converted in several column bands. Default: detected
             via psutil. On HPC nodes, pass the SLURM ``--mem`` value.
-        output_dir
-            Output directory.  Defaults to input file's directory.
         data_name
             Custom name suffix.
         verbose
@@ -328,7 +323,6 @@ class _PreprocessingNamespace:
             output_path=output_path,
             chunk_size=chunk_size,
             memory_limit_gb=memory_limit_gb,
-            output_dir=output_dir,
             data_name=data_name,
             verbose=verbose,
         )
@@ -340,7 +334,6 @@ class _PreprocessingNamespace:
         output_path: str | Path | None = None,
         chunk_size: int | None = None,
         memory_limit_gb: float | None = None,
-        output_dir: str | Path | None = None,
         data_name: str | None = None,
         verbose: int | bool = True,
     ) -> AnnData:
@@ -351,7 +344,7 @@ class _PreprocessingNamespace:
         data
             Path to h5ad file or backed AnnData.
         output_path
-            Explicit output path.  If None, derived from output_dir/data_name.
+            Explicit output path.  If None, named from data_name (or the input) beside the input.
         chunk_size
             Rows (or columns for CSC source) per streaming chunk.  Default auto.
         memory_limit_gb
@@ -359,8 +352,6 @@ class _PreprocessingNamespace:
             source is converted in several row bands when it does not fit.
             Default: detected via psutil. On HPC nodes, pass the SLURM
             ``--mem`` value.
-        output_dir
-            Output directory.  Defaults to input file's directory.
         data_name
             Custom name suffix.
         verbose
@@ -376,7 +367,6 @@ class _PreprocessingNamespace:
             output_path=output_path,
             chunk_size=chunk_size,
             memory_limit_gb=memory_limit_gb,
-            output_dir=output_dir,
             data_name=data_name,
             verbose=verbose,
         )
@@ -390,7 +380,6 @@ class _PreprocessingNamespace:
         log1p: bool = True,
         target_sum: float = 1e4,
         chunk_size: int = 4096,
-        output_dir: str | Path | None = None,
         data_name: str | None = None,
         format_mismatch_policy: Literal["auto", "warn", "convert", "off"] = "auto",
         verbose: int | bool = True,
@@ -402,7 +391,7 @@ class _PreprocessingNamespace:
         data
             Path to h5ad file or backed AnnData.
         output_path
-            Path for output. If None, uses output_dir/data_name pattern.
+            Path for output. If None, named from data_name (or the input) beside the input.
         normalize
             Apply total-count normalization. Default True.
         log1p
@@ -411,8 +400,6 @@ class _PreprocessingNamespace:
             Target counts per cell. Default 1e4.
         chunk_size
             Cells per chunk. Default 4096.
-        output_dir
-            Output directory. Defaults to input file's directory.
         data_name
             Custom output name suffix.
         format_mismatch_policy
@@ -435,7 +422,6 @@ class _PreprocessingNamespace:
             log1p=log1p,
             target_sum=target_sum,
             chunk_size=chunk_size,
-            output_dir=output_dir,
             data_name=data_name,
             format_mismatch_policy=format_mismatch_policy,
             verbose=verbose,
@@ -752,7 +738,6 @@ class _PseudobulkNamespace:
         memory_limit_gb: float | None = None,
         data_name: str | None = None,
         output_path: str | Path | None = None,
-        output_dir: str | Path | None = None,
         verbose: int | bool = True,
         force: bool = False,
     ) -> AnnData:
@@ -778,7 +763,6 @@ class _PseudobulkNamespace:
             memory_limit_gb=memory_limit_gb,
             data_name=data_name,
             output_path=output_path,
-            output_dir=output_dir,
             verbose=verbose,
             force=force,
         )
@@ -805,7 +789,6 @@ class _PseudobulkNamespace:
         bulk_output_path: str | Path | None = None,
         data_name: str | None = None,
         output_path: str | Path | None = None,
-        output_dir: str | Path | None = None,
         verbose: int | bool = True,
         force: bool = False,
     ) -> AnnData:
@@ -830,7 +813,6 @@ class _PseudobulkNamespace:
             bulk_output_path=bulk_output_path,
             data_name=data_name,
             output_path=output_path,
-            output_dir=output_dir,
             verbose=verbose,
             force=force,
         )
@@ -852,7 +834,6 @@ class _PseudobulkNamespace:
         memory_limit_gb: float | None = None,
         data_name: str | None = None,
         output_path: str | Path | None = None,
-        output_dir: str | Path | None = None,
         verbose: int | bool = True,
     ):
         """Library-size-normalised target-minus-reference effects, in one pass.
@@ -874,7 +855,6 @@ class _PseudobulkNamespace:
             memory_limit_gb=memory_limit_gb,
             data_name=data_name,
             output_path=output_path,
-            output_dir=output_dir,
             verbose=verbose,
         )
 
@@ -1061,7 +1041,6 @@ class _ToolsNamespace:
         cell_chunk_size: int | None = None,
         data_name: str | None = None,
         output_path: str | Path | None = None,
-        output_dir: str | Path | None = None,
         verbose: int | bool = True,
         memory_limit_gb: float | None = None,
         force: bool = False,
@@ -1096,7 +1075,6 @@ class _ToolsNamespace:
             cell_chunk_size=cell_chunk_size,
             data_name=data_name,
             output_path=output_path,
-            output_dir=output_dir,
             verbose=verbose,
             memory_limit_gb=memory_limit_gb,
             force=force,
@@ -1292,8 +1270,8 @@ class _ToolsNamespace:
         self,
         data: str | Path | ad.AnnData,
         *,
-        output_dir: str | Path | None = None,
         data_name: str | None = None,
+        output_path: str | Path | None = None,
         method: str = "stats",
         prior_scale_mode: str = "global",
         min_mu: float = 0.0,
@@ -1313,10 +1291,10 @@ class _ToolsNamespace:
         ----------
         data
             Path to h5ad file from ``nb_glm_test()`` or a backed AnnData object.
-        output_dir
-            Directory for output. Defaults to input file's directory.
         data_name
-            Custom name for output file.
+            Name of the output file, beside the input.
+        output_path
+            Exact path for the output file. When provided, ``data_name`` is ignored.
         method
             Shrinkage computation method: "stats" (faster) or "full".
         prior_scale_mode
@@ -1342,8 +1320,8 @@ class _ToolsNamespace:
         path = resolve_data_path(data)
         return shrink_lfc(
             path,
-            output_dir=output_dir,
             data_name=data_name,
+            output_path=output_path,
             method=method,
             prior_scale_mode=prior_scale_mode,
             min_mu=min_mu,
@@ -1566,8 +1544,8 @@ def estimate_disk_usage(
         Not every function uses all of them; a conversion function like
         ``convert_to_csc`` only has ``"output"``. ``"output"`` and
         ``"scratch"`` are assessed where the target function would write:
-        pass the same ``output_path`` (or ``output_dir``) you will pass to
-        it; with neither, the source file's directory.
+        pass the same ``output_path`` you will pass to it; without one, the
+        source file's directory.
 
     Examples
     --------
@@ -1594,7 +1572,7 @@ def estimate_disk_usage(
     # suffix only affects the filename, never the directory).
     output_parent = resolve_output_path(
         path, suffix="estimate",
-        output_path=kwargs.get("output_path"), output_dir=kwargs.get("output_dir"),
+        output_path=kwargs.get("output_path"),
         data_name=kwargs.get("data_name"),
     ).parent
     return {

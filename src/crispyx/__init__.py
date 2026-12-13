@@ -37,6 +37,7 @@ from .de.methods import (
     t_test,
     wilcoxon_test,
 )
+from .de.logistic import LogisticClassifier
 from .de.overlap import OverlapResult, compute_overlap
 
 # ---------------------------------------------------------------------------
@@ -104,6 +105,7 @@ from .profiling import (
     TimingProfiler,
     plot_benchmark_comparison,
 )
+from .singlecell.classify import HierarchicalClassifier
 from .singlecell.score import cell_cycle_genes
 
 pp = _PreprocessingNamespace()
@@ -195,6 +197,9 @@ __all__ = [
     "infer_columns",
     "OverlapResult",
     "compute_overlap",
+    # Cell-type classifiers (cx.tl.celltypist trains and applies them)
+    "LogisticClassifier",
+    "HierarchicalClassifier",
     # Disk-usage estimation
     "estimate_disk_usage",
     # Memory

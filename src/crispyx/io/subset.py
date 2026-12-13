@@ -1142,8 +1142,7 @@ def filtered_sorting_metadata(uns: Mapping, obs: pd.DataFrame) -> dict:
     if column in obs.columns:
         labels = label_strings(obs[column])
         if len(contiguous_ranges(labels)) == len(pd.unique(labels)):
-            # Only the stamp's own keys: a source sorted by an earlier release
-            # also has its row map, in the source's row positions.
+            # Only the stamp's own keys: a row map would be in the source's row positions.
             uns["sorting_metadata"] = {key: metadata[key] for key in _SORTING_KEYS if key in metadata}
     return uns
 

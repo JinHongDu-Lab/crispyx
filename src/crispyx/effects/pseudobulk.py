@@ -370,7 +370,6 @@ def compute_normalized_effects(
     memory_limit_gb: float | None = None,
     data_name: str | None = None,
     output_path: str | Path | None = None,
-    output_dir: str | Path | None = None,
     verbose: int | bool = True,
 ) -> AnnData:
     """Compute library-size-normalised target-minus-reference effects from cells.
@@ -440,9 +439,7 @@ def compute_normalized_effects(
     data_name
         Custom stem for the output filename.
     output_path
-        Exact output h5ad path. Takes precedence over ``output_dir`` / ``data_name``.
-    output_dir
-        Deprecated output directory override; use ``output_path``.
+        Exact output h5ad path. Takes precedence over ``data_name``.
     verbose
         ``1`` / ``True`` prints a summary line.
 
@@ -562,7 +559,6 @@ def compute_normalized_effects(
     resolved_output = resolve_output_path(
         path,
         suffix="normalized_effects",
-        output_dir=output_dir,
         data_name=data_name,
         output_path=output_path,
     )
@@ -623,7 +619,7 @@ def _validate_expression_block(block, *, context: str) -> bool:
 #: mtime instead.
 _OPERATIONAL_ARGS = frozenset({
     "data", "chunk_size", "memory_limit_gb", "bulk_output_path", "data_name",
-    "output_path", "output_dir", "verbose", "force",
+    "output_path", "verbose", "force",
 })
 
 
@@ -742,7 +738,6 @@ def aggregate_pseudobulk(
     memory_limit_gb: float | None = None,
     data_name: str | None = None,
     output_path: str | Path | None = None,
-    output_dir: str | Path | None = None,
     verbose: int | bool = True,
     force: bool = False,
 ) -> AnnData:
@@ -813,7 +808,7 @@ def aggregate_pseudobulk(
         omitted.
     memory_limit_gb
         Soft memory budget used for automatic chunk sizing.
-    data_name, output_path, output_dir
+    data_name, output_path
         Output naming controls. ``output_path`` takes precedence.
     verbose
         Level 1 reports input interpretation and save summaries.
@@ -863,7 +858,6 @@ def aggregate_pseudobulk(
         suffix=f"pseudobulk_{method}",
         data_name=data_name,
         output_path=output_path,
-        output_dir=output_dir,
     )
     fingerprint = call_fingerprint(path, call_args, _OPERATIONAL_ARGS)
     if not force and reusable(resolved_output, "pseudobulk", fingerprint, verbose):
@@ -1167,7 +1161,6 @@ def compute_pseudobulk_effects(
     bulk_output_path: str | Path | None = None,
     data_name: str | None = None,
     output_path: str | Path | None = None,
-    output_dir: str | Path | None = None,
     verbose: int | bool = True,
     force: bool = False,
 ) -> AnnData:
@@ -1194,7 +1187,6 @@ def compute_pseudobulk_effects(
         suffix="pseudobulk_effects_by_batch" if not aggregate_batches else "pseudobulk_effects",
         data_name=data_name,
         output_path=output_path,
-        output_dir=output_dir,
     )
     # Identified by the caller's input, so a cell-level input's intermediate
     # pseudo-bulk file is an implementation detail of this call; checked

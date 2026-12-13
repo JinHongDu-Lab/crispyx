@@ -315,16 +315,13 @@ class QualityControlResult:
     cell_mask: np.ndarray
     gene_mask: np.ndarray
     perturbation_keep: Dict[str, bool]
-    filtered: AnnData | None  # None if output_dir was not provided
+    filtered: AnnData | None  # None when no filtered file was written
     cell_gene_counts: np.ndarray
     gene_cell_counts: np.ndarray
 
     @property
     def filtered_path(self) -> Path | None:
-        """Compatibility accessor exposing the on-disk filename.
-
-        Returns None if no output file was written (output_dir was None).
-        """
+        """The filtered file's path; None when none was written."""
         if self.filtered is None:
             return None
         return self.filtered.path
@@ -2100,7 +2097,6 @@ def quality_control_summary(
     memory_limit_gb: float | None = None,
     data_name: str | None = None,
     output_path: str | Path | None = None,
-    output_dir: str | Path | None = None,  # deprecated; use output_path; will be removed in next major version
     cache_mode: Literal['memory', 'disk', 'none'] = 'disk',
     delta_threshold: float = 0.3,
     force_streaming: bool = False,
@@ -2139,15 +2135,12 @@ def quality_control_summary(
         Optional memory limit in GB for strategy selection and chunk size.
         If None, auto-detected from system memory.
     data_name
-        Base name for output files.
+        Name of the filtered file, written beside the input as
+        ``{data_name}_cx_filtered.h5ad``.
     output_path
-        Exact path for the output h5ad file. When provided, ``output_dir``
-        and ``data_name`` are ignored.
-    output_dir
-        Directory for output files. If None, returns QC masks without writing
-        a filtered h5ad file (QualityControlResult.filtered will be None).
-        Deprecated; use ``output_path`` instead. Will be removed in the
-        next major version.
+        Exact path for the filtered file. When provided, ``data_name`` is
+        ignored. With neither, no file is written and only the masks and
+        statistics are returned.
     cache_mode
         Cache strategy for row-oriented streaming: 'memory' (fast, high RAM),
         'disk' (low RAM, a file beside the output), or 'none' (no caching,
@@ -2170,13 +2163,13 @@ def quality_control_summary(
     Returns
     -------
     QualityControlResult
-        Dataclass containing masks, filtered AnnData (or None if output_dir
-        is None), and QC statistics.
+        Dataclass containing masks, the filtered AnnData (None when no file
+        was written), and QC statistics.
     """
     path = resolve_data_path(data)
     if cache_mode not in ("memory", "disk", "none"):
         raise ValueError(f"qc_summary: cache_mode must be 'memory', 'disk' or 'none', got {cache_mode!r}")
-    if sort_by_perturbation and output_dir is None and output_path is None:
+    if sort_by_perturbation and output_path is None and data_name is None:
         raise ValueError("qc_summary: sort_by_perturbation orders the filtered file; give output_path")
     _messages.print_reading(verbose, "pp.qc_summary", path)
     
@@ -2230,13 +2223,8 @@ def quality_control_summary(
             n_obs, n_vars, available_memory_gb=budget_gb
         )
 
-    # Handle output_dir=None and output_path=None: return masks only without writing output
-    if output_dir is None and output_path is None:
-        logger.info("output_dir is None, returning QC masks without writing filtered h5ad")
-        _messages.vprint(
-            verbose, "pp.qc_summary",
-            "output_dir=None and output_path=None — returning masks only (no file written)",
-        )
+    if output_path is None and data_name is None:
+        _messages.vprint(verbose, "pp.qc_summary", "no output_path or data_name: returning masks only (no file written)")
         return _qc_masks_only(
             path,
             min_genes=min_genes,
@@ -2252,7 +2240,7 @@ def quality_control_summary(
     
     # Resolve output path
     filtered_path = resolve_output_path(
-        path, suffix="filtered", output_dir=output_dir, data_name=data_name,
+        path, suffix="filtered", data_name=data_name,
         output_path=output_path,
     )
     _messages.print_saving(verbose, "pp.qc_summary", filtered_path)

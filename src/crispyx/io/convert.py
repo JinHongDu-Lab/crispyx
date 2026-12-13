@@ -258,7 +258,7 @@ def stream_on_fast_axis(
       back to ``"warn"`` (one :class:`UserWarning` naming the shortfall) rather
       than failing with ``ENOSPC`` after minutes of I/O.
     * ``"warn"``: yield ``path`` after one :class:`UserWarning` quantifying the
-      cost (and the one-time ``crispyx.data`` logger line).
+      cost (and the one-time ``crispyx.io.convert`` logger line).
     * ``"off"``: yield ``path`` silently.
 
     A source already stored on its fast axis, or dense, is yielded unchanged.
@@ -917,7 +917,6 @@ def _convert_file(
     output_path: str | Path | None,
     chunk_size: int | None,
     memory_limit_gb: float | None,
-    output_dir: str | Path | None,
     data_name: str | None,
     verbose: int | bool,
 ) -> "AnnData":
@@ -932,7 +931,7 @@ def _convert_file(
             _messages.vprint(verbose, name, f"Already {target.upper()}, returning source unchanged")
             return AnnData(source_path)
     if output_path is None:
-        output_path = resolve_output_path(source_path, suffix=target, output_dir=output_dir, data_name=data_name)
+        output_path = resolve_output_path(source_path, suffix=target, data_name=data_name)
     output_path = Path(output_path)
     _refuse_overwriting_input([source_path], output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -954,7 +953,6 @@ def convert_to_csc(
     output_path: str | Path | None = None,
     chunk_size: int | None = None,
     memory_limit_gb: float | None = None,
-    output_dir: str | Path | None = None,
     data_name: str | None = None,
     verbose: int | bool = True,
 ) -> "AnnData":
@@ -995,7 +993,7 @@ def convert_to_csc(
         Path to source h5ad file (CSR or dense), or a backed AnnData.
     output_path
         Explicit path for the output file.  If ``None``, a path is derived from
-        ``output_dir``/``data_name`` with ``"_csc"`` appended to the stem.
+        ``data_name`` (or the input's stem) with ``"_cx_csc"`` appended, beside the input.
     chunk_size
         Number of rows (cells) to read at a time during both passes.  Default 4096.
     memory_limit_gb
@@ -1003,8 +1001,6 @@ def convert_to_csc(
         the matrix is converted in several column bands when it does not fit.
         When ``None`` (default), detected via ``psutil``. On HPC nodes, pass
         the SLURM ``--mem`` value.
-    output_dir
-        Directory for the output file.  Defaults to the source file's directory.
     data_name
         Custom name used when building the output filename.
     verbose
@@ -1018,11 +1014,11 @@ def convert_to_csc(
 
     Examples
     --------
-    >>> adata_csc = cx.pp.convert_to_csc(preprocessed_path, output_dir=OUTPUT_DIR)
+    >>> adata_csc = cx.pp.convert_to_csc(preprocessed_path, output_path=OUTPUT_DIR / "screen_csc.h5ad")
     """
     return _convert_file(
         data, "csc", output_path=output_path, chunk_size=chunk_size, memory_limit_gb=memory_limit_gb,
-        output_dir=output_dir, data_name=data_name, verbose=verbose,
+        data_name=data_name, verbose=verbose,
     )
 
 
@@ -1032,7 +1028,6 @@ def convert_to_csr(
     output_path: str | Path | None = None,
     chunk_size: int | None = None,
     memory_limit_gb: float | None = None,
-    output_dir: str | Path | None = None,
     data_name: str | None = None,
     verbose: int | bool = True,
 ) -> "AnnData":
@@ -1071,7 +1066,7 @@ def convert_to_csr(
         Path to source h5ad file (CSC or dense), or a backed AnnData.
     output_path
         Explicit path for the output file.  If ``None``, a path is derived from
-        ``output_dir``/``data_name`` with ``"_csr"`` appended to the stem.
+        ``data_name`` (or the input's stem) with ``"_cx_csr"`` appended, beside the input.
     chunk_size
         Number of rows (cells) to read at a time during both passes.
         Default is calculated automatically.
@@ -1079,8 +1074,6 @@ def convert_to_csr(
         Memory budget in GB; the output buffers use at most half of it, and a
         CSC source is converted in several row bands when it does not fit.
         When ``None`` (default), detected via ``psutil``.
-    output_dir
-        Directory for the output file.  Defaults to the source file's directory.
     data_name
         Custom name used when building the output filename.
     verbose
@@ -1094,7 +1087,7 @@ def convert_to_csr(
     """
     return _convert_file(
         data, "csr", output_path=output_path, chunk_size=chunk_size, memory_limit_gb=memory_limit_gb,
-        output_dir=output_dir, data_name=data_name, verbose=verbose,
+        data_name=data_name, verbose=verbose,
     )
 
 

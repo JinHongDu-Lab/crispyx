@@ -19,7 +19,7 @@ speedup on large screens (Feng-gwsf: 3.35 h → ~11 min):
    # Convert normalized CSR file to CSC (streaming, no full-matrix load)
    adata_csc = cx.pp.convert_to_csc(
        adata_norm,
-       output_dir="results/",
+       output_path="results/screen_csc.h5ad",
    )
    # adata_csc is returned immediately and unchanged if input is already CSC.
    # Use adata_csc as input to rank_genes_groups() for fast Wilcoxon.
@@ -73,7 +73,7 @@ before running NB-GLM:
    # Convert standardised file to CSR (streaming, no full-matrix load)
    adata_csr = cx.pp.convert_to_csr(
        adata,
-       output_dir="results/",
+       output_path="results/screen_csr.h5ad",
    )
    # Returns immediately if already CSR.
 

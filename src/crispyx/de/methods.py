@@ -621,7 +621,7 @@ def _group_rows(labels: np.ndarray, groups: Iterable[str]) -> "dict[str, slice |
 #: ``data`` is identified by the fingerprint's source path, size and mtime.
 _OPERATIONAL_ARGS = frozenset({
     "data", "verbose", "resume", "checkpoint_interval", "n_jobs",
-    "profiling", "force", "output_path", "output_dir", "data_name",
+    "profiling", "force", "output_path", "data_name",
     "format_mismatch_policy", "memory_limit_gb",
     "cell_chunk_size", "chunk_size",
 })
@@ -999,7 +999,6 @@ def t_test(
     cell_chunk_size: int | None = None,
     data_name: str | None = None,
     output_path: str | Path | None = None,
-    output_dir: str | Path | None = None,  # deprecated; use output_path; will be removed in next major version
     n_jobs: int | None = None,
     verbose: int | bool = True,
     resume: bool = True,
@@ -1084,12 +1083,8 @@ def t_test(
     data_name
         Custom name for output file. If None, uses "t_test" suffix.
     output_path
-        Exact path for the output h5ad file. When provided, ``output_dir``
-        and ``data_name`` are ignored.
-    output_dir
-        Directory for output h5ad file. Defaults to input file's directory.
-        Deprecated; use ``output_path`` instead. Will be removed in the
-        next major version.
+        Exact path for the output h5ad file. When provided, ``data_name``
+        is ignored.
     n_jobs
         Number of parallel workers for computing statistics across perturbations.
         If None, uses all available cores. If 1, runs sequentially.
@@ -1170,7 +1165,7 @@ def t_test(
 
     path = resolve_data_path(data)
     output_path = resolve_output_path(
-        path, suffix="t_test", output_dir=output_dir, data_name=data_name,
+        path, suffix="t_test", data_name=data_name,
         output_path=output_path,
     )
 
@@ -1571,7 +1566,6 @@ def nb_glm_test(
     corr_method: Literal["benjamini-hochberg", "bonferroni"] = "benjamini-hochberg",
     data_name: str | None = None,
     output_path: str | Path | None = None,
-    output_dir: str | Path | None = None,  # deprecated; use output_path; will be removed in next major version
     scanpy_format: bool = False,
     verbose: int | bool = True,
     profiling: bool = False,
@@ -1760,12 +1754,8 @@ def nb_glm_test(
     data_name
         Custom name for output file. If None, uses "nb_glm" suffix.
     output_path
-        Exact path for the output h5ad file. When provided, ``output_dir``
-        and ``data_name`` are ignored.
-    output_dir
-        Directory for output h5ad file. Defaults to input file's directory.
-        Deprecated; use ``output_path`` instead. Will be removed in the
-        next major version.
+        Exact path for the output h5ad file. When provided, ``data_name``
+        is ignored.
     scanpy_format
         If True, write Scanpy-compatible ``uns['rank_genes_groups']`` structure
         in addition to the layer-based storage. Adds ~2-6 seconds of I/O overhead
@@ -1896,7 +1886,7 @@ def nb_glm_test(
     # Use the original (pre-sort) path for output_path resolution so the location
     # is predictable for the caller regardless of internal sorting.
     _candidate_output_path = resolve_output_path(
-        path, suffix="nb_glm", output_dir=output_dir, data_name=data_name,
+        path, suffix="nb_glm", data_name=data_name,
         output_path=output_path,
     )
     # Identified by the caller's file: a sorted copy made below is an
@@ -2188,7 +2178,6 @@ def nb_glm_test(
     output_path = resolve_output_path(
         path,
         suffix="nb_glm",
-        output_dir=output_dir,
         data_name=data_name,
         output_path=output_path,
     )
@@ -4268,7 +4257,6 @@ def wilcoxon_test(
     corr_method: Literal["benjamini-hochberg", "bonferroni"] = "benjamini-hochberg",
     data_name: str | None = None,
     output_path: str | Path | None = None,
-    output_dir: str | Path | None = None,  # deprecated; use output_path; will be removed in next major version
     verbose: int | bool = True,
     resume: bool = True,
     checkpoint_interval: int | None = None,
@@ -4380,12 +4368,8 @@ def wilcoxon_test(
     data_name
         Custom name for output file. If None, uses "wilcoxon" suffix.
     output_path
-        Exact path for the output h5ad file. When provided, ``output_dir``
-        and ``data_name`` are ignored.
-    output_dir
-        Directory for output h5ad file. Defaults to input file's directory.
-        Deprecated; use ``output_path`` instead. Will be removed in the
-        next major version.
+        Exact path for the output h5ad file. When provided, ``data_name``
+        is ignored.
     verbose
         If True, show a progress bar for gene chunk processing. Requires tqdm.
     resume
@@ -4507,7 +4491,7 @@ def wilcoxon_test(
     path = resolve_data_path(data)
     output_suffix = "wilcoxon_stratified" if batch_column is not None else "wilcoxon"
     output_path = resolve_output_path(
-        path, suffix=output_suffix, output_dir=output_dir, data_name=data_name,
+        path, suffix=output_suffix, data_name=data_name,
         output_path=output_path,
     )
 
@@ -5124,8 +5108,8 @@ def _write_var_column(handle: h5py.File, name: str, values: np.ndarray | None) -
 def shrink_lfc(
     data: str | Path | AnnData | ad.AnnData,
     *,
-    output_dir: str | Path | None = None,
     data_name: str | None = None,
+    output_path: str | Path | None = None,
     method: Literal["stats", "full"] = "stats",
     prior_scale_mode: Literal["global", "per_comparison"] = "global",
     min_mu: float = 0.0,
@@ -5171,10 +5155,12 @@ def shrink_lfc(
         Path to an h5ad file, or a crispyx AnnData / backed anndata.AnnData containing
         NB-GLM results from `nb_glm_test`. Must have required layers and
         metadata in `uns`.
-    output_dir
-        Directory for output h5ad file. Defaults to input file's directory.
     data_name
-        Custom name for output file. If None, appends "_shrunk" to input name.
+        Name of the output file, beside the input. If None, appends "_shrunk"
+        to the input's name.
+    output_path
+        Exact path for the output h5ad file. When provided, ``data_name`` is
+        ignored.
     method
         Shrinkage method to use:
         
@@ -5292,10 +5278,11 @@ def shrink_lfc(
         layer_names = set(handle["layers"])
         # Validate that this is an NB-GLM result
         result_method = _uns_value(uns, "method")
-        if result_method not in ("nb_glm", "nb_offset") or "standard_error" not in layer_names:
+        required = {"standard_error", "dispersion"} | ({"intercept"} if method == "full" else set())
+        if result_method not in ("nb_glm", "nb_offset") or not required <= layer_names:
             raise ValueError(
-                f"Input file '{path}' is not an nb_glm_test or nb_offset_test result "
-                "(expected uns['method'] of 'nb_glm' or 'nb_offset' and a 'standard_error' layer)."
+                f"Input file '{path}' is not an nb_glm_test or nb_offset_test result (expected uns['method'] of "
+                f"'nb_glm' or 'nb_offset' and the layers {sorted(required)})."
             )
         if result_method == "nb_offset" and method == "full":
             raise ValueError(
@@ -5318,17 +5305,6 @@ def shrink_lfc(
         original_dataset_path = _uns_value(uns, "original_dataset_path")
         candidates = [str(g) for g in _h5_index(handle["obs"])]
         n_groups, n_genes = handle["X"].shape
-    if "dispersion" not in layer_names:
-        raise ValueError(
-            f"Input file '{path}' lacks the 'dispersion' layer (results from crispyx before 0.2.3); "
-            "re-run nb_glm_test."
-        )
-    if method == "full" and "intercept" not in layer_names:
-        raise ValueError(
-            f"Input file '{path}' lacks 'intercept' layer. "
-            "method='full' requires NB-GLM results from nb_glm_test v0.5.1+. "
-            "Use method='stats' or re-run nb_glm_test."
-        )
 
     # MLE LFC in the file's base: X, unless X was already shrunk, in which
     # case nb_glm_test / shrink_lfc kept the MLE as logfoldchange_raw.
@@ -5497,13 +5473,11 @@ def shrink_lfc(
                 shrunk_lfc[i] = shrunk_coef[1, :]
             return shrunk_lfc, shrunk_se
 
-    # Determine output path
-    if data_name is None:
-        # Append _shrunk to the stem
-        stem = path.stem
-        data_name = stem if stem.endswith("_shrunk") else f"{stem}_shrunk"
-    output_dir = path.parent if output_dir is None else Path(output_dir)
-    output_path = output_dir / f"{data_name}.h5ad"
+    if output_path is None:
+        if data_name is None:
+            data_name = path.stem if path.stem.endswith("_shrunk") else f"{path.stem}_shrunk"
+        output_path = path.parent / f"{data_name}.h5ad"
+    output_path = Path(output_path)
     _shrink_lfc_disk_estimate = warn_if_disk_space_low(
         path.stat().st_size + estimate_bytes(n_groups, n_genes, 2),
         output_path,
@@ -5944,7 +5918,7 @@ def logreg_test(
     control_label = REST if control_label is None else control_label
     rest = control_label == REST
     path = resolve_data_path(data)
-    output_path = resolve_output_path(path, suffix="logreg", output_dir=None, data_name=data_name,
+    output_path = resolve_output_path(path, suffix="logreg", data_name=data_name,
                                       output_path=output_path)
     fingerprint = _de_fingerprint(
         path, call_args, method="logreg", perturbation_column=perturbation_column, control_label=control_label,

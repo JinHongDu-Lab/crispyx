@@ -98,7 +98,7 @@ minutes per gene chunk, times ~40 chunks.
 crispyx mitigates this for you:
 
 * **Quality control** automatically dispatches CSC inputs to a
-  column-oriented path (including the masks-only ``output_dir=None`` call), so
+  column-oriented path (including the masks-only call without an output), so
   no action is needed.
 * :func:`crispyx.wilcoxon_test`, :func:`crispyx.batch_process` and
   :func:`crispyx.normalize_total_log1p` all default to
@@ -121,7 +121,7 @@ crispyx mitigates this for you:
   in free disk space at the output location; if that is not available the call
   warns and streams from the source instead (the ``"warn"`` behaviour) rather
   than failing midway, and :func:`crispyx.estimate_disk_usage` reports the need
-  under ``"scratch"`` (pass the same ``output_path``/``output_dir``, and the
+  under ``"scratch"`` (pass the same ``output_path``, and the
   same ``chunk_size``/``memory_limit_gb``, you will pass to the real call --
   under ``"auto"`` the ``"scratch"`` entry appears when the real call would
   convert, and the chunk count those arguments set is what that turns on).
@@ -216,7 +216,7 @@ NB-GLM requires CSR format. Convert first:
 
 .. code-block:: python
 
-   adata_csr = cx.pp.convert_to_csr(adata, output_dir="results/")
+   adata_csr = cx.pp.convert_to_csr(adata, output_path="results/screen_csr.h5ad")
    result = cx.nb_glm_test(adata_csr, perturbation_column="perturbation")
 
 Top hits by ``logfoldchanges`` are genes expressed in a handful of cells
@@ -363,7 +363,7 @@ backed AnnData reference (e.g. to call ``result.result_path``), re-open it:
 
 .. code-block:: python
 
-   from crispyx.data import AnnData
+   from crispyx import AnnData
    restored.result = AnnData(original_output_path)
 
 Performance tips

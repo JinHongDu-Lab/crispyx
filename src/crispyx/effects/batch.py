@@ -369,7 +369,6 @@ def batch_process(
     cell_chunk_size: int | None = None,
     data_name: str | None = None,
     output_path: str | Path | None = None,
-    output_dir: str | Path | None = None,
     verbose: int | bool = True,
     memory_limit_gb: float | None = None,
     force: bool = False,
@@ -450,8 +449,6 @@ def batch_process(
         Optional input stem override used to construct the output filename.
     output_path
         Exact output h5ad path. Takes precedence over naming arguments.
-    output_dir
-        Deprecated output directory override; use ``output_path`` instead.
     verbose
         Verbosity level. Level 1 prints run/reload and save summaries.
     memory_limit_gb
@@ -604,7 +601,6 @@ def batch_process(
         suffix=suffix,
         data_name=data_name,
         output_path=output_path,
-        output_dir=output_dir,
     )
     checkpoint_path = resolved_output.with_suffix(".progress.json")
 
@@ -772,6 +768,8 @@ def batch_process(
                 checkpoint_path,
                 required_keys=("last_gene_chunk", "total_gene_chunks", "batches_used"),
             )
+            if checkpoint is not None and _unpack_bool_matrix(checkpoint["batches_used"], (n_groups, n_batches)) is None:
+                checkpoint = None  # its batch record is unreadable: recover from the output, as without one
             if checkpoint is not None:
                 last_completed_chunk = checkpoint.get("last_gene_chunk", -1)
                 _messages.vprint(
@@ -942,19 +940,7 @@ def batch_process(
                 if checkpoint is not None:
                     # Exact restore: which (group, batch) pairs already
                     # contributed usable weight in the chunks being skipped.
-                    restored = _unpack_bool_matrix(
-                        checkpoint.get("batches_used"), (n_groups, n_batches)
-                    )
-                    if restored is not None:
-                        batches_used = restored
-                    elif last_completed_chunk >= 0:
-                        _messages.warn(
-                            "tl.batch_process",
-                            "The checkpoint's batches_used record could not be read; "
-                            "obs['n_batches_used'] may undercount batches used only in "
-                            "the skipped chunks. Pass force=True for an exact recount "
-                            "if this matters.",
-                        )
+                    batches_used = _unpack_bool_matrix(checkpoint["batches_used"], (n_groups, n_batches))
                 elif recovered_via_scan and last_completed_chunk >= 0:
                     _messages.warn(
                         "tl.batch_process",

@@ -70,12 +70,7 @@ def _read_checkpoint(
     schema-mismatched one. The DE functions (through :class:`ResumableRun`)
     require ``("fingerprint",)``; ``batch_process`` uses
     its own gene-chunk schema and passes ``required_keys=("last_gene_chunk",
-    "total_gene_chunks", "batches_used")``. Presence is all that is checked:
-    a checkpoint written before 0.1.4 carries ``batches_used`` as a
-    coordinate list rather than a packed bitmap, so it is accepted here and
-    resumes on the right gene chunk; only :func:`_unpack_bool_matrix` rejects
-    the payload, leaving the caller to warn that ``obs['n_batches_used']``
-    will undercount.
+    "total_gene_chunks", "batches_used")``. Presence is all that is checked.
 
     Returns
     -------
@@ -251,7 +246,7 @@ def fingerprint_difference(previous: dict, current: dict) -> str | None:
     if previous.get("inputs") != current.get("inputs"):
         return "an input file has changed since"
     if previous.get("crispyx") != current.get("crispyx"):
-        return f"it was written by crispyx {previous.get('crispyx', 'before 0.2.6')}"
+        return f"it was written by crispyx {previous['crispyx']}" if "crispyx" in previous else "it was written by another crispyx version"
     old_params = previous.get("params", {})
     new_params = current.get("params", {})
     for name in sorted(set(old_params) | set(new_params)):
@@ -524,29 +519,16 @@ def _create_progress_context(
         return _tqdm(total=total, desc=desc, unit=unit, initial=initial)
     return _DummyProgress()
 
+
 KEY = "crispyx"
 
-#: Layout version of each output kind. Bump an entry whenever what that kind
-#: stores on disk changes -- its layout, or the values a call writes into
-#: it -- so existing files of the old layout are recomputed instead of being
-#: read under the new one.
-SCHEMAS = {
-    # 2: all-tied Wilcoxon genes NaN; 3: Wilcoxon X is the AUC (was AUC - 0.5);
-    # 4: nb_offset_test's stratum baselines, saturated NB fits converge;
-    # 5: NB-GLM standard errors and dispersion means from the floored mean;
-    # 6: one-vs-rest uns order by score, not its magnitude
-    "de_result": 6,
-    "pseudobulk": 2,  # 2: profiles named by group key, constant obs columns carried over
-    "pseudobulk_effects": 1,
-    "batch": 1,
-    "sorted": 3,  # 2: no per-label row map in uns (read off obs); 3: layers, obsm, obsp, varm, varp kept
-    "standardized": 1,
-    "concat": 1,
-    "residual_effects": 1,
-    "text": 1,  # read_text / read_csv
-    "mtx": 1,  # read_mtx / read_10x_mtx
-    "10x_h5": 1,  # read_10x_h5
-}
+#: The crispyx version that last changed what each output kind stores (its
+#: layout, or the values a call writes into it). A file stamped with another
+#: schema is recomputed, never read; a saved classifier of another format is
+#: refused. On such a change, set the kind's entry to the release being made.
+SCHEMAS = {kind: "0.3.0" for kind in ("de_result", "pseudobulk", "pseudobulk_effects", "batch", "sorted",
+                                      "standardized", "concat", "residual_effects", "text", "mtx", "10x_h5",
+                                      "classifier")}
 
 
 def call_fingerprint(path: Path, call_args: dict, operational: frozenset, **extra) -> dict:
@@ -618,7 +600,7 @@ def reuse_mismatch(path: Path, kind: str, fingerprint: dict) -> str | None:
     """
     stored = read_stamp(path)
     if stored is None:
-        return "it has no crispyx provenance (written by crispyx 0.1.6 or earlier, or not by crispyx)"
+        return "it has no crispyx provenance"
     if stored.get("kind") != kind or stored.get("schema") != SCHEMAS[kind]:
         return (
             f"it was written by crispyx {stored.get('version', '?')} as "

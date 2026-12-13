@@ -1184,7 +1184,7 @@ def ingest(
     For a query that should not move the reference's axes: cells mapped onto
     an atlas or a published embedding, generated cells beside measured ones,
     a new screen beside an earlier one. The reference needs :func:`pca`
-    (crispyx 0.2.16 or later, which stores each gene's mean); for
+    (which stores each gene's mean); for
     ``"umap"`` or ``obs`` also :func:`neighbors` on ``X_pca``, and for
     ``"umap"`` :func:`umap`. It is not changed. ``adata`` must be normalised as the reference was.
 
@@ -1241,8 +1241,7 @@ def ingest(
     try:
         if "pca_mean" not in ref.var.columns or "PCs" not in ref.varm:
             raise ValueError(
-                "the reference has no PCA with its genes' means (var['pca_mean'], from crispyx 0.2.16): "
-                "run cx.pp.pca on it"
+                "the reference has no PCA with its genes' means (var['pca_mean']): run cx.pp.pca on it"
             )
         needs_graph = "umap" in methods or bool(labels)  # placing on UMAP and carrying labels use the graph
         if needs_graph and neighbors_key not in ref.uns:

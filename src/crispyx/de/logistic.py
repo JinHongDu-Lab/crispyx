@@ -25,7 +25,7 @@ from scipy.special import expit, softmax
 
 from .._core import messages as _messages
 from .._core.budget import _numba_threads, _page_cache_is_charged, _resolve_memory_limit_bytes
-from .._core.checkpoint import _create_progress_context
+from .._core.checkpoint import SCHEMAS, _create_progress_context
 from .._core.grouping import _group_moments_csr
 from .._version import __version__
 from ..io.backed import resolve_data_path
@@ -179,9 +179,19 @@ _LBFGS_OPTIONS = {"maxls": 50, "ftol": 64 * np.finfo(float).eps}
 
 
 def _save_npz(path: str | Path, arrays: dict[str, np.ndarray]) -> None:
-    """``np.savez`` to ``path`` as named: given a name, NumPy would append ``.npz``."""
+    """``np.savez`` to ``path`` as named (given a name, NumPy would append ``.npz``), with the model format."""
     with open(path, "wb") as handle:
-        np.savez(handle, **arrays)
+        np.savez(handle, format=np.str_(SCHEMAS["classifier"]), **arrays)
+
+
+def _check_format(z, path: str | Path) -> None:
+    """Refuse a saved model of another format than this version writes."""
+    saved = str(z["format"]) if "format" in z.files else None
+    if saved != SCHEMAS["classifier"]:
+        raise ValueError(
+            f"{path} holds a model saved in the format of crispyx {saved or '0.2 or earlier'}, which crispyx "
+            f"{__version__} does not read; train it again"
+        )
 
 
 @dataclass(frozen=True, eq=False)
@@ -240,6 +250,7 @@ class LogisticClassifier:
         with np.load(path, allow_pickle=False) as z:
             if "refines" in z.files:
                 raise ValueError(f"{path} holds a HierarchicalClassifier; read it with HierarchicalClassifier.load")
+            _check_format(z, path)
             return cls._from_arrays(z)
 
     def _arrays(self, prefix: str = "") -> dict[str, np.ndarray]:
@@ -269,7 +280,7 @@ class LogisticClassifier:
             intercept_=z[f"{prefix}intercept_"], mean=z[f"{prefix}mean"], sd=z[f"{prefix}sd"],
             multi_class=str(z[f"{prefix}multi_class"]), C=float(z[f"{prefix}C"]), n_iter=int(z[f"{prefix}n_iter"]),
             converged=bool(z[f"{prefix}converged"]), version=str(z[f"{prefix}version"]),
-            l1_ratio=float(z[f"{prefix}l1_ratio"]) if f"{prefix}l1_ratio" in z else 0.0,  # 0 before 0.2.17's
+            l1_ratio=float(z[f"{prefix}l1_ratio"]),
         )
 
     def decision_function(self, X, var_names: Sequence[str] | None = None) -> np.ndarray:

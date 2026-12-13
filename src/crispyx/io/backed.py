@@ -442,7 +442,7 @@ def resolve_data_path(
         
     Examples
     --------
-    >>> from crispyx.data import resolve_data_path
+    >>> from crispyx import resolve_data_path
     >>> path = resolve_data_path("data/counts.h5ad")
     >>> path = resolve_data_path(adata_wrapper)
     >>> path = resolve_data_path(backed_adata)
@@ -547,8 +547,9 @@ def accepts_in_memory(fn: Callable | None = None, *, output_required: bool = Tru
     unchanged.
 
     An output is named after its input file by default, so with in-memory
-    input ``output_path`` (or ``output_dir``) is required, unless
-    ``output_required=False`` says ``fn`` writes nothing without one;
+    input ``output_path`` is required, unless ``output_required=False`` says
+    ``fn`` writes nothing without one (a ``data_name``, which names a file
+    beside the input, still needs one);
     ``resume=True`` passed explicitly is refused, since it identifies a run
     by its input file; a ``resume`` left at its default is turned off.
     """
@@ -565,8 +566,8 @@ def accepts_in_memory(fn: Callable | None = None, *, output_required: bool = Tru
         bound = signature.bind_partial(data, *args, **kwargs)
         bound.apply_defaults()
         given = bound.arguments
-        output_path, output_dir = given.get("output_path"), given.get("output_dir")
-        if needs_output and output_path is None and output_dir is None:
+        output_path = given.get("output_path")
+        if output_path is None and (needs_output or given.get("data_name")):
             raise ValueError(
                 f"{name}: an in-memory AnnData has no file to name the output after; "
                 "pass output_path."
@@ -581,7 +582,7 @@ def accepts_in_memory(fn: Callable | None = None, *, output_required: bool = Tru
             kwargs["resume"] = False  # the scratch copy is new on every call
         # Room for the copy and one file derived from it (nb_glm_test's sorted copy).
         required = 2 * _anndata_nbytes(data)
-        fallback = Path(output_path).parent if output_path is not None else Path(output_dir or ".")
+        fallback = Path(output_path).parent if output_path is not None else Path(".")
         root = _scratch_root(required, fallback)
         root.mkdir(parents=True, exist_ok=True)
         _sweep_stale_scratch_copies(root, fn_name=name, verbose=given.get("verbose", False))
@@ -627,7 +628,6 @@ def resolve_output_path(
     suffix: str,
     data_name: str | None = None,
     output_path: str | Path | None = None,
-    output_dir: str | Path | None = None,  # deprecated; use output_path; will be removed in next major version
 ) -> Path:
     """Construct an informative output path for an intermediate ``.h5ad`` file.
 
@@ -642,14 +642,10 @@ def resolve_output_path(
     When ``output_path`` is provided it is returned directly, bypassing all
     name computation.  This lets callers enforce an exact output filename.
     Either way, a path that is the input file itself raises ``ValueError``.
-
-    .. deprecated::
-        ``output_dir`` is kept for backward compatibility and will be removed
-        in the next major version.  Use ``output_path`` instead.
     """
     resolved = _compose_output_path(
         input_path, suffix=suffix, data_name=data_name,
-        output_path=output_path, output_dir=output_dir,
+        output_path=output_path,
     )
     _refuse_overwriting_input([input_path], resolved)
     return resolved
@@ -661,13 +657,12 @@ def _compose_output_path(
     suffix: str,
     data_name: str | None,
     output_path: str | Path | None,
-    output_dir: str | Path | None,
 ) -> Path:
     if output_path is not None:
         return Path(output_path)
 
     input_path = Path(input_path)
-    output_dir = Path(output_dir) if output_dir is not None else input_path.parent
+    parent = input_path.parent
 
     if data_name:
         # If the provided name already encodes ``_cx_{suffix}``, use it as-is.
@@ -680,7 +675,7 @@ def _compose_output_path(
             base = data_name[: -len(f"_{suffix}")] + _cx_suffix
         else:
             base = f"{data_name}{_cx_suffix}"
-        return output_dir / f"{base}.h5ad"
+        return parent / f"{base}.h5ad"
 
     stem = input_path.stem
     if not stem:
@@ -690,7 +685,7 @@ def _compose_output_path(
             str(input_path),
             suffix,
         )
-    return output_dir / f"{stem}_cx_{suffix}.h5ad"
+    return parent / f"{stem}_cx_{suffix}.h5ad"
 
 
 def ensure_gene_symbol_column(

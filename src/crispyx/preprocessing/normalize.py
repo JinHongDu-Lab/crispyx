@@ -95,7 +95,6 @@ def normalize_total_log1p(
     log1p: bool = True,
     target_sum: float = 1e4,
     chunk_size: int = 4096,
-    output_dir: str | Path | None = None,
     data_name: str | None = None,
     format_mismatch_policy: Literal["auto", "warn", "convert", "off"] = "auto",
     verbose: int | bool = True,
@@ -121,7 +120,7 @@ def normalize_total_log1p(
         An in-memory AnnData is streamed from a temporary copy; ``output_path``
         is then required.
     output_path
-        Path for output h5ad file. If None, uses output_dir/data_name pattern.
+        Path for output h5ad file. If None, named from data_name (or the input) beside the input.
     normalize
         Whether to apply total-count normalization. Default True.
     log1p
@@ -131,8 +130,6 @@ def normalize_total_log1p(
         Only used if normalize=True.
     chunk_size
         Number of cells to process per chunk. Default 4096.
-    output_dir
-        Directory for output file. Defaults to input file's directory.
     data_name
         Custom name for output file. If None, uses "normalized" suffix.
     format_mismatch_policy
@@ -162,13 +159,13 @@ def normalize_total_log1p(
     Examples
     --------
     >>> # Full normalization + log1p (default)
-    >>> adata_norm = cx.pp.normalize_total_log1p(adata_ro, output_dir=OUTPUT_DIR, data_name="normalized")
+    >>> adata_norm = cx.pp.normalize_total_log1p(adata_ro, output_path=OUTPUT_DIR / "normalized.h5ad")
     
     >>> # Only log1p (no normalization)
-    >>> adata_log = cx.pp.normalize_total_log1p(adata_ro, normalize=False, output_dir=OUTPUT_DIR)
+    >>> adata_log = cx.pp.normalize_total_log1p(adata_ro, normalize=False, output_path=OUTPUT_DIR / "log1p.h5ad")
     
     >>> # Only normalization (no log1p)
-    >>> adata_norm = cx.pp.normalize_total_log1p(adata_ro, log1p=False, output_dir=OUTPUT_DIR)
+    >>> adata_norm = cx.pp.normalize_total_log1p(adata_ro, log1p=False, output_path=OUTPUT_DIR / "total.h5ad")
     
     >>> # Use explicit output path
     >>> adata_norm = cx.pp.normalize_total_log1p(adata_ro, "results/normalized.h5ad")
@@ -193,7 +190,7 @@ def normalize_total_log1p(
         else:
             suffix = "log1p"
         output_path = resolve_output_path(
-            source_path, suffix=suffix, output_dir=output_dir, data_name=data_name,
+            source_path, suffix=suffix, data_name=data_name,
         )
     output_path = Path(output_path)
     _refuse_overwriting_input([source_path], output_path)

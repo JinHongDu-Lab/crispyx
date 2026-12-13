@@ -35,6 +35,7 @@ from .._core.budget import _numba_threads
 from .._version import __version__
 from ..de.logistic import (
     LogisticClassifier,
+    _check_format,
     _column,
     _expression,
     _QueryPlan,
@@ -187,6 +188,7 @@ class HierarchicalClassifier:
         with np.load(path, allow_pickle=False) as z:
             if "refines" not in z.files:
                 raise ValueError(f"{path} holds a LogisticClassifier; read it with LogisticClassifier.load")
+            _check_format(z, path)
             keys = [str(k) for k in z["refines"]]
             models = [LogisticClassifier._from_arrays(z, f"m{i}_") for i in range(len(keys))]
             levels = {key: int(level) for key, level in zip(keys[1:], z["levels"][1:])}
