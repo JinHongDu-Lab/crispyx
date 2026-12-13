@@ -162,8 +162,7 @@ clusters, so it is stable where a sandwich estimate from one perturbation's
 2-4 guides is not (and defined for a perturbation with one guide). A gene
 with fewer than 10 such perturbations gets the estimate pooled over all
 genes. ``beta`` is unchanged; the result also holds ``standard_error_model``
-(Wald), ``standard_error_robust`` (the CR2 sandwich of each perturbation
-alone), ``clusters_effective`` and ``var["cluster_variance"]``.
+(Wald), ``clusters_effective`` and ``var["cluster_variance"]``.
 
 On 48 simulated null perturbations of 20-600 cells with 1, 2 or 4 guides,
 each guide shifting every gene by ``N(0, 0.05)``, the Wald z-scores of the

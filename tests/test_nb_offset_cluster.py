@@ -71,9 +71,6 @@ def test_the_cluster_variance_calibrates_z_at_every_perturbation_size(tmp_path):
     np.testing.assert_allclose(clustered.layers["standard_error_model"], wald.layers["standard_error"])
     n_guides = obs.groupby("perturbation")["guide"].nunique()[clustered.obs_names].to_numpy()
     np.testing.assert_array_equal(clustered.obs["n_clusters"], n_guides)
-    one_guide = n_guides == 1
-    assert np.isnan(clustered.layers["standard_error_robust"][one_guide]).all()
-    assert np.isfinite(clustered.layers["standard_error_robust"][~one_guide]).mean() > 0.95
     effective = clustered.layers["clusters_effective"]
     assert np.allclose(np.nanmedian(effective, axis=1), n_guides, rtol=0.05)
     assert np.isfinite(clustered.uns["cluster_variance_pooled"]) and clustered.uns["cluster"] == "guide"
@@ -88,8 +85,8 @@ def test_without_a_cluster_effect_the_standard_error_stays_the_wald_one(tmp_path
 
 
 def test_cluster_scores_and_information_match_statsmodels():
-    """U_c and I_c behind the CR2 variance are the per-cell GLM scores and
-    expected information statsmodels computes, summed by cluster."""
+    """U_c and I_c behind the cluster variance are the per-cell GLM scores
+    and expected information statsmodels computes, summed by cluster."""
     sm = pytest.importorskip("statsmodels.api")
     rng = np.random.default_rng(4)
     n, alpha = 300, 0.3
@@ -109,7 +106,6 @@ def test_cluster_scores_and_information_match_statsmodels():
     i_c = np.bincount(clusters, weights=info)
     total = i_c.sum()
     np.testing.assert_allclose(fit["se"][0], 1 / np.sqrt(total), rtol=1e-6)
-    np.testing.assert_allclose(fit["robust_var"][0], (u_c ** 2 / (1 - i_c / total)).sum() / total ** 2, rtol=1e-6)
     np.testing.assert_allclose(fit["cluster_w2"][0], (i_c ** 2).sum() / total ** 2, rtol=1e-6)
     np.testing.assert_allclose(fit["cluster_excess"][0], (u_c ** 2).sum() - (total - (i_c ** 2).sum() / total),
                                rtol=1e-6)

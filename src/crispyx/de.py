@@ -2889,8 +2889,7 @@ def _fit_offset_group(
     per gene to what :func:`_cluster_variance` needs (see there):
     ``cluster_excess`` (``sum U_c^2`` less its expectation without a
     cluster effect), ``cluster_b`` (the coefficient of ``tau^2`` in that
-    expectation), ``cluster_w2`` (``sum (I_c / I)^2``), ``robust_var`` (the
-    CR2 sandwich variance, NaN with one cluster) and ``informative``
+    expectation), ``cluster_w2`` (``sum (I_c / I)^2``) and ``informative``
     (cells in two clusters, and ``beta`` converged inside its bounds)."""
     n_cells, n_genes = y.shape
     blocks = [slice(start, min(start + block_cells, n_cells)) for start in range(0, n_cells, block_cells)]
@@ -2960,14 +2959,11 @@ def _fit_offset_group(
     if clusters is not None:
         with np.errstate(divide="ignore", invalid="ignore"):
             sq = (info_c ** 2).sum(axis=0)
-            share = info_c / info
             excess = (score_c ** 2).sum(axis=0) - (info - sq / info)
             b = sq - 2.0 * (info_c ** 3).sum(axis=0) / info + sq ** 2 / info ** 2
             w2 = sq / info ** 2
-            single = (share >= 1.0 - 1e-12).any(axis=0)
-            robust = np.where(single, np.nan, (score_c ** 2 / (1.0 - share)).sum(axis=0) / info ** 2)
         interior = converged & (beta > lo + 1e-8) & (beta < ETA_MAX)
-        for key, value in (("cluster_excess", excess), ("cluster_b", b), ("cluster_w2", w2), ("robust_var", robust)):
+        for key, value in (("cluster_excess", excess), ("cluster_b", b), ("cluster_w2", w2)):
             out[key] = np.full(n_genes, np.nan)
             out[key][genes] = value
         out["informative"] = np.zeros(n_genes, dtype=bool)
@@ -3178,9 +3174,8 @@ def nb_offset_test(
         alone is too variable to test with, and undefined for one guide);
         a gene with fewer than 10 such perturbations gets the estimate
         pooled over all genes. ``beta`` is unchanged. Also stored:
-        ``standard_error_model`` (the Wald SE), ``standard_error_robust``
-        (the CR2 cluster-robust sandwich SE of each perturbation alone, NaN
-        with one cluster), ``clusters_effective`` (``1 / sum_c (I_c/I)^2``),
+        ``standard_error_model`` (the Wald SE), ``clusters_effective``
+        (``1 / sum_c (I_c/I)^2``),
         ``var["cluster_variance"]`` (``tau^2``, natural-log scale),
         ``obs["n_clusters"]`` and ``uns["cluster_variance_pooled"]``.
         ``tau^2`` pooled over perturbations is right for the genes a
@@ -3507,7 +3502,7 @@ def nb_offset_test(
     layers["converged"] = np.bool_
     layers["pts"] = np.float32
     if cluster is not None:
-        layers.update(standard_error_model=np.float64, standard_error_robust=np.float64, clusters_effective=np.float32)
+        layers.update(standard_error_model=np.float64, clusters_effective=np.float32)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     run = _resumable_result(
         output_path, output_path.with_suffix(".progress.json"),
@@ -3611,7 +3606,7 @@ def nb_offset_test(
         }
         if clusters is not None:
             res["informative"] = tested & result["informative"]
-            for key in ("cluster_excess", "cluster_b", "cluster_w2", "robust_var"):
+            for key in ("cluster_excess", "cluster_b", "cluster_w2"):
                 res[key] = np.where(tested, result[key], np.nan)
         return res
 
@@ -3632,7 +3627,6 @@ def nb_offset_test(
         out["layers/pts"][idx] = res["pts"]
         if cluster_sums is not None:
             out["layers/standard_error_model"][idx] = res["se"] / lfc_scale
-            out["layers/standard_error_robust"][idx] = np.sqrt(res["robust_var"]) / lfc_scale
             with np.errstate(divide="ignore"):
                 out["layers/clusters_effective"][idx] = 1.0 / res["cluster_w2"]
             informative = res["informative"]
