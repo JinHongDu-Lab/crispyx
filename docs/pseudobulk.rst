@@ -53,6 +53,19 @@ combination of the remaining columns is preserved. With
 ``groupby=["perturbation", "batch"]``, passing ``perturbations=["KO_A"]`` returns
 one profile per batch for ``KO_A``.
 
+``cell_mask`` and ``gene_mask`` (a boolean array, or obs or var names)
+aggregate part of the file as if it were a file of its own, without writing
+it: the result equals aggregating the output of
+:func:`~crispyx.data.write_filtered_subset`. ``counts_per_cell=N`` thins each
+cell to at most ``N`` counts before summing, with the draws
+:func:`crispyx.pp.downsample_counts` makes for the same ``random_state``, so
+depth-matched profiles need no full-size thinned copy:
+
+.. code-block:: python
+
+   matched = cx.pb.aggregate("screen.h5ad", groupby=["donor", "day"], method="sum",
+                             counts_per_cell=1250, cell_mask=keep)
+
 Check cell-type composition before pooling
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

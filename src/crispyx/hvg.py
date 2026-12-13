@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import warnings
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Callable, Literal, Sequence
 
 import anndata as ad
 import numpy as np
@@ -24,6 +24,7 @@ from . import _messages
 from ._checkpoint import _create_progress_context
 from .data import (
     AnnData,
+    _resolve_axis_mask,
     _looks_like_counts,
     _detect_backed_sparse_format,
     calculate_optimal_chunk_size,
@@ -456,13 +457,13 @@ def _batch_codes(
 def _resolve_cell_mask(
     path: Path,
     *,
-    n_obs: int,
     perturbation_column: str | None,
     control_label: str | None,
-    cell_mask: "Literal['control'] | np.ndarray | None",
+    cell_mask: "Literal['control'] | np.ndarray | Sequence[str] | None",
     verbose: int | bool,
 ) -> np.ndarray | None:
-    """Resolve ``cell_mask`` to a plain boolean array (or ``None``) from ``obs`` alone.
+    """Resolve ``cell_mask`` to a plain boolean array (or ``None``) from ``obs`` alone:
+    ``"control"``, or as :func:`~crispyx.data._resolve_axis_mask` (a boolean array or obs names).
 
     Implements the ``cell_mask="control"`` default (Item 2): control cells
     only, so PCA embeddings built on the resulting HVG set reflect baseline
@@ -496,18 +497,7 @@ def _resolve_cell_mask(
             )
         return mask
 
-    mask = np.asarray(cell_mask, dtype=bool)
-    if mask.ndim != 1 or mask.shape[0] != n_obs:
-        raise ValueError(
-            f"cell_mask must be a 1D boolean array of length n_obs ({n_obs}); "
-            f"got shape {mask.shape}."
-        )
-    if not mask.any():
-        raise ValueError(
-            "cell_mask selects zero cells; pass a mask with at least one True entry, "
-            "or cell_mask=None to use all cells."
-        )
-    return mask
+    return _resolve_axis_mask(cell_mask, path, "obs", name="cell_mask")
 
 
 def highly_variable_genes(
@@ -524,7 +514,7 @@ def highly_variable_genes(
     batch_key: str | None = None,
     perturbation_column: str | None = None,
     control_label: str | None = None,
-    cell_mask: "Literal['control'] | np.ndarray | None" = "control",
+    cell_mask: "Literal['control'] | np.ndarray | Sequence[str] | None" = "control",
     gene_name_column: str | None = None,
     chunk_size: int | None = None,
     inplace: bool = True,
@@ -591,7 +581,7 @@ def highly_variable_genes(
           gene set, structuring downstream PCA around *which perturbation a
           cell received* rather than baseline cell-state heterogeneity.
         - ``None``: use all cells (the scanpy/Seurat default).
-        - An explicit boolean array: a custom cell subset.
+        - A boolean array over the cells, or a sequence of obs names: a custom cell subset.
     gene_name_column
         Column in var containing gene names, used only to sanity-check that
         gene identifiers look like symbols, not Ensembl IDs.
@@ -645,7 +635,6 @@ def highly_variable_genes(
 
         cell_mask_arr = _resolve_cell_mask(
             path,
-            n_obs=n_obs,
             perturbation_column=perturbation_column,
             control_label=control_label,
             cell_mask=cell_mask,

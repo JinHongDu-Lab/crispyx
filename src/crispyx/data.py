@@ -582,11 +582,13 @@ def write_varm_to_h5ad(path: "str | Path | h5py.File", key: str, data: np.ndarra
 
 
 def write_uns_dict_to_h5ad(path: "str | Path | h5py.File", key: str, data: dict) -> None:
-    """Write a dict to uns/{key} in an h5ad file.
-    
-    Handles scalar values, numpy arrays, and nested dicts.
-    Uses AnnData-compatible encoding for proper round-trip compatibility.
-    
+    """Write a dict to uns/{key} in an h5ad file, encoded by anndata
+    (:func:`anndata.io.write_elem`), so anndata reads it back without an
+    ``OldFormatWarning``.
+
+    Values may be scalars, strings, arrays, lists or tuples (written as
+    arrays) and nested dicts; any other object is written as its ``str``.
+
     Parameters
     ----------
     path
@@ -596,59 +598,33 @@ def write_uns_dict_to_h5ad(path: "str | Path | h5py.File", key: str, data: dict)
     data
         Dictionary with string keys and scalar/array values.
     """
-    # Variable-length string type for h5py
-    str_dtype = h5py.string_dtype(encoding='utf-8')
-    
-    def _write_value(grp: h5py.Group, k: str, v):
-        if k in grp:
-            del grp[k]
+
+    def _encodable(k: str, v):
         if isinstance(v, dict):
-            sub = grp.create_group(k)
-            for sub_k, sub_v in v.items():
-                _write_value(sub, sub_k, sub_v)
-        elif isinstance(v, (np.ndarray, list, tuple)):
+            return {sub_k: _encodable(sub_k, sub_v) for sub_k, sub_v in v.items()}
+        if isinstance(v, (np.ndarray, list, tuple)):
             if isinstance(v, (list, tuple)) and any(isinstance(x, str) for x in v) and not all(
                     isinstance(x, str) for x in v):  # NumPy would make it text: the numbers would come back as strings
                 raise TypeError(f"uns[{k!r}]: a list mixing text and other values is not written")
             arr = np.asarray(v)
-            if arr.dtype.kind == "O" and not all(isinstance(x, str) for x in arr.ravel()):
-                # Text only: numbers or None would come back as the strings "1" or "None".
-                raise TypeError(f"uns[{k!r}]: an object array is written only when it holds strings")
-            if arr.dtype.kind in "UO":  # text: anndata's string array, variable-length UTF-8
-                ds = grp.create_dataset(k, data=arr.astype(str).astype(object), dtype=str_dtype)
-                ds.attrs["encoding-type"] = "string-array"
-            else:
-                ds = grp.create_dataset(k, data=arr)
-                ds.attrs["encoding-type"] = "array"
-            ds.attrs["encoding-version"] = "0.2.0"
-        elif isinstance(v, str):
-            ds = grp.create_dataset(k, data=v, dtype=str_dtype)
-            ds.attrs["encoding-type"] = "string"
-            ds.attrs["encoding-version"] = "0.2.0"
-        elif isinstance(v, bool):
-            # Store bool as numpy bool_ to avoid confusion with int
-            ds = grp.create_dataset(k, data=np.bool_(v))
-            ds.attrs["encoding-type"] = "numeric-scalar"
-            ds.attrs["encoding-version"] = "0.2.0"
-        elif isinstance(v, (int, float, np.integer, np.floating)):
-            ds = grp.create_dataset(k, data=v)
-            ds.attrs["encoding-type"] = "numeric-scalar"
-            ds.attrs["encoding-version"] = "0.2.0"
-        else:
-            # Fallback: try as string
-            ds = grp.create_dataset(k, data=str(v), dtype=str_dtype)
-            ds.attrs["encoding-type"] = "string"
-            ds.attrs["encoding-version"] = "0.2.0"
-    
+            if arr.dtype.kind == "O":
+                if not all(isinstance(x, str) for x in arr.ravel()):
+                    # Text only: numbers or None would come back as the strings "1" or "None".
+                    raise TypeError(f"uns[{k!r}]: an object array is written only when it holds strings")
+                arr = arr.astype(str)
+            return arr
+        if isinstance(v, (str, bool, int, float, np.generic)):
+            return v
+        return str(v)
+
+    encoded = {k: _encodable(k, v) for k, v in data.items()}
     with _h5ad_write_handle(path) as f:
-        if "uns" not in f:
-            f.create_group("uns")
-        uns = f["uns"]
+        uns = f.require_group("uns")
+        if "encoding-type" not in uns.attrs:
+            uns.attrs.update({"encoding-type": "dict", "encoding-version": "0.1.0"})
         if key in uns:
             del uns[key]
-        grp = uns.create_group(key)
-        for k, v in data.items():
-            _write_value(grp, k, v)
+        write_elem(uns, key, encoded)
 
 
 def write_obsp_to_h5ad(path: "str | Path | h5py.File", key: str, data: sp.spmatrix) -> None:
@@ -2343,6 +2319,37 @@ def _place_rows_in_order(
         minor_dtype=minor_dtype, fn_name=context, band_kind="row", verbose=False, group=dest_group, label=context,
     )
 
+
+
+def _resolve_axis_mask(mask, path: str | Path, axis: Literal["obs", "var"], *, name: str) -> np.ndarray | None:
+    """``cell_mask`` / ``gene_mask`` of a streaming function as a boolean
+    array over the file's cells (``axis="obs"``) or genes (``"var"``):
+    ``None``, a boolean array of that length, or a sequence of obs or var
+    names, every one of which must be in the file (a name the index repeats
+    selects each of its rows). Reads the index only for names."""
+    if mask is None:
+        return None
+    unit = "cells" if axis == "obs" else "genes"
+    values = np.asarray(mask)
+    with h5py.File(Path(path), "r") as f:
+        group = f[_table_name(f, axis)]
+        if values.dtype == bool:
+            n = _h5_index_length(group)
+            if values.shape != (n,):
+                raise ValueError(f"{name} has shape {values.shape}; the file has {n} {unit}.")
+            selected = values
+        elif values.ndim == 1 and values.dtype.kind in "OUS":
+            index = pd.Index(np.asarray(read_elem(group[_attr_str(group.attrs, "_index", "_index")])).astype(str))
+            names = pd.Index(values.astype(str))
+            missing = names[~names.isin(index)]
+            if len(missing):
+                raise KeyError(f"{name}: {len(missing)} names are not {axis}_names, e.g. {list(missing[:5])}.")
+            selected = np.asarray(index.isin(names))
+        else:
+            raise TypeError(f"{name} must be a boolean array or a sequence of {axis}_names, not {values.dtype}.")
+    if not selected.any():
+        raise ValueError(f"{name} selects no {unit}.")
+    return selected
 
 
 def write_filtered_subset(
@@ -5302,7 +5309,7 @@ def _read_table(
                 col_names: list[str] | None = None
                 row_names: list[str] = []
                 auto_names = first_column_names is None
-                n_values = None
+                n_values = first_row = None  # set together, by the first data line
                 indptr, indices, values = [0], [], []
                 n_lines, read_mb = 0, 0
 
@@ -7515,6 +7522,7 @@ def load_obs(path: str | Path) -> pd.DataFrame:
     pd.DataFrame
         Full obs DataFrame in memory.
     """
+    _finish_interrupted_swaps(path)
     with h5py.File(Path(path), "r") as f:
         name = _finish_dataframe_swap(f, "obs")
         if name not in f:
@@ -7535,6 +7543,7 @@ def load_var(path: str | Path) -> pd.DataFrame:
     pd.DataFrame
         Full var DataFrame in memory.
     """
+    _finish_interrupted_swaps(path)
     with h5py.File(Path(path), "r") as f:
         name = _finish_dataframe_swap(f, "var")
         if name not in f:
@@ -7587,6 +7596,113 @@ def write_var(path: str | Path, df: pd.DataFrame) -> None:
     _replace_dataframe(Path(path), "var", df, unit="genes")
 
 
+def write_obs_columns(path: str | Path, columns: "Mapping[str, np.ndarray | pd.Series | Sequence]") -> None:
+    """Write or overwrite the named obs columns of an h5ad file, leaving the
+    other columns, the index and ``X`` untouched.
+
+    :func:`write_obs` rewrites the whole table, and HDF5 does not reuse the
+    space the old one held, so every call grows the file by the table's
+    size. This writes only the named columns: the time and the growth
+    follow those columns, not the table. Each column is written beside the
+    old one and swapped in by renames; after a kill mid-way the next
+    crispyx read or write finishes or undoes the swap. A file that cannot
+    then be opened for writing and lacks a column the swap had moved aside
+    is refused with an error saying so, rather than read without it.
+
+    Parameters
+    ----------
+    path
+        Path to the h5ad file (modified in place); open handles are treated
+        as in :func:`write_obs`.
+    columns
+        Column name to values, one per cell. A pandas Series must carry the
+        file's obs index (checked); text with fewer distinct values than
+        cells is stored as categorical, as :func:`write_obs` stores it.
+        The index column cannot be written here: use :func:`write_obs`.
+
+    Raises
+    ------
+    ValueError
+        If a column's length differs from n_obs, a Series' index from the
+        file's, or a name is the index's.
+    OSError
+        If an h5py file or a backed anndata object holds the file open.
+    """
+    _write_dataframe_columns(Path(path), "obs", columns, unit="cells")
+
+
+def write_var_columns(path: str | Path, columns: "Mapping[str, np.ndarray | pd.Series | Sequence]") -> None:
+    """:func:`write_obs_columns` for var: write or overwrite the named var
+    columns, one value per gene, leaving everything else untouched."""
+    _write_dataframe_columns(Path(path), "var", columns, unit="genes")
+
+
+def rename_obs_categories(path: str | Path, column: str, mapping: "Mapping[str, str]") -> None:
+    """Rename categories of a categorical obs column in place.
+
+    Only the column's list of categories is rewritten, so this takes
+    milliseconds whatever the number of cells. A mapping that gives two
+    categories the same name merges them, which rewrites the column's codes
+    too (one small integer per cell, still not the table). Categories not in
+    ``mapping`` keep their names; the column's order and ``ordered`` flag
+    are kept.
+
+    Parameters
+    ----------
+    path
+        Path to the h5ad file (modified in place); open handles are treated
+        as in :func:`write_obs`.
+    column
+        A categorical obs column.
+    mapping
+        Old category name to new name.
+
+    Raises
+    ------
+    KeyError
+        If the column is missing, or a key of ``mapping`` is not one of its
+        categories.
+    TypeError
+        If the column is not categorical, or its categories are not text
+        (numbers renamed to text would leave a column of mixed types).
+    """
+    path = Path(path)
+    with _open_to_rewrite(path, "obs") as f:
+        group = f[_finish_dataframe_swap(f, "obs")]
+        if column not in group:
+            raise KeyError(f"obs has no column {column!r}.")
+        element = group[column]
+        if _attr_str(element.attrs, "encoding-type") != "categorical":
+            raise TypeError(f"obs[{column!r}] is not categorical.")
+        categories = np.asarray(read_elem(element["categories"]))
+        if categories.dtype.kind not in "OUT" or not all(isinstance(c, str) for c in categories):
+            raise TypeError(
+                f"obs[{column!r}] has {categories.dtype} categories; rename_obs_categories renames text "
+                "categories (write the relabelled column with write_obs_columns)."
+            )
+        categories = categories.astype(str)
+        unknown = sorted(set(mapping) - set(categories))
+        if unknown:
+            raise KeyError(f"obs[{column!r}] has no categories {unknown}.")
+        renamed = np.array([mapping.get(c, c) for c in categories], dtype=object)
+        names, first = np.unique(renamed, return_index=True)
+        if names.size == renamed.size:
+            _swap_member(element, "categories", renamed.astype(str))
+            return
+        # Merged: the new categories in the order they first occur, codes remapped.
+        order = names[np.argsort(first)]
+        lookup = np.searchsorted(names, renamed)  # old code -> position in names
+        new_code = np.empty(names.size, dtype=np.int64)
+        new_code[np.argsort(first)] = np.arange(names.size)
+        recode = new_code[lookup]
+        codes = element["codes"][()]
+        merged = pd.Categorical.from_codes(
+            np.where(codes < 0, -1, recode[np.clip(codes, 0, None)]), categories=order,
+            ordered=bool(element.attrs.get("ordered", False)),
+        )
+        _write_columns(f, group, {column: merged}, unit="cells")
+
+
 def _close_wrappers_on(path: Path) -> None:
     """Close every crispyx :class:`AnnData` wrapper on the file at ``path``
     before it is rewritten in place: HDF5 will not open a file for writing
@@ -7608,16 +7724,10 @@ def _close_wrappers_on(path: Path) -> None:
             wrapper.close()
 
 
-def _replace_dataframe(path: Path, key: str, df: pd.DataFrame, *, unit: str) -> None:
-    """Replace the ``obs`` or ``var`` table of the h5ad at ``path`` in place.
-
-    The new table is encoded by anndata beside the old one and swapped in by
-    renames. HDF5 cannot rename over an existing name, so a kill between the
-    two renames leaves the new table under a temporary name; the next crispyx
-    read or write of the file finishes the swap (see
-    :func:`_finish_interrupted_swaps`), after which anndata reads it too. Resumable runs rely on this: they
-    rewrite ``obs`` of a work file they may be killed in.
-    """
+@contextmanager
+def _open_to_rewrite(path: Path, key: str) -> Iterator[h5py.File]:
+    """The h5ad at ``path`` opened for writing, its crispyx wrappers closed
+    first, with a message naming the handle to close when another holds it."""
     _close_wrappers_on(path)
     try:
         handle = h5py.File(path, "r+")
@@ -7629,6 +7739,150 @@ def _replace_dataframe(path: Path, key: str, df: pd.DataFrame, *, unit: str) -> 
             f"so its {key} table could not be rewritten ({error}); close that handle first."
         ) from error
     with handle as f:
+        yield f
+
+
+def _attr_str(attrs, name: str, default: str = "") -> str:
+    value = attrs.get(name, default)
+    return value.decode("utf-8") if isinstance(value, bytes) else str(value)
+
+
+def _column_order(group: h5py.Group) -> list[str]:
+    return [c.decode("utf-8") if isinstance(c, bytes) else str(c) for c in group.attrs.get("column-order", [])]
+
+
+def _write_dataframe_columns(path: Path, key: str, columns, *, unit: str) -> None:
+    """:func:`write_obs_columns` / :func:`write_var_columns`."""
+    with _open_to_rewrite(path, key) as f:
+        _write_columns(f, f[_finish_dataframe_swap(f, key)], columns, unit=unit)
+
+
+def _write_columns(f: h5py.File, group: h5py.Group, columns, *, unit: str) -> None:
+    """Write ``columns`` into the dataframe ``group`` of the open file ``f``,
+    each by :func:`_swap_member`; new names are added to ``column-order``."""
+    n_rows = _h5_index_length(group)
+    index_name = _attr_str(group.attrs, "_index", "_index")
+    index = None
+    frame = {}
+    for name, values in columns.items():
+        if name == index_name or name == "_index":
+            raise ValueError(f"{name!r} is the table's index; replace the table with write_obs/write_var instead.")
+        if isinstance(values, pd.Series):
+            if index is None:
+                index = pd.Index(np.asarray(read_elem(group[index_name])).astype(str))
+            if not values.index.astype(str).equals(index):
+                raise ValueError(f"column {name!r}: the Series' index is not the file's; align it first.")
+            values = values.array
+        if len(values) != n_rows:
+            raise ValueError(f"column {name!r} has {len(values)} values but the file has {n_rows} {unit}.")
+        frame[name] = values
+    holder = pd.DataFrame(frame, index=pd.RangeIndex(n_rows).astype(str))  # AnnData warns on any other
+    # As AnnData.write: text with fewer distinct values than rows becomes categorical.
+    ad.AnnData(obs=holder).strings_to_categoricals(holder)
+    order = _column_order(group)
+    for name, series in holder.items():
+        # ._values: the array behind the column, as anndata's dataframe writer writes it
+        _swap_member(group, name, series._values, order=order)
+
+
+def _swap_member(group: h5py.Group, name: str, value, *, order: "list[str] | None" = None) -> None:
+    """Write ``value`` as ``group[name]`` by anndata and swap it in by renames.
+
+    The new element is written in :data:`_SWAP_SCRATCH` at the file's root,
+    its destination in an attribute, and moved into ``group`` once whole:
+    anndata (0.13.5 on) adds an element written into a dataframe group to
+    its ``column-order``, a temporary name included. A dataframe's ``order``
+    (its column order) gets ``name`` before the move, so
+    :func:`_finish_member_swaps` can tell a whole new element from one cut
+    off while written."""
+    f = group.file
+    old = f"{name}{_SWAP_OLD}"
+    if old in group:
+        del group[old]
+    scratch = f.require_group(_SWAP_SCRATCH)
+    tmp = f"{len(scratch)}"
+    while tmp in scratch:
+        tmp += "_"
+    try:
+        write_elem(scratch, tmp, value)
+        scratch[tmp].attrs[_SWAP_TARGET] = f"{group.name}/{name}"
+    except BaseException:
+        if tmp in scratch:
+            del scratch[tmp]
+        raise
+    if name in group:
+        group.move(name, old)
+    if order is not None and name not in order:
+        order.append(name)
+        group.attrs["column-order"] = order
+    f.move(scratch[tmp].name, f"{group.name}/{name}")
+    del group[name].attrs[_SWAP_TARGET]
+    if old in group:
+        del group[old]
+    if not len(scratch):
+        del f[_SWAP_SCRATCH]
+
+
+def _members_required(group: h5py.Group) -> set[str]:
+    """The members a dataframe (its columns) or categorical (codes and
+    categories) group must hold."""
+    if _attr_str(group.attrs, "encoding-type") == "categorical":
+        return {"codes", "categories"}
+    return set(_column_order(group))
+
+
+def _finish_member_swaps(f: h5py.File) -> None:
+    """Complete or undo :func:`_swap_member` calls a kill interrupted, in a
+    file open for writing. A new element whose destination is missing and
+    required (a listed column, a categorical's codes or categories) was
+    whole and takes its place; any other one was cut off while written and
+    is removed. Then an old element the swap had moved aside is removed, or
+    moved back where nothing replaced it."""
+    if _SWAP_SCRATCH in f:
+        scratch = f[_SWAP_SCRATCH]
+        for k in list(scratch):
+            target = _attr_str(scratch[k].attrs, _SWAP_TARGET)
+            parent_path, _, name = target.rpartition("/")
+            parent = f.get(parent_path) if target else None
+            if isinstance(parent, h5py.Group) and name not in parent and name in _members_required(parent):
+                f.move(scratch[k].name, target)
+                del parent[name].attrs[_SWAP_TARGET]
+            else:
+                del scratch[k]
+        del f[_SWAP_SCRATCH]
+    for key in ("obs", "var"):
+        if key in f:
+            _restore_old_members(f[key])
+
+
+def _restore_old_members(group: h5py.Group) -> None:
+    for k in [k for k in group if k.endswith(_SWAP_OLD)]:
+        name = k[: -len(_SWAP_OLD)]
+        if name in group:
+            del group[k]
+        else:
+            group.move(k, name)  # the swap stopped before its new element was moved in
+    for member in group.values():
+        if isinstance(member, h5py.Group) and _attr_str(member.attrs, "encoding-type") == "categorical":
+            _restore_old_members(member)
+
+
+# The root group :func:`_swap_member` writes new elements in, and the
+# attribute naming each one's destination.
+_SWAP_SCRATCH, _SWAP_TARGET = ".crispyx_swap", "crispyx-swap-target"
+
+
+def _replace_dataframe(path: Path, key: str, df: pd.DataFrame, *, unit: str) -> None:
+    """Replace the ``obs`` or ``var`` table of the h5ad at ``path`` in place.
+
+    The new table is encoded by anndata beside the old one and swapped in by
+    renames. HDF5 cannot rename over an existing name, so a kill between the
+    two renames leaves the new table under a temporary name; the next crispyx
+    read or write of the file finishes the swap (see
+    :func:`_finish_interrupted_swaps`), after which anndata reads it too. Resumable runs rely on this: they
+    rewrite ``obs`` of a work file they may be killed in.
+    """
+    with _open_to_rewrite(path, key) as f:
         _swap_dataframe(f, key, df, unit=unit)
 
 
@@ -7666,6 +7920,20 @@ def _table_name(f: h5py.File, key: str) -> str:
     return _finish_dataframe_swap(f, key) if key in ("obs", "var") else key
 
 
+def _has_member_leftovers(f: h5py.File) -> bool:
+    """Whether a :func:`_swap_member` left an element behind: a new one in
+    :data:`_SWAP_SCRATCH`, or an old one in a table or categorical column."""
+    if _SWAP_SCRATCH in f:
+        return True
+    for key in ("obs", "var"):
+        for k, member in (f[key].items() if key in f else ()):
+            if k.endswith(_SWAP_OLD):
+                return True
+            if isinstance(member, h5py.Group) and any(m.endswith(_SWAP_OLD) for m in member):
+                return True
+    return False
+
+
 def _finish_interrupted_swaps(path: str | Path) -> None:
     """Finish any :func:`_replace_dataframe` of ``path``'s ``obs`` or ``var``
     that was interrupted, so the file reads as an h5ad again -- also to
@@ -7673,15 +7941,42 @@ def _finish_interrupted_swaps(path: str | Path) -> None:
     be opened for writing is left as it is, and read through
     :func:`_table_name`."""
     with h5py.File(path, "r") as f:
-        pending = any(f"{key}{suffix}" in f for key in ("obs", "var") for suffix in (_SWAP_NEW, _SWAP_OLD))
+        pending = any(
+            f"{key}{suffix}" in f for key in ("obs", "var") for suffix in (_SWAP_NEW, _SWAP_OLD)
+        ) or _has_member_leftovers(f)
     if not pending:
         return
     try:
         with h5py.File(path, "r+") as f:
             for key in ("obs", "var"):
                 _finish_dataframe_swap(f, key)
-    except OSError:
-        pass
+        return
+    except OSError as error:
+        reason = error
+    with h5py.File(path, "r") as f:
+        missing = _missing_members(f)
+    if missing:
+        raise OSError(
+            f"{path}: a column write was interrupted and left {', '.join(missing)} aside; crispyx finishes "
+            f"it on the next read that can open the file for writing, which failed here ({reason})."
+        )
+
+
+def _missing_members(f: h5py.File) -> list[str]:
+    """The members an interrupted :func:`_swap_member` left out of a table
+    read as it is: listed columns, or a categorical's codes or categories."""
+    missing = []
+    for key in ("obs", "var"):
+        name = _table_name(f, key)
+        if name not in f:
+            continue
+        group = f[name]
+        for column in _members_required(group):
+            if column not in group:
+                missing.append(f"{key}[{column!r}]")
+            elif _attr_str(group[column].attrs, "encoding-type") == "categorical":
+                missing += [f"{key}[{column!r}].{m}" for m in _members_required(group[column]) - set(group[column])]
+    return missing
 
 
 def _finish_dataframe_swap(f: h5py.File, key: str) -> str:
@@ -7691,15 +7986,16 @@ def _finish_dataframe_swap(f: h5py.File, key: str) -> str:
     Anything else the swap left behind is removed. A file opened read-only
     is left as it is, and the name of the table to read is returned."""
     new, old = f"{key}{_SWAP_NEW}", f"{key}{_SWAP_OLD}"
-    if new not in f and old not in f:
-        return key
     if f.file.mode == "r":
-        return key if key in f else new
-    if key not in f:
-        f.move(new, key)
-    for leftover in (new, old):
-        if leftover in f:
-            del f[leftover]
+        return key if key in f or new not in f else new
+    if new in f or old in f:
+        if key not in f:
+            f.move(new, key)
+        for leftover in (new, old):
+            if leftover in f:
+                del f[leftover]
+    if key in ("obs", "var"):
+        _finish_member_swaps(f)  # and the columns write_obs_columns was swapping in
     return key
 
 
@@ -7950,12 +8246,8 @@ def normalise_perturbation_labels(
     if not inplace:
         return labels
 
-    if isinstance(df[column].dtype, pd.CategoricalDtype):
-        df[column] = pd.Categorical(labels.to_numpy())
-    else:
-        df[column] = labels.to_numpy()
-
-    write_obs(path, df)
+    categorical = isinstance(df[column].dtype, pd.CategoricalDtype)
+    write_obs_columns(path, {column: pd.Categorical(labels.to_numpy()) if categorical else labels.to_numpy()})
     return None
 
 

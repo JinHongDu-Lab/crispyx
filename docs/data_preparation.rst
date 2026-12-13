@@ -165,6 +165,24 @@ and write it back — without ever reading the expression matrix:
    var["gene_symbols"] = var["gene_symbols"].str.upper()
    cx.write_var("data/counts.h5ad", var)
 
+``write_obs`` rewrites the whole table, and HDF5 does not reuse the space the
+old table held, so each call grows the file by the table's size (on a file of
+40 million cells, gigabytes per call). To add or change some columns, write
+those alone; to rename categories, rewrite only the list of category names:
+
+.. code-block:: python
+
+   cx.write_obs_columns("data/counts.h5ad", {"cell_line": lines, "batch": batches})
+   cx.write_var_columns("data/counts.h5ad", {"is_mito": is_mito})
+   cx.rename_obs_categories("data/counts.h5ad", "cell_type", {"CM": "cardiomyocyte"})
+
+The time and the growth then follow the columns written, not the table; a
+category rename takes milliseconds at any size. A pandas Series must carry the
+file's index, and a DataFrame of new columns can be passed as it is. A mapping
+that gives two categories one name merges them, which rewrites that column's
+codes. crispyx's own functions that add columns (``calculate_qc_metrics``,
+``scrublet``, ``score_genes``, ``leiden``, ``copykat``) write them this way.
+
 Gene name standardisation
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 

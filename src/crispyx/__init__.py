@@ -53,7 +53,10 @@ from .data import (
     standardise_gene_names,
     write_filtered_subset,
     write_obs,
+    write_obs_columns,
     write_var,
+    write_var_columns,
+    rename_obs_categories,
 )
 from .de import (
     RankGenesGroupsResult,
@@ -205,7 +208,10 @@ __all__ = [
     "load_obs",
     "load_var",
     "write_obs",
+    "write_obs_columns",
     "write_var",
+    "write_var_columns",
+    "rename_obs_categories",
     "write_filtered_subset",
     "standardise_gene_names",
     "normalise_perturbation_labels",

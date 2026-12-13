@@ -43,7 +43,7 @@ from .data import (
     load_var,
     read_backed,
     resolve_path_to_update,
-    write_obs,
+    write_obs_columns,
     write_obsm_to_h5ad,
     write_varm_to_h5ad,
     write_uns_dict_to_h5ad,
@@ -1476,9 +1476,7 @@ def leiden(
         graph, neighbors, resolution, neighbors_key=neighbors_key, key_added=key_added, n_iterations=n_iterations,
         random_state=random_state,
     )
-    obs = load_obs(path)
-    obs[key_added] = labels
-    write_obs(path, obs)
+    write_obs_columns(path, {key_added: labels})
     write_uns_dict_to_h5ad(path, key_added, params)
 
 
