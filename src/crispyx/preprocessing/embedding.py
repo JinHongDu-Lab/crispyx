@@ -26,34 +26,34 @@ from scipy.linalg.blas import dsyrk
 from sklearn.decomposition import IncrementalPCA
 from sklearn.utils.extmath import svd_flip
 
-if TYPE_CHECKING:
-    import anndata as AnnData
-
-from ._core import messages as _messages
-from ._core.checkpoint import _create_progress_context
-from ._core import budget as _memory
-from ._core.budget import _given_limit_bytes, _resolve_memory_limit_bytes
-from .io.backed import (
+from .._core import budget as _memory
+from .._core import messages as _messages
+from .._core.budget import _given_limit_bytes, _resolve_memory_limit_bytes
+from .._core.checkpoint import _create_progress_context
+from ..io.backed import AnnData as CrispyxAnnData
+from ..io.backed import (
     _check_results_writable,
     _results_open_elsewhere,
     read_backed,
     resolve_path_to_update,
-    AnnData as CrispyxAnnData,
 )
-from .io.h5 import (
+from ..io.h5 import (
     _close_wrappers_on,
     _swap_dataframe,
     load_obs,
     load_var,
     write_obs_columns,
     write_obsm_to_h5ad,
-    write_varm_to_h5ad,
-    write_uns_dict_to_h5ad,
     write_obsp_to_h5ad,
+    write_uns_dict_to_h5ad,
+    write_varm_to_h5ad,
 )
-from .io.stream import iter_matrix_chunks
+from ..io.stream import iter_matrix_chunks
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    import anndata as AnnData
 
 PCA_METHODS = ("covariance", "incremental")
 

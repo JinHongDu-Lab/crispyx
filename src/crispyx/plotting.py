@@ -22,7 +22,7 @@ from .io.stream import _expression_source, _open_matrix, _selected_columns, iter
 from .io.h5 import load_obs, load_var
 from .preprocessing.normalize import normalize_total_block
 from .de.statistics import _rank_order
-from .qc import QualityControlResult
+from .preprocessing.qc import QualityControlResult
 
 logger = logging.getLogger(__name__)
 
@@ -1791,7 +1791,7 @@ def plot_control_guide_correlation(
     cmap: str = "RdBu_r",
     title: str | None = "Control guides: correlation of expression deviations",
 ):
-    """Heatmap of :func:`crispyx.qc.control_guide_correlation`.
+    """Heatmap of :func:`crispyx.preprocessing.qc.control_guide_correlation`.
 
     Guides are ordered by hierarchical clustering (average linkage on
     1 - correlation) when ``cluster``, so guides that share variation sit

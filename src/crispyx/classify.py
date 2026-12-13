@@ -298,7 +298,7 @@ def _check_query(data, *, majority_voting: bool, over_clustering, name: str) -> 
     if len(obs) <= 50:  # CellTypist's rule: too few cells to vote
         return None
     if over_clustering is None:
-        from .dimred import _require_igraph
+        from .preprocessing.embedding import _require_igraph
 
         _require_igraph(f"{name} (majority voting without over_clustering)")
         in_memory = isinstance(data, ad.AnnData) and not data.isbacked
@@ -385,7 +385,7 @@ def _annotate(
             _messages.warn(name, "majority voting is skipped for 50 cells or fewer, as in CellTypist")
         else:
             if clusters is None:
-                from .dimred import _leiden_on_graph
+                from .preprocessing.embedding import _leiden_on_graph
 
                 clusters, _ = _leiden_on_graph(*graph, _over_clustering_resolution(len(obs)),
                                                key_added="over_clustering")

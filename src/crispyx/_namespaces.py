@@ -27,7 +27,7 @@ from .de.methods import (
     t_test,
     wilcoxon_test,
 )
-from .hvg import highly_variable_genes
+from .preprocessing.hvg import highly_variable_genes
 from .plotting import (
     materialize_rank_genes_groups,
     plot_ma,
@@ -55,7 +55,7 @@ from .pseudobulk import (
     compute_pseudobulk_effects,
 )
 from .residual import ResidualNull, residual_effects
-from .qc import (
+from .preprocessing.qc import (
     assign_guides,
     calculate_qc_metrics,
     check_perturbation_data,
@@ -68,7 +68,7 @@ from .qc import (
     quality_control_summary,
     scrublet,
 )
-from .sample import subsample
+from .preprocessing.sample import subsample
 
 
 @contextmanager
@@ -224,42 +224,42 @@ class _PreprocessingNamespace:
         """Whether cells used as controls behave alike, e.g. unassigned cells
         and cells with a non-targeting guide.
 
-        See :func:`crispyx.qc.compare_controls`.
+        See :func:`crispyx.preprocessing.qc.compare_controls`.
         """
         return compare_controls(data, **kwargs)
 
     def control_guide_correlation(self, data, **kwargs):
         """Correlation between the control guides' expression profiles.
 
-        See :func:`crispyx.qc.control_guide_correlation`.
+        See :func:`crispyx.preprocessing.qc.control_guide_correlation`.
         """
         return control_guide_correlation(data, **kwargs)
 
     def assign_guides(self, guide_counts, guide_names=None, **kwargs):
         """The guide that dominates each cell's guide-capture counts, or NA.
 
-        See :func:`crispyx.qc.assign_guides`.
+        See :func:`crispyx.preprocessing.qc.assign_guides`.
         """
         return assign_guides(guide_counts, guide_names, **kwargs)
 
     def calculate_qc_metrics(self, data, **kwargs):
         """Per-cell and per-gene QC metrics (Scanpy's), in one pass over the matrix.
 
-        See :func:`crispyx.qc.calculate_qc_metrics`.
+        See :func:`crispyx.preprocessing.qc.calculate_qc_metrics`.
         """
         return calculate_qc_metrics(data, **kwargs)
 
     def mad_outliers(self, data, keys, **kwargs):
         """Flag cells more than ``nmads`` MADs from their group's median.
 
-        See :func:`crispyx.qc.mad_outliers`.
+        See :func:`crispyx.preprocessing.qc.mad_outliers`.
         """
         return mad_outliers(data, keys, **kwargs)
 
     def scrublet(self, data, **kwargs):
         """Scrublet doublet scores per batch, one batch in memory at a time.
 
-        See :func:`crispyx.qc.scrublet`.
+        See :func:`crispyx.preprocessing.qc.scrublet`.
         """
         return scrublet(data, **kwargs)
 
@@ -276,7 +276,7 @@ class _PreprocessingNamespace:
         """Check a screen's file for labels, genes and counts that would
         mislead an analysis.
 
-        See :func:`crispyx.qc.check_perturbation_data`.
+        See :func:`crispyx.preprocessing.qc.check_perturbation_data`.
         """
         return check_perturbation_data(data, **kwargs)
 
@@ -571,7 +571,7 @@ class _PreprocessingNamespace:
     ):
         """Select highly variable genes, streamed off disk.
 
-        See :func:`crispyx.hvg.highly_variable_genes` for the full parameter
+        See :func:`crispyx.preprocessing.hvg.highly_variable_genes` for the full parameter
         documentation, including the ``cell_mask="control"`` default.
         """
         return highly_variable_genes(
@@ -636,7 +636,7 @@ class _PreprocessingNamespace:
         AnnData or None
             Modified AnnData if copy=True, else None.
         """
-        from .dimred import pca as _pca
+        from .preprocessing.embedding import pca as _pca
 
         with _opened(data) as adata:
             return _pca(
@@ -698,7 +698,7 @@ class _PreprocessingNamespace:
         AnnData or None
             Modified AnnData if copy=True, else None.
         """
-        from .dimred import neighbors as _neighbors
+        from .preprocessing.embedding import neighbors as _neighbors
 
         with _opened(data) as adata:
             return _neighbors(
@@ -717,9 +717,9 @@ class _PreprocessingNamespace:
     def harmony_integrate(self, data, key, **kwargs) -> None:
         """Harmony's batch-corrected components from the stored PCA, written to ``obsm``.
 
-        See :func:`crispyx.dimred.harmony_integrate`.
+        See :func:`crispyx.preprocessing.embedding.harmony_integrate`.
         """
-        from .dimred import harmony_integrate as _harmony_integrate
+        from .preprocessing.embedding import harmony_integrate as _harmony_integrate
 
         return _harmony_integrate(data, key, **kwargs)
 
@@ -919,7 +919,7 @@ class _ToolsNamespace:
         AnnData or None
             Modified AnnData if copy=True, else None.
         """
-        from .dimred import umap as _umap
+        from .preprocessing.embedding import umap as _umap
 
         with _opened(data) as adata:
             return _umap(
@@ -938,9 +938,9 @@ class _ToolsNamespace:
         """Place the cells of ``data`` on the embedding of ``reference``
         without recomputing it, reading ``data``'s matrix from disk.
 
-        See :func:`crispyx.dimred.ingest`.
+        See :func:`crispyx.preprocessing.embedding.ingest`.
         """
-        from .dimred import ingest as _ingest
+        from .preprocessing.embedding import ingest as _ingest
 
         return _ingest(data, reference, **kwargs)
 
@@ -968,9 +968,9 @@ class _ToolsNamespace:
     def leiden(self, data, resolution: float = 1.0, **kwargs) -> None:
         """Leiden clusters of the stored neighbour graph, written to ``obs``.
 
-        See :func:`crispyx.dimred.leiden`.
+        See :func:`crispyx.preprocessing.embedding.leiden`.
         """
-        from .dimred import leiden as _leiden
+        from .preprocessing.embedding import leiden as _leiden
 
         return _leiden(data, resolution, **kwargs)
 

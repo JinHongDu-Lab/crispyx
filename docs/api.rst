@@ -83,7 +83,7 @@ figures closed in a loop over samples, call ``release_freed_memory``.
 Quality control
 ~~~~~~~~~~~~~~~
 
-.. automodule:: crispyx.qc
+.. automodule:: crispyx.preprocessing.qc
    :members:
    :undoc-members:
    :show-inheritance:
@@ -91,7 +91,7 @@ Quality control
 Subsampling
 ~~~~~~~~~~~
 
-.. automodule:: crispyx.sample
+.. automodule:: crispyx.preprocessing.sample
    :members:
    :undoc-members:
    :show-inheritance:
@@ -158,7 +158,7 @@ runs it, is :func:`~crispyx.de.glm.fit_two_group_deseq2` (against a
 Highly variable genes
 ~~~~~~~~~~~~~~~~~~~~~
 
-.. automodule:: crispyx.hvg
+.. automodule:: crispyx.preprocessing.hvg
    :members:
    :undoc-members:
    :show-inheritance:
@@ -166,7 +166,7 @@ Highly variable genes
 Dimension reduction
 ~~~~~~~~~~~~~~~~~~~
 
-.. automodule:: crispyx.dimred
+.. automodule:: crispyx.preprocessing.embedding
    :members:
    :undoc-members:
    :show-inheritance:

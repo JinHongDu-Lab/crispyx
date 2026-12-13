@@ -21,7 +21,7 @@ import crispyx.io.stream as cxm_io_stream
 import crispyx.io.subset as cxm_io_subset
 import crispyx.preprocessing.metadata as cxm_preprocessing_metadata
 import crispyx.preprocessing.normalize as cxm_preprocessing_normalize
-import crispyx.qc as cxm_qc
+import crispyx.preprocessing.qc as cxm_qc
 import crispyx as cx
 
 

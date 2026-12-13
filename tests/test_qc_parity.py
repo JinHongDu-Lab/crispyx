@@ -15,7 +15,7 @@ import crispyx.io.convert as cxm_io_convert
 import crispyx.io.readers as cxm_io_readers
 import crispyx.io.stream as cxm_io_stream
 import crispyx.io.subset as cxm_io_subset
-from crispyx.qc import _qc_column_oriented, _qc_in_memory, _qc_row_oriented, quality_control_summary
+from crispyx.preprocessing.qc import _qc_column_oriented, _qc_in_memory, _qc_row_oriented, quality_control_summary
 
 ADAMSON = {
     "path": Path(__file__).resolve().parents[1] / "data" / "Adamson_subset.h5ad",
@@ -296,7 +296,7 @@ def _make_dataset_for_filtering(tmp_path, n=200, g=30, seed=0):
 
 class TestFilteringMessaging:
     def test_filter_cells_reports_kept_count(self, tmp_path, capsys):
-        from crispyx.qc import filter_cells_by_gene_count
+        from crispyx.preprocessing.qc import filter_cells_by_gene_count
 
         path = _make_dataset_for_filtering(tmp_path)
         filter_cells_by_gene_count(path, min_genes=1)
@@ -305,21 +305,21 @@ class TestFilteringMessaging:
         assert "cells kept" in out
 
     def test_filter_cells_warns_when_most_dropped(self, tmp_path):
-        from crispyx.qc import filter_cells_by_gene_count
+        from crispyx.preprocessing.qc import filter_cells_by_gene_count
 
         path = _make_dataset_for_filtering(tmp_path)
         with pytest.warns(UserWarning, match=r"pp\.filter_cells: only \d+/\d+ cells"):
             filter_cells_by_gene_count(path, min_genes=1)
 
     def test_filter_genes_warns_when_most_dropped(self, tmp_path):
-        from crispyx.qc import filter_genes_by_cell_count
+        from crispyx.preprocessing.qc import filter_genes_by_cell_count
 
         path = _make_dataset_for_filtering(tmp_path)
         with pytest.warns(UserWarning, match=r"pp\.filter_genes: only \d+/\d+ genes"):
             filter_genes_by_cell_count(path, min_cells=1)
 
     def test_filter_perturbations_warns_when_most_dropped(self, tmp_path):
-        from crispyx.qc import filter_perturbations_by_cell_count
+        from crispyx.preprocessing.qc import filter_perturbations_by_cell_count
 
         path = _make_dataset_for_filtering(tmp_path)
         with pytest.warns(UserWarning, match=r"pp\.filter_perturbations: only \d+/\d+ perturbations"):
@@ -328,7 +328,7 @@ class TestFilteringMessaging:
             )
 
     def test_no_warning_when_most_pass(self, tmp_path):
-        from crispyx.qc import filter_cells_by_gene_count
+        from crispyx.preprocessing.qc import filter_cells_by_gene_count
 
         path = _make_dataset_for_filtering(tmp_path)
         with warnings.catch_warnings():
@@ -338,7 +338,7 @@ class TestFilteringMessaging:
             filter_cells_by_gene_count(path, min_genes=0)
 
     def test_verbose_false_silences_print_but_not_warning(self, tmp_path, capsys):
-        from crispyx.qc import filter_cells_by_gene_count
+        from crispyx.preprocessing.qc import filter_cells_by_gene_count
 
         path = _make_dataset_for_filtering(tmp_path)
         with pytest.warns(UserWarning):

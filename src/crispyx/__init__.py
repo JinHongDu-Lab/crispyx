@@ -45,7 +45,7 @@ from .de.methods import (
     t_test,
     wilcoxon_test,
 )
-from .hvg import highly_variable_genes
+from .preprocessing.hvg import highly_variable_genes
 from ._preflight import estimate_disk_usage
 from ._core.budget import release_freed_memory
 from .profiling import (
@@ -78,7 +78,7 @@ from .pseudobulk import (
     compute_normalized_effects,
     compute_pseudobulk_effects,
 )
-from .qc import (
+from .preprocessing.qc import (
     Issue,
     assign_guides,
     calculate_qc_metrics,
@@ -94,7 +94,7 @@ from .qc import (
     scrublet,
 )
 from .residual import residual_effects
-from .sample import subsample
+from .preprocessing.sample import subsample
 from .score import cell_cycle_genes
 
 # ---------------------------------------------------------------------------

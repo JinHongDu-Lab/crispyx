@@ -23,7 +23,7 @@ from crispyx.plotting import (
     plot_volcano,
     rank_genes_groups_df,
 )
-from crispyx.qc import quality_control_summary
+from crispyx.preprocessing.qc import quality_control_summary
 
 
 @pytest.fixture(scope="module")

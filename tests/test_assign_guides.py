@@ -73,7 +73,7 @@ def test_summary_is_printed(capsys):
 
 
 def test_names_and_columns_are_checked_before_any_cell_is_read(tmp_path, monkeypatch):
-    import crispyx.qc
+    import crispyx.preprocessing.qc
 
     path = tmp_path / "guides.h5ad"
     ad.AnnData(sp.csr_matrix(UMIS), var=pd.DataFrame(index=GUIDES)).write(path)
@@ -81,7 +81,7 @@ def test_names_and_columns_are_checked_before_any_cell_is_read(tmp_path, monkeyp
     def no_cells(*args, **kwargs):
         raise AssertionError("a block of cells was read before the names were checked")
 
-    monkeypatch.setattr(crispyx.qc, "_dominant_guide_csr", no_cells)
+    monkeypatch.setattr(crispyx.preprocessing.qc, "_dominant_guide_csr", no_cells)
     with pytest.raises(ValueError, match="2 guide names for 3 columns"):
         cx.pp.assign_guides(path, ["a", "b"], verbose=False)
     with pytest.raises(ValueError, match="no guide columns"):
@@ -112,7 +112,7 @@ def _random_umis(rng, n, g, density, dtype):
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int32])
 @pytest.mark.parametrize("g", [1, 2, 7, 60])
 def test_sparse_rule_matches_the_dense_rule(dtype, g):
-    from crispyx.qc import _guide_calls
+    from crispyx.preprocessing.qc import _guide_calls
 
     rng = np.random.default_rng(g)
     for density in (0.0, 0.05, 0.3, 1.0):  # rows with no, one and many non-zeros; ties at top and second
@@ -124,7 +124,7 @@ def test_sparse_rule_matches_the_dense_rule(dtype, g):
 
 
 def test_sparse_rule_sums_duplicates_and_ignores_stored_zeros():
-    from crispyx.qc import _guide_calls
+    from crispyx.preprocessing.qc import _guide_calls
 
     # row 0: sgA stored twice (3 + 3 = 6) against sgB 4; row 1: an explicit 0 and sgC 5
     x = sp.csr_matrix((np.array([3, 4, 3, 0, 5], np.float32), np.array([0, 1, 0, 0, 2]), np.array([0, 3, 5])),

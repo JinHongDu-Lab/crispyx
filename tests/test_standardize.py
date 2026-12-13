@@ -90,7 +90,7 @@ def test_data_bytes_count_the_linked_matrix(raw, tmp_path):
 def test_qc_on_a_standardized_file_sizes_from_the_linked_matrix(raw, tmp_path, monkeypatch, capsys):
     """QC's in-memory/streaming choice uses the data's size, not the
     metadata file's (a 4.5M-cell screen was loaded whole and OOM-killed)."""
-    from crispyx import qc
+    from crispyx.preprocessing import qc
 
     path, _ = raw
     std = _standardize(path, tmp_path / "results")

@@ -198,7 +198,7 @@ def test_scrublet_matches_scanpy_per_batch(tmp_path, fmt):
 def test_scrublet_releases_memory_between_samples(tmp_path, monkeypatch):
     """Each sample's freed arrays go back to the system before the next one,
     which would otherwise grow from them (twenty samples held twice one's peak)."""
-    from crispyx import qc
+    from crispyx.preprocessing import qc
 
     path, _ = _doublet_data(tmp_path)
     calls = []
@@ -220,7 +220,7 @@ def test_scrublet_refuses_a_sample_over_the_memory_limit(tmp_path, monkeypatch):
     and names the sample; the stored counts' part first, so a sample over the
     budget on it alone is refused before Scrublet's gene selection runs."""
     from crispyx._core import budget as _memory
-    from crispyx import qc
+    from crispyx.preprocessing import qc
 
     path, adata = _doublet_data(tmp_path)
     # A late sample over the budget on its counts alone is refused before
@@ -260,7 +260,7 @@ def test_scrublet_refuses_a_sample_over_the_memory_limit(tmp_path, monkeypatch):
 def test_scrublet_takes_each_budget_before_loading_the_sample(tmp_path, monkeypatch):
     """The detected headroom already leaves out a loaded sample, and the
     estimate counts it: the budget is taken first, so it is not counted twice."""
-    from crispyx import qc
+    from crispyx.preprocessing import qc
 
     path, _ = _doublet_data(tmp_path, "csc")
     order, load = [], qc._selected_rows
@@ -271,7 +271,7 @@ def test_scrublet_takes_each_budget_before_loading_the_sample(tmp_path, monkeypa
 
 
 def test_scrublet_estimate_counts_the_dense_genes_scrublet_selects(tmp_path):
-    from crispyx.qc import _SCRUBLET_BYTES_PER_DENSE, _scrublet_peak_bytes
+    from crispyx.preprocessing.qc import _SCRUBLET_BYTES_PER_DENSE, _scrublet_peak_bytes
 
     _, adata = _doublet_data(tmp_path)
     selected = adata.copy()

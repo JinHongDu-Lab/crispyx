@@ -21,7 +21,7 @@ import crispyx.io.readers as cxm_io_readers
 import crispyx.io.stream as cxm_io_stream
 import crispyx.io.subset as cxm_io_subset
 import crispyx.preprocessing.normalize as cxm_preprocessing_normalize
-import crispyx.qc as cxm_qc
+import crispyx.preprocessing.qc as cxm_qc
 import crispyx as cx
 from crispyx.io.stream import _contiguous_bands
 from crispyx.io.convert import _conversion_buffer_budget_bytes, convert_to_csc, convert_to_csr

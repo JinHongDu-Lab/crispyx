@@ -10,7 +10,7 @@ from scipy.stats import norm, rankdata, t as t_dist
 import scanpy as sc
 
 from crispyx.pseudobulk import compute_normalized_effects
-from crispyx.qc import quality_control_summary
+from crispyx.preprocessing.qc import quality_control_summary
 from crispyx.de.methods import t_test, wilcoxon_test
 from crispyx.io.stream import iter_matrix_chunks
 from crispyx.preprocessing.normalize import normalize_total_block

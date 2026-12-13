@@ -343,7 +343,7 @@ def normalise_perturbation_labels(
     ``HLA-B`` into one ``HLA``. Write the pattern for the library's grammar,
     e.g. ``r"^(.+?)_[+-]_\\d+"`` for hCRISPRi-v2 names or
     ``r"^(.+)_[ACGT]{18,25}$"`` for ``GENE_spacer`` names, and check the
-    result with :func:`crispyx.qc.check_perturbation_data`.
+    result with :func:`crispyx.preprocessing.qc.check_perturbation_data`.
 
     Parameters
     ----------

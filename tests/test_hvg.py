@@ -1,4 +1,4 @@
-"""Tests for highly variable gene (HVG) selection (crispyx.hvg)."""
+"""Tests for highly variable gene (HVG) selection (crispyx.preprocessing.hvg)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import scanpy as sc
 import scipy.sparse as sp
 
 from crispyx.io.h5 import get_matrix_storage_format, load_var
-from crispyx.hvg import _stream_gene_moments, highly_variable_genes
+from crispyx.preprocessing.hvg import _stream_gene_moments, highly_variable_genes
 
 
 def _make_hvg_dataset(
@@ -452,7 +452,7 @@ class TestDimredIntegration:
     """highly_variable_genes() -> pca(use_highly_variable=True) end to end."""
 
     def test_pca_restricts_to_exactly_the_selected_genes(self, tmp_path):
-        from crispyx.dimred import pca as _pca
+        from crispyx.preprocessing.embedding import pca as _pca
 
         path = _make_hvg_dataset(tmp_path, "csr", seed=30, n=200, g=60, raw_counts=True)
         highly_variable_genes(
@@ -687,7 +687,7 @@ def test_span_must_be_positive_and_a_wide_one_is_tried_alone(tmp_path):
 def test_the_span_ladder_ends_at_one(monkeypatch):
     import skmisc.loess
 
-    from crispyx import hvg
+    from crispyx.preprocessing import hvg
 
     tried = []
 

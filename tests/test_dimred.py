@@ -21,7 +21,14 @@ from sklearn.neighbors import NearestNeighbors
 import crispyx as cx
 from crispyx._core import budget as _memory
 from crispyx.io.h5 import write_obsm_to_h5ad, write_obsp_to_h5ad, write_uns_dict_to_h5ad, write_varm_to_h5ad
-from crispyx.dimred import _fit_pca, _pca_chunk_size, _pca_peak_bytes, _pca_scratch_path, neighbors, umap
+from crispyx.preprocessing.embedding import (
+    _fit_pca,
+    _pca_chunk_size,
+    _pca_peak_bytes,
+    _pca_scratch_path,
+    neighbors,
+    umap,
+)
 
 
 def _counts(n_obs: int = 400, n_vars: int = 60, seed: int = 0) -> np.ndarray:
@@ -257,7 +264,7 @@ def test_interrupted_pca_leaves_the_file_as_it_was(tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr("crispyx.dimred._project", fail)
+    monkeypatch.setattr("crispyx.preprocessing.embedding._project", fail)
     with pytest.raises(KeyboardInterrupt):
         cx.pp.pca(cx.AnnData(path), n_comps=5, show_progress=False)
     with h5py.File(path, "r") as f:
@@ -510,7 +517,7 @@ def test_pca_fails_before_the_passes_when_the_file_is_open_elsewhere(tmp_path, m
     def never(*args, **kwargs):
         raise AssertionError("fit ran although the results could not be written")
 
-    monkeypatch.setattr("crispyx.dimred._fit_pca", never)
+    monkeypatch.setattr("crispyx.preprocessing.embedding._fit_pca", never)
     with h5py.File(path, "r"):
         with pytest.raises(OSError, match="open elsewhere"):
             cx.pp.pca(cx.AnnData(path), n_comps=5, show_progress=False)
@@ -531,7 +538,7 @@ def test_pca_records_the_chunk_the_fit_used():
 
 
 def test_a_handle_opened_during_the_passes_gives_the_clear_error(tmp_path, monkeypatch):
-    from crispyx import dimred
+    from crispyx.preprocessing import embedding as dimred
 
     path = _write(tmp_path / "pca.h5ad", _counts())
     project, held = dimred._project, []
@@ -580,7 +587,7 @@ def test_pca_checks_the_scratch_directory_before_the_passes(tmp_path, monkeypatc
     def never(*args, **kwargs):
         raise AssertionError("fit ran although the scratch file could not be created")
 
-    monkeypatch.setattr("crispyx.dimred._fit_pca", never)
+    monkeypatch.setattr("crispyx.preprocessing.embedding._fit_pca", never)
     tmp_path.chmod(0o555)
     try:
         if os.access(tmp_path, os.W_OK):
@@ -837,8 +844,8 @@ def test_harmony_without_harmonypy_says_how_to_install(tmp_path, monkeypatch):
 
 
 def _starts(monkeypatch) -> list:
-    """The representations :func:`crispyx.dimred._spectral_start` is given."""
-    from crispyx import dimred
+    """The representations :func:`crispyx.preprocessing.embedding._spectral_start` is given."""
+    from crispyx.preprocessing import embedding as dimred
 
     seen, start = [], dimred._spectral_start
     monkeypatch.setattr(dimred, "_spectral_start", lambda graph, rep, *args: seen.append(rep) or start(graph, rep, *args))
@@ -851,7 +858,7 @@ def test_spectral_start_is_umap_learns():
     from scipy.linalg import subspace_angles
     from umap.spectral import spectral_layout
 
-    from crispyx.dimred import _spectral_start
+    from crispyx.preprocessing.embedding import _spectral_start
 
     rng = np.random.default_rng(0)
     n = 2000

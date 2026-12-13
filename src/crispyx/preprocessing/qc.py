@@ -13,25 +13,27 @@ from typing import Dict, Iterable, Literal, Sequence, Tuple, Union
 
 import anndata as ad
 import h5py
+import numba as nb
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 from anndata.io import write_elem
 
-from ._core import messages as _messages
-from ._core.budget import (
+from .._core import messages as _messages
+from .._core.budget import (
     _EvictEvery,
     _granted_bytes,
     _releasing,
     _resolve_memory_limit_bytes,
     drop_file_cache,
+    estimate_bytes,
     release_freed_memory,
+    warn_if_disk_space_low,
 )
-from ._core.checkpoint import _create_progress_context
-from ._core.budget import estimate_bytes, warn_if_disk_space_low
-from .io.backed import (
-    accepts_in_memory,
+from .._core.checkpoint import _create_progress_context
+from ..io.backed import (
     AnnData,
+    accepts_in_memory,
     ensure_gene_symbol_column,
     read_backed,
     resolve_control_label,
@@ -39,19 +41,8 @@ from .io.backed import (
     resolve_output_path,
     resolve_path_to_update,
 )
-from .io.stream import (
-    h5ad_data_bytes,
-    _detect_backed_sparse_format,
-    _ensure_csr,
-    _open_matrix,
-    _selected_columns,
-    calculate_optimal_chunk_size,
-    calculate_optimal_gene_chunk_size,
-    iter_matrix_chunks,
-)
-from .io.convert import _replace_on_success, check_sparse_layout
-from .preprocessing.metadata import detect_gene_symbol_column
-from .io.h5 import (
+from ..io.convert import _replace_on_success, check_sparse_layout
+from ..io.h5 import (
     get_matrix_storage_format,
     is_dense_storage,
     load_obs,
@@ -60,20 +51,18 @@ from .io.h5 import (
     write_obs_columns,
     write_var_columns,
 )
-from .io.subset import write_filtered_subset, filtered_sorting_metadata, perturbation_sort_order, sorting_metadata
-
-
-
-
-
-import numba as nb
-
-
-
-
-
-
-
+from ..io.stream import (
+    _detect_backed_sparse_format,
+    _ensure_csr,
+    _open_matrix,
+    _selected_columns,
+    calculate_optimal_chunk_size,
+    calculate_optimal_gene_chunk_size,
+    h5ad_data_bytes,
+    iter_matrix_chunks,
+)
+from ..io.subset import filtered_sorting_metadata, perturbation_sort_order, sorting_metadata, write_filtered_subset
+from .metadata import detect_gene_symbol_column
 
 logger = logging.getLogger(__name__)
 
@@ -2359,7 +2348,6 @@ def quality_control_summary(
     return result
 
 
-
 def compare_controls(
     data: str | Path | AnnData | ad.AnnData,
     *,
@@ -2427,7 +2415,7 @@ def compare_controls(
         percentage of tested genes with \\|z\\| > 3 (0.27 % for a calibrated
         null). The table is also written to ``work_dir/compare_controls.csv``.
     """
-    from .de.methods import nb_glm_test
+    from ..de.methods import nb_glm_test
 
     owned = {"perturbation_column", "groupby", "control_label", "perturbations", "output_path", "force"}
     if clash := sorted(owned & nb_glm_kwargs.keys()):
@@ -2585,7 +2573,7 @@ def control_guide_correlation(
 
 
 def _guide_calls(block, *, min_umi: int, min_ratio: float) -> np.ndarray:
-    """:func:`~crispyx.qc._dominant_guide_csr` of a dense or sparse
+    """:func:`~crispyx.preprocessing.qc._dominant_guide_csr` of a dense or sparse
     cells x guides block, its duplicate entries summed first (on a copy) as
     the dense matrix would hold them."""
     csr = _ensure_csr(block)
@@ -2857,8 +2845,8 @@ def check_perturbation_data(
         Every finding, errors first. Empty when the file passes. Pass the
         list to :func:`raise_on_errors` to stop a pipeline on an error.
     """
-    from .io.h5 import load_obs, load_var
-    from .io.backed import resolve_control_label
+    from ..io.backed import resolve_control_label
+    from ..io.h5 import load_obs, load_var
 
     name = "pp.check_data"
     if control_label is not None and perturbation_column is None:
@@ -3042,8 +3030,6 @@ def raise_on_errors(issues: "Iterable[Issue]", *, context: str = "check_perturba
         raise ValueError(f"{context}: {len(errors)} error(s):\n" + "\n".join(f"- {e.message}" for e in errors))
 
 
-
-
 def calculate_adaptive_qc_thresholds(
     adata: ad.AnnData,
     perturbation_column: str,
@@ -3175,8 +3161,6 @@ def calculate_adaptive_qc_thresholds(
     )
     
     return thresholds
-
-
 
 
 # =============================================================================

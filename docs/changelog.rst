@@ -290,7 +290,7 @@ Version 0.2.9
 
 **Removed**
 
-* ``crispyx.data.calculate_pca_chunk_size``; PCA's sizing lives in ``crispyx.dimred``.
+* ``crispyx.data.calculate_pca_chunk_size``; PCA's sizing lives in ``crispyx.preprocessing.embedding``.
 
 **Documentation**
 
@@ -379,7 +379,7 @@ stratified control set, and exact apeGLM shrinkage.
   rows of two annotation releases after a concatenation. ``var`` columns that
   agree within every group are kept; ``n_source_genes`` records the rows per
   gene.
-* ``cx.pp.check_data`` (``crispyx.qc.check_perturbation_data``): checks a
+* ``cx.pp.check_data`` (``crispyx.preprocessing.qc.check_perturbation_data``): checks a
   screen's file for the mistakes that mislead an analysis without failing it
   (control synonyms left as perturbations, labels that are still guide names,
   labels differing only by case, truncated hyphenated symbols, targets absent

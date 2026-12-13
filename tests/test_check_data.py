@@ -172,7 +172,7 @@ def test_a_csc_file_is_sampled_by_gene_window(tmp_path, monkeypatch):
     """A row window of a CSC file reads the whole matrix, so the sampled
     windows are columns instead and the row-sum check is skipped, with a
     warning that says so."""
-    import crispyx.qc as qc
+    import crispyx.preprocessing.qc as qc
 
     n_cells, genes = 2000, [f"g{i}" for i in range(40)]
     rng = np.random.default_rng(0)

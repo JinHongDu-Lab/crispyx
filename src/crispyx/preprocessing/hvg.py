@@ -20,9 +20,9 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from ._core import messages as _messages
-from ._core.checkpoint import _create_progress_context
-from .io.backed import (
+from .._core import messages as _messages
+from .._core.checkpoint import _create_progress_context
+from ..io.backed import (
     AnnData,
     ensure_gene_symbol_column,
     read_backed,
@@ -30,15 +30,15 @@ from .io.backed import (
     resolve_data_path,
     resolve_path_to_update,
 )
-from .io.subset import _resolve_axis_mask
-from .io.stream import (
-    _looks_like_counts,
+from ..io.h5 import load_obs, load_var, write_var
+from ..io.stream import (
     _detect_backed_sparse_format,
+    _looks_like_counts,
     calculate_optimal_chunk_size,
     calculate_optimal_gene_chunk_size,
     iter_matrix_chunks,
 )
-from .io.h5 import load_obs, load_var, write_var
+from ..io.subset import _resolve_axis_mask
 
 
 def _stream_reduce(

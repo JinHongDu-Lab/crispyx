@@ -1,4 +1,4 @@
-"""Tests for cx.pp.subsample / crispyx.sample.subsample.
+"""Tests for cx.pp.subsample / crispyx.preprocessing.sample.subsample.
 
 Covers: exact n vs. frac, single- and multi-column stratification, unit="cell"
 vs. unit="<column>" cluster sampling, drop_insufficient behavior, reproducibility,

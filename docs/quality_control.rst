@@ -517,7 +517,7 @@ Placing new cells on an existing embedding
 When new cells should not move the axes (a query mapped onto an atlas or a
 published embedding, generated cells beside measured ones, a new screen beside
 an earlier one), place them on the reference's embedding instead of
-recomputing it on the union. Call :func:`crispyx.dimred.ingest` on a
+recomputing it on the union. Call :func:`crispyx.preprocessing.embedding.ingest` on a
 reference with PCA, neighbors and UMAP, and a query normalised the same way:
 
 .. code-block:: python

@@ -13,7 +13,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx.io.convert as cxm_io_convert
-from crispyx import qc
+from crispyx.preprocessing import qc
 from crispyx.io.subset import sort_by_perturbation
 
 
