@@ -12,7 +12,7 @@ import scipy.sparse as sp
 
 import crispyx as cx
 from crispyx import _nmf, programs
-from crispyx._kernels import _csr_times_dense, _csr_transpose_times_dense
+from crispyx._nmf import _csr_times_dense, _csr_transpose_times_dense
 
 
 def _planted(tmp_path, n_samples=12, cells=150, g=500, size=60, n_shared=3, seed=0, fmt="csr"):

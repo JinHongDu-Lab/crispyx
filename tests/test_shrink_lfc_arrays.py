@@ -7,7 +7,7 @@ import pytest
 from scipy.optimize import minimize_scalar
 
 import crispyx as cx
-from crispyx.glm import cauchy_map, shrink_lfc_apeglm_from_stats
+from crispyx.de.glm import cauchy_map, shrink_lfc_apeglm_from_stats
 
 
 def _objective(b, m, se, scale):

@@ -9,8 +9,8 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx.de.methods as cxm_de_methods
 import crispyx as cx
-from crispyx import de
 
 
 @pytest.fixture(scope="module")
@@ -33,9 +33,9 @@ def screen(tmp_path_factory):
 
 
 METHODS = {
-    "t-test": (de.t_test, "norm.h5ad"),
-    "wilcoxon": (de.wilcoxon_test, "norm.h5ad"),
-    "nb_glm": (de.nb_glm_test, "counts.h5ad"),
+    "t-test": (cxm_de_methods.t_test, "norm.h5ad"),
+    "wilcoxon": (cxm_de_methods.wilcoxon_test, "norm.h5ad"),
+    "nb_glm": (cxm_de_methods.nb_glm_test, "counts.h5ad"),
 }
 
 

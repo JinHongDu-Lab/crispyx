@@ -140,17 +140,17 @@ GLM fitting
 ~~~~~~~~~~~
 
 Batched IRLS for negative binomial and Poisson GLMs.
-:class:`~crispyx.glm.NBGLMBatchFitter` fits an arbitrary dense design;
-:class:`~crispyx.glm.StructuredGLMBatchFitter` exploits the block structure of
+:class:`~crispyx.de.glm.NBGLMBatchFitter` fits an arbitrary dense design;
+:class:`~crispyx.de.glm.StructuredGLMBatchFitter` exploits the block structure of
 a ``[covariates | one-hot groups]`` design, which is the shape of every
 perturbation screen and of any design carrying a many-level categorical
-covariate.  :func:`~crispyx.glm.fit_nb_glm_batch_auto` chooses between them.
+covariate.  :func:`~crispyx.de.glm.fit_nb_glm_batch_auto` chooses between them.
 DESeq2's Wald test of one perturbation against the controls, as ``nb_glm_test``
-runs it, is :func:`~crispyx.glm.fit_two_group_deseq2` (against a
-:func:`~crispyx.glm.summarize_controls` summary) and
-:func:`~crispyx.glm.fit_glm_deseq2` (any design, on the cells).
+runs it, is :func:`~crispyx.de.glm.fit_two_group_deseq2` (against a
+:func:`~crispyx.de.glm.summarize_controls` summary) and
+:func:`~crispyx.de.glm.fit_glm_deseq2` (any design, on the cells).
 
-.. automodule:: crispyx.glm
+.. automodule:: crispyx.de.glm
    :members:
    :undoc-members:
    :show-inheritance:
@@ -186,7 +186,7 @@ CellTypist's training and annotation (Domínguez Conde et al., Science 2022;
 reimplemented from CellTypist 1.7.1 and fitted on the sparse matrix in
 parallel. crispyx is independent of the CellTypist authors and bundles none
 of their models; it reads their published ``.pkl`` models without running the
-pickle (:meth:`~crispyx.classify.LogisticClassifier.from_celltypist`). Cell
+pickle (:meth:`~crispyx.de.logistic.LogisticClassifier.from_celltypist`). Cell
 types at several levels are annotated by a tree of classifiers, the coarse
 call gating the fine one; a model is refitted on a few cells of a new study
 from where it stands (:func:`~crispyx.classify.refit`). Both are crispyx

@@ -21,12 +21,8 @@ import pytest
 import scanpy as sc
 import scipy.sparse as sp
 
-from crispyx._kernels import (
-    _compute_ctrl_tie_sums,
-    _presort_control_nonzeros,
-    _wilcoxon_batch_perts_presorted_numba,
-)
-from crispyx.de import wilcoxon_test
+from crispyx.de.kernels import _compute_ctrl_tie_sums, _presort_control_nonzeros, _wilcoxon_batch_perts_presorted_numba
+from crispyx.de.methods import wilcoxon_test
 
 ADAMSON_PATH = Path(__file__).resolve().parents[1] / "data" / "Adamson_subset.h5ad"
 

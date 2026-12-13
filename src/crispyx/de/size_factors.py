@@ -8,18 +8,105 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import numba as nb
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from ._core.budget import _releasing
-from .io.stream import iter_matrix_chunks
-from .io.backed import read_backed
+from .._core.budget import _releasing
+from ..io.backed import read_backed
+from ..io.stream import iter_matrix_chunks
+
+logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# Vectorized row-median for size factor computation
+# =============================================================================
+
+@nb.njit(cache=True)
+def _median_sorted(arr: np.ndarray) -> float:
+    """Compute median of a sorted array."""
+    n = len(arr)
+    if n == 0:
+        return np.nan
+    mid = n // 2
+    if n % 2 == 0:
+        return (arr[mid - 1] + arr[mid]) / 2.0
+    return arr[mid]
+
+
+@nb.njit(parallel=True, cache=True)
+def _compute_row_medians_csr(
+    data: np.ndarray,
+    indices: np.ndarray,
+    indptr: np.ndarray,
+    geo_means: np.ndarray,
+    n_rows: int,
+) -> np.ndarray:
+    """Compute median of ratios for each row of a CSR matrix.
+    
+    For each row, computes: median(data[j] / geo_means[indices[j]])
+    where geo_means[indices[j]] > 0 and the ratio is finite and positive.
+    
+    Parameters
+    ----------
+    data : (nnz,)
+        CSR data array.
+    indices : (nnz,)
+        CSR column indices.
+    indptr : (n_rows + 1,)
+        CSR row pointers.
+    geo_means : (n_cols,)
+        Geometric means for each column (gene).
+    n_rows : int
+        Number of rows.
+        
+    Returns
+    -------
+    medians : (n_rows,)
+        Median ratio for each row. NaN if no valid ratios.
+    """
+    medians = np.full(n_rows, np.nan, dtype=np.float64)
+    
+    for row in nb.prange(n_rows):
+        start = indptr[row]
+        end = indptr[row + 1]
+        
+        if start == end:
+            continue
+        
+        # Count valid ratios first
+        n_valid = 0
+        for j in range(start, end):
+            col = indices[j]
+            if geo_means[col] > 0:
+                ratio = data[j] / geo_means[col]
+                if np.isfinite(ratio) and ratio > 0:
+                    n_valid += 1
+        
+        if n_valid == 0:
+            continue
+        
+        # Allocate and fill valid ratios
+        ratios = np.empty(n_valid, dtype=np.float64)
+        idx = 0
+        for j in range(start, end):
+            col = indices[j]
+            if geo_means[col] > 0:
+                ratio = data[j] / geo_means[col]
+                if np.isfinite(ratio) and ratio > 0:
+                    ratios[idx] = ratio
+                    idx += 1
+        
+        # Sort and compute median
+        ratios.sort()
+        medians[row] = _median_sorted(ratios)
+    
+    return medians
 
 if TYPE_CHECKING:
     from numpy.typing import ArrayLike
-
-logger = logging.getLogger(__name__)
 
 # The label of cells outside a ``cells`` mask in DESeq2's per-label tables.
 _OUTSIDE = "\x00crispyx: not selected"
@@ -126,7 +213,6 @@ def _row_median_ratios(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Each cell's median ratio to ``geo_means`` over the genes it counts with
     a non-zero reference (NaN without one), and its total count; one pass."""
-    from ._kernels import _compute_row_medians_csr
 
     backed = read_backed(path)
     medians = np.full(backed.n_obs, np.nan, dtype=np.float64)
@@ -251,7 +337,6 @@ def _control_reference_size_factors(
     cells, genes
         As in :func:`_library_size_factors`.
     """
-    from ._kernels import _compute_row_medians_csr
 
     labels = np.asarray(labels)
     if cells is not None:  # the other cells in a label of their own, which no other label's genes depend on

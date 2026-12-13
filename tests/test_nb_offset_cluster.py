@@ -10,7 +10,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
-from crispyx.de import _cluster_variance, _fit_offset_group
+from crispyx.de.methods import _cluster_variance, _fit_offset_group
 
 
 def _clustered_screen(path, *, tau2, n_ctrl=4000, n_genes=150, alpha=0.2, seed=0):

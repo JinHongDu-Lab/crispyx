@@ -15,7 +15,7 @@ import pytest
 import scipy.sparse as sp
 
 from crispyx.io.backed import AnnData
-from crispyx.de import DifferentialExpressionResult, wilcoxon_test
+from crispyx.de.methods import DifferentialExpressionResult, wilcoxon_test
 
 
 def _make_h5ad(tmp_path: Path) -> Path:

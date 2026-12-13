@@ -12,7 +12,7 @@ import scipy.sparse as sp
 from scipy.stats import rankdata
 
 import crispyx as cx
-from crispyx.de import wilcoxon_test
+from crispyx.de.methods import wilcoxon_test
 
 NO_FILTER = dict(min_cells_expressed=0, min_pct_ctrl=0.0, min_pct_pert=0.0, min_mean_ctrl=0.0, min_mean_pert=0.0)
 N_CTRL, N_PERT = 3000, 60
@@ -99,7 +99,7 @@ def test_the_distribution_is_checked_and_reaches_rank_genes_groups(tmp_path):
 def test_many_strata_merge_the_mixture_instead_of_falling_back():
     """Past its component cap the strata's mixture merges components with
     nearby means, close to the exact mixture far into the tail."""
-    from crispyx._kernels import _rank_sum_mixture_pvalue
+    from crispyx.de.kernels import _rank_sum_mixture_pvalue
 
     rng = np.random.default_rng(0)
     n_strata = 9

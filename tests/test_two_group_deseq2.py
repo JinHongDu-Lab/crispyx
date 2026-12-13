@@ -7,7 +7,8 @@ import pytest
 import scipy.sparse as sp
 from packaging.version import Version
 
-from crispyx.glm import build_design_matrix, fit_glm_deseq2, fit_two_group_deseq2, summarize_controls
+import crispyx.de.methods as cxm_de_methods
+from crispyx.de.glm import build_design_matrix, fit_glm_deseq2, fit_two_group_deseq2, summarize_controls
 
 pydeseq2 = pytest.importorskip("pydeseq2")
 
@@ -157,7 +158,7 @@ def test_glm_with_a_covariate_matches_pydeseq2_given_the_same_size_factors(pydes
     min_disp), the trend fitted to the same gene-wise values, and the Wald
     statistics. The MAP and final dispersions differ by the trend those
     min_disp genes move (about 5 % here), which moves z by at most 0.05."""
-    from crispyx.glm import fit_dispersion_trend
+    from crispyx.de.glm import fit_dispersion_trend
 
     counts, labels, sf, batch = _screen(seed=2, batch_sd=0.3)
     dds, ref = _pydeseq2(counts, labels, sf, batch)
@@ -236,7 +237,7 @@ def test_nb_glm_test_matches_pydeseq2_given_the_same_size_factors(tmp_path, size
     median_tol, max_tol = _z_tolerances(covariates)
     import anndata as ad
 
-    from crispyx.de import _global_size_factors, nb_glm_test
+    from crispyx.de.methods import _global_size_factors, nb_glm_test
 
     rng = np.random.default_rng(1)
     counts, labels, _, batch = _screen(seed=1, n_pert=300, batch_sd=0.3 if covariates else 1e-12)
@@ -303,7 +304,7 @@ def test_perturbations_fitted_together_match_pydeseq2_with_one_factor(tmp_path, 
     from pydeseq2.dds import DeseqDataSet
     from pydeseq2.ds import DeseqStats
 
-    from crispyx.de import _global_size_factors, nb_glm_test
+    from crispyx.de.methods import _global_size_factors, nb_glm_test
 
     path, counts, labels, batch = _three_targets(tmp_path, covariates)
     result = nb_glm_test(path, perturbation_column="perturbation", control_label="ctrl",
@@ -334,7 +335,7 @@ def test_perturbations_are_fitted_in_groups_of_targets_per_fit(tmp_path):
     """targets_per_fit=2 on three perturbations, in the order given: KO1 and
     KO2 together, KO3 on its own -- the same fit as targets_per_fit=1 gives
     it."""
-    from crispyx.de import nb_glm_test
+    from crispyx.de.methods import nb_glm_test
 
     path, *_ = _three_targets(tmp_path, covariates=True)
     kw = dict(perturbation_column="perturbation", control_label="ctrl", covariates=["batch"], n_jobs=1,
@@ -350,7 +351,7 @@ def test_perturbations_are_fitted_in_groups_of_targets_per_fit(tmp_path):
     (dict(targets_per_fit=2, lfc_shrinkage_type="apeglm"), "shrink_lfc"),
 ])
 def test_targets_per_fit_is_validated(tmp_path, kwargs, match):
-    from crispyx.de import nb_glm_test
+    from crispyx.de.methods import nb_glm_test
 
     path, *_ = _three_targets(tmp_path, covariates=False)
     with pytest.raises(ValueError, match=match):
@@ -395,7 +396,7 @@ def test_prior_variance_has_its_floor_when_no_gene_is_above_the_dispersion_floor
 def test_a_sequential_fit_with_covariates_restores_the_numba_thread_count(tmp_path):
     import numba
 
-    from crispyx.de import nb_glm_test
+    from crispyx.de.methods import nb_glm_test
 
     path, *_ = _three_targets(tmp_path, covariates=True)
     before = numba.get_num_threads()
@@ -407,32 +408,30 @@ def test_a_sequential_fit_with_covariates_restores_the_numba_thread_count(tmp_pa
 def test_given_size_factors_follow_their_cells_into_the_sorted_copy(tmp_path, monkeypatch):
     """Size factors are given in the input's row order; when nb_glm_test sorts
     the input by perturbation first, each cell keeps its own."""
-    import crispyx.de as de
 
     path, counts, labels, _ = _three_targets(tmp_path, covariates=False)
     sf = np.random.default_rng(1).lognormal(0, 0.4, labels.size)
     kw = dict(perturbation_column="perturbation", control_label="ctrl", size_factors=sf, verbose=False)
-    unsorted = de.nb_glm_test(path, output_path=tmp_path / "unsorted.h5ad", **kw)
-    monkeypatch.setattr(de, "needs_sorting_for_nbglm", lambda *a, **k: True)
-    sorted_ = de.nb_glm_test(path, output_path=tmp_path / "sorted.h5ad", **kw)
+    unsorted = cxm_de_methods.nb_glm_test(path, output_path=tmp_path / "unsorted.h5ad", **kw)
+    monkeypatch.setattr(cxm_de_methods, "needs_sorting_for_nbglm", lambda *a, **k: True)
+    sorted_ = cxm_de_methods.nb_glm_test(path, output_path=tmp_path / "sorted.h5ad", **kw)
     assert (tmp_path / "screen_sorted.h5ad").exists()
     for name in ("KO1", "KO2", "KO3"):
         np.testing.assert_allclose(sorted_[name].statistic, unsorted[name].statistic, rtol=1e-8, equal_nan=True)
 
 
 def test_the_sorting_step_is_printed_and_the_copy_reused(tmp_path, monkeypatch, capsys):
-    import crispyx.de as de
 
     path, *_ = _three_targets(tmp_path, covariates=False)
-    monkeypatch.setattr(de, "needs_sorting_for_nbglm", lambda *a, **k: True)
+    monkeypatch.setattr(cxm_de_methods, "needs_sorting_for_nbglm", lambda *a, **k: True)
     kw = dict(perturbation_column="perturbation", control_label="ctrl", n_jobs=1)
-    de.nb_glm_test(path, output_path=tmp_path / "a.h5ad", **kw)
+    cxm_de_methods.nb_glm_test(path, output_path=tmp_path / "a.h5ad", **kw)
     out = capsys.readouterr().out
     assert "[cx] nb_glm_test: the cells of each perturbation are scattered through screen.h5ad" in out
     assert "[cx] sort_by_perturbation: Saving → " in out and "cells reordered into 4 contiguous groups" in out
-    de.nb_glm_test(path, output_path=tmp_path / "b.h5ad", **kw)
+    cxm_de_methods.nb_glm_test(path, output_path=tmp_path / "b.h5ad", **kw)
     assert "[cx] sort_by_perturbation: reusing the perturbation-sorted copy" in capsys.readouterr().out
-    de.nb_glm_test(path, output_path=tmp_path / "c.h5ad", verbose=False, **kw)
+    cxm_de_methods.nb_glm_test(path, output_path=tmp_path / "c.h5ad", verbose=False, **kw)
     assert "sort" not in capsys.readouterr().out
 
 
@@ -494,7 +493,7 @@ def test_gene_blocks_and_sparse_counts_do_not_change_the_fit(covariate):
 def test_apeglm_refits_on_threads_are_the_sequential_ones():
     """nb_glm_test refits a large fit's genes on threads (backend="threading"):
     each gene's refit is its own, so the result is that of one at a time."""
-    from crispyx.glm import shrink_lfc_apeglm
+    from crispyx.de.glm import shrink_lfc_apeglm
 
     counts, labels, sf = _screen(seed=4, n_genes=40)
     design = np.column_stack([np.ones(labels.size), (labels == "KO1").astype(float)])

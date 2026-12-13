@@ -17,8 +17,10 @@ except ModuleNotFoundError:  # pragma: no cover - executed when benchmarks unava
     DeseqStats = None
 
 
-from crispyx.glm import NBGLMBatchFitter, build_design_matrix
-from crispyx.de import nb_glm_test, shrink_lfc
+import crispyx.de.glm as cxm_de_glm
+import crispyx.de.methods as cxm_de_methods
+from crispyx.de.glm import NBGLMBatchFitter, build_design_matrix
+from crispyx.de.methods import nb_glm_test, shrink_lfc
 
 
 def _generate_nb_counts(rng, mu, alpha):
@@ -206,7 +208,7 @@ def test_shrink_lfc_matches_pydeseq2_lfcshrink(tmp_path):
     if DeseqDataSet is None or DeseqStats is None:
         pytest.skip("pydeseq2 is not installed")
     
-    from crispyx.de import shrink_lfc
+    from crispyx.de.methods import shrink_lfc
     
     rng = np.random.default_rng(20260102)
     n_cells = 200
@@ -406,7 +408,7 @@ def test_nb_glm_n_jobs_parallelization(tmp_path):
 
 def test_shrink_lfc_prior_scale_mode(tmp_path):
     """Test that prior_scale_mode options work."""
-    from crispyx.de import shrink_lfc
+    from crispyx.de.methods import shrink_lfc
     
     rng = np.random.default_rng(444)
     n_cells = 80
@@ -769,7 +771,7 @@ def test_step_halving_takes_the_first_improving_fraction_of_the_newton_step():
     ``2^-6`` rather than ``2^-3`` -- which stalls the gene and then reports it
     as converged because nothing moved.
     """
-    from crispyx._irls import EPS, ETA_MAX, Deviance, irls_weights
+    from crispyx.de.kernels import EPS, ETA_MAX, Deviance, irls_weights
 
     design, counts = _overshooting_gene()
     fitter = NBGLMBatchFitter(design, max_iter=1, tol=1e-9, min_mu=0.0)
@@ -815,7 +817,7 @@ def test_irls_never_commits_a_step_that_raises_the_deviance():
     fitter = NBGLMBatchFitter(design, max_iter=40, tol=1e-9, min_mu=0.0)
     start = np.zeros((3, n_genes))
 
-    from crispyx._irls import ETA_MAX, Deviance
+    from crispyx.de.kernels import ETA_MAX, Deviance
 
     deviance = Deviance(counts, "nb", alpha)
     eta = np.clip(design @ start, fitter._eta_min, ETA_MAX)
@@ -1077,7 +1079,7 @@ def test_nb_glm_finds_the_planted_effects(tmp_path):
 def test_apeglm_worker_count_fits_the_memory_budget(monkeypatch):
     import crispyx._core.budget as memory
     from crispyx._core.budget import _resolve_n_jobs
-    from crispyx.de import _apeglm_worker_count
+    from crispyx.de.methods import _apeglm_worker_count
 
     monkeypatch.setattr(memory, "_detected_available_bytes", lambda: 1e15)  # the budget decides
 
@@ -1094,7 +1096,6 @@ def test_shrink_lfc_full_caps_workers_by_memory_limit(tmp_path, monkeypatch):
     """memory_limit_gb reaches the apeGLM workers and does not change the result."""
     import shutil
 
-    import crispyx.de as de_mod
 
     rng = np.random.default_rng(444)
     labels = np.array(["control"] * 40 + ["g1"] * 20 + ["g2"] * 20)
@@ -1106,18 +1107,18 @@ def test_shrink_lfc_full_caps_workers_by_memory_limit(tmp_path, monkeypatch):
                          output_path=tmp_path / "mle.h5ad", verbose=False)
 
     seen = []
-    real = de_mod.shrink_lfc_apeglm
+    real = cxm_de_glm.shrink_lfc_apeglm
 
     def spy(*args, **kwargs):
         seen.append(kwargs["n_jobs"])
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(de_mod, "shrink_lfc_apeglm", spy)
+    monkeypatch.setattr(cxm_de_methods, "shrink_lfc_apeglm", spy)
     shrunk = {}
     for name, limit in [("tight", 1e-6), ("auto", None)]:
         copy = tmp_path / f"{name}.h5ad"
         shutil.copy(result.result_path, copy)
-        de_mod.shrink_lfc(copy, method="full", n_jobs=2, memory_limit_gb=limit, verbose=False)
+        cxm_de_methods.shrink_lfc(copy, method="full", n_jobs=2, memory_limit_gb=limit, verbose=False)
         shrunk[name] = ad.read_h5ad(copy).X
     assert seen[:2] == [1, 1]  # one call per perturbation under the tight budget
     assert all(n >= 1 for n in seen[2:])
@@ -1182,7 +1183,6 @@ def test_the_worker_limit_log_names_the_cap_that_binds(tmp_path, caplog, monkeyp
     """Six perturbations in fits of two on four cores: the three fits cap the
     workers, and a resumed run with nothing left to fit says so too rather
     than blaming memory."""
-    from crispyx import de
 
     path, _ = _dense_screen(tmp_path / "counts.h5ad", ["ctrl"] * 40 + [f"KO{k}" for k in range(6) for _ in range(12)])
     kw = {**_NB_KW, "n_jobs": 4, "targets_per_fit": 2, "output_path": tmp_path / "de.h5ad"}
@@ -1192,7 +1192,7 @@ def test_the_worker_limit_log_names_the_cap_that_binds(tmp_path, caplog, monkeyp
         raise RuntimeError("killed while finishing")
 
     with monkeypatch.context() as m:
-        m.setattr(de, "write_stamp", failing_stamp)
+        m.setattr(cxm_de_methods, "write_stamp", failing_stamp)
         with pytest.raises(RuntimeError):
             nb_glm_test(path, **kw)
     assert "4 -> 3 workers (reason: perturbation_count" in caplog.text
@@ -1210,7 +1210,7 @@ def test_build_design_matrix_drops_levels_absent_from_the_subset():
 
 
 def test_check_full_rank_names_each_column_spanned_by_earlier_ones():
-    from crispyx.glm import check_full_rank
+    from crispyx.de.glm import check_full_rank
 
     rng = np.random.default_rng(0)
     a, b = rng.normal(size=(2, 50))

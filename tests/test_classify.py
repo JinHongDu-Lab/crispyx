@@ -16,9 +16,10 @@ from scipy import optimize
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
+import crispyx.classify as cxm_classify
+import crispyx.de.logistic as cxm_de_logistic
 import crispyx as cx
-from crispyx import classify
-from crispyx._kernels import _logistic_loss_grad
+from crispyx.de.logistic import _logistic_loss_grad
 
 # Fits cut short on purpose warn that they did not converge.
 pytestmark = pytest.mark.filterwarnings("ignore:tl.celltypist. L-BFGS stopped:UserWarning")
@@ -112,10 +113,10 @@ def test_objective_gradient_matches_finite_differences(multinomial):
     X = adata.X.tocsr()
     sd = np.asarray(X.toarray().std(axis=0)) + 0.5
     mean = np.asarray(X.mean(axis=0)).ravel()
-    rows = classify._Rows(X.indptr.astype(np.int64), False, None)
+    rows = cxm_de_logistic._Rows(X.indptr.astype(np.int64), False, None)
     rows.data[:], rows.indices[:] = X.data, X.indices
     y = adata.obs["cell_type"].cat.codes.to_numpy().astype(np.int64)
-    evaluate = classify._objective(rows, y, np.linspace(0.5, 1.5, 200), mean, sd, 1.0, multinomial, 2)
+    evaluate = cxm_de_logistic._objective(rows, y, np.linspace(0.5, 1.5, 200), mean, sd, 1.0, multinomial, 2)
 
     def f(theta):
         terms, grad_W, grad_c = evaluate(theta[:N_GENES * 4].reshape(N_GENES, 4), theta[N_GENES * 4:])
@@ -234,8 +235,8 @@ def test_out_of_core_fit_equals_in_memory(reference_path, monkeypatch, tmp_path)
     scratch.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     in_memory = _train(reference_path)
-    monkeypatch.setattr(classify, "_BUDGET_FRACTION", 0.0)
-    monkeypatch.setattr(classify, "_SCRATCH_BLOCK_BYTES", 8 * 4000)
+    monkeypatch.setattr(cxm_de_logistic, "_BUDGET_FRACTION", 0.0)
+    monkeypatch.setattr(cxm_de_logistic, "_SCRATCH_BLOCK_BYTES", 8 * 4000)
     on_disk = _train(reference_path)
     np.testing.assert_allclose(on_disk.coef_, in_memory.coef_, atol=1e-7)
     assert list(scratch.iterdir()) == []
@@ -243,7 +244,7 @@ def test_out_of_core_fit_equals_in_memory(reference_path, monkeypatch, tmp_path)
     def fail(*args, **kwargs):
         raise RuntimeError("killed")
 
-    monkeypatch.setattr(classify, "_fit", fail)
+    monkeypatch.setattr(cxm_de_logistic, "_fit", fail)
     with pytest.raises(RuntimeError):
         _train(reference_path)
     assert list(scratch.iterdir()) == []
@@ -256,13 +257,13 @@ def test_not_converged_warns(reference_path):
 
 
 def test_default_max_iter_is_celltypists():
-    assert [classify._default_max_iter(n) for n in (49_999, 50_000, 499_999, 500_000)] == [1000, 500, 500, 200]
+    assert [cxm_de_logistic._default_max_iter(n) for n in (49_999, 50_000, 499_999, 500_000)] == [1000, 500, 500, 200]
 
 
 def test_save_and_load_round_trip(reference_path, tmp_path):
     model = _train(reference_path, max_iter=20)
     model.save(tmp_path / "model.npz")
-    loaded = classify.LogisticClassifier.load(tmp_path / "model.npz")
+    loaded = cxm_de_logistic.LogisticClassifier.load(tmp_path / "model.npz")
     adata = ad.read_h5ad(reference_path)
     np.testing.assert_array_equal(loaded.predict_proba(adata.X, adata.var_names),
                                   model.predict_proba(adata.X, adata.var_names))
@@ -375,7 +376,7 @@ def test_majority_voting_over_clusters_the_graph(reference_path):
 
 def test_over_clustering_resolution_is_celltypists():
     sizes = (4_999, 5_000, 19_999, 39_999, 99_999, 199_999, 200_000)
-    assert [classify._over_clustering_resolution(n) for n in sizes] == [5, 10, 10, 15, 20, 25, 30]
+    assert [cxm_classify._over_clustering_resolution(n) for n in sizes] == [5, 10, 10, 15, 20, 25, 30]
 
 
 # --- hierarchy ----------------------------------------------------------------
@@ -415,7 +416,7 @@ def tree():
 
 def test_hierarchy_from_label_columns(tree):
     adata, model = tree
-    assert isinstance(model, classify.HierarchicalClassifier)
+    assert isinstance(model, cxm_classify.HierarchicalClassifier)
     assert sorted(model.children) == ["a", "b", "b2", "c"]
     assert model.levels == {"a": 3, "b": 2, "b2": 3, "c": 2}
     np.testing.assert_array_equal(model.classes, LEAVES)
@@ -456,7 +457,7 @@ def test_hierarchy_nodes_equal_models_trained_on_their_cells(tree):
                              max_iter=10000, verbose=False)
     np.testing.assert_array_equal(model.children["c"].coef_, alone.coef_)
     np.testing.assert_array_equal(model.children["c"].mean, alone.mean)
-    composed = classify.HierarchicalClassifier(model.root, {**model.children, "c": alone}, model.levels)
+    composed = cxm_classify.HierarchicalClassifier(model.root, {**model.children, "c": alone}, model.levels)
     np.testing.assert_array_equal(composed.predict_proba(adata.X, adata.var_names),
                                   model.predict_proba(adata.X, adata.var_names))
 
@@ -520,16 +521,16 @@ def test_hierarchy_reads_each_models_genes_by_name(tree):
 def test_hierarchy_save_load_and_file_annotation(tree, tmp_path):
     adata, model = tree
     model.save(tmp_path / "tree.npz")
-    loaded = classify.HierarchicalClassifier.load(tmp_path / "tree.npz")
+    loaded = cxm_classify.HierarchicalClassifier.load(tmp_path / "tree.npz")
     np.testing.assert_array_equal(loaded.predict_proba(adata.X, adata.var_names),
                                   model.predict_proba(adata.X, adata.var_names))
     assert loaded.levels == model.levels
     with pytest.raises(ValueError, match="HierarchicalClassifier.load"):
-        classify.LogisticClassifier.load(tmp_path / "tree.npz")
+        cxm_de_logistic.LogisticClassifier.load(tmp_path / "tree.npz")
     path = tmp_path / "query.h5ad"
     adata.write(path)
     assert isinstance(cx.tl.celltypist(path, tmp_path / "tree.npz", prefix="h_", verbose=False),
-                      classify.HierarchicalClassifier)
+                      cxm_classify.HierarchicalClassifier)
     out = ad.read_h5ad(path)
     expected = adata.copy()
     cx.tl.celltypist(expected, model, prefix="h_", verbose=False)
@@ -540,7 +541,7 @@ def test_hierarchy_save_load_and_file_annotation(tree, tmp_path):
 
 def test_hierarchy_rejects_what_is_not_a_tree(tree):
     adata, model = tree
-    H = classify.HierarchicalClassifier
+    H = cxm_classify.HierarchicalClassifier
     flat = cx.tl.celltypist(None, reference=adata, labels="level2", max_iter=50, verbose=False)  # one-vs-rest
     with pytest.raises(ValueError, match="multinomial"):
         H(flat, {})
@@ -578,8 +579,9 @@ def test_hierarchy_looks_past_a_level_without_labels(tree):
 
 def test_hierarchy_reads_only_the_obs_of_the_reference(tree, monkeypatch):
     adata, _ = tree
-    reads, expression = [], classify._expression
-    monkeypatch.setattr(classify, "_expression", lambda *a, **k: reads.append(1) or expression(*a, **k))
+    reads, expression = [], cxm_de_logistic._expression
+    for _module in (cxm_classify, cxm_de_logistic):
+        monkeypatch.setattr(_module, "_expression", lambda *a, **k: reads.append(1) or expression(*a, **k))
     model = _train_tree(adata, max_iter=50)
     assert len(reads) == sum(m.classes.size > 1 for _, m in model.models())  # one per trained model
 
@@ -595,8 +597,8 @@ def test_training_runs_on_n_jobs_threads_in_every_thread(reference_path, monkeyp
 
     if numba.config.NUMBA_NUM_THREADS < 3:
         pytest.skip("needs three numba threads")
-    seen, kernel = [], classify._logistic_loss_grad
-    monkeypatch.setattr(classify, "_logistic_loss_grad", lambda *a: seen.append(numba.get_num_threads()) or kernel(*a))
+    seen, kernel = [], cxm_de_logistic._logistic_loss_grad
+    monkeypatch.setattr(cxm_de_logistic, "_logistic_loss_grad", lambda *a: seen.append(numba.get_num_threads()) or kernel(*a))
     _train(reference_path, max_iter=5, n_jobs=2, multi_class=multi_class)
     assert seen and set(seen) == {2}
 
@@ -659,12 +661,12 @@ def test_a_model_saved_under_any_name_loads_from_it(reference_path, tree, tmp_pa
     model = _train(reference_path, max_iter=20)
     model.save(tmp_path / "model")
     assert not (tmp_path / "model.npz").exists()
-    np.testing.assert_array_equal(classify.LogisticClassifier.load(tmp_path / "model").coef_, model.coef_)
+    np.testing.assert_array_equal(cxm_de_logistic.LogisticClassifier.load(tmp_path / "model").coef_, model.coef_)
     _, hierarchy = tree
     hierarchy.save(tmp_path / "tree")
     query = ad.read_h5ad(reference_path)
     query.obs = pd.DataFrame(index=query.obs_names)
-    assert isinstance(cx.tl.celltypist(query, tmp_path / "tree", verbose=False), classify.HierarchicalClassifier)
+    assert isinstance(cx.tl.celltypist(query, tmp_path / "tree", verbose=False), cxm_classify.HierarchicalClassifier)
 
 
 # --- second review ------------------------------------------------------------
@@ -716,7 +718,7 @@ def test_a_gene_whose_squares_underflow_trains_as_dropped(reference_path):
 
 
 def test_fewer_threads_for_memory_warns(reference_path, monkeypatch):
-    monkeypatch.setattr(classify, "_BUFFER_FRACTION", 1e-12)
+    monkeypatch.setattr(cxm_de_logistic, "_BUFFER_FRACTION", 1e-12)
     with pytest.warns(UserWarning, match="training on 1 of 2 threads"):
         _train(reference_path, max_iter=5, n_jobs=2)
 
@@ -741,7 +743,7 @@ def test_query_checks_run_before_training(reference_path, monkeypatch):
     def no_training(*args, **kwargs):
         raise AssertionError("trained before the query was checked")
 
-    monkeypatch.setattr(classify, "_train", no_training)
+    monkeypatch.setattr(cxm_classify, "_train", no_training)
     query = ad.read_h5ad(reference_path)
     with pytest.raises(ValueError, match="neighbour graph"):
         cx.tl.celltypist(query, reference=reference_path, labels="cell_type", majority_voting=True, verbose=False)
@@ -754,7 +756,7 @@ def test_query_checks_run_before_training(reference_path, monkeypatch):
 def test_label_columns_as_an_index_and_a_misspelt_one(tree):
     adata, _ = tree
     again = _train_tree(adata, labels=pd.Index(["level1", "level2", "level3"]), max_iter=5)
-    assert isinstance(again, classify.HierarchicalClassifier)
+    assert isinstance(again, cxm_classify.HierarchicalClassifier)
     with pytest.raises(ValueError, match=r"not columns: \['levl2'\]"):
         _train_tree(adata, labels=["level1", "levl2"], max_iter=5)
 
@@ -830,7 +832,7 @@ def test_a_per_cell_list_of_column_names_is_labels(reference_path):
     for kind in CLASSES:
         adata.obs[kind] = adata.obs["cell_type"] == kind  # indicator columns named as the types
     model = cx.tl.celltypist(None, reference=adata, labels=list(adata.obs["cell_type"]), max_iter=20, verbose=False)
-    assert isinstance(model, classify.LogisticClassifier)
+    assert isinstance(model, cxm_de_logistic.LogisticClassifier)
     np.testing.assert_array_equal(model.classes, CLASSES)
 
 
@@ -897,7 +899,7 @@ def test_signed_expression_warns_that_zeros_escape_the_cap(reference_path):
 def test_hierarchy_errors_print_plain_names(tree):
     _, model = tree
     with pytest.raises(ValueError, match=r"class 'a1' is in the models of \['a', 'c'\]"):
-        classify.HierarchicalClassifier(model.root, {**model.children, "c": model.children["a"]})
+        cxm_classify.HierarchicalClassifier(model.root, {**model.children, "c": model.children["a"]})
 
 
 # --- additions before 0.2.17 --------------------------------------------------
@@ -941,7 +943,7 @@ def test_elastic_net_is_scikit_learns(reference_path, multi_class):
     np.testing.assert_allclose(model.coef_, ref, atol=2e-4)
     assert ((model.coef_ == 0) == (np.abs(ref) < 1e-8)).mean() > 0.97  # the lasso's zeros, exactly
     assert model.l1_ratio == 0.7
-    assert classify.LogisticClassifier.load(_saved(model)).l1_ratio == 0.7
+    assert cxm_de_logistic.LogisticClassifier.load(_saved(model)).l1_ratio == 0.7
 
 
 def _saved(model):
@@ -1020,7 +1022,7 @@ def test_celltypist_pkl_is_read_without_running_it(reference_path, tmp_path):
     path = tmp_path / "model.pkl"
     with open(path, "wb") as fh:
         pickle.dump({"Model": clf, "Scaler_": scaler, "description": {"details": "test"}}, fh)
-    model = classify.LogisticClassifier.from_celltypist(path)
+    model = cxm_de_logistic.LogisticClassifier.from_celltypist(path)
     assert list(model.classes) == list(clf.classes_) and list(model.genes) == list(adata.var_names)
     np.testing.assert_allclose(model.decision_function(adata.X, adata.var_names), clf.decision_function(Z),
                                atol=1e-10)
@@ -1039,7 +1041,7 @@ def test_celltypist_pkl_is_read_without_running_it(reference_path, tmp_path):
     with open(bad, "wb") as fh:
         pickle.dump({"Model": Payload(), "Scaler_": scaler}, fh)
     with pytest.raises(pickle.UnpicklingError, match="builtins.exec"):
-        classify.LogisticClassifier.from_celltypist(bad)
+        cxm_de_logistic.LogisticClassifier.from_celltypist(bad)
     with pytest.raises(pickle.UnpicklingError):
         cx.tl.celltypist(adata.copy(), bad, verbose=False)
     assert not marker.exists()

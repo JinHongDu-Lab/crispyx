@@ -23,7 +23,7 @@ from scipy.stats import rankdata
 import anndata as ad
 import scanpy as sc
 
-from crispyx.de import wilcoxon_test
+from crispyx.de.methods import wilcoxon_test
 
 
 # ---------------------------------------------------------------------------

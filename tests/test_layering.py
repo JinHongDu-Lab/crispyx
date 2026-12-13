@@ -9,16 +9,14 @@ PKG = Path(__file__).resolve().parents[1] / "src" / "crispyx"
 
 # Lowest first. A module is placed by its longest matching prefix.
 LAYERS = [
-    ["_version", "profiling", "_core", "_irls", "_kernels"],
+    ["_version", "profiling", "_core"],
     ["io"],
-    ["_statistics", "_size_factors", "glm", "de"],
+    ["de"],
     ["preprocessing", "qc", "hvg", "dimred", "sample", "pseudobulk", "residual", "batch", "score", "programs", "_nmf",
      "cnv", "classify"],
     ["plotting"],
     ["_namespaces", "_preflight", ""],
 ]
-# (importer, imported): upward edges still to remove
-EXCEPTIONS = {("de", "classify")}
 
 
 def _module(path: Path) -> str:
@@ -61,6 +59,6 @@ def test_every_import_goes_down_or_sideways():
         rank, prefix = _layer(module)
         for line, target in _imports(path, module):
             target_rank, target_prefix = _layer(target)
-            if target_rank > rank and (prefix, target_prefix) not in EXCEPTIONS:
+            if target_rank > rank:
                 upward.append(f"{path.relative_to(PKG)}:{line} imports {target} (layer {target_rank} > {rank})")
     assert not upward, "\n".join(upward)

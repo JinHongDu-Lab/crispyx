@@ -4,36 +4,35 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Sequence, Literal
+from typing import Literal, Sequence
 
 import numpy as np
 import scipy.sparse as sp
 from joblib import Parallel, delayed
 from numpy.typing import ArrayLike
 from scipy.linalg import qr as scipy_qr
-from scipy.optimize import minimize, brentq
+from scipy.optimize import brentq, minimize
 from scipy.special import polygamma
 
-# Import Numba kernels from separate module
-from ._kernels import (
-    _DEVIANCE_OFFSET,
-    gammaln_nb,
-    _nb_loglik_grid_numba,
-    _nb_map_grid_search_with_refinement_numba,
-    _irls_batch_numba,
-    _accumulate_control_summary,
-    _two_group_dispersions,
-    _two_group_lfc,
-    _structured_nb_irls,
-)
+from .._core.budget import _estimate_gene_batch_size_fitter
 
-from ._irls import (
+# Import Numba kernels from separate module
+from .kernels import (
+    _DEVIANCE_OFFSET,
     EPS,
     ETA_MAX,
     PIVOT_FLOOR,
     Deviance,
     OneHotGroups,
+    _accumulate_control_summary,
+    _irls_batch_numba,
+    _nb_loglik_grid_numba,
+    _nb_map_grid_search_with_refinement_numba,
+    _structured_nb_irls,
+    _two_group_dispersions,
+    _two_group_lfc,
     eta_floor,
+    gammaln_nb,
     gram_batched,
     irls_weights,
     precondition_columns,
@@ -42,7 +41,6 @@ from ._irls import (
     schur_variances,
     solve_spd_2x2,
 )
-from ._core.budget import _estimate_gene_batch_size_fitter
 
 logger = logging.getLogger(__name__)
 
@@ -2992,7 +2990,7 @@ def map_moment_dispersion(
     around ``alpha`` with the delta-method variance of a moment estimate
     (in the sample variance and the sample mean, with the NB kurtosis); the prior
     is DESeq2's, log-normal around ``trend`` (from
-    :func:`median_scaled_trend` in :func:`~crispyx.de.nb_offset_test`), with variance the robust
+    :func:`median_scaled_trend` in :func:`~crispyx.de.methods.nb_offset_test`), with variance the robust
     variance of the log residuals of genes above 1e-6 less
     their median sampling variance on the log scale at the trend (the
     analogue of DESeq2's ``trigamma((n - p) / 2)``), at least 0.25. A gene

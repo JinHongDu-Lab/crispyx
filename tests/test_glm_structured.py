@@ -18,8 +18,8 @@ import pytest
 import scipy.sparse as sps
 import statsmodels.api as sm
 
-from crispyx._irls import OneHotGroups, schur_solve, schur_variances
-from crispyx.glm import (
+from crispyx.de.kernels import OneHotGroups, schur_solve, schur_variances
+from crispyx.de.glm import (
     NBGLMBatchFitter,
     StructuredGLMBatchFitter,
     detect_onehot_block,
@@ -120,7 +120,7 @@ def test_schur_solve_equals_a_dense_per_gene_solve():
     working = rng.normal(size=(n, p))
 
     block = OneHotGroups(groups)
-    from crispyx._irls import gram_batched
+    from crispyx.de.kernels import gram_batched
 
     ridge, ridge_group = 1e-6, 1e-4
     gram = gram_batched(design, weights, ridge=ridge)
@@ -151,7 +151,7 @@ def test_schur_variances_equal_the_dense_inverse_diagonal():
     design = rng.normal(size=(n, n_features))
     weights = rng.random((n, p)) + 0.05
 
-    from crispyx._irls import gram_batched
+    from crispyx.de.kernels import gram_batched
 
     block = OneHotGroups(groups)
     ridge, ridge_group = 1e-6, 1e-4
@@ -444,7 +444,7 @@ def test_estimated_dispersion_matches_the_dense_fitter(dispersion_method):
 
 def test_auto_routes_to_structured_and_matches_the_dense_fitter():
     """The adapter returns dense-equivalent results in the original column order."""
-    from crispyx.glm import fit_nb_glm_batch_auto
+    from crispyx.de.glm import fit_nb_glm_batch_auto
 
     counts, design, groups, _, offset, _ = make_screen(seed=16, p=40, n_groups=12)
     full = dense_design(design, groups)
@@ -468,7 +468,7 @@ def test_auto_routes_to_structured_and_matches_the_dense_fitter():
 
 def test_auto_keeps_the_dense_path_when_groups_do_not_outnumber_covariates():
     """Routing is on the measured advantage, not on a block merely existing."""
-    from crispyx.glm import fit_nb_glm_batch_auto
+    from crispyx.de.glm import fit_nb_glm_batch_auto
 
     counts, design, groups, _, offset, _ = make_screen(
         seed=17, p=20, n_groups=3, n_covariates=6
@@ -485,7 +485,7 @@ def test_auto_keeps_the_dense_path_when_groups_do_not_outnumber_covariates():
 
 def test_auto_protects_the_column_under_test_from_the_group_block():
     """A protected column keeps its unclipped coefficient."""
-    from crispyx.glm import fit_nb_glm_batch_auto
+    from crispyx.de.glm import fit_nb_glm_batch_auto
 
     counts, design, groups, labels, offset, _ = make_screen(seed=18, p=12, n_groups=10)
     n = counts.shape[0]
@@ -501,7 +501,7 @@ def test_auto_protects_the_column_under_test_from_the_group_block():
 
 
 def test_auto_respects_min_total_count():
-    from crispyx.glm import fit_nb_glm_batch_auto
+    from crispyx.de.glm import fit_nb_glm_batch_auto
 
     counts, design, groups, _, offset, _ = make_screen(seed=19, p=10, n_groups=12)
     counts[:, 0] = 0.0
@@ -557,8 +557,8 @@ def test_nb_glm_test_with_many_batches_routes_structured_and_agrees(tmp_path, mo
     produces must match the dense path within the dispersion heuristic's own
     spread.
     """
-    from crispyx.de import nb_glm_test
-    import crispyx.glm as glm_module
+    from crispyx.de.methods import nb_glm_test
+    import crispyx.de.glm as glm_module
 
     path = _screen_anndata(tmp_path, n_batches=20)
 
@@ -732,8 +732,8 @@ def test_cox_reid_search_through_the_onehot_block_matches_the_full_design(empty_
     """The MAP dispersion search takes log det(XᵀWX) through the Schur
     complement of the design's one-hot block; it must find what the full
     factorisation finds, including a level with no cells (XᵀWX singular)."""
-    from crispyx._kernels import _nb_map_grid_search_with_refinement_numba as grid
-    from crispyx.glm import _design_csr
+    from crispyx.de.kernels import _nb_map_grid_search_with_refinement_numba as grid
+    from crispyx.de.glm import _design_csr
 
     rng = np.random.default_rng(0)
     n, n_genes, n_levels = 3000, 24, 40

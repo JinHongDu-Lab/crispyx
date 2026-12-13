@@ -29,7 +29,6 @@ from ._core.budget import (
 )
 from ._core.checkpoint import _create_progress_context
 from ._core.budget import estimate_bytes, warn_if_disk_space_low
-from ._kernels import _dominant_guide_csr
 from .io.backed import (
     accepts_in_memory,
     AnnData,
@@ -62,6 +61,13 @@ from .io.h5 import (
     write_var_columns,
 )
 from .io.subset import write_filtered_subset, filtered_sorting_metadata, perturbation_sort_order, sorting_metadata
+
+
+
+
+
+import numba as nb
+
 
 
 
@@ -2373,7 +2379,7 @@ def compare_controls(
     Screens with a low assignment rate often pool unassigned cells into the
     controls (Feng *et al.* 2026, *Cell Genomics*, used every unassigned cell).
     That is sound only if unassigned cells are expressed like non-targeting
-    ones. Each control guide is tested with :func:`crispyx.de.nb_glm_test`
+    ones. Each control guide is tested with :func:`crispyx.de.methods.nb_glm_test`
     twice: against the ``reference`` cells (the unassigned ones), and against
     the other control guides. The second comparison is the yardstick: two
     pools of genuine controls also differ, through guide-to-guide
@@ -2409,7 +2415,7 @@ def compare_controls(
     verbose
         Print progress.
     **nb_glm_kwargs
-        Passed to every :func:`~crispyx.de.nb_glm_test` call (e.g. ``n_jobs``,
+        Passed to every :func:`~crispyx.de.methods.nb_glm_test` call (e.g. ``n_jobs``,
         ``memory_limit_gb``, ``covariates``).
 
     Returns
@@ -2421,7 +2427,7 @@ def compare_controls(
         percentage of tested genes with \\|z\\| > 3 (0.27 % for a calibrated
         null). The table is also written to ``work_dir/compare_controls.csv``.
     """
-    from .de import nb_glm_test
+    from .de.methods import nb_glm_test
 
     owned = {"perturbation_column", "groupby", "control_label", "perturbations", "output_path", "force"}
     if clash := sorted(owned & nb_glm_kwargs.keys()):
@@ -2579,7 +2585,7 @@ def control_guide_correlation(
 
 
 def _guide_calls(block, *, min_umi: int, min_ratio: float) -> np.ndarray:
-    """:func:`~crispyx._kernels._dominant_guide_csr` of a dense or sparse
+    """:func:`~crispyx.qc._dominant_guide_csr` of a dense or sparse
     cells x guides block, its duplicate entries summed first (on a copy) as
     the dense matrix would hold them."""
     csr = _ensure_csr(block)
@@ -3169,3 +3175,36 @@ def calculate_adaptive_qc_thresholds(
     )
     
     return thresholds
+
+
+
+
+# =============================================================================
+# Guide assignment
+# =============================================================================
+
+
+@nb.njit(cache=True, nogil=True)
+def _dominant_guide_csr(indptr, indices, data, min_umi, min_ratio):
+    """Column of the dominant guide in each row of a cells x guides CSR
+    matrix in canonical format (no duplicate entries), or -1 where none
+    dominates: the top value is at least ``min_umi``, at least ``min_ratio``
+    times the runner-up and above it. A row's runner-up is 0 when it has
+    fewer than two non-zeros, as in the dense matrix."""
+    n = indptr.size - 1
+    out = np.full(n, -1, dtype=np.int64)
+    for i in range(n):
+        top = 0.0
+        second = 0.0
+        col = -1
+        for k in range(indptr[i], indptr[i + 1]):
+            value = float(data[k])
+            if value > top:
+                second = top
+                top = value
+                col = indices[k]
+            elif value > second:
+                second = value
+        if col >= 0 and top >= min_umi and top >= min_ratio * second and top > second:
+            out[i] = col
+    return out

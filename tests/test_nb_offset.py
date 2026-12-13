@@ -11,9 +11,11 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx.de.methods as cxm_de_methods
+import crispyx.io.backed as cxm_io_backed
 import crispyx.io.subset as cxm_io_subset
 import crispyx as cx
-from crispyx.de import _offset_baseline
+from crispyx.de.methods import _offset_baseline
 
 NO_FILTERS = dict(min_pct_ctrl=0, min_pct_pert=0, min_mean_ctrl=0, min_mean_pert=0, min_total_count=0)
 
@@ -131,10 +133,9 @@ def test_a_csc_file_is_warned_about(tmp_path):
 
 
 def test_the_sorting_step_is_printed(tmp_path, monkeypatch, capsys):
-    import crispyx.de as de
 
     _screen(tmp_path / "s.h5ad", n_ctrl=300, n_pert=3)
-    monkeypatch.setattr(de, "needs_sorting_for_nbglm", lambda *a, **k: True)
+    monkeypatch.setattr(cxm_de_methods, "needs_sorting_for_nbglm", lambda *a, **k: True)
     cx.tl.nb_offset_test(tmp_path / "s.h5ad", perturbation_column="perturbation", control_label="control",
                          strata="stratum", output_path=tmp_path / "off.h5ad", **NO_FILTERS)
     out = capsys.readouterr().out
@@ -351,13 +352,12 @@ class _RecordingBacked:
 def test_a_sorted_input_is_read_one_slice_per_group(tmp_path, monkeypatch):
     """A slice of a backed CSR matrix is one read of its data and indices;
     an index array is reads per row, minutes over a million cells."""
-    import crispyx.de as de
 
     _screen(tmp_path / "s.h5ad", n_ctrl=300, n_pert=3)
-    monkeypatch.setattr(de, "needs_sorting_for_nbglm", lambda *a, **k: True)
+    monkeypatch.setattr(cxm_de_methods, "needs_sorting_for_nbglm", lambda *a, **k: True)
     keys: list = []
-    real_read_backed = de.read_backed
-    monkeypatch.setattr(de, "read_backed", lambda path, *a, **k: _RecordingBacked(real_read_backed(path, *a, **k), keys))
+    real_read_backed = cxm_io_backed.read_backed
+    monkeypatch.setattr(cxm_de_methods, "read_backed", lambda path, *a, **k: _RecordingBacked(real_read_backed(path, *a, **k), keys))
     result = _run(tmp_path / "s.h5ad", tmp_path / "off.h5ad", strata="stratum", **NO_FILTERS)
     assert (tmp_path / "s_sorted.h5ad").exists() and np.isfinite(result.X).any()
     rows = [key[0] if isinstance(key, tuple) else key for key in keys]
@@ -370,16 +370,15 @@ def test_a_sorted_input_is_read_one_slice_per_group(tmp_path, monkeypatch):
 def test_the_cell_block_is_shared_between_the_threads(tmp_path, monkeypatch):
     """Every thread fits a block at once, so a thread's block is its share
     of the tenth of the budget, not the whole tenth n_threads times over."""
-    import crispyx.de as de
     _screen(tmp_path / "s.h5ad", n_ctrl=200, n_pert=2, n_genes=60)
     seen: list[int] = []
-    real = de._fit_offset_group
+    real = cxm_de_methods._fit_offset_group
 
     def recording(*args, block_cells, **kwargs):
         seen.append(block_cells)
         return real(*args, block_cells=block_cells, **kwargs)
 
-    monkeypatch.setattr(de, "_fit_offset_group", recording)
+    monkeypatch.setattr(cxm_de_methods, "_fit_offset_group", recording)
     budget_gb = 60 * 8 * 5 * 4096 * 10 / 1e9  # a tenth of it holds 4096 cells of 60 genes in five arrays
     _run(tmp_path / "s.h5ad", tmp_path / "one.h5ad", memory_limit_gb=budget_gb, n_jobs=1, **NO_FILTERS)
     _run(tmp_path / "s.h5ad", tmp_path / "four.h5ad", memory_limit_gb=budget_gb, n_jobs=4, **NO_FILTERS)
@@ -532,7 +531,7 @@ def test_the_trend_is_rescaled_to_the_median_of_the_estimates():
     the scale little, a panel of a few hundred genes (one bin) keeps the
     trend's rise toward low means, and bins mostly at the floor are left
     out rather than pulling the trend to it."""
-    from crispyx.glm import median_scaled_trend
+    from crispyx.de.glm import median_scaled_trend
 
     rng = np.random.default_rng(5)
     means = np.exp(rng.uniform(np.log(0.5), np.log(50), 4000))
@@ -559,7 +558,7 @@ def test_the_moment_estimate_variance_matches_simulation():
     """The MAP's likelihood width: the delta-method variance in the sample
     variance and the sample mean (without the mean's share it was about
     twice too large near one count per cell)."""
-    from crispyx.glm import _moment_variance
+    from crispyx.de.glm import _moment_variance
 
     rng = np.random.default_rng(6)
     n, n_genes = 500, 4000

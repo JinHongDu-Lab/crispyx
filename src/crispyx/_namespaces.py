@@ -14,11 +14,11 @@ from ._core.grouping import REST, resolve_group_reference_aliases
 from ._preflight import estimate_disk_usage
 from .batch import BatchReducer, batch_process
 from .io.backed import AnnData, resolve_data_path
-from .de import compute_overlap
+from .de.overlap import compute_overlap
 from .io.convert import convert_to_csc, convert_to_csr
 from .io.subset import concat_h5ad
 from .preprocessing.normalize import downsample_counts, recover_counts, collapse_genes, normalize_total_log1p
-from .de import (
+from .de.methods import (
     RankGenesGroupsResult,
     nb_glm_test,
     nb_offset_test,
@@ -1253,7 +1253,7 @@ class _ToolsNamespace:
                 raise TypeError(
                     "Unexpected keyword arguments for logreg method: %s" % ", ".join(sorted(unexpected))
                 )
-            from .de import logreg_test
+            from .de.methods import logreg_test
 
             result = logreg_test(data, **base_kwargs, **{key: kwargs[key] for key in allowed if key in kwargs})
             if result.result is None:
@@ -1269,7 +1269,7 @@ class _ToolsNamespace:
         """Negative binomial test of each perturbation on its own cells, with
         the controls as a fixed per-stratum baseline.
 
-        See :func:`crispyx.de.nb_offset_test`.
+        See :func:`crispyx.de.methods.nb_offset_test`.
         """
         return nb_offset_test(data, **kwargs)
 
@@ -1277,7 +1277,7 @@ class _ToolsNamespace:
                           centre="zero", n_cells=None):
         """apeGLM shrinkage of fold changes given as arrays, exactly.
 
-        See :func:`crispyx.de.shrink_lfc_arrays`.
+        See :func:`crispyx.de.methods.shrink_lfc_arrays`.
         """
         return shrink_lfc_arrays(lfc, se, prior_scale=prior_scale, exclude=exclude, floor=floor,
                                  centre=centre, n_cells=n_cells)
@@ -1326,7 +1326,7 @@ class _ToolsNamespace:
         memory_limit_gb
             Optional memory budget in GB. None auto-detects via psutil.
         exclude, floor, centre, n_cells
-            As in :func:`crispyx.de.shrink_lfc` (``method="stats"`` only).
+            As in :func:`crispyx.de.methods.shrink_lfc` (``method="stats"`` only).
 
         Returns
         -------

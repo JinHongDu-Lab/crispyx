@@ -12,7 +12,7 @@ import scanpy as sc
 import pytest
 
 import crispyx as cx
-from crispyx._statistics import _low_expr_in_both_mask, _nonestimable_glm_mask
+from crispyx.de.statistics import _low_expr_in_both_mask, _nonestimable_glm_mask
 
 # ---------------------------------------------------------------------------
 # _low_expr_in_both_mask: a gene is dropped only when BOTH arms are low, and an
@@ -259,7 +259,7 @@ def test_nb_glm_does_not_estimate_effects_for_one_sided_pairs(tmp_path):
     with no counts anywhere already are.
     """
     path, names = _separation_adata(tmp_path)
-    from crispyx.de import nb_glm_test
+    from crispyx.de.methods import nb_glm_test
 
     res = nb_glm_test(
         path, perturbation_column="perturbation", control_label="control",
@@ -285,7 +285,7 @@ def test_nb_glm_does_not_estimate_effects_for_one_sided_pairs(tmp_path):
 def test_excluded_pairs_keep_their_expression_evidence(tmp_path):
     """Untested is not the same as unremarkable: pts must still show it."""
     path, names = _separation_adata(tmp_path)
-    from crispyx.de import nb_glm_test
+    from crispyx.de.methods import nb_glm_test
 
     res = nb_glm_test(
         path, perturbation_column="perturbation", control_label="control",
@@ -313,7 +313,7 @@ def test_excluded_pairs_keep_their_expression_evidence_on_the_cells(tmp_path):
     precisely the pairs it was there for.
     """
     path, names = _separation_adata(tmp_path)
-    from crispyx.de import nb_glm_test
+    from crispyx.de.methods import nb_glm_test
 
     res = nb_glm_test(
         path, perturbation_column="perturbation", control_label="control",
@@ -334,7 +334,7 @@ def test_excluded_pairs_keep_their_expression_evidence_on_the_cells(tmp_path):
 def test_effect_is_never_reported_as_zero_for_an_excluded_pair(tmp_path):
     """Reporting 0 would describe a silenced gene as unchanged."""
     path, names = _separation_adata(tmp_path)
-    from crispyx.de import nb_glm_test
+    from crispyx.de.methods import nb_glm_test
 
     res = nb_glm_test(
         path, perturbation_column="perturbation", control_label="control",
@@ -355,7 +355,7 @@ def test_shrinkage_does_not_resurrect_an_excluded_pair(tmp_path):
     per-gene fallback returns.
     """
     path, names = _separation_adata(tmp_path)
-    from crispyx.de import nb_glm_test
+    from crispyx.de.methods import nb_glm_test
 
     res = nb_glm_test(
         path, perturbation_column="perturbation", control_label="control",
@@ -379,7 +379,7 @@ def test_shrinkage_does_not_resurrect_an_excluded_pair(tmp_path):
 
 def test_min_cells_per_arm_zero_restores_the_previous_behaviour(tmp_path):
     path, names = _separation_adata(tmp_path)
-    from crispyx.de import nb_glm_test
+    from crispyx.de.methods import nb_glm_test
 
     res = nb_glm_test(
         path, perturbation_column="perturbation", control_label="control",
@@ -401,7 +401,7 @@ def test_asymmetric_thresholds_reach_nb_glm_test(tmp_path):
     while requiring more control cells does not.
     """
     path, names = _separation_adata(tmp_path)
-    from crispyx.de import nb_glm_test
+    from crispyx.de.methods import nb_glm_test
 
     def effect(**kwargs):
         res = nb_glm_test(

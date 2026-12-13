@@ -1,19 +1,13 @@
-"""Statistical utilities for differential expression testing.
-
-This module provides functions for tie correction, p-value adjustment, the
-low-expression and non-estimability masks, per-group moment sums, and the
-order genes are ranked in.
-"""
+"""Statistics shared by the tests: tie correction, p-value adjustment, the low-expression and
+non-estimability masks, and the order genes are ranked in."""
 
 from __future__ import annotations
-
-
 
 from typing import Literal
 
 import numpy as np
 
-from ._core.grouping import REST
+from .._core.grouping import REST
 
 
 def _low_expr_in_both_mask(

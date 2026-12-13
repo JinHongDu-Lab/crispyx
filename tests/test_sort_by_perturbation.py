@@ -8,6 +8,8 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx._core.grouping as cxm__core_grouping
+import crispyx.de.methods as cxm_de_methods
 import crispyx.io.convert as cxm_io_convert
 import crispyx.io.readers as cxm_io_readers
 import crispyx.io.subset as cxm_io_subset
@@ -130,13 +132,12 @@ def _log_screen(tmp_path):
 
 def test_t_test_on_a_subset_reads_only_its_rows_of_a_sorted_file(tmp_path, monkeypatch):
     import crispyx as cx
-    import crispyx.de
 
     path, labels = _log_screen(tmp_path)
     sorted_path = sort_by_perturbation(path, "perturbation", "ctrl", output_path=tmp_path / "s.h5ad", verbose=False)
-    real = crispyx.de._add_group_moments
+    real = cxm__core_grouping._add_group_moments
     rows_read = []
-    monkeypatch.setattr(crispyx.de, "_add_group_moments",
+    monkeypatch.setattr(cxm_de_methods, "_add_group_moments",
                         lambda block, *args: (rows_read.append(block.shape[0]), real(block, *args))[1])
     kw = dict(perturbation_column="perturbation", control_label="ctrl", perturbations=["G3", "G7"],
               cell_chunk_size=32, verbose=False, min_pct_ctrl=0.0, min_pct_pert=0.0, min_mean_ctrl=0.0,

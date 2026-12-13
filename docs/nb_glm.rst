@@ -453,7 +453,7 @@ You can also use ``cx.tl.shrink_lfc()`` for API consistency with other tools:
    )
 
 The default ``method="stats"`` takes each entry's posterior mode from its
-MLE and standard error in closed form (:func:`crispyx.glm.cauchy_map`: the
+MLE and standard error in closed form (:func:`crispyx.de.glm.cauchy_map`: the
 real roots of a cubic, the one with the lowest objective), so a result of a
 hundred million entries shrinks in under a minute and every entry is at the
 exact optimum.

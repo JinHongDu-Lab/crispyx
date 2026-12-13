@@ -15,7 +15,7 @@ from crispyx.io.backed import (
     resolve_control_label,
     resolve_data_path,
 )
-from crispyx.de import OverlapResult, compute_overlap
+from crispyx.de.overlap import OverlapResult, compute_overlap
 from crispyx.preprocessing.metadata import (
     detect_gene_symbol_column,
     detect_perturbation_column,

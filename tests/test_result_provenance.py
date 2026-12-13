@@ -178,7 +178,7 @@ def test_any_spelling_of_the_input_path_reuses_the_result(tmp_path, monkeypatch,
 
 
 def test_scanpy_format_counts_for_the_result_not_the_checkpoint(tmp_path, capsys):
-    from crispyx.de import _checkpoint_fingerprint
+    from crispyx.de.methods import _checkpoint_fingerprint
 
     path = _write_counts(tmp_path / "data.h5ad", _labels(), log_normalise=True)
     output = tmp_path / "result.h5ad"
@@ -196,7 +196,7 @@ def test_checkpoint_from_an_older_result_layout_is_not_resumed(monkeypatch):
     """Saved progress is in the layout of the version that wrote it: a run
     interrupted before a schema bump restarts rather than mixing layouts."""
     from crispyx._core import checkpoint as _provenance
-    from crispyx.de import _checkpoint_fingerprint
+    from crispyx.de.methods import _checkpoint_fingerprint
 
     fingerprint = {"source": "data.h5ad", "params": {"method": "wilcoxon"}}
     before = _checkpoint_fingerprint(fingerprint)

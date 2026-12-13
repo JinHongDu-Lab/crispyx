@@ -1,10 +1,10 @@
-"""Unit tests for the shared batched-IRLS numerics in :mod:`crispyx._irls`."""
+"""Unit tests for the shared batched-IRLS numerics in :mod:`crispyx.de.kernels`."""
 from __future__ import annotations
 
 import numpy as np
 import pytest
 
-from crispyx._irls import (
+from crispyx.de.kernels import (
     EPS,
     ETA_MAX,
     ETA_MIN,

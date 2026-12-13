@@ -16,7 +16,7 @@ from typing import Callable
 
 from . import batch as _batch
 from .io import convert as _convert
-from . import de as _de
+from .de import methods as _de
 from . import pseudobulk as _pseudobulk
 from . import residual as _residual
 from ._core.budget import DiskEstimate, assess_bytes

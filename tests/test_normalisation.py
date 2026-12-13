@@ -18,8 +18,8 @@ from scipy.stats import norm, rankdata, t as t_dist
 import crispyx.io.h5 as cxm_io_h5
 import crispyx.io.stream as cxm_io_stream
 from crispyx.io.backed import ensure_gene_symbol_column
-from crispyx._statistics import _tie_correction
-from crispyx.de import t_test, wilcoxon_test
+from crispyx.de.statistics import _tie_correction
+from crispyx.de.methods import t_test, wilcoxon_test
 from crispyx.pseudobulk import compute_normalized_effects
 
 
@@ -414,7 +414,7 @@ def test_control_reference_size_factors_follow_deseq2_with_a_control_reference(t
     """Controls: DESeq2's ratio on the controls alone. Perturbed cells: the
     controls' reference over the reference genes expressed in every cell of
     their perturbation. Independent of the chunking."""
-    from crispyx._size_factors import _control_reference_size_factors
+    from crispyx.de.size_factors import _control_reference_size_factors
 
     path, X, labels = _control_reference_screen(tmp_path)
     got = _control_reference_size_factors(path, labels, "ctrl", chunk_size=chunk_size)
@@ -437,7 +437,7 @@ def test_control_size_factors_do_not_depend_on_the_perturbations(tmp_path):
     """Leaving a perturbation out of the file leaves every control's factor
     (and the other perturbation's) unchanged, so a comparison's controls are
     the same whatever else the screen holds."""
-    from crispyx._size_factors import _control_reference_size_factors
+    from crispyx.de.size_factors import _control_reference_size_factors
 
     path, _, labels = _control_reference_screen(tmp_path, name="all.h5ad")
     fewer, _, fewer_labels = _control_reference_screen(tmp_path, name="fewer.h5ad", drop="KO1")
@@ -451,7 +451,7 @@ def test_control_size_factors_do_not_depend_on_the_perturbations(tmp_path):
 def test_control_reference_size_factors_fall_back_to_geomeans_on_sparse_controls(tmp_path):
     """With fewer than five genes counted in every control (most single-cell
     data), "deseq2" gives the "geomeans" factors."""
-    from crispyx._size_factors import _control_geomeans_size_factors, _control_reference_size_factors
+    from crispyx.de.size_factors import _control_geomeans_size_factors, _control_reference_size_factors
 
     rng = np.random.default_rng(5)
     labels = np.array(["ctrl"] * 40 + ["KO1"] * 20)
@@ -466,7 +466,7 @@ def test_control_reference_size_factors_fall_back_to_geomeans_on_sparse_controls
 
 @pytest.mark.parametrize("chunk_size", [7, 1000])
 def test_library_size_factors_are_totals_at_geometric_mean_one(tmp_path, chunk_size):
-    from crispyx._size_factors import _library_size_factors
+    from crispyx.de.size_factors import _library_size_factors
 
     path, X, _ = _control_reference_screen(tmp_path)
     totals = X.sum(axis=1).astype(np.float64)
@@ -480,7 +480,7 @@ def test_geomeans_size_factors_follow_causarray_with_a_control_reference(tmp_pat
     reference: genes with control mean >= 2 (here fewer than 100 genes, so the
     highest-mean 100, i.e. all), geometric means of the controls' non-zero
     counts, each cell's median ratio over those genes it counts."""
-    from crispyx._size_factors import _control_geomeans_size_factors
+    from crispyx.de.size_factors import _control_geomeans_size_factors
 
     path, X, labels = _control_reference_screen(tmp_path)
     got = _control_geomeans_size_factors(path, labels, "ctrl", chunk_size=chunk_size)
@@ -494,7 +494,7 @@ def test_geomeans_size_factors_follow_causarray_with_a_control_reference(tmp_pat
 def test_geomeans_size_factors_use_well_counted_genes_only(tmp_path):
     """Genes with a control mean below 2 are left out once at least 100 genes
     pass, so the many counts of 1 and 2 do not dilute the depth signal."""
-    from crispyx._size_factors import _control_geomeans_size_factors
+    from crispyx.de.size_factors import _control_geomeans_size_factors
 
     rng = np.random.default_rng(7)
     labels = np.array(["ctrl"] * 80 + ["KO1"] * 20)

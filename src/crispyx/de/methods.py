@@ -1,4 +1,5 @@
-"""Differential expression testing utilities."""
+"""The differential-expression tests -- t-test, Wilcoxon, NB-GLM, the fixed-offset NB test, logistic
+markers -- their resumable result files, LFC shrinkage, and the result classes."""
 
 from __future__ import annotations
 
@@ -12,119 +13,115 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Literal, Mapping, Sequence
 
-from joblib import Parallel, delayed
-try:
-    from tqdm.auto import tqdm
-    HAS_TQDM = True
-except ImportError:
-    HAS_TQDM = False
-
-from numpy.typing import ArrayLike
-
 import anndata as ad
-from anndata.io import read_elem, write_elem
+import h5py
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
-import h5py
-from scipy.stats import norm, t as t_dist
+from anndata.io import read_elem, write_elem
+from joblib import Parallel, delayed
+from numpy.typing import ArrayLike
+from scipy.stats import norm
+from scipy.stats import t as t_dist
 
-from .io.backed import (
-    accepts_in_memory,
-    AnnData,
-    ensure_gene_symbol_column,
-    read_backed,
-    resolve_control_label,
-    resolve_data_path,
-    resolve_output_path,
-    _rows_as_slice,
+from .._core import messages as _messages
+from .._core.budget import (
+    _estimate_max_workers,
+    _releasing,
+    _resolve_memory_limit_bytes,
+    _resolve_n_jobs,
+    _worker_base_mb,
+    drop_file_cache,
+    estimate_bytes,
+    release_freed_memory,
+    warn_if_disk_space_low,
 )
-from .io.stream import (
-    calculate_optimal_chunk_size,
-    calculate_wilcoxon_chunk_size,
-    iter_matrix_chunks,
-    read_rows_csc,
-    _validate_counts_chunk,
-)
-from .io.h5 import get_matrix_storage_format, _write_columns, _read_h5_1d, write_obs
-from .io.subset import needs_sorting_for_nbglm, _resolve_axis_mask, sort_by_perturbation, perturbation_sort_order
-from .io.convert import scratch_copy_bytes, stream_on_fast_axis, validate_format_mismatch_policy, _replace_on_success
-from .glm import (
-    build_design_matrix,
-    check_full_rank,
-    dense_columns,
-    fit_glm_deseq2,
-    fit_two_group_deseq2,
-    summarize_controls,
-    shrink_lfc_apeglm,
-    cauchy_map,
-    fit_dispersion_trend,
-    median_scaled_trend,
-    map_moment_dispersion,
-    _estimate_apeglm_prior_scale,
-    _apeglm_prior_scale_from_blocks,
-)
-from ._kernels import (
-    _presort_control_nonzeros,
-    _compute_ctrl_tie_sums,
-    _rank_sums_by_group_csc,
-    _wilcoxon_batch_perts_presorted_numba,
-    _wilcoxon_stratified_batch_perts_numba,
-    _ZERO_PARTITION_THRESHOLD,
-)
-from ._core.checkpoint import (
+from .._core.checkpoint import KEY as _PROVENANCE_KEY
+from .._core.checkpoint import (
+    SCHEMAS,
     ResumableRun,
     _chunk_rows,
     _column_block_chunks,
+    _create_progress_context,
     _create_unfilled_array,
     _get_checkpoint_interval,
-    _create_progress_context,
     _row_blocks,
+    call_fingerprint,
+    reusable,
+    stamp,
+    write_stamp,
 )
-from ._core import messages as _messages
-from ._version import __version__
-from ._core.checkpoint import KEY as _PROVENANCE_KEY, SCHEMAS, call_fingerprint, reusable, stamp, write_stamp
-from ._core.budget import estimate_bytes, warn_if_disk_space_low
-from ._core.grouping import (
+from .._core.grouping import (
     REST,
     UNLABELLED,
+    _add_group_moments,
     canonical_call_args,
     cell_labels,
     contiguous_ranges,
     label_strings,
     resolve_group_reference_aliases,
 )
-from ._core.budget import (
-    _releasing,
-    _resolve_memory_limit_bytes,
-    _resolve_n_jobs,
-    drop_file_cache,
-    release_freed_memory,
+from .._version import __version__
+from ..io.backed import (
+    AnnData,
+    _rows_as_slice,
+    accepts_in_memory,
+    ensure_gene_symbol_column,
+    read_backed,
+    resolve_control_label,
+    resolve_data_path,
+    resolve_output_path,
 )
-from ._irls import ETA_MAX, ETA_MIN
-from ._size_factors import (
-    _OUTSIDE as _OUTSIDE_MASK,
-    _validate_size_factors,
-    _library_size_factors,
+from ..io.convert import _replace_on_success, scratch_copy_bytes, stream_on_fast_axis, validate_format_mismatch_policy
+from ..io.h5 import _read_h5_1d, _write_columns, get_matrix_storage_format, write_obs
+from ..io.stream import (
+    _validate_counts_chunk,
+    calculate_optimal_chunk_size,
+    calculate_wilcoxon_chunk_size,
+    iter_matrix_chunks,
+    read_rows_csc,
+)
+from ..io.subset import _resolve_axis_mask, needs_sorting_for_nbglm, perturbation_sort_order, sort_by_perturbation
+from .glm import (
+    _apeglm_prior_scale_from_blocks,
+    _estimate_apeglm_prior_scale,
+    build_design_matrix,
+    cauchy_map,
+    check_full_rank,
+    dense_columns,
+    fit_dispersion_trend,
+    fit_glm_deseq2,
+    fit_two_group_deseq2,
+    map_moment_dispersion,
+    median_scaled_trend,
+    shrink_lfc_apeglm,
+    summarize_controls,
+)
+from .kernels import (
+    _ZERO_PARTITION_THRESHOLD,
+    ETA_MAX,
+    ETA_MIN,
+    _compute_ctrl_tie_sums,
+    _presort_control_nonzeros,
+    _rank_sums_by_group_csc,
+    _wilcoxon_batch_perts_presorted_numba,
+    _wilcoxon_stratified_batch_perts_numba,
+)
+from .size_factors import _OUTSIDE as _OUTSIDE_MASK
+from .size_factors import (
     _control_geomeans_size_factors,
     _control_reference_size_factors,
+    _library_size_factors,
+    _validate_size_factors,
 )
-from ._core.grouping import _add_group_moments
-from ._statistics import (
-    _adjust_pvalue_matrix,
-    _low_expr_in_both_mask,
-    _nonestimable_glm_mask,
-    _rank_order,
-)
-from ._core.budget import _estimate_max_workers, _worker_base_mb
-
-
-
-
-
-
+from .statistics import _adjust_pvalue_matrix, _low_expr_in_both_mask, _nonestimable_glm_mask, _rank_order
 
 logger = logging.getLogger(__name__)
+try:
+    from tqdm.auto import tqdm
+    HAS_TQDM = True
+except ImportError:
+    HAS_TQDM = False
 
 
 #: Where each field of a DE result lives in its h5ad, by method. ``X`` holds
@@ -1763,7 +1760,7 @@ def nb_glm_test(
         finite effect to estimate, so it is reported as untested (``NaN``
         effect, statistic and p-value) and excluded from the multiple-testing
         correction rather than given a bound-determined estimate. See
-        :func:`crispyx._statistics._nonestimable_glm_mask` for why, and for
+        :func:`crispyx.de.statistics._nonestimable_glm_mask` for why, and for
         why the two sides are set separately (CRISPRi and CRISPRa want
         opposite asymmetries). Set either to ``0`` to disable that side.
 
@@ -1920,7 +1917,7 @@ def nb_glm_test(
     # Initialize profiler if enabled (timing + memory sampling)
     profiler = None
     if profiling:
-        from .profiling import Profiler
+        from ..profiling import Profiler
         profiler = Profiler(timing=True, memory=True, memory_method="rss", sampling=True)
         profiler.start("total")
         profiler.start("fit")  # Start fit timing (excludes shrinkage which is separate)
@@ -2752,9 +2749,9 @@ def _offset_baseline(
     nothing. The trend is the parametric one fitted from
     ``min_mean_for_dispersion`` up; genes below that mean are tested at it.
     Above, it is rescaled to the running median of the estimates around it
-    (:func:`~crispyx.glm.median_scaled_trend`), and with ``shrink`` those
+    (:func:`~crispyx.de.glm.median_scaled_trend`), and with ``shrink`` those
     genes are tested at DESeq2's MAP toward it
-    (:func:`~crispyx.glm.map_moment_dispersion`): near that mean the
+    (:func:`~crispyx.de.glm.map_moment_dispersion`): near that mean the
     estimate's sampling SD is as large as the dispersion, so without it a
     gene whose controls happen to vary less than Poisson sits at the floor
     1e-8 and is tested as Poisson.
@@ -2851,7 +2848,7 @@ def _design_baseline(
     """The controls' GLM on ``design`` (intercept first), with DESeq2's
     dispersion steps on the controls alone unless ``dispersion`` is given
     (the MAP step only with ``shrink``):
-    :func:`~crispyx.glm.fit_glm_deseq2` with no coefficient under test. Its
+    :func:`~crispyx.de.glm.fit_glm_deseq2` with no coefficient under test. Its
     fitted means are the baseline of any cell with the same covariates."""
     fit = fit_glm_deseq2(
         design, [control_counts], size_factors, 0, dispersion=dispersion, shrink=shrink, min_mu=min_mu,
@@ -3113,7 +3110,7 @@ def nb_offset_test(
     With ``covariates``, any design (one-hot levels and continuous terms
     such as the log cells per pseudo-bulk unit), the controls' GLM on
     ``~ covariates`` is fitted once with DESeq2's dispersion steps on the
-    controls alone (:func:`~crispyx.glm.fit_glm_deseq2`, its MAP step with
+    controls alone (:func:`~crispyx.de.glm.fit_glm_deseq2`, its MAP step with
     ``shrink_dispersion``), and each cell's
     baseline is its fitted control mean, floored at ``min_mu``. This is the
     pseudo-bulk analogue of the stratum baseline: ``nb_glm_test`` with the
@@ -5294,23 +5291,23 @@ def shrink_lfc(
     Examples
     --------
     >>> # Fast default (recommended for production)
-    >>> shrunk = crispyx.de.shrink_lfc("nb_glm_result.h5ad")
+    >>> shrunk = crispyx.de.methods.shrink_lfc("nb_glm_result.h5ad")
     
     >>> # Benchmark-accurate (matches PyDESeq2 exactly)
-    >>> shrunk = crispyx.de.shrink_lfc(
+    >>> shrunk = crispyx.de.methods.shrink_lfc(
     ...     "nb_glm_result.h5ad",
     ...     method="full",
     ...     prior_scale_mode="per_comparison",
     ... )
     
     >>> # First run NB-GLM without shrinkage
-    >>> result = crispyx.de.nb_glm_test(
+    >>> result = crispyx.de.methods.nb_glm_test(
     ...     "data.h5ad",
     ...     perturbation_column="perturbation",
     ...     lfc_shrinkage_type="none",  # No shrinkage during fitting
     ... )
     >>> # Then apply shrinkage as a separate step
-    >>> shrunk_result = crispyx.de.shrink_lfc(result.result_path)
+    >>> shrunk_result = crispyx.de.methods.shrink_lfc(result.result_path)
     """
     path = resolve_data_path(data)
     
@@ -5327,7 +5324,7 @@ def shrink_lfc(
     # Initialize profiler if enabled (timing + memory sampling)
     profiler = None
     if profiling:
-        from .profiling import Profiler
+        from ..profiling import Profiler
         profiler = Profiler(timing=True, memory=True, memory_method="rss", sampling=True)
         profiler.start("total")
 
@@ -5733,7 +5730,7 @@ def shrink_lfc_arrays(
     come from one ``nb_glm_test`` file: several results combined, a subset,
     or another estimator's output with a standard error. Each entry's
     posterior mode under a Cauchy prior of scale ``prior_scale`` on the
-    natural-log fold change is :func:`~crispyx.glm.cauchy_map`, in closed
+    natural-log fold change is :func:`~crispyx.de.glm.cauchy_map`, in closed
     form; the prior scale, when not given, is PyDESeq2's estimate from every
     finite entry that is not excluded (``apeglm_prior_scale`` in a
     ``shrink_lfc`` result). The posterior standard error is one over the
@@ -5977,9 +5974,9 @@ def logreg_test(
         the fitted cells score 0.
     """
     call_args = dict(locals())  # for the result fingerprint, before any other local
-    from .classify import _expression, _row_chunks, _train
-    from ._core.grouping import _group_moments_csr
-    from .io.h5 import load_obs
+    from .._core.grouping import _group_moments_csr
+    from ..io.h5 import load_obs
+    from .logistic import _expression, _row_chunks, _train
 
     perturbation_column, control_label = resolve_group_reference_aliases(
         perturbation_column=perturbation_column, groupby=groupby, control_label=control_label,
@@ -6069,81 +6066,4 @@ def logreg_test(
     return _finish_result(
         run, output_path, obs=result_obs, method="logreg", corr_method="benjamini-hochberg",
         scanpy_format=scanpy_format, fingerprint=fingerprint,
-    )
-
-
-
-
-# =============================================================================
-# Feature 5 — Overlap analysis utilities
-# =============================================================================
-
-@dataclass
-class OverlapResult:
-    """Pairwise overlap statistics between named sets.
-
-    Attributes
-    ----------
-    count_matrix
-        (n_sets × n_sets) DataFrame of pairwise intersection sizes.
-    jaccard_matrix
-        (n_sets × n_sets) DataFrame of Jaccard similarity coefficients.
-    set_sizes
-        Series of sizes for each input set.
-    """
-
-    count_matrix: pd.DataFrame
-    jaccard_matrix: pd.DataFrame
-    set_sizes: pd.Series
-
-
-def compute_overlap(
-    sets_dict: dict[str, "set | list"],
-    *,
-    metric: Literal["count", "jaccard", "both"] = "both",
-) -> OverlapResult:
-    """Compute pairwise overlap statistics between named sets.
-
-    Parameters
-    ----------
-    sets_dict
-        Mapping of name → set (or list, converted to set).
-    metric
-        Which matrices to populate: ``"count"``, ``"jaccard"``, or
-        ``"both"`` (default).
-
-    Returns
-    -------
-    OverlapResult
-        Object with ``count_matrix``, ``jaccard_matrix``, and ``set_sizes``.
-
-    Examples
-    --------
-    >>> result = cx.tl.compute_overlap({
-    ...     "dataset_A": {"BRCA1", "TP53", "EGFR"},
-    ...     "dataset_B": {"TP53", "KRAS"},
-    ... })
-    >>> result.jaccard_matrix
-    """
-    names = list(sets_dict.keys())
-    sets: dict[str, set] = {k: set(v) for k, v in sets_dict.items()}
-    n = len(names)
-
-    count_arr = np.zeros((n, n), dtype=np.int64)
-    jaccard_arr = np.zeros((n, n), dtype=np.float64)
-
-    for i, name_i in enumerate(names):
-        for j, name_j in enumerate(names):
-            inter = len(sets[name_i] & sets[name_j])
-            if metric in ("count", "both"):
-                count_arr[i, j] = inter
-            if metric in ("jaccard", "both"):
-                union = len(sets[name_i] | sets[name_j])
-                jaccard_arr[i, j] = inter / union if union > 0 else 0.0
-
-    sizes = pd.Series({k: len(v) for k, v in sets.items()}, name="set_size")
-    return OverlapResult(
-        count_matrix=pd.DataFrame(count_arr, index=names, columns=names),
-        jaccard_matrix=pd.DataFrame(jaccard_arr, index=names, columns=names),
-        set_sizes=sizes,
     )
