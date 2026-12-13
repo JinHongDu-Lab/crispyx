@@ -87,7 +87,6 @@ def _assert_t_test_matches_scanpy(path, adata, tmp_path):
         control_label="ctrl",
         gene_name_column="gene_symbols",
         cell_chunk_size=2,
-        output_dir=tmp_path,
     )
 
     output_path = tmp_path / "small_norm_cx_t_test.h5ad"
@@ -156,7 +155,6 @@ def test_normalized_effects_match_scanpy(small_adata, tmp_path, method):
         method=method,
         gene_name_column="gene_symbols",
         chunk_size=2,
-        output_dir=tmp_path,
     )
     assert result.path == tmp_path / "small_cx_normalized_effects.h5ad"
     result_mem = result.to_memory()
@@ -205,7 +203,6 @@ def test_wilcoxon_test_matches_scanpy(small_adata, tmp_path):
         control_label="ctrl",
         gene_name_column="gene_symbols",
         chunk_size=2,
-        output_dir=tmp_path,
     )
 
     output_path = tmp_path / "small_log_norm_cx_wilcoxon.h5ad"
@@ -278,7 +275,6 @@ def test_t_test_with_n_jobs(small_adata, tmp_path):
         control_label="ctrl",
         gene_name_column="gene_symbols",
         cell_chunk_size=2,
-        output_dir=tmp_path,
         data_name="parallel",
         n_jobs=2,
     )
@@ -290,7 +286,6 @@ def test_t_test_with_n_jobs(small_adata, tmp_path):
         control_label="ctrl",
         gene_name_column="gene_symbols",
         cell_chunk_size=2,
-        output_dir=tmp_path,
         data_name="serial",
         n_jobs=1,
     )

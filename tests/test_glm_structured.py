@@ -564,7 +564,7 @@ def test_nb_glm_test_with_many_batches_routes_structured_and_agrees(tmp_path, mo
 
     common = dict(
         perturbation_column="perturbation", control_label="control",
-        covariates=["batch"], output_dir=tmp_path, verbose=False,
+        covariates=["batch"], verbose=False,
     )
 
     taken = {}

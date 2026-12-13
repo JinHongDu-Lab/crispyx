@@ -268,6 +268,12 @@ def test_save_and_load_round_trip(reference_path, tmp_path):
     np.testing.assert_array_equal(loaded.predict_proba(adata.X, adata.var_names),
                                   model.predict_proba(adata.X, adata.var_names))
     assert loaded.version == cx.__version__ and loaded.multi_class == "ovr"
+    # A model file without this version's format (any 0.2.x save) is refused, not read
+    with np.load(tmp_path / "model.npz") as z:
+        old = {key: z[key] for key in z.files if key != "format"}
+    np.savez(tmp_path / "old.npz", **old)
+    with pytest.raises(ValueError, match="0.2 or earlier.*train it again"):
+        cxm_de_logistic.LogisticClassifier.load(tmp_path / "old.npz")
 
 
 # --- annotation ---------------------------------------------------------------

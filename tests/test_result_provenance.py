@@ -200,7 +200,7 @@ def test_checkpoint_from_an_older_result_layout_is_not_resumed(monkeypatch):
 
     fingerprint = {"source": "data.h5ad", "params": {"method": "wilcoxon"}}
     before = _checkpoint_fingerprint(fingerprint)
-    monkeypatch.setitem(_provenance.SCHEMAS, "de_result", _provenance.SCHEMAS["de_result"] + 1)
+    monkeypatch.setitem(_provenance.SCHEMAS, "de_result", "0.3.1")
     assert _checkpoint_fingerprint(fingerprint) != before
 
 
@@ -291,16 +291,20 @@ def test_file_without_provenance_is_recomputed(tmp_path, capsys):
 
 
 def test_file_with_another_schema_is_recomputed(tmp_path, capsys):
+    """Every kind's schema is the release that last changed it; a 0.2.x file, stamped with an integer layout,
+    is recomputed."""
+    assert set(SCHEMAS.values()) == {"0.3.0"}
     path = _write_counts(tmp_path / "data.h5ad", _labels(), log_normalise=True)
     output = tmp_path / "result.h5ad"
     _run("t_test", path, output)
     with h5py.File(output, "r+") as handle:
-        handle["uns/crispyx/schema"][()] = SCHEMAS["de_result"] + 1
+        del handle["uns/crispyx/schema"]
+        handle["uns/crispyx/schema"] = 6
     capsys.readouterr()
     _run("t_test", path, output)
     out = capsys.readouterr().out
-    assert f"de_result layout {SCHEMAS['de_result'] + 1}" in out
-    assert read_stamp(output)["schema"] == SCHEMAS["de_result"]
+    assert "as de_result layout 6; this version writes de_result layout 0.3.0" in out
+    assert read_stamp(output)["schema"] == "0.3.0"
 
 
 @pytest.mark.parametrize("scanpy_format", [False, True])

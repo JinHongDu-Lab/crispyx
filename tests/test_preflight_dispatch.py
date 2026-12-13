@@ -206,13 +206,13 @@ class TestEstimateDiskUsage:
         assert result["output"].required_bytes == pytest.approx(5 * 500 * (7 * 8 + 6 * 4))
 
 
-def test_scratch_follows_output_dir_like_the_real_call(tmp_path):
+def test_scratch_follows_output_path_like_the_real_call(tmp_path):
     path = _make_normalised_h5ad(tmp_path)
     out_dir = tmp_path / "results"
     out_dir.mkdir()
     result = estimate_disk_usage(
         "wilcoxon_test", path, perturbation_column="perturbation", control_label="control",
-        output_dir=out_dir, data_name="run1", format_mismatch_policy="convert",
+        output_path=out_dir / "run1.h5ad", format_mismatch_policy="convert",
     )
     assert str(result["scratch"].path) == str(out_dir)
 

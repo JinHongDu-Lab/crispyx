@@ -107,6 +107,10 @@ def test_qc_summary_without_an_output_returns_masks_only(tmp_path, scratch_root)
                                         verbose=False)
     assert result.cell_mask.shape == (120,)
     assert list(scratch_root.iterdir()) == [] and list(tmp_path.glob("*.h5ad")) == []
+    # A data_name names a file beside the input, which in-memory data has only in scratch
+    with pytest.raises(ValueError, match="pass output_path"):
+        cx.quality_control_summary(_screen(), perturbation_column="perturbation", control_label="control",
+                                   data_name="qc", verbose=False)
 
 
 def test_scratch_copy_goes_beside_the_output_when_tmp_is_in_memory(tmp_path, scratch_root, monkeypatch):

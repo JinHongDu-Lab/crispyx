@@ -263,7 +263,7 @@ def test_nb_glm_does_not_estimate_effects_for_one_sided_pairs(tmp_path):
 
     res = nb_glm_test(
         path, perturbation_column="perturbation", control_label="control",
-        output_dir=tmp_path, verbose=False,
+        verbose=False,
     )
     index, lfc, stat, pval, pts, pts_rest = _by_gene(res, names)
 
@@ -289,7 +289,7 @@ def test_excluded_pairs_keep_their_expression_evidence(tmp_path):
 
     res = nb_glm_test(
         path, perturbation_column="perturbation", control_label="control",
-        output_dir=tmp_path, verbose=False,
+        verbose=False,
     )
     index, lfc, stat, pval, pts, pts_rest = _by_gene(res, names)
 
@@ -317,7 +317,7 @@ def test_excluded_pairs_keep_their_expression_evidence_on_the_cells(tmp_path):
 
     res = nb_glm_test(
         path, perturbation_column="perturbation", control_label="control",
-        output_dir=tmp_path, lfc_shrinkage_type="apeglm", verbose=False,
+        lfc_shrinkage_type="apeglm", verbose=False,
     )
     index, lfc, stat, pval, pts, pts_rest = _by_gene(res, names)
 
@@ -338,7 +338,7 @@ def test_effect_is_never_reported_as_zero_for_an_excluded_pair(tmp_path):
 
     res = nb_glm_test(
         path, perturbation_column="perturbation", control_label="control",
-        output_dir=tmp_path, verbose=False,
+        verbose=False,
     )
     index, lfc, stat, pval, pts, pts_rest = _by_gene(res, names)
     silenced = index["silenced"]
@@ -359,7 +359,7 @@ def test_shrinkage_does_not_resurrect_an_excluded_pair(tmp_path):
 
     res = nb_glm_test(
         path, perturbation_column="perturbation", control_label="control",
-        output_dir=tmp_path, data_name="apeglm", lfc_shrinkage_type="apeglm", verbose=False,
+        data_name="apeglm", lfc_shrinkage_type="apeglm", verbose=False,
     )
     index, lfc, stat, pval, pts, pts_rest = _by_gene(res, names)
     se = np.asarray(ad.read_h5ad(res.result_path).layers["standard_error"]).ravel()
@@ -383,7 +383,7 @@ def test_min_cells_per_arm_zero_restores_the_previous_behaviour(tmp_path):
 
     res = nb_glm_test(
         path, perturbation_column="perturbation", control_label="control",
-        output_dir=tmp_path, data_name="disabled", verbose=False,
+        data_name="disabled", verbose=False,
         min_cells_ctrl=0, min_cells_pert=0,
     )
     index, lfc, stat, pval, pts, pts_rest = _by_gene(res, names)
@@ -406,7 +406,7 @@ def test_asymmetric_thresholds_reach_nb_glm_test(tmp_path):
     def effect(**kwargs):
         res = nb_glm_test(
             path, perturbation_column="perturbation", control_label="control",
-            output_dir=tmp_path, verbose=False, **kwargs,
+            verbose=False, **kwargs,
         )
         index, lfc, *_ = _by_gene(res, names)
         return lfc[index["one_count"]]
@@ -486,7 +486,7 @@ def _assert_untested_is_uniform(res, row):
 @pytest.mark.parametrize("fn", ["wilcoxon_test", "t_test"])
 def test_untested_genes_are_nan_in_every_derived_column(tmp_path, fn):
     path = _make_dataset_partly_tested(tmp_path)
-    res = getattr(cx, fn)(path, output_dir=tmp_path, data_name=fn, **_UNTESTED_KW)
+    res = getattr(cx, fn)(path, data_name=fn, **_UNTESTED_KW)
     ko1 = res.groups.index("KO1")
     assert np.isnan(res.pvalues[ko1][1]), "gene1 should be excluded for KO1"
     _assert_untested_is_uniform(res, ko1)
@@ -500,9 +500,9 @@ def test_untested_genes_are_nan_in_every_derived_column(tmp_path, fn):
 def test_a_row_does_not_depend_on_the_other_perturbations_in_the_run(tmp_path, fn):
     """A gene excluded here must not inherit a p-value from another row's block."""
     path = _make_dataset_partly_tested(tmp_path)
-    both = getattr(cx, fn)(path, output_dir=tmp_path, data_name=f"{fn}_both", **_UNTESTED_KW)
+    both = getattr(cx, fn)(path, data_name=f"{fn}_both", **_UNTESTED_KW)
     alone = getattr(cx, fn)(
-        path, output_dir=tmp_path, data_name=f"{fn}_alone",
+        path, data_name=f"{fn}_alone",
         perturbations=["KO1"], **_UNTESTED_KW,
     )
     row_both = both.groups.index("KO1")
@@ -521,10 +521,10 @@ def test_a_row_does_not_depend_on_the_other_perturbations_in_the_run(tmp_path, f
 def test_wilcoxon_paths_agree_on_untested_genes(tmp_path):
     path = _make_dataset_partly_tested(tmp_path)
     standard = cx.wilcoxon_test(
-        path, output_dir=tmp_path, data_name="std", memory_limit_gb=128, **_UNTESTED_KW
+        path, data_name="std", memory_limit_gb=128, **_UNTESTED_KW
     )
     streaming = cx.wilcoxon_test(
-        path, output_dir=tmp_path, data_name="stream", memory_limit_gb=1e-7, **_UNTESTED_KW
+        path, data_name="stream", memory_limit_gb=1e-7, **_UNTESTED_KW
     )
     assert np.isnan(standard.pvalues).any()
     for attr in ("pvalues", "statistics", "logfoldchanges", "auc", "pts", "pts_rest"):
@@ -545,7 +545,7 @@ def test_n_genes_tested_counts_what_the_filters_kept(tmp_path, fn, memory_limit_
     on every result path."""
     path = _make_dataset_partly_tested(tmp_path, log_normalise=fn != "nb_glm_test")
     result = getattr(cx, fn)(
-        path, output_dir=tmp_path, data_name=fn, memory_limit_gb=memory_limit_gb, **_UNTESTED_KW
+        path, data_name=fn, memory_limit_gb=memory_limit_gb, **_UNTESTED_KW
     )
     obs = ad.read_h5ad(result.result_path).obs
     expected = np.isfinite(np.asarray(result.pvalues)).sum(axis=1)

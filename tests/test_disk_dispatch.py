@@ -1,4 +1,4 @@
-"""Tests for the disk-space estimation and warning utility (crispyx._disk)."""
+"""Tests for the disk-space estimation and warning utility (crispyx._core.budget)."""
 
 from __future__ import annotations
 

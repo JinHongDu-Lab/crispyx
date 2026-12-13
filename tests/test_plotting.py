@@ -53,8 +53,7 @@ def test_materialize_rank_genes_groups(small_dataset, tmp_path):
         control_label="control",
         cell_chunk_size=10,
         n_jobs=1,
-        output_dir=tmp_path,
-        data_name="toy",
+        output_path=tmp_path / "toy.h5ad",
     )
     adata_plot = materialize_rank_genes_groups(result.result_path, n_genes=10)
     rgg = adata_plot.uns["rank_genes_groups"]
@@ -71,8 +70,7 @@ def test_de_plotting_functions(small_dataset, tmp_path):
         control_label="control",
         cell_chunk_size=10,
         n_jobs=1,
-        output_dir=tmp_path,
-        data_name="toy",
+        output_path=tmp_path / "toy.h5ad",
     )
     df = rank_genes_groups_df(result.result_path, group="pert1", n_genes=50)
     assert len(df) == 25 and set(df["group"]) == {"pert1"}
@@ -111,8 +109,7 @@ def test_qc_plotting_functions(small_dataset, tmp_path):
         min_genes=1,
         min_cells_per_perturbation=2,
         min_cells_per_gene=1,
-        output_dir=tmp_path,
-        data_name="toy",
+        output_path=tmp_path / "toy.h5ad",
     )
     ax = plot_qc_perturbation_counts(
         data=small_dataset,

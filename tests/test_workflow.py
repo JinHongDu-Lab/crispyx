@@ -74,7 +74,6 @@ def test_quality_control_writes_filtered_dataset(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbol",
-        output_dir=tmp_path,
         data_name="qc_test",
     )
     assert isinstance(result.filtered, cx.AnnData)
@@ -117,7 +116,6 @@ def test_downstream_effect_outputs(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbol",
-        output_dir=tmp_path,
         data_name="de",
     )
     avg = compute_normalized_effects(
@@ -126,7 +124,6 @@ def test_downstream_effect_outputs(tmp_path):
         control_label="ctrl",
         method="mean_log1p",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="avg_effects",
     )
     wilcoxon_input = _log_normalise_sparse(qc_result.filtered.to_memory())
@@ -138,7 +135,6 @@ def test_downstream_effect_outputs(tmp_path):
         control_label="ctrl",
         method="log_mean",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="pseudo_effects",
     )
     # t_test expects pre-normalized data, use the log-normalized version
@@ -147,7 +143,6 @@ def test_downstream_effect_outputs(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="t_test",
     )
     wilcoxon = wilcoxon_test(
@@ -155,7 +150,6 @@ def test_downstream_effect_outputs(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="wilcoxon",
     )
 
@@ -213,7 +207,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
             perturbation_column="perturbation",
             control_label="ctrl",
             gene_name_column="gene_symbol",
-            output_dir=tmp_path,
             data_name="wrapped",
         )
     finally:
@@ -227,7 +220,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbol",
-        output_dir=tmp_path,
         data_name="direct",
     )
 
@@ -243,7 +235,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         control_label="ctrl",
         method="mean_log1p",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="wrapped_avg",
     )
     avg_direct = compute_normalized_effects(
@@ -252,7 +243,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         control_label="ctrl",
         method="mean_log1p",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="direct_avg",
     )
     avg_wrapped_mem = avg_wrapped.to_memory()
@@ -267,7 +257,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         control_label="ctrl",
         method="log_mean",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="wrapped_pseudo",
     )
     pseudo_direct = compute_normalized_effects(
@@ -276,7 +265,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         control_label="ctrl",
         method="log_mean",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="direct_pseudo",
     )
     pseudo_wrapped_mem = pseudo_wrapped.to_memory()
@@ -308,7 +296,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="direct_wald",
         min_cells_expressed=0,
     )
@@ -346,7 +333,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="direct_wilcoxon",
         min_cells_expressed=0,
     )
@@ -429,7 +415,6 @@ def test_all_zero_gene(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         min_cells_expressed=0,
-        output_dir=tmp_path,
         data_name="zero",
     )
     # The all-zero gene cannot be fitted: untested, not "no change".

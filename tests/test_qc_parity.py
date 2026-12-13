@@ -100,8 +100,7 @@ def test_quality_control_summary_dispatch(tmp_path):
     result1 = quality_control_summary(
         dataset["path"],
         perturbation_column=dataset["perturbation_column"],
-        output_dir=tmp_path,
-        data_name="test1",
+        output_path=tmp_path / "test1.h5ad",
         force_streaming=False,
         **QC_PARAMS,
     )
@@ -110,8 +109,7 @@ def test_quality_control_summary_dispatch(tmp_path):
     result2 = quality_control_summary(
         dataset["path"],
         perturbation_column=dataset["perturbation_column"],
-        output_dir=tmp_path,
-        data_name="test2",
+        output_path=tmp_path / "test2.h5ad",
         force_streaming=True,
         **QC_PARAMS,
     )
@@ -147,8 +145,7 @@ def test_qc_against_scanpy(tmp_path):
     crispyx_result = quality_control_summary(
         dataset["path"],
         perturbation_column=dataset["perturbation_column"],
-        output_dir=tmp_path,
-        data_name="crispyx",
+        output_path=tmp_path / "crispyx.h5ad",
         **QC_PARAMS,
     )
     
@@ -197,7 +194,7 @@ def _make_synthetic_h5ad(dir_path, fmt, seed=0):
 
 
 def test_masks_only_csc_matches_csr(tmp_path):
-    """Masks-only QC (output_dir=None) must give identical results for CSC and CSR.
+    """Masks-only QC (no output) must give identical results for CSC and CSR.
 
     Regression test for the CSC row-slicing performance fix: the masks-only
     path now uses column-oriented counting for CSC inputs, and must remain
@@ -211,8 +208,7 @@ def test_masks_only_csc_matches_csr(tmp_path):
     assert get_matrix_storage_format(csc_p) == "csc"
 
     kw = dict(perturbation_column="perturbation", control_label="NTC",
-              min_genes=3, min_cells_per_perturbation=10, min_cells_per_gene=5,
-              output_dir=None)
+              min_genes=3, min_cells_per_perturbation=10, min_cells_per_gene=5)
     r_csr = quality_control_summary(csr_p, **kw)
     r_csc = quality_control_summary(csc_p, **kw)
 
@@ -263,8 +259,7 @@ def test_verbose_prefix_matches_current_function_and_namespace_names(tmp_path, c
         min_genes=3,
         min_cells_per_perturbation=10,
         min_cells_per_gene=5,
-        output_dir=tmp_path,
-        data_name="verbose_prefix_test",
+        output_path=tmp_path / "verbose_prefix_test.h5ad",
         verbose=1,
     )
     out = capsys.readouterr().out
@@ -394,6 +389,14 @@ def test_qc_summary_checks_cache_mode_and_needs_an_output_to_sort(tmp_path):
                                 output_path=tmp_path / "o.h5ad", verbose=False)
     with pytest.raises(ValueError, match="output_path"):
         quality_control_summary(path, perturbation_column="perturbation", sort_by_perturbation=True, verbose=False)
+
+
+def test_qc_summary_writes_a_file_named_by_data_name_beside_the_input(tmp_path):
+    path = _make_uneven_screen(tmp_path / "csr.h5ad", "csr")
+    result = quality_control_summary(path, perturbation_column="perturbation", min_genes=1, min_cells_per_perturbation=1,
+                                     min_cells_per_gene=1, data_name="kept", verbose=False)
+    assert result.filtered_path == tmp_path / "kept_cx_filtered.h5ad"
+    result.filtered.close()
 
 
 @pytest.mark.parametrize("strategy", ["memory", *_STRATEGIES])

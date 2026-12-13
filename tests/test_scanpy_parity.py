@@ -78,8 +78,7 @@ def test_quality_control_matches_scanpy(subset_dataset, tmp_path):
         perturbation_column=PERTURBATION_COLUMN,
         control_label=control_label,
         chunk_size=CHUNK_SIZE,
-        output_dir=tmp_path,
-        data_name="scanpy_parity",
+        output_path=tmp_path / "scanpy_parity.h5ad",
     )
 
     raw = _to_dense(subset.X)
@@ -112,8 +111,7 @@ def test_normalisation_and_pseudobulk_match_scanpy(subset_dataset, tmp_path):
         perturbation_column=PERTURBATION_COLUMN,
         control_label=control_label,
         chunk_size=CHUNK_SIZE,
-        output_dir=tmp_path,
-        data_name="scanpy_parity",
+        output_path=tmp_path / "scanpy_parity.h5ad",
     )
 
     filtered = sc.read_h5ad(qc_result.filtered_path)
@@ -148,8 +146,7 @@ def test_normalisation_and_pseudobulk_match_scanpy(subset_dataset, tmp_path):
         method="mean_log1p",
         gene_name_column="gene_symbols",
         chunk_size=CHUNK_SIZE,
-        output_dir=tmp_path,
-        data_name="scanpy_parity_avg",
+        output_path=tmp_path / "scanpy_parity_avg.h5ad",
     )
     avg_effects_mem = avg_effects_handle.to_memory()
     avg_effects = pd.DataFrame(
@@ -165,8 +162,7 @@ def test_normalisation_and_pseudobulk_match_scanpy(subset_dataset, tmp_path):
         method="log_mean",
         gene_name_column="gene_symbols",
         chunk_size=CHUNK_SIZE,
-        output_dir=tmp_path,
-        data_name="scanpy_parity_pseudo",
+        output_path=tmp_path / "scanpy_parity_pseudo.h5ad",
     )
     pseudo_effects_mem = pseudo_effects_handle.to_memory()
     pseudo_effects = pd.DataFrame(
@@ -207,8 +203,7 @@ def test_differential_expression_matches_scanpy(subset_dataset, tmp_path):
         perturbation_column=PERTURBATION_COLUMN,
         control_label=control_label,
         chunk_size=CHUNK_SIZE,
-        output_dir=tmp_path,
-        data_name="scanpy_parity",
+        output_path=tmp_path / "scanpy_parity.h5ad",
     )
 
     filtered = sc.read_h5ad(qc_result.filtered_path)
@@ -289,8 +284,7 @@ def test_differential_expression_matches_scanpy(subset_dataset, tmp_path):
         control_label=control_label,
         gene_name_column="gene_symbols",
         cell_chunk_size=CHUNK_SIZE,
-        output_dir=tmp_path,
-        data_name="scanpy_parity",
+        output_path=tmp_path / "scanpy_parity.h5ad",
     )
 
     for label, expected in expected_wald.items():
@@ -355,8 +349,7 @@ def test_differential_expression_matches_scanpy(subset_dataset, tmp_path):
         chunk_size=64,
         tie_correct=True,
         corr_method="benjamini-hochberg",
-        output_dir=tmp_path,
-        data_name="scanpy_parity",
+        output_path=tmp_path / "scanpy_parity.h5ad",
     )
 
     grouped = {}

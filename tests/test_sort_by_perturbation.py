@@ -13,6 +13,7 @@ import crispyx.de.methods as cxm_de_methods
 import crispyx.io.convert as cxm_io_convert
 import crispyx.io.readers as cxm_io_readers
 import crispyx.io.subset as cxm_io_subset
+from crispyx._core.checkpoint import read_stamp
 from crispyx.io.subset import perturbation_sort_order, sort_by_perturbation
 
 
@@ -90,11 +91,11 @@ def test_sorted_copy_of_an_older_layout_is_rewritten(tmp_path):
 
     path, _, _ = _screen(tmp_path, "csr")
     out = sort_by_perturbation(path, "perturbation", "ctrl", output_path=tmp_path / "sorted.h5ad", verbose=False)
-    with h5py.File(out, "r+") as handle:  # as a 0.2.15 copy, which had no layers: sorted layout 2
-        handle["uns/crispyx/schema"][()] = 2
+    with h5py.File(out, "r+") as handle:  # as a 0.2.18 copy: sorted layout 3
+        del handle["uns/crispyx/schema"]
+        handle["uns/crispyx/schema"] = 3
     sort_by_perturbation(path, "perturbation", "ctrl", output_path=out, verbose=False)
-    with h5py.File(out, "r") as handle:
-        assert handle["uns/crispyx/schema"][()] == 3
+    assert read_stamp(out)["schema"] == "0.3.0"
 
 
 def test_filtering_a_file_sorted_by_an_earlier_release_drops_its_row_map():

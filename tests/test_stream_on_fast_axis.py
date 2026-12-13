@@ -1,4 +1,4 @@
-"""Tests for the shared slow-axis streaming helper in ``crispyx.data``.
+"""Tests for the shared slow-axis streaming helper in ``crispyx.io.convert``.
 
 Covers the ``"auto"`` policy's convert-or-stream decision and the sweep that
 reclaims temporary copies left behind by killed runs. The decision depends on

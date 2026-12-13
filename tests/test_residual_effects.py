@@ -286,7 +286,7 @@ def test_round_trip_through_anndata(tmp_path):
     out = _read(result)
     assert set(out.layers) - {None} == {"z_score", "pvalue", "pvalue_adj"}  # anndata >= 0.13 lists X as None
     assert {"control_mean", "residual_sd", "robust_sd", "tested"} <= set(out.var.columns)
-    assert out.uns["crispyx"]["schema"] == 1
+    assert out.uns["crispyx"]["schema"] == "0.3.0"
 
 
 def test_disk_usage_estimate(tmp_path):

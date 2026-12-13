@@ -355,7 +355,6 @@ def test_nb_glm_profiling_output(tmp_path):
         perturbation_column="perturbation",
         control_label="control",
         profiling=True,
-        output_dir=tmp_path,
         data_name="profiled",
     )
 
@@ -387,7 +386,6 @@ def test_nb_glm_n_jobs_parallelization(tmp_path):
         perturbation_column="perturbation",
         control_label="control",
         n_jobs=1,
-        output_dir=tmp_path,
         data_name="seq",
     )
 
@@ -397,7 +395,6 @@ def test_nb_glm_n_jobs_parallelization(tmp_path):
         perturbation_column="perturbation",
         control_label="control",
         n_jobs=2,
-        output_dir=tmp_path,
         data_name="par",
     )
 
@@ -424,7 +421,6 @@ def test_shrink_lfc_prior_scale_mode(tmp_path):
         path,
         perturbation_column="perturbation",
         control_label="control",
-        output_dir=tmp_path,
         data_name="prior",
     )
 
@@ -442,7 +438,6 @@ def test_shrink_lfc_prior_scale_mode(tmp_path):
         path,
         perturbation_column="perturbation",
         control_label="control",
-        output_dir=tmp_path,
         data_name="prior2",
     )
     shrink_lfc(
