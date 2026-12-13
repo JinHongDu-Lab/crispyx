@@ -14,6 +14,9 @@ import pytest
 from anndata.io import write_elem
 
 from crispyx.data import (
+    _SWAP_SCRATCH,
+    _SWAP_TARGET,
+    _column_order,
     load_obs,
     load_var,
     rename_obs_categories,
@@ -134,6 +137,15 @@ def test_rename_refuses_unknown_categories_and_non_categorical_columns(tmp_path)
         rename_obs_categories(path, "nope", {"a": "b"})
 
 
+def _scratch_write(f, target, value):
+    """What _swap_member writes before its renames: the new element in the
+    root scratch group, its destination in an attribute."""
+    scratch = f.require_group(_SWAP_SCRATCH)
+    key = str(len(scratch))
+    write_elem(scratch, key, value)
+    scratch[key].attrs[_SWAP_TARGET] = target
+
+
 @pytest.mark.parametrize("stage", ["written", "old_moved", "order_updated"])
 def test_a_killed_column_swap_is_finished_by_the_next_read(tmp_path, stage):
     """The three points a kill can leave _swap_member at, for an existing
@@ -143,11 +155,11 @@ def test_a_killed_column_swap_is_finished_by_the_next_read(tmp_path, stage):
     with h5py.File(path, "r+") as f:
         obs = f["obs"]
         for name in ("x", "y"):
-            write_elem(obs, f"{name}.__new__", np.full(n, 7.0))
+            _scratch_write(f, f"/obs/{name}", np.full(n, 7.0))
             if stage in ("old_moved", "order_updated") and name in obs:
                 obs.move(name, f"{name}.__old__")
             if stage == "order_updated" and name == "y":
-                obs.attrs["column-order"] = list(obs.attrs["column-order"]) + ["y"]
+                obs.attrs["column-order"] = [*_column_order(obs), "y"]
     back = load_obs(path)  # finishes the swap first
     if stage == "written":  # cut off before any rename: nothing changed
         assert not np.allclose(back["x"], 7.0) and "y" not in back
@@ -155,20 +167,27 @@ def test_a_killed_column_swap_is_finished_by_the_next_read(tmp_path, stage):
         assert np.allclose(back["x"], 7.0)
         assert ("y" in back) == (stage == "order_updated")
     with h5py.File(path) as f:
-        assert not [k for k in f["obs"] if "__" in k]
+        assert _SWAP_SCRATCH not in f and not [k for k in f["obs"] if "__" in k]
+        assert not any(_SWAP_TARGET in f["obs"][k].attrs for k in f["obs"])
     ad.read_h5ad(path)
 
 
 def test_a_killed_category_rename_is_finished(tmp_path):
     path = _file(tmp_path)
     with h5py.File(path, "r+") as f:
-        line = f["obs/line"]
-        write_elem(line, "categories.__new__", np.array(["A", "B", "C"]))
-        line.move("categories", "categories.__old__")
-    from crispyx.data import _finish_interrupted_swaps
-
-    _finish_interrupted_swaps(path)
+        _scratch_write(f, "/obs/line/categories", np.array(["A", "B", "C"]))
+        f["obs/line"].move("categories", "categories.__old__")
     assert list(load_obs(path)["line"].cat.categories) == ["A", "B", "C"]
+
+
+def test_no_temporary_name_reaches_column_order(tmp_path):
+    """anndata 0.13.5 lists any element written into a dataframe group as a
+    column; the new element is written outside it."""
+    path = _file(tmp_path)
+    write_obs_columns(path, {"x": np.zeros(2_000), "z": np.ones(2_000)})
+    with h5py.File(path) as f:
+        assert _column_order(f["obs"]) == ["line", "x", "z"] and _SWAP_SCRATCH not in f
+
 
 
 def test_a_dataframe_of_new_columns_is_written_as_it_is(tmp_path):

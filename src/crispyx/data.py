@@ -7777,55 +7777,90 @@ def _write_columns(f: h5py.File, group: h5py.Group, columns, *, unit: str) -> No
 
 
 def _swap_member(group: h5py.Group, name: str, value, *, order: "list[str] | None" = None) -> None:
-    """Write ``value`` as ``group[name]`` by anndata, beside the old element
-    and swapped in by renames. A dataframe's ``order`` (its column order) gets
-    ``name`` before the last rename, so :func:`_finish_member_swaps` can tell
-    a complete new element from one cut off while written."""
-    new, old = f"{name}{_SWAP_NEW}", f"{name}{_SWAP_OLD}"
-    for leftover in (new, old):
-        if leftover in group:
-            del group[leftover]
+    """Write ``value`` as ``group[name]`` by anndata and swap it in by renames.
+
+    The new element is written in :data:`_SWAP_SCRATCH` at the file's root,
+    its destination in an attribute, and moved into ``group`` once whole:
+    anndata (0.13.5 on) adds an element written into a dataframe group to
+    its ``column-order``, a temporary name included. A dataframe's ``order``
+    (its column order) gets ``name`` before the move, so
+    :func:`_finish_member_swaps` can tell a whole new element from one cut
+    off while written."""
+    f = group.file
+    old = f"{name}{_SWAP_OLD}"
+    if old in group:
+        del group[old]
+    scratch = f.require_group(_SWAP_SCRATCH)
+    tmp = f"{len(scratch)}"
+    while tmp in scratch:
+        tmp += "_"
     try:
-        write_elem(group, new, value)
+        write_elem(scratch, tmp, value)
+        scratch[tmp].attrs[_SWAP_TARGET] = f"{group.name}/{name}"
     except BaseException:
-        if new in group:
-            del group[new]
+        if tmp in scratch:
+            del scratch[tmp]
         raise
     if name in group:
         group.move(name, old)
     if order is not None and name not in order:
         order.append(name)
         group.attrs["column-order"] = order
-    group.move(new, name)
+    f.move(scratch[tmp].name, f"{group.name}/{name}")
+    del group[name].attrs[_SWAP_TARGET]
     if old in group:
         del group[old]
+    if not len(scratch):
+        del f[_SWAP_SCRATCH]
 
 
-def _finish_member_swaps(group: h5py.Group, required: "set[str]") -> None:
-    """Complete or undo :func:`_swap_member` calls on ``group`` that a kill
-    interrupted. ``required`` names the members the group must hold (a
-    dataframe's columns, a categorical's codes and categories): a new
-    element whose name is required and missing was complete and takes its
-    place; any other one was cut off while written and is removed, as is an
-    old element the swap had replaced."""
-    leftovers = [k for k in group if k.endswith((_SWAP_NEW, _SWAP_OLD))]
-    for k in leftovers:
-        if k.endswith(_SWAP_NEW) and k in group:
-            name = k[: -len(_SWAP_NEW)]
-            if name not in group and name in required:
-                group.move(k, name)
+def _members_required(group: h5py.Group) -> set[str]:
+    """The members a dataframe (its columns) or categorical (codes and
+    categories) group must hold."""
+    if _attr_str(group.attrs, "encoding-type") == "categorical":
+        return {"codes", "categories"}
+    return set(_column_order(group))
+
+
+def _finish_member_swaps(f: h5py.File) -> None:
+    """Complete or undo :func:`_swap_member` calls a kill interrupted, in a
+    file open for writing. A new element whose destination is missing and
+    required (a listed column, a categorical's codes or categories) was
+    whole and takes its place; any other one was cut off while written and
+    is removed. Then an old element the swap had moved aside is removed, or
+    moved back where nothing replaced it."""
+    if _SWAP_SCRATCH in f:
+        scratch = f[_SWAP_SCRATCH]
+        for k in list(scratch):
+            target = _attr_str(scratch[k].attrs, _SWAP_TARGET)
+            parent_path, _, name = target.rpartition("/")
+            parent = f.get(parent_path) if target else None
+            if isinstance(parent, h5py.Group) and name not in parent and name in _members_required(parent):
+                f.move(scratch[k].name, target)
+                del parent[name].attrs[_SWAP_TARGET]
             else:
-                del group[k]
-    for k in leftovers:
-        if k.endswith(_SWAP_OLD) and k in group:
-            name = k[: -len(_SWAP_OLD)]
-            if name not in group:
-                group.move(k, name)  # the swap stopped before its new element was written
-            else:
-                del group[k]
-    for k, member in group.items():
+                del scratch[k]
+        del f[_SWAP_SCRATCH]
+    for key in ("obs", "var"):
+        if key in f:
+            _restore_old_members(f[key])
+
+
+def _restore_old_members(group: h5py.Group) -> None:
+    for k in [k for k in group if k.endswith(_SWAP_OLD)]:
+        name = k[: -len(_SWAP_OLD)]
+        if name in group:
+            del group[k]
+        else:
+            group.move(k, name)  # the swap stopped before its new element was moved in
+    for member in group.values():
         if isinstance(member, h5py.Group) and _attr_str(member.attrs, "encoding-type") == "categorical":
-            _finish_member_swaps(member, {"codes", "categories"})
+            _restore_old_members(member)
+
+
+# The root group :func:`_swap_member` writes new elements in, and the
+# attribute naming each one's destination.
+_SWAP_SCRATCH, _SWAP_TARGET = ".crispyx_swap", "crispyx-swap-target"
 
 
 def _replace_dataframe(path: Path, key: str, df: pd.DataFrame, *, unit: str) -> None:
@@ -7876,14 +7911,17 @@ def _table_name(f: h5py.File, key: str) -> str:
     return _finish_dataframe_swap(f, key) if key in ("obs", "var") else key
 
 
-def _has_member_leftovers(group: h5py.Group) -> bool:
-    """Whether a :func:`_swap_member` on this table or one of its
-    categorical columns left a temporary element behind."""
-    for k, member in group.items():
-        if k.endswith((_SWAP_NEW, _SWAP_OLD)):
-            return True
-        if isinstance(member, h5py.Group) and any(m.endswith((_SWAP_NEW, _SWAP_OLD)) for m in member):
-            return True
+def _has_member_leftovers(f: h5py.File) -> bool:
+    """Whether a :func:`_swap_member` left an element behind: a new one in
+    :data:`_SWAP_SCRATCH`, or an old one in a table or categorical column."""
+    if _SWAP_SCRATCH in f:
+        return True
+    for key in ("obs", "var"):
+        for k, member in (f[key].items() if key in f else ()):
+            if k.endswith(_SWAP_OLD):
+                return True
+            if isinstance(member, h5py.Group) and any(m.endswith(_SWAP_OLD) for m in member):
+                return True
     return False
 
 
@@ -7894,9 +7932,9 @@ def _finish_interrupted_swaps(path: str | Path) -> None:
     be opened for writing is left as it is, and read through
     :func:`_table_name`."""
     with h5py.File(path, "r") as f:
-        pending = any(f"{key}{suffix}" in f for key in ("obs", "var") for suffix in (_SWAP_NEW, _SWAP_OLD)) or any(
-            _has_member_leftovers(f[key]) for key in ("obs", "var") if key in f
-        )
+        pending = any(
+            f"{key}{suffix}" in f for key in ("obs", "var") for suffix in (_SWAP_NEW, _SWAP_OLD)
+        ) or _has_member_leftovers(f)
     if not pending:
         return
     try:
@@ -7922,9 +7960,8 @@ def _finish_dataframe_swap(f: h5py.File, key: str) -> str:
         for leftover in (new, old):
             if leftover in f:
                 del f[leftover]
-    if key in f and key in ("obs", "var"):
-        # and the columns :func:`write_obs_columns` was swapping in
-        _finish_member_swaps(f[key], set(_column_order(f[key])))
+    if key in ("obs", "var"):
+        _finish_member_swaps(f)  # and the columns write_obs_columns was swapping in
     return key
 
 

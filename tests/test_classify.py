@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import tempfile
 import warnings
 
@@ -927,14 +928,16 @@ def test_elastic_net_is_scikit_learns(reference_path, multi_class):
     Z, _ = _celltypist_features(adata)
     y = adata.obs["cell_type"].to_numpy()
     model = _train(reference_path, multi_class=multi_class, l1_ratio=0.7, C=0.05, tol=1e-12)
+    # scikit-learn 1.10 dropped ``penalty``: ``l1_ratio`` alone gives the elastic net
+    net = {"penalty": "elasticnet"} if "penalty" in inspect.signature(LogisticRegression).parameters else {}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         if multi_class == "multinomial":
-            ref = LogisticRegression(C=0.05, penalty="elasticnet", l1_ratio=0.7, solver="saga", tol=1e-12,
-                                     max_iter=100000).fit(Z, y).coef_
+            ref = LogisticRegression(C=0.05, l1_ratio=0.7, solver="saga", tol=1e-12, max_iter=100000,
+                                     **net).fit(Z, y).coef_
         else:
-            ref = np.vstack([LogisticRegression(C=0.05, penalty="elasticnet", l1_ratio=0.7, solver="saga", tol=1e-12,
-                                                max_iter=100000).fit(Z, y == k).coef_ for k in CLASSES])
+            ref = np.vstack([LogisticRegression(C=0.05, l1_ratio=0.7, solver="saga", tol=1e-12, max_iter=100000,
+                                                **net).fit(Z, y == k).coef_ for k in CLASSES])
     np.testing.assert_allclose(model.coef_, ref, atol=2e-4)
     assert ((model.coef_ == 0) == (np.abs(ref) < 1e-8)).mean() > 0.97  # the lasso's zeros, exactly
     assert model.l1_ratio == 0.7
