@@ -2,48 +2,41 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Iterable, Literal, Sequence, get_args
 
 import anndata as ad
 import h5py
 import numba
+import numba as nb
 import numpy as np
 import pandas as pd
 from scipy.special import ndtr
 
-from ._core import messages as _messages
-from ._core.grouping import cell_labels
-from ._core.checkpoint import _create_progress_context
-from ._core.budget import estimate_bytes, warn_if_disk_space_low
-from ._core.budget import _resolve_memory_limit_bytes, _resolve_n_jobs
-from ._core.checkpoint import KEY as _PROVENANCE_KEY, call_fingerprint, reusable, stamp
-from .de.statistics import _adjust_pvalue_matrix
-from .io.backed import (
-    accepts_in_memory,
+from .._core import messages as _messages
+from .._core.budget import _resolve_memory_limit_bytes, _resolve_n_jobs, estimate_bytes, warn_if_disk_space_low
+from .._core.checkpoint import KEY as _PROVENANCE_KEY
+from .._core.checkpoint import _create_progress_context, call_fingerprint, reusable, stamp
+from .._core.grouping import cell_labels
+from ..de.statistics import _adjust_pvalue_matrix
+from ..io.backed import (
     AnnData,
+    accepts_in_memory,
     ensure_gene_symbol_column,
     read_backed,
     resolve_control_label,
     resolve_data_path,
     resolve_output_path,
 )
-from .io.stream import (
+from ..io.convert import _replace_on_success, scratch_copy_bytes, stream_on_fast_axis, validate_format_mismatch_policy
+from ..io.stream import (
     _ensure_csr,
     _validate_counts_chunk,
     calculate_optimal_chunk_size,
     chunk_starts,
     iter_matrix_chunks,
 )
-from .io.convert import _replace_on_success, scratch_copy_bytes, stream_on_fast_axis, validate_format_mismatch_policy
-
-
-
-
-import math
-
-import numba as nb
-
 
 ResidualNull = Literal["model", "robust"]
 
@@ -751,8 +744,6 @@ def _estimate_shape_for_residual_effects(
     if scratch is not None:
         estimate["scratch"] = scratch
     return estimate
-
-
 
 
 # =============================================================================

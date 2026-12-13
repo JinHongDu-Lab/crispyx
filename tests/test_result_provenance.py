@@ -319,7 +319,7 @@ def test_one_group_result_round_trips(de_setup, scanpy_format):
 
 def test_pseudobulk_reuse_reads_no_matrix(tmp_path, monkeypatch, capsys):
     """A matching result is found before any pass over the input matrix."""
-    import crispyx.pseudobulk as pb
+    import crispyx.effects.pseudobulk as pb
 
     counts = _write_counts(tmp_path / "counts.h5ad", _labels(), log_normalise=False)
     logs = _write_counts(tmp_path / "logs.h5ad", _labels(), log_normalise=True)

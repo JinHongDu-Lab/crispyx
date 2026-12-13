@@ -12,7 +12,7 @@ import pandas as pd
 
 from ._core.grouping import REST, resolve_group_reference_aliases
 from ._preflight import estimate_disk_usage
-from .batch import BatchReducer, batch_process
+from .effects.batch import BatchReducer, batch_process
 from .io.backed import AnnData, resolve_data_path
 from .de.overlap import compute_overlap
 from .io.convert import convert_to_csc, convert_to_csr
@@ -47,14 +47,14 @@ from .plotting import (
     rank_genes_groups as plot_rank_genes_groups,
     rank_genes_groups_df,
 )
-from .pseudobulk import (
+from .effects.pseudobulk import (
     NormalizedEffectMethod,
     PseudobulkMethod,
     aggregate_pseudobulk,
     compute_normalized_effects,
     compute_pseudobulk_effects,
 )
-from .residual import ResidualNull, residual_effects
+from .effects.residual import ResidualNull, residual_effects
 from .preprocessing.qc import (
     assign_guides,
     calculate_qc_metrics,
@@ -266,9 +266,9 @@ class _PreprocessingNamespace:
     def genomic_position_from_gtf(self, data, gtf_file, **kwargs):
         """Each gene's chromosome, start and end from a GTF file, into ``var``.
 
-        See :func:`crispyx.cnv.genomic_position_from_gtf`.
+        See :func:`crispyx.singlecell.cnv.genomic_position_from_gtf`.
         """
-        from .cnv import genomic_position_from_gtf as _genomic_position_from_gtf
+        from .singlecell.cnv import genomic_position_from_gtf as _genomic_position_from_gtf
 
         return _genomic_position_from_gtf(data, gtf_file, **kwargs)
 
@@ -752,7 +752,7 @@ class _PseudobulkNamespace:
     ) -> AnnData:
         """Aggregate absolute profiles for observed combinations in ``groupby``.
 
-        See :func:`crispyx.pseudobulk.aggregate_pseudobulk` for the input
+        See :func:`crispyx.effects.pseudobulk.aggregate_pseudobulk` for the input
         contracts, bootstrap behavior, and output schema.
         """
         return aggregate_pseudobulk(
@@ -948,9 +948,9 @@ class _ToolsNamespace:
         """A trained CellTypist model refitted on labelled cells, from where it
         stands (few cells of a new study, or the old reference with new cells).
 
-        See :func:`crispyx.classify.refit`.
+        See :func:`crispyx.singlecell.classify.refit`.
         """
-        from .classify import refit as _refit
+        from .singlecell.classify import refit as _refit
 
         return _refit(model, reference, labels, **kwargs)
 
@@ -959,9 +959,9 @@ class _ToolsNamespace:
         ``reference``, annotate ``data``, or both; returns the model (a
         hierarchy of classifiers for several label columns).
 
-        See :func:`crispyx.classify.celltypist`.
+        See :func:`crispyx.singlecell.classify.celltypist`.
         """
-        from .classify import celltypist as _celltypist
+        from .singlecell.classify import celltypist as _celltypist
 
         return _celltypist(data, model, **kwargs)
 
@@ -977,63 +977,63 @@ class _ToolsNamespace:
     def score_genes(self, data, gene_list, **kwargs):
         """Score each cell on a gene set against matched reference genes.
 
-        See :func:`crispyx.score.score_genes`.
+        See :func:`crispyx.singlecell.score.score_genes`.
         """
-        from .score import score_genes as _score_genes
+        from .singlecell.score import score_genes as _score_genes
 
         return _score_genes(data, gene_list, **kwargs)
 
     def score_genes_cell_cycle(self, data, **kwargs):
         """S and G2/M scores and the cell-cycle phase of each cell.
 
-        See :func:`crispyx.score.score_genes_cell_cycle`.
+        See :func:`crispyx.singlecell.score.score_genes_cell_cycle`.
         """
-        from .score import score_genes_cell_cycle as _score_genes_cell_cycle
+        from .singlecell.score import score_genes_cell_cycle as _score_genes_cell_cycle
 
         return _score_genes_cell_cycle(data, **kwargs)
 
     def nmf_programs(self, data, batch_key=None, **kwargs):
         """NMF programmes of each sample, at several ranks.
 
-        See :func:`crispyx.programs.nmf_programs`.
+        See :func:`crispyx.singlecell.programs.nmf_programs`.
         """
-        from .programs import nmf_programs as _nmf_programs
+        from .singlecell.programs import nmf_programs as _nmf_programs
 
         return _nmf_programs(data, batch_key, **kwargs)
 
     def meta_programs(self, programs, **kwargs):
         """Meta-programmes: the NMF programmes recurring across samples, clustered.
 
-        See :func:`crispyx.programs.meta_programs`.
+        See :func:`crispyx.singlecell.programs.meta_programs`.
         """
-        from .programs import meta_programs as _meta_programs
+        from .singlecell.programs import meta_programs as _meta_programs
 
         return _meta_programs(programs, **kwargs)
 
     def infercnv(self, data, **kwargs):
         """Copy-number profiles of cells from expression along the genome.
 
-        See :func:`crispyx.cnv.infercnv`.
+        See :func:`crispyx.singlecell.cnv.infercnv`.
         """
-        from .cnv import infercnv as _infercnv
+        from .singlecell.cnv import infercnv as _infercnv
 
         return _infercnv(data, **kwargs)
 
     def copykat(self, data, **kwargs):
         """Segmented copy-number profiles and aneuploid cells, by CopyKAT's method.
 
-        See :func:`crispyx.cnv.copykat`.
+        See :func:`crispyx.singlecell.cnv.copykat`.
         """
-        from .cnv import copykat as _copykat
+        from .singlecell.cnv import copykat as _copykat
 
         return _copykat(data, **kwargs)
 
     def cnv_summary(self, data, groupby, **kwargs):
         """Each group's mean copy-number profile per chromosome and its CNV score.
 
-        See :func:`crispyx.cnv.cnv_summary`.
+        See :func:`crispyx.singlecell.cnv.cnv_summary`.
         """
-        from .cnv import cnv_summary as _cnv_summary
+        from .singlecell.cnv import cnv_summary as _cnv_summary
 
         return _cnv_summary(data, groupby, **kwargs)
 
@@ -1071,7 +1071,7 @@ class _ToolsNamespace:
 
         The grouping arguments match differential expression:
         ``groupby`` aliases ``perturbation_column`` and ``reference`` aliases
-        ``control_label``. See :func:`crispyx.batch.batch_process` for complete
+        ``control_label``. See :func:`crispyx.effects.batch.batch_process` for complete
         input requirements and reducer examples.
         """
         return batch_process(
@@ -1375,7 +1375,7 @@ class _ToolsNamespace:
     ) -> AnnData:
         """Perturbation effects adjusted for covariates by a model fitted on controls.
 
-        See :func:`crispyx.residual.residual_effects` for the full parameter
+        See :func:`crispyx.effects.residual.residual_effects` for the full parameter
         documentation.
         """
         return residual_effects(

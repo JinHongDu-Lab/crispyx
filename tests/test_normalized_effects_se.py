@@ -82,7 +82,7 @@ SIZES = {("control", "b1"): 9, ("control", "b2"): 5, ("control", "b3"): 6,
 @pytest.mark.parametrize("block_bytes", [None, 80])  # 80: two pairs of 5 genes per block
 def test_standard_errors_match_the_published_formulas(tmp_path, monkeypatch, batch_column, block_bytes):
     if block_bytes is not None:
-        import crispyx.pseudobulk as pseudobulk
+        import crispyx.effects.pseudobulk as pseudobulk
 
         monkeypatch.setattr(pseudobulk, "_FINALISE_BLOCK_BYTES", block_bytes)
     path, counts, obs = _screen(tmp_path, SIZES)
@@ -162,7 +162,7 @@ def test_log_mean_has_no_standard_error(tmp_path):
 
 
 def test_accumulators_in_memory_or_on_disk_give_the_same_result(tmp_path, monkeypatch):
-    import crispyx.pseudobulk as pseudobulk
+    import crispyx.effects.pseudobulk as pseudobulk
 
     placements = []
     original = pseudobulk._pair_accumulator

@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import crispyx.pseudobulk as cxm_pseudobulk
+import crispyx.effects.pseudobulk as cxm_pseudobulk
 import crispyx as cx
 
 
@@ -362,7 +362,7 @@ def test_nullable_and_missing_covariates_are_carried_over(tmp_path):
 
 
 def test_constant_covariates_treat_unhashable_values_as_varying():
-    from crispyx.pseudobulk import _constant_covariates
+    from crispyx.effects.pseudobulk import _constant_covariates
 
     obs = pd.DataFrame({"tags": [["a"], ["a"], ["b"]], "donor": ["d1", "d1", "d2"]})
     first, varying = _constant_covariates(obs, np.array([0, 0, 1]), 2, exclude=[])
@@ -371,7 +371,7 @@ def test_constant_covariates_treat_unhashable_values_as_varying():
 
 def test_constant_covariates_compare_large_integers_exactly():
     """2**53 + 1 and 2**53 are the same float64; as IDs they differ."""
-    from crispyx.pseudobulk import _constant_covariates
+    from crispyx.effects.pseudobulk import _constant_covariates
 
     obs = pd.DataFrame({
         "cell_id": np.array([2**53 + 1, 2**53, 7], dtype=np.int64),

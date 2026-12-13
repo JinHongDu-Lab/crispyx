@@ -9,8 +9,8 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
-from crispyx import pseudobulk as pb_mod
-from crispyx.pseudobulk import compute_normalized_effects
+from crispyx.effects import pseudobulk as pb_mod
+from crispyx.effects.pseudobulk import compute_normalized_effects
 
 
 def _write(tmp_path, n_cells=40, n_genes=6, name="data.h5ad"):
@@ -129,7 +129,7 @@ def test_warns_when_disk_space_low_for_batch_corrected_accumulator(tmp_path, mon
     import shutil
     import types
 
-    from crispyx.pseudobulk import compute_normalized_effects
+    from crispyx.effects.pseudobulk import compute_normalized_effects
 
     rng = np.random.default_rng(2)
     n_cells, n_genes = 40, 5

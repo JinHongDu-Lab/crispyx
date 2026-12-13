@@ -20,7 +20,7 @@ from ._version import __version__
 # Public API re-exports
 # ---------------------------------------------------------------------------
 
-from .batch import BatchReducer, BatchStatistic, batch_process
+from .effects.batch import BatchReducer, BatchStatistic, batch_process
 from .io.backed import AnnData, ensure_gene_symbol_column, read_h5ad_ondisk, read_backed, resolve_data_path
 from .de.overlap import OverlapResult, compute_overlap
 from .io.convert import compress_h5ad, convert_to_csc, convert_to_csr
@@ -72,7 +72,7 @@ from .plotting import (
     plot_volcano,
     rank_genes_groups_df,
 )
-from .pseudobulk import (
+from .effects.pseudobulk import (
     PseudobulkMethod,
     aggregate_pseudobulk,
     compute_normalized_effects,
@@ -93,9 +93,9 @@ from .preprocessing.qc import (
     raise_on_errors,
     scrublet,
 )
-from .residual import residual_effects
+from .effects.residual import residual_effects
 from .preprocessing.sample import subsample
-from .score import cell_cycle_genes
+from .singlecell.score import cell_cycle_genes
 
 # ---------------------------------------------------------------------------
 # Scanpy-style namespace singletons: cx.pp, cx.pb, cx.tl, cx.pl

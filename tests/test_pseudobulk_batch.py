@@ -9,7 +9,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
-from crispyx.pseudobulk import compute_normalized_effects
+from crispyx.effects.pseudobulk import compute_normalized_effects
 
 
 def _write(tmp_path, counts, perturbation, batch=None, name="data.h5ad"):

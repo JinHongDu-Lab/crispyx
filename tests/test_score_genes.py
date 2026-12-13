@@ -111,7 +111,7 @@ def test_the_default_human_genes_on_other_identifiers_say_so(tmp_path):
 
 
 def test_csc_reads_only_the_gene_blocks_with_scored_genes(tmp_path, monkeypatch):
-    from crispyx import score
+    from crispyx.singlecell import score
 
     path, _ = _lognorm(tmp_path, "csc")
     seen = []
@@ -146,7 +146,7 @@ def test_nan_values_are_left_out_of_the_means(tmp_path, fmt):
 
 
 def test_a_file_that_cannot_be_written_fails_before_the_passes(tmp_path, monkeypatch):
-    from crispyx import score
+    from crispyx.singlecell import score
 
     path, _ = _lognorm(tmp_path)
     monkeypatch.setattr(score, "_open_matrix", lambda *a: pytest.fail("a pass ran"))

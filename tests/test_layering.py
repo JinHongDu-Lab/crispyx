@@ -12,7 +12,7 @@ LAYERS = [
     ["_version", "profiling", "_core"],
     ["io"],
     ["de"],
-    ["preprocessing", "pseudobulk", "residual", "batch", "score", "programs", "_nmf", "cnv", "classify"],
+    ["preprocessing", "effects", "singlecell"],
     ["plotting"],
     ["_namespaces", "_preflight", ""],
 ]

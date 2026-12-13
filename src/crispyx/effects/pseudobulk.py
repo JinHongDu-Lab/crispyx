@@ -14,12 +14,19 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sparse
 
-from ._core import messages as _messages
-from ._core.checkpoint import _column_block_chunks, _create_progress_context, _create_unfilled_array, _row_blocks
-from ._core.checkpoint import KEY as _PROVENANCE_KEY, call_fingerprint, reusable, stamp
-from ._core.budget import estimate_bytes, warn_if_disk_space_low
-from ._core.budget import _releasing, _resolve_memory_limit_bytes
-from ._core.grouping import (
+from .._core import messages as _messages
+from .._core.budget import _releasing, _resolve_memory_limit_bytes, estimate_bytes, warn_if_disk_space_low
+from .._core.checkpoint import KEY as _PROVENANCE_KEY
+from .._core.checkpoint import (
+    _column_block_chunks,
+    _create_progress_context,
+    _create_unfilled_array,
+    _row_blocks,
+    call_fingerprint,
+    reusable,
+    stamp,
+)
+from .._core.grouping import (
     UNLABELLED,
     _group_seed,
     canonical_call_args,
@@ -27,21 +34,20 @@ from ._core.grouping import (
     label_strings,
     resolve_group_reference_aliases,
 )
-from .io.convert import _convert_layout, _replace_on_success
-from .io.subset import _resolve_axis_mask
-from .preprocessing.normalize import _row_seeds, _thin_csr_chunk, normalize_total_block
-from .io.stream import _x_copy_bytes, calculate_optimal_chunk_size, iter_matrix_chunks, read_rows_csc
-from .io.backed import (
-    accepts_in_memory,
+from ..io.backed import (
     AnnData,
+    accepts_in_memory,
     ensure_gene_symbol_column,
     read_backed,
     resolve_control_label,
     resolve_data_path,
     resolve_output_path,
 )
-from .io.h5 import get_matrix_storage_format
-
+from ..io.convert import _convert_layout, _replace_on_success
+from ..io.h5 import get_matrix_storage_format
+from ..io.stream import _x_copy_bytes, calculate_optimal_chunk_size, iter_matrix_chunks, read_rows_csc
+from ..io.subset import _resolve_axis_mask
+from ..preprocessing.normalize import _row_seeds, _thin_csr_chunk, normalize_total_block
 
 # What aggregate_pseudobulk (and compute_pseudobulk_effects, which aggregates
 # through it) computes per profile, and what compute_normalized_effects

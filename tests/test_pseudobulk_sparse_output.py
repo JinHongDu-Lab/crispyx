@@ -53,7 +53,7 @@ def test_nb_glm_runs_on_the_sparse_pseudobulk(tmp_path):
 
 
 def test_profiles_without_genes_are_written_dense(tmp_path):
-    from crispyx.pseudobulk import _write_profiles
+    from crispyx.effects.pseudobulk import _write_profiles
 
     with h5py.File(tmp_path / "pb.h5", "w") as f:
         assert _write_profiles(f, np.zeros((3, 0)), (3, 0)) == "dense"

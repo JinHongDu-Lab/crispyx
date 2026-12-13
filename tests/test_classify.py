@@ -16,7 +16,7 @@ from scipy import optimize
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
-import crispyx.classify as cxm_classify
+import crispyx.singlecell.classify as cxm_classify
 import crispyx.de.logistic as cxm_de_logistic
 import crispyx as cx
 from crispyx.de.logistic import _logistic_loss_grad

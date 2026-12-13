@@ -24,7 +24,7 @@ from crispyx.preprocessing.metadata import (
     standardise_gene_names,
 )
 from crispyx.io.h5 import load_obs, load_var, write_obs, write_var
-from crispyx.pseudobulk import compute_normalized_effects
+from crispyx.effects.pseudobulk import compute_normalized_effects
 
 
 def _create_dataset(tmp_path: Path) -> Path:

@@ -1614,7 +1614,7 @@ def plot_chromosome_heatmap(
     from matplotlib.colors import Normalize, TwoSlopeNorm
 
     from ._core.budget import release_freed_memory
-    from .cnv import _stored_profiles
+    from .singlecell.cnv import _stored_profiles
 
     release_freed_memory()
     with _stored_profiles(data, use_rep) as (obs, uns, matrix):

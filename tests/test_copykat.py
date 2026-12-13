@@ -9,7 +9,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
-from crispyx import cnv
+from crispyx.singlecell import cnv
 
 
 def _tumour(tmp_path, n: int = 700, per_chromosome: int = 400, seed: int = 0):

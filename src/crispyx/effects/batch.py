@@ -16,8 +16,10 @@ import pandas as pd
 import scipy.sparse as sp
 from numpy.typing import ArrayLike
 
-from ._core import messages as _messages
-from ._core.checkpoint import (
+from .._core import messages as _messages
+from .._core.budget import _resolve_memory_limit_bytes, estimate_bytes, warn_if_disk_space_low
+from .._core.checkpoint import KEY as _PROVENANCE_KEY
+from .._core.checkpoint import (
     _create_progress_context,
     _find_last_completed_gene_chunk,
     _get_checkpoint_interval,
@@ -25,13 +27,13 @@ from ._core.checkpoint import (
     _read_checkpoint,
     _unpack_bool_matrix,
     _write_checkpoint_atomic,
+    reusable,
+    reuse_mismatch,
     run_fingerprint,
+    stamp,
 )
-from ._core.checkpoint import KEY as _PROVENANCE_KEY, reusable, reuse_mismatch, stamp
-from ._core.budget import estimate_bytes, warn_if_disk_space_low
-from ._core.grouping import resolve_group_reference_aliases
-from ._core.budget import _resolve_memory_limit_bytes
-from .io.backed import (
+from .._core.grouping import resolve_group_reference_aliases
+from ..io.backed import (
     AnnData,
     ensure_gene_symbol_column,
     read_backed,
@@ -39,8 +41,13 @@ from .io.backed import (
     resolve_data_path,
     resolve_output_path,
 )
-from .io.convert import _update_h5ad_dataframe, scratch_copy_bytes, stream_on_fast_axis, validate_format_mismatch_policy
-from .io.stream import calculate_optimal_chunk_size, calculate_wilcoxon_chunk_size, iter_matrix_chunks
+from ..io.convert import (
+    _update_h5ad_dataframe,
+    scratch_copy_bytes,
+    stream_on_fast_axis,
+    validate_format_mismatch_policy,
+)
+from ..io.stream import calculate_optimal_chunk_size, calculate_wilcoxon_chunk_size, iter_matrix_chunks
 
 
 @dataclass(frozen=True)

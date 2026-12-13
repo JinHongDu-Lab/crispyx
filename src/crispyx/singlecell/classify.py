@@ -19,8 +19,6 @@ without running the pickle (:meth:`LogisticClassifier.from_celltypist`).
 
 from __future__ import annotations
 
-
-
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -32,21 +30,22 @@ import pandas as pd
 import scipy.sparse as sp
 from scipy.special import log_softmax
 
-from ._core import messages as _messages
-from ._core.budget import _numba_threads
-from ._version import __version__
-from .io.backed import _check_results_writable, resolve_data_path, resolve_path_to_update
-from .io.h5 import _close_wrappers_on, _swap_dataframe, load_obs, write_obsm_to_h5ad, write_uns_dict_to_h5ad
-from .de.logistic import (
+from .._core import messages as _messages
+from .._core.budget import _numba_threads
+from .._version import __version__
+from ..de.logistic import (
     LogisticClassifier,
-    _QueryPlan,
     _column,
     _expression,
+    _QueryPlan,
     _read_celltypist,
     _row_chunks,
     _save_npz,
     _train,
 )
+from ..io.backed import _check_results_writable, resolve_data_path, resolve_path_to_update
+from ..io.h5 import _close_wrappers_on, _swap_dataframe, load_obs, write_obsm_to_h5ad, write_uns_dict_to_h5ad
+
 _MODES = ("best match", "prob match")
 _MULTI_CLASS = ("ovr", "multinomial")
 
@@ -298,7 +297,7 @@ def _check_query(data, *, majority_voting: bool, over_clustering, name: str) -> 
     if len(obs) <= 50:  # CellTypist's rule: too few cells to vote
         return None
     if over_clustering is None:
-        from .preprocessing.embedding import _require_igraph
+        from ..preprocessing.embedding import _require_igraph
 
         _require_igraph(f"{name} (majority voting without over_clustering)")
         in_memory = isinstance(data, ad.AnnData) and not data.isbacked
@@ -385,7 +384,7 @@ def _annotate(
             _messages.warn(name, "majority voting is skipped for 50 cells or fewer, as in CellTypist")
         else:
             if clusters is None:
-                from .preprocessing.embedding import _leiden_on_graph
+                from ..preprocessing.embedding import _leiden_on_graph
 
                 clusters, _ = _leiden_on_graph(*graph, _over_clustering_resolution(len(obs)),
                                                key_added="over_clustering")

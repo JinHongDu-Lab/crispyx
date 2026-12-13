@@ -146,7 +146,7 @@ def test_only_the_matrix_is_read(tmp_path, monkeypatch):
 def test_a_memory_limit_too_small_for_a_block_is_an_error(tmp_path, monkeypatch):
     """The sums need 256 cells at once: a budget that cannot hold them is an
     error rather than silently exceeded; chunk_size runs anyway."""
-    from crispyx import cnv
+    from crispyx.singlecell import cnv
 
     path, _ = _tumour(tmp_path)
     monkeypatch.setattr(cnv, "_resolve_memory_limit_bytes", lambda limit, name=None: 1e6)
@@ -159,7 +159,7 @@ def test_the_file_is_checked_before_the_passes_and_scratch_is_removed(tmp_path, 
     """A file open elsewhere is an error before any pass; the profiles kept
     for the threshold go to the scratch root and are removed after the run."""
     import h5py
-    from crispyx import cnv
+    from crispyx.singlecell import cnv
 
     path, _ = _tumour(tmp_path)
     monkeypatch.setattr(cnv, "_open_matrix", lambda *a: pytest.fail("a pass ran"))
@@ -198,7 +198,7 @@ def test_windows_table(tmp_path):
 def test_profiles_do_not_change_with_the_chunk_size(tmp_path, monkeypatch):
     """The sums run over fixed blocks of cells, so any chunk size gives the
     same profiles to the bit."""
-    from crispyx import cnv
+    from crispyx.singlecell import cnv
 
     monkeypatch.setattr(cnv, "_SUM_ROWS", 25)
     path, _ = _tumour(tmp_path)
@@ -227,7 +227,7 @@ def _held_out(adata, cluster, **kwargs):
 def test_reference_groups_held_out_of_their_own_reference(tmp_path, monkeypatch):
     """holdout_key: a reference cell is compared with the reference cells of
     the other groups; the other cells with all of them, as without it."""
-    from crispyx import cnv
+    from crispyx.singlecell import cnv
 
     path, adata = _tumour(tmp_path)
     rng = np.random.default_rng(2)
@@ -291,7 +291,7 @@ def test_groups_are_held_out_within_their_batch(tmp_path):
 
 
 def test_holdout_errors(tmp_path, monkeypatch):
-    from crispyx import cnv
+    from crispyx.singlecell import cnv
 
     path, adata = _tumour(tmp_path)
     kwargs = {"reference_key": "type", "reference_cat": "T", "inplace": False, "verbose": False}

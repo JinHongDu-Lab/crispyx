@@ -12,11 +12,11 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from ._core import messages as _messages
-from ._core.checkpoint import _create_progress_context
-from .io.backed import AnnData, _check_results_writable, resolve_data_path, resolve_path_to_update
-from .io.h5 import _close_wrappers_on, load_obs, write_obs_columns
-from .io.stream import (
+from .._core import messages as _messages
+from .._core.checkpoint import _create_progress_context
+from ..io.backed import AnnData, _check_results_writable, resolve_data_path, resolve_path_to_update
+from ..io.h5 import _close_wrappers_on, load_obs, write_obs_columns
+from ..io.stream import (
     _detect_backed_sparse_format,
     _expression_source,
     _open_matrix,

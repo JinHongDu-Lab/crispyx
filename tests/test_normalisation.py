@@ -20,7 +20,7 @@ import crispyx.io.stream as cxm_io_stream
 from crispyx.io.backed import ensure_gene_symbol_column
 from crispyx.de.statistics import _tie_correction
 from crispyx.de.methods import t_test, wilcoxon_test
-from crispyx.pseudobulk import compute_normalized_effects
+from crispyx.effects.pseudobulk import compute_normalized_effects
 
 
 def _to_dense(matrix):

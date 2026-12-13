@@ -99,7 +99,7 @@ Subsampling
 Pseudo-bulk aggregation
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-.. automodule:: crispyx.pseudobulk
+.. automodule:: crispyx.effects.pseudobulk
    :members:
    :undoc-members:
    :show-inheritance:
@@ -107,7 +107,7 @@ Pseudo-bulk aggregation
 Generic batch statistics
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. automodule:: crispyx.batch
+.. automodule:: crispyx.effects.batch
    :members:
    :undoc-members:
    :show-inheritance:
@@ -127,12 +127,12 @@ rerunning when it was computed from the same input and arguments; pass
 Covariate-adjusted effects
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-:func:`~crispyx.residual.residual_effects` fits each gene's ``log1p(CP10k)``
+:func:`~crispyx.effects.residual.residual_effects` fits each gene's ``log1p(CP10k)``
 expression on covariates (lane, donor, depth, mitochondrial share, ...) over
 the control cells and reports each perturbation's mean residual, in one
 streaming pass over the counts.
 
-.. automodule:: crispyx.residual
+.. automodule:: crispyx.effects.residual
    :members: residual_effects
    :show-inheritance:
 
@@ -174,7 +174,7 @@ Dimension reduction
 Gene-set scores
 ~~~~~~~~~~~~~~~
 
-.. automodule:: crispyx.score
+.. automodule:: crispyx.singlecell.score
    :members: score_genes, score_genes_cell_cycle, cell_cycle_genes
    :show-inheritance:
 
@@ -189,25 +189,25 @@ of their models; it reads their published ``.pkl`` models without running the
 pickle (:meth:`~crispyx.de.logistic.LogisticClassifier.from_celltypist`). Cell
 types at several levels are annotated by a tree of classifiers, the coarse
 call gating the fine one; a model is refitted on a few cells of a new study
-from where it stands (:func:`~crispyx.classify.refit`). Both are crispyx
+from where it stands (:func:`~crispyx.singlecell.classify.refit`). Both are crispyx
 additions (CellTypist trains one flat model per level, from scratch). The
 :doc:`notebooks/cell_type_annotation` tutorial runs each of these.
 
-.. automodule:: crispyx.classify
+.. automodule:: crispyx.singlecell.classify
    :members: celltypist, refit, LogisticClassifier, HierarchicalClassifier
    :show-inheritance:
 
 Expression programmes
 ~~~~~~~~~~~~~~~~~~~~~
 
-.. automodule:: crispyx.programs
+.. automodule:: crispyx.singlecell.programs
    :members: nmf_programs, meta_programs
    :show-inheritance:
 
 Copy number
 ~~~~~~~~~~~
 
-.. automodule:: crispyx.cnv
+.. automodule:: crispyx.singlecell.cnv
    :members: genomic_position_from_gtf, infercnv, cnv_summary, copykat
    :show-inheritance:
 

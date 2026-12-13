@@ -297,7 +297,7 @@ def test_disk_usage_estimate(tmp_path):
 
 
 def test_segments_share_only_their_edge_groups():
-    from crispyx.residual import _segments
+    from crispyx.effects.residual import _segments
 
     rng = np.random.default_rng(0)
     for groups in (rng.integers(-1, 30, size=500), np.repeat([0, 1, 2], [50, 400, 50])):
@@ -316,7 +316,7 @@ def test_segments_share_only_their_edge_groups():
 
 def test_segments_split_a_large_group():
     """A chunk holding one perturbation still gives every thread work."""
-    from crispyx.residual import _segments
+    from crispyx.effects.residual import _segments
 
     groups = np.ones(400, dtype=np.int64)
     _, bounds, edge_groups, _, _ = _segments(groups, np.full(400, 5), 4)

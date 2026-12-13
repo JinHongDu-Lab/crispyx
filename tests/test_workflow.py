@@ -11,7 +11,7 @@ from scipy.stats import mannwhitneyu
 
 import crispyx as cx
 
-from crispyx.pseudobulk import compute_normalized_effects
+from crispyx.effects.pseudobulk import compute_normalized_effects
 from crispyx.preprocessing.qc import quality_control_summary
 from crispyx.de.methods import t_test, wilcoxon_test, nb_glm_test
 
