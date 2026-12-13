@@ -13,6 +13,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx as cx
 import crispyx.io.backed as cxm_io_backed
 import crispyx.io.convert as cxm_io_convert
 import crispyx.io.files as cxm_io_files
@@ -22,10 +23,9 @@ import crispyx.io.stream as cxm_io_stream
 import crispyx.io.subset as cxm_io_subset
 import crispyx.preprocessing.normalize as cxm_preprocessing_normalize
 import crispyx.preprocessing.qc as cxm_qc
-import crispyx as cx
-from crispyx.io.stream import _contiguous_bands
 from crispyx.io.convert import _conversion_buffer_budget_bytes, convert_to_csc, convert_to_csr
 from crispyx.io.h5 import get_matrix_storage_format
+from crispyx.io.stream import _contiguous_bands
 
 CONVERT = {"csc": convert_to_csc, "csr": convert_to_csr}
 OTHER = {"csc": "csr", "csr": "csc"}

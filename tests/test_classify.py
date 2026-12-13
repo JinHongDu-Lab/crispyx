@@ -16,9 +16,9 @@ from scipy import optimize
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
-import crispyx.singlecell.classify as cxm_classify
-import crispyx.de.logistic as cxm_de_logistic
 import crispyx as cx
+import crispyx.de.logistic as cxm_de_logistic
+import crispyx.singlecell.classify as cxm_classify
 from crispyx.de.logistic import _logistic_loss_grad
 
 # Fits cut short on purpose warn that they did not converge.

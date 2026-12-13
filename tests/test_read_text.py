@@ -11,8 +11,8 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-import crispyx.io.readers as cxm_io_readers
 import crispyx as cx
+import crispyx.io.readers as cxm_io_readers
 
 
 def _table(rng, n_rows=40, n_cols=25):

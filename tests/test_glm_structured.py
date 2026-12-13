@@ -18,7 +18,6 @@ import pytest
 import scipy.sparse as sps
 import statsmodels.api as sm
 
-from crispyx.de.kernels import OneHotGroups, schur_solve, schur_variances
 from crispyx.de.glm import (
     NBGLMBatchFitter,
     StructuredGLMBatchFitter,
@@ -26,6 +25,7 @@ from crispyx.de.glm import (
     fit_glm_onehot,
     fit_nb_glm_batch_auto,
 )
+from crispyx.de.kernels import OneHotGroups, schur_solve, schur_variances
 
 #: Counts per group below which an NB GLM coefficient is not meaningfully
 #: determined, so cross-solver agreement measures the data rather than the fit.
@@ -557,8 +557,8 @@ def test_nb_glm_test_with_many_batches_routes_structured_and_agrees(tmp_path, mo
     produces must match the dense path within the dispersion heuristic's own
     spread.
     """
-    from crispyx.de.methods import nb_glm_test
     import crispyx.de.glm as glm_module
+    from crispyx.de.methods import nb_glm_test
 
     path = _screen_anndata(tmp_path, n_batches=20)
 
@@ -732,8 +732,8 @@ def test_cox_reid_search_through_the_onehot_block_matches_the_full_design(empty_
     """The MAP dispersion search takes log det(XᵀWX) through the Schur
     complement of the design's one-hot block; it must find what the full
     factorisation finds, including a level with no cells (XᵀWX singular)."""
-    from crispyx.de.kernels import _nb_map_grid_search_with_refinement_numba as grid
     from crispyx.de.glm import _design_csr
+    from crispyx.de.kernels import _nb_map_grid_search_with_refinement_numba as grid
 
     rng = np.random.default_rng(0)
     n, n_genes, n_levels = 3000, 24, 40

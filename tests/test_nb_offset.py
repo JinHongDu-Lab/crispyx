@@ -11,10 +11,10 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx as cx
 import crispyx.de.methods as cxm_de_methods
 import crispyx.io.backed as cxm_io_backed
 import crispyx.io.subset as cxm_io_subset
-import crispyx as cx
 from crispyx.de.methods import _offset_baseline
 
 NO_FILTERS = dict(min_pct_ctrl=0, min_pct_pert=0, min_mean_ctrl=0, min_mean_pert=0, min_total_count=0)

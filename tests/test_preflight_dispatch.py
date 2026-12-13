@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import anndata as ad
 import numpy as np
 import pandas as pd
-import scipy.sparse as sp
-import anndata as ad
-import scanpy as sc
 import pytest
+import scanpy as sc
+import scipy.sparse as sp
 
 import crispyx as cx
 from crispyx._core.budget import DiskEstimate
-from crispyx._preflight import estimate_disk_usage
+from crispyx._namespaces import estimate_disk_usage
 
 
 def _make_normalised_h5ad(
@@ -176,8 +176,9 @@ class TestEstimateDiskUsage:
 
     def test_reachable_via_tl_namespace_and_matches_top_level(self, tmp_path, monkeypatch):
         """cx.tl.estimate_disk_usage is the same function as cx.estimate_disk_usage."""
-        import psutil
         from types import SimpleNamespace
+
+        import psutil
 
         # Chunk sizes follow the available memory, which drifts between the
         # two calls; pin it so both estimate the same run.

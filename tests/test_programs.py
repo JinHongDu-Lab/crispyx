@@ -11,8 +11,8 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
-from crispyx.singlecell import programs as _nmf
 from crispyx.singlecell import programs
+from crispyx.singlecell import programs as _nmf
 from crispyx.singlecell.programs import _csr_times_dense, _csr_transpose_times_dense
 
 

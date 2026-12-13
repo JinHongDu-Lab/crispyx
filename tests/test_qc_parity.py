@@ -135,7 +135,7 @@ def test_qc_against_scanpy(tmp_path):
     if not dataset["path"].exists():
         pytest.skip(f"data/{dataset['path'].name} not found")
     
-    from crispyx.io.backed import resolve_control_label, read_backed
+    from crispyx.io.backed import read_backed, resolve_control_label
     
     # Get control label
     backed = read_backed(dataset["path"])
@@ -227,8 +227,8 @@ def test_iter_matrix_chunks_slow_axis_warns_once(tmp_path, caplog):
     """Streaming a backed CSC matrix by rows should warn exactly once."""
     import logging
 
-    from crispyx.io.stream import iter_matrix_chunks
     from crispyx.io.backed import read_backed
+    from crispyx.io.stream import iter_matrix_chunks
 
     csc_p = _make_synthetic_h5ad(tmp_path, "csc")
     cxm_io_stream._SLOW_AXIS_WARNED.clear()

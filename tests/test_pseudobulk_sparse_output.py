@@ -9,8 +9,8 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import crispyx.io.convert as cxm_io_convert
 import crispyx as cx
+import crispyx.io.convert as cxm_io_convert
 
 
 def _cells(path, *, n_cells=600, n_genes=300, n_units=120, seed=0):

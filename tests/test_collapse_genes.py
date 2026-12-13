@@ -12,7 +12,6 @@ import scipy.sparse as sp
 
 import crispyx as cx
 
-
 GENES = ["ENSG1", "ENSG2", "ENSG3", "ENSG4_PAR_Y", "ENSG4", "ENSG5", "ENSG6"]
 SYMBOLS = ["A", "B", "A", "D", "D", None, "F"]
 

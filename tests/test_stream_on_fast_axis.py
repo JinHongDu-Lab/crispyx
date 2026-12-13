@@ -22,7 +22,6 @@ import crispyx.io.convert as cxm_io_convert
 import crispyx.io.files as cxm_io_files
 import crispyx.io.h5 as cxm_io_h5
 import crispyx.io.stream as cxm_io_stream
-from crispyx.io.files import _HOST_TAG, _STALE_SCRATCH_SECONDS, _sweep_stale_scratch_copies
 from crispyx.io.convert import (
     _SLOW_AXIS_MIN_CHUNKS,
     _SLOW_AXIS_MIN_SAVING_SECONDS,
@@ -31,6 +30,7 @@ from crispyx.io.convert import (
     scratch_copy_bytes,
     stream_on_fast_axis,
 )
+from crispyx.io.files import _HOST_TAG, _STALE_SCRATCH_SECONDS, _sweep_stale_scratch_copies
 from crispyx.io.stream import _matrix_shape_and_nbytes
 
 

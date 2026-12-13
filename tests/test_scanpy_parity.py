@@ -5,16 +5,17 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-import scipy.sparse as sp
-from scipy.stats import norm, rankdata, t as t_dist
 import scanpy as sc
+import scipy.sparse as sp
+from scipy.stats import norm, rankdata
+from scipy.stats import t as t_dist
 
-from crispyx.effects.pseudobulk import compute_normalized_effects
-from crispyx.preprocessing.qc import quality_control_summary
 from crispyx.de.methods import t_test, wilcoxon_test
+from crispyx.de.statistics import _tie_correction
+from crispyx.effects.pseudobulk import compute_normalized_effects
 from crispyx.io.stream import iter_matrix_chunks
 from crispyx.preprocessing.normalize import normalize_total_block
-from crispyx.de.statistics import _tie_correction
+from crispyx.preprocessing.qc import quality_control_summary
 
 DATA_PATH = Path(__file__).resolve().parents[1] / "data" / "Adamson_subset.h5ad"
 PERTURBATION_COLUMN = "batch_group"

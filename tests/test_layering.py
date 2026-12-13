@@ -14,7 +14,7 @@ LAYERS = [
     ["de"],
     ["preprocessing", "effects", "singlecell"],
     ["plotting"],
-    ["_namespaces", "_preflight", ""],
+    ["_namespaces", ""],
 ]
 
 

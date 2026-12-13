@@ -7,11 +7,11 @@ whatever chunking ``memory_limit_gb`` selects, the DE result is the same.
 
 from __future__ import annotations
 
+import anndata as ad
 import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sp
-import anndata as ad
 
 import crispyx as cx
 from crispyx._core.budget import _resolve_memory_limit_bytes

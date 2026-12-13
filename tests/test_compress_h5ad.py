@@ -11,11 +11,10 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import crispyx.io.h5 as cxm_io_h5
 import crispyx as cx
+import crispyx.io.h5 as cxm_io_h5
 from crispyx.io import codec as _h5codec
 from crispyx.io.convert import compress_h5ad
-
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -289,8 +288,8 @@ def test_rejects_bad_arguments(tmp_path):
 
 
 def _blocks(path, *, axis, chunk_size, layer=None):
-    from crispyx.io.stream import iter_matrix_chunks
     from crispyx.io.backed import read_backed
+    from crispyx.io.stream import iter_matrix_chunks
 
     backed = read_backed(path)
     try:
@@ -371,8 +370,8 @@ def test_decoder_falls_back_for_unwritten_chunks(tmp_path):
 
 
 def test_uncompressed_sparse_files_are_sliced_directly(tmp_path):
-    from crispyx.io.stream import _decoded_block_reader
     from crispyx.io.backed import read_backed
+    from crispyx.io.stream import _decoded_block_reader
 
     path = tmp_path / "raw.h5ad"
     _single_cell(n_obs=500).write(path)

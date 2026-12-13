@@ -17,7 +17,6 @@ from crispyx._core.budget import (
     warn_if_disk_space_low,
 )
 
-
 # ---------------------------------------------------------------------------
 # estimate_bytes / estimate_sparse_output_bytes
 # ---------------------------------------------------------------------------

@@ -17,11 +17,11 @@ import pandas as pd
 import scipy.sparse as sp
 from anndata.io import read_elem
 
-from .io.backed import AnnData, read_backed, resolve_data_path
-from .io.stream import _expression_source, _open_matrix, _selected_columns, iter_matrix_chunks
-from .io.h5 import load_obs, load_var
-from .preprocessing.normalize import normalize_total_block
 from .de.statistics import _rank_order
+from .io.backed import AnnData, read_backed, resolve_data_path
+from .io.h5 import load_obs, load_var
+from .io.stream import _expression_source, _open_matrix, _selected_columns, iter_matrix_chunks
+from .preprocessing.normalize import normalize_total_block
 from .preprocessing.qc import QualityControlResult
 
 logger = logging.getLogger(__name__)

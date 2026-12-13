@@ -13,10 +13,10 @@ import pytest
 import scanpy as sc
 import scipy.sparse as sp
 
+import crispyx as cx
 import crispyx.io.convert as cxm_io_convert
 import crispyx.io.readers as cxm_io_readers
 import crispyx.io.subset as cxm_io_subset
-import crispyx as cx
 
 # Gene symbols repeated on purpose, compared with make_unique=False.
 pytestmark = pytest.mark.filterwarnings("ignore:Variable names are not unique")

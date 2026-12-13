@@ -9,8 +9,8 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import crispyx.de.methods as cxm_de_methods
 import crispyx as cx
+import crispyx.de.methods as cxm_de_methods
 
 
 @pytest.fixture(scope="module")

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import anndata as ad
 import numpy as np
 import pandas as pd
-import scipy.sparse as sp
-import anndata as ad
-import scanpy as sc
 import pytest
+import scanpy as sc
+import scipy.sparse as sp
 
 import crispyx as cx
 from crispyx.de.statistics import _low_expr_in_both_mask, _nonestimable_glm_mask

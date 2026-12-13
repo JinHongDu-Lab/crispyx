@@ -1,19 +1,18 @@
 from __future__ import annotations
 
+import anndata as ad
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
-import scipy.sparse as sp
-import anndata as ad
 import scanpy as sc
-import h5py
+import scipy.sparse as sp
 from scipy.stats import mannwhitneyu
 
 import crispyx as cx
-
+from crispyx.de.methods import nb_glm_test, t_test, wilcoxon_test
 from crispyx.effects.pseudobulk import compute_normalized_effects
 from crispyx.preprocessing.qc import quality_control_summary
-from crispyx.de.methods import t_test, wilcoxon_test, nb_glm_test
 
 
 def create_test_dataset(tmp_path):

@@ -18,6 +18,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx as cx
 import crispyx.io.backed as cxm_io_backed
 import crispyx.io.convert as cxm_io_convert
 import crispyx.io.h5 as cxm_io_h5
@@ -25,7 +26,6 @@ import crispyx.io.readers as cxm_io_readers
 import crispyx.io.stream as cxm_io_stream
 import crispyx.io.subset as cxm_io_subset
 import crispyx.preprocessing.normalize as cxm_preprocessing_normalize
-import crispyx as cx
 from crispyx.io.convert import _replace_on_success, check_sparse_layout
 
 

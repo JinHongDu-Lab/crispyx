@@ -13,11 +13,11 @@ import pytest
 import scanpy as sc
 import scipy.sparse as sp
 
+import crispyx as cx
 import crispyx.io.convert as cxm_io_convert
 import crispyx.io.readers as cxm_io_readers
 import crispyx.io.subset as cxm_io_subset
 import crispyx.preprocessing.normalize as cxm_preprocessing_normalize
-import crispyx as cx
 
 N_GENES, N_CELLS = 30, 23
 

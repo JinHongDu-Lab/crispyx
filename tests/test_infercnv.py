@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import gzip
-from pathlib import Path
 import re
+from pathlib import Path
 
 import anndata as ad
 import numpy as np
@@ -12,12 +12,12 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx as cx
 import crispyx.io.backed as cxm_io_backed
 import crispyx.io.stream as cxm_io_stream
 import crispyx.io.subset as cxm_io_subset
 import crispyx.preprocessing.metadata as cxm_preprocessing_metadata
 import crispyx.preprocessing.normalize as cxm_preprocessing_normalize
-import crispyx as cx
 
 
 def _reference_infercnv(adata, *, reference_key=None, reference_cat=None, lfc_clip=3, window_size=100, step=10,
@@ -159,6 +159,7 @@ def test_the_file_is_checked_before_the_passes_and_scratch_is_removed(tmp_path, 
     """A file open elsewhere is an error before any pass; the profiles kept
     for the threshold go to the scratch root and are removed after the run."""
     import h5py
+
     from crispyx.singlecell import cnv
 
     path, _ = _tumour(tmp_path)

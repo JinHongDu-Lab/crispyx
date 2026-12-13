@@ -481,9 +481,8 @@ if __name__ == "__main__":
 def test_hvg_writes_to_a_file_its_wrapper_holds_open(tmp_path):
     """A crispyx wrapper whose handle is open (any .shape or .obs access opens
     it) must not block the in-place var write, and sees the new column."""
-    from crispyx.io.backed import AnnData as CrispyxAnnData
-
     import crispyx as cx
+    from crispyx.io.backed import AnnData as CrispyxAnnData
 
     for call in (highly_variable_genes, cx.pp.highly_variable_genes):
         wrapper = CrispyxAnnData(_make_hvg_dataset(tmp_path, "csr", name=call.__qualname__))

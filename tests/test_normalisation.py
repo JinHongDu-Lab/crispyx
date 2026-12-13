@@ -2,25 +2,25 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
-    
-import pytest
-import numpy as np
-import warnings
-import pandas as pd
-import scipy.sparse as sp
 import anndata as ad
-import scanpy as sc
 import h5py
-from scipy.stats import norm, rankdata, t as t_dist
+import numpy as np
+import pandas as pd
+import pytest
+import scanpy as sc
+import scipy.sparse as sp
+from scipy.stats import norm, rankdata
+from scipy.stats import t as t_dist
 
 import crispyx.io.h5 as cxm_io_h5
 import crispyx.io.stream as cxm_io_stream
-from crispyx.io.backed import ensure_gene_symbol_column
-from crispyx.de.statistics import _tie_correction
 from crispyx.de.methods import t_test, wilcoxon_test
+from crispyx.de.statistics import _tie_correction
 from crispyx.effects.pseudobulk import compute_normalized_effects
+from crispyx.io.backed import ensure_gene_symbol_column
 
 
 def _to_dense(matrix):

@@ -162,6 +162,7 @@ def test_pseudobulk_outputs_are_written_in_blocks(tmp_path, monkeypatch):
     and effects a block of genes at a time into (rows, block) HDF5 chunks;
     the values do not depend on the block size."""
     import h5py
+
     from crispyx._core import checkpoint as _checkpoint
 
     rng = np.random.default_rng(1)

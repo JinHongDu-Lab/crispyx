@@ -11,8 +11,8 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import crispyx.effects.pseudobulk as cxm_pseudobulk
 import crispyx as cx
+import crispyx.effects.pseudobulk as cxm_pseudobulk
 
 
 def _write_screen(tmp_path: Path, *, transformed: bool = False) -> tuple[Path, np.ndarray, pd.DataFrame]:

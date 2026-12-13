@@ -15,10 +15,10 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx as cx
 import crispyx.io.backed as cxm_io_backed
 import crispyx.io.convert as cxm_io_convert
 import crispyx.io.stream as cxm_io_stream
-import crispyx as cx
 from crispyx._core.checkpoint import _find_last_completed_gene_chunk, _pack_bool_matrix, _unpack_bool_matrix
 from crispyx.io.convert import convert_to_csc
 

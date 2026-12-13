@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import tempfile
+from pathlib import Path
 
 import anndata as ad
 import numpy as np
@@ -13,8 +12,8 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx.io.convert as cxm_io_convert
-from crispyx.preprocessing import qc
 from crispyx.io.subset import sort_by_perturbation
+from crispyx.preprocessing import qc
 
 
 def _write_counts(path: Path, *, n_cells: int = 60, n_genes: int = 12) -> Path:

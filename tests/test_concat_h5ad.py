@@ -15,6 +15,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx as cx
 import crispyx.io.backed as cxm_io_backed
 import crispyx.io.convert as cxm_io_convert
 import crispyx.io.stream as cxm_io_stream
@@ -22,7 +23,6 @@ import crispyx.io.subset as cxm_io_subset
 import crispyx.preprocessing.metadata as cxm_preprocessing_metadata
 import crispyx.preprocessing.normalize as cxm_preprocessing_normalize
 import crispyx.preprocessing.qc as cxm_qc
-import crispyx as cx
 
 
 def _pilot(tmp_path, *, dense_second=False):

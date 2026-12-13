@@ -10,8 +10,8 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import crispyx.io.subset as cxm_io_subset
 import crispyx as cx
+import crispyx.io.subset as cxm_io_subset
 
 
 def _screen(tmp_path, n=400, n_genes=30, seed=0):

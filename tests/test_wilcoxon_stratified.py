@@ -14,17 +14,16 @@ import sys
 import warnings
 from pathlib import Path
 
+import anndata as ad
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
-import scipy.sparse as sp
-import h5py
-from scipy.stats import rankdata
-import anndata as ad
 import scanpy as sc
+import scipy.sparse as sp
+from scipy.stats import rankdata
 
 from crispyx.de.methods import wilcoxon_test
-
 
 # ---------------------------------------------------------------------------
 # Reference implementation (independent, slow, per-gene)

@@ -8,9 +8,8 @@ skipping `.raw`.
 """
 from __future__ import annotations
 
-from pathlib import Path
-
 import warnings
+from pathlib import Path
 
 import anndata as ad
 import numpy as np
@@ -18,8 +17,8 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import crispyx.io.subset as cxm_io_subset
 import crispyx as cx
+import crispyx.io.subset as cxm_io_subset
 from crispyx.io.subset import write_filtered_subset
 
 

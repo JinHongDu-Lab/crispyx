@@ -9,8 +9,15 @@ from pathlib import Path
 import pytest
 
 from crispyx._core.budget import DiskEstimate
-from crispyx._core.messages import format_bytes
-from crispyx._core.messages import print_disk_estimate, print_done, print_reading, print_saving, vprint, warn
+from crispyx._core.messages import (
+    format_bytes,
+    print_disk_estimate,
+    print_done,
+    print_reading,
+    print_saving,
+    vprint,
+    warn,
+)
 
 
 def _pretend_public_function():

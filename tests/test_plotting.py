@@ -1,18 +1,17 @@
 from __future__ import annotations
 
+import anndata as ad
+import matplotlib
 import numpy as np
 import pandas as pd
 import pytest
 import scanpy as sc
 import scipy.sparse as sp
-import anndata as ad
-import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 import crispyx as cx  # noqa: E402
-
 from crispyx.de.methods import t_test
 from crispyx.plotting import (
     materialize_rank_genes_groups,

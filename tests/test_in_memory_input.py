@@ -11,8 +11,8 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import crispyx.io.files as cxm_io_files
 import crispyx as cx
+import crispyx.io.files as cxm_io_files
 
 
 def _screen(shuffled: bool = False, log: bool = False) -> ad.AnnData:

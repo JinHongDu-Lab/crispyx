@@ -184,8 +184,8 @@ def test_feature_type_errors(tmp_path):
 
 
 def test_columns_of_a_csc_file_come_in_the_order_asked(tmp_path):
-    from crispyx.io.stream import _selected_columns
     from crispyx.io.backed import read_backed
+    from crispyx.io.stream import _selected_columns
 
     x = sp.random(40, 12, density=0.3, format="csc", random_state=0, dtype=np.float32)
     path = tmp_path / "c.h5ad"

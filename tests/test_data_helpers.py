@@ -7,7 +7,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-
+from crispyx.de.overlap import OverlapResult, compute_overlap
+from crispyx.effects.pseudobulk import compute_normalized_effects
 from crispyx.io.backed import (
     AnnData,
     ensure_gene_symbol_column,
@@ -15,7 +16,7 @@ from crispyx.io.backed import (
     resolve_control_label,
     resolve_data_path,
 )
-from crispyx.de.overlap import OverlapResult, compute_overlap
+from crispyx.io.h5 import load_obs, load_var, write_obs, write_var
 from crispyx.preprocessing.metadata import (
     detect_gene_symbol_column,
     detect_perturbation_column,
@@ -23,8 +24,6 @@ from crispyx.preprocessing.metadata import (
     normalise_perturbation_labels,
     standardise_gene_names,
 )
-from crispyx.io.h5 import load_obs, load_var, write_obs, write_var
-from crispyx.effects.pseudobulk import compute_normalized_effects
 
 
 def _create_dataset(tmp_path: Path) -> Path:

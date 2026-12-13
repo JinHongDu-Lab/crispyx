@@ -2,22 +2,18 @@
 
 from __future__ import annotations
 
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterable, Literal, Sequence
+from typing import Callable, Iterable, Literal, Sequence
 
 import anndata as ad
 import numpy as np
 import pandas as pd
 
+from ._core.budget import DiskEstimate, assess_bytes
 from ._core.grouping import REST, resolve_group_reference_aliases
-from ._preflight import estimate_disk_usage
-from .effects.batch import BatchReducer, batch_process
-from .io.backed import AnnData, resolve_data_path
-from .de.overlap import compute_overlap
-from .io.convert import convert_to_csc, convert_to_csr
-from .io.subset import concat_h5ad
-from .preprocessing.normalize import downsample_counts, recover_counts, collapse_genes, normalize_total_log1p
+from .de import methods as _de
 from .de.methods import (
     RankGenesGroupsResult,
     nb_glm_test,
@@ -27,26 +23,11 @@ from .de.methods import (
     t_test,
     wilcoxon_test,
 )
-from .preprocessing.hvg import highly_variable_genes
-from .plotting import (
-    materialize_rank_genes_groups,
-    plot_ma,
-    plot_overlap_heatmap,
-    plot_control_guide_correlation,
-    plot_pca,
-    plot_pca_loadings,
-    plot_pca_variance_ratio,
-    plot_qc_perturbation_counts,
-    plot_qc_summary,
-    plot_top_genes_bar,
-    plot_umap,
-    plot_dotplot,
-    plot_violin,
-    plot_chromosome_heatmap,
-    plot_volcano,
-    rank_genes_groups as plot_rank_genes_groups,
-    rank_genes_groups_df,
-)
+from .de.overlap import compute_overlap
+from .effects import batch as _batch
+from .effects import pseudobulk as _pseudobulk
+from .effects import residual as _residual
+from .effects.batch import BatchReducer, batch_process
 from .effects.pseudobulk import (
     NormalizedEffectMethod,
     PseudobulkMethod,
@@ -55,6 +36,31 @@ from .effects.pseudobulk import (
     compute_pseudobulk_effects,
 )
 from .effects.residual import ResidualNull, residual_effects
+from .io import convert as _convert
+from .io.backed import AnnData, resolve_data_path, resolve_output_path
+from .io.convert import convert_to_csc, convert_to_csr
+from .io.subset import concat_h5ad
+from .plotting import (
+    materialize_rank_genes_groups,
+    plot_chromosome_heatmap,
+    plot_control_guide_correlation,
+    plot_dotplot,
+    plot_ma,
+    plot_overlap_heatmap,
+    plot_pca,
+    plot_pca_loadings,
+    plot_pca_variance_ratio,
+    plot_qc_perturbation_counts,
+    plot_qc_summary,
+    plot_top_genes_bar,
+    plot_umap,
+    plot_violin,
+    plot_volcano,
+    rank_genes_groups_df,
+)
+from .plotting import rank_genes_groups as plot_rank_genes_groups
+from .preprocessing.hvg import highly_variable_genes
+from .preprocessing.normalize import collapse_genes, downsample_counts, normalize_total_log1p, recover_counts
 from .preprocessing.qc import (
     assign_guides,
     calculate_qc_metrics,
@@ -1478,3 +1484,125 @@ class _PlottingNamespace:
     def overlap_heatmap(self, result, **kwargs):
         """Plot pairwise overlap heatmap. See :func:`crispyx.plot_overlap_heatmap`."""
         return plot_overlap_heatmap(result, **kwargs)
+
+
+
+_RESOLVERS: dict[str, Callable[..., dict[str, float]]] = {
+    "compute_normalized_effects": _pseudobulk._estimate_shape_for_normalized_effects,
+    "aggregate_pseudobulk": _pseudobulk._estimate_shape_for_aggregate_pseudobulk,
+    "compute_pseudobulk_effects": _pseudobulk._estimate_shape_for_pseudobulk_effects,
+    "residual_effects": _residual._estimate_shape_for_residual_effects,
+    "t_test": _de._estimate_shape_for_t_test,
+    "wilcoxon_test": _de._estimate_shape_for_wilcoxon_test,
+    "nb_glm_test": _de._estimate_shape_for_nb_glm_test,
+    "shrink_lfc": _de._estimate_shape_for_shrink_lfc,
+    "batch_process": _batch._estimate_shape_for_batch_process,
+    "convert_to_csc": _convert._estimate_shape_for_conversion,
+    "convert_to_csr": _convert._estimate_shape_for_conversion,
+    "normalize_total_log1p": _convert._estimate_shape_for_normalize_total_log1p,
+}
+
+# Locations that live in the system temp directory rather than next to the
+# output file. Anything not listed here is assessed against the output path.
+_TEMPDIR_LOCATIONS = {"tempdir"}
+
+
+def estimate_disk_usage(
+    func: str | Callable,
+    data: str | Path | AnnData,
+    **kwargs,
+) -> dict[str, DiskEstimate]:
+    """Estimate the disk space a crispyx function will need, before running it.
+
+    This is a standalone, on-demand query -- separate from the automatic
+    warning crispyx already emits from inside a real call when its own
+    estimate looks tight. Resolvers read only cheap ``obs``/``uns`` metadata
+    in backed mode to reproduce the group/batch counts the real function
+    would compute in its own preamble; they never read ``X`` in full. The one
+    exception is ``format_mismatch_policy="auto"`` (the default) on a source
+    stored off the axis the function streams: deciding whether that call
+    would write a temporary fast-axis copy means measuring the filesystem, so
+    the query makes the same bounded 64 MB probe read of ``X`` the real call
+    makes. The measurement is cached per file, so a call made later in the
+    same process does not pay for it again and cannot resolve the decision
+    differently than this query did.
+
+    Also available as ``cx.tl.estimate_disk_usage`` for Scanpy-style
+    namespace discovery (the same pattern as ``compute_overlap``, which is
+    both top-level and under ``cx.tl``); the two are the same function and
+    always agree.
+
+    Parameters
+    ----------
+    func
+        Either the function's name (e.g. ``"compute_normalized_effects"``,
+        ``"t_test"``, ``"convert_to_csc"``) or the function object itself
+        (e.g. ``crispyx.t_test``). Both are accepted: the string form is the
+        primary interface, and accepting the callable too costs one
+        ``getattr`` while removing a class of typo'd-string bugs.
+    data
+        Path to an h5ad file, or a backed/wrapped AnnData -- same meaning as
+        every other crispyx function's ``data`` parameter.
+    **kwargs
+        The subset of the target function's keyword arguments that affect
+        group/shape counts (e.g. ``perturbation_column``, ``control_label``,
+        ``batch_column``, ``groupby``, ``perturbations``, ``min_cells``).
+        ``format_mismatch_policy`` matters too, as do ``chunk_size`` and
+        ``memory_limit_gb`` through it: those two set how many chunks the run
+        streams, which is what decides whether it converts the source and so
+        whether ``"scratch"`` appears at all. Pass the ones you will pass to
+        the real call; omitted, they resolve the way the real call resolves
+        them.
+        Keywords that genuinely cannot change the estimate (``verbose``,
+        ``n_jobs``, ...) are accepted and ignored.
+
+    Returns
+    -------
+    dict[str, DiskEstimate]
+        Keyed by filesystem location -- ``"tempdir"`` for disk-backed
+        intermediate accumulators in ``$TMPDIR``, ``"output"`` for the final
+        result file, and ``"scratch"`` for the temporary fast-axis copy a
+        ``format_mismatch_policy="convert"`` call writes beside the output.
+        Not every function uses all of them; a conversion function like
+        ``convert_to_csc`` only has ``"output"``. ``"output"`` and
+        ``"scratch"`` are assessed where the target function would write:
+        pass the same ``output_path`` (or ``output_dir``) you will pass to
+        it; with neither, the source file's directory.
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> cx.estimate_disk_usage(
+    ...     "compute_normalized_effects", "screen.h5ad",
+    ...     perturbation_column="guide_target", batch_column="gem_group",
+    ... )
+    {'tempdir': ..., 'output': ...}
+    """
+    name = getattr(func, "__name__", func)
+    try:
+        resolver = _RESOLVERS[name]
+    except KeyError:
+        raise ValueError(
+            f"No disk-usage estimator registered for {name!r}. Supported: "
+            f"{sorted(_RESOLVERS)}"
+        ) from None
+
+    path = resolve_data_path(data)
+    required_by_location = resolver(path, **kwargs)
+    tempdir = Path(tempfile.gettempdir())
+    # Same resolution the target functions apply to their own output (the
+    # suffix only affects the filename, never the directory).
+    output_parent = resolve_output_path(
+        path, suffix="estimate",
+        output_path=kwargs.get("output_path"), output_dir=kwargs.get("output_dir"),
+        data_name=kwargs.get("data_name"),
+    ).parent
+    return {
+        location: assess_bytes(
+            required_bytes, tempdir if location in _TEMPDIR_LOCATIONS else output_parent,
+        )
+        for location, required_bytes in required_by_location.items()
+    }
+
+
+__all__ = ["estimate_disk_usage"]
