@@ -12,6 +12,11 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx.io.backed as cxm_io_backed
+import crispyx.io.stream as cxm_io_stream
+import crispyx.io.subset as cxm_io_subset
+import crispyx.preprocessing.metadata as cxm_preprocessing_metadata
+import crispyx.preprocessing.normalize as cxm_preprocessing_normalize
 import crispyx as cx
 
 
@@ -124,7 +129,6 @@ def test_profiles_are_written_to_the_file(tmp_path):
 def test_only_the_matrix_is_read(tmp_path, monkeypatch):
     """A rerun streams X alone: the profiles of the last run in obsm, and
     any graphs in obsp, are not loaded."""
-    from crispyx import data
 
     path, _ = _tumour(tmp_path)
     cx.tl.infercnv(path, reference_key="type", reference_cat=["T", "B"], verbose=False)
@@ -132,7 +136,8 @@ def test_only_the_matrix_is_read(tmp_path, monkeypatch):
     def whole_file(*args, **kwargs):
         raise AssertionError("the whole file was loaded")
 
-    monkeypatch.setattr(data, "read_backed", whole_file)
+    for _module in (cxm_io_backed, cxm_io_stream, cxm_io_subset, cxm_preprocessing_metadata, cxm_preprocessing_normalize):
+        monkeypatch.setattr(_module, "read_backed", whole_file)
     cx.tl.infercnv(path, reference_key="type", reference_cat=["T", "B"], verbose=False)
     with pytest.raises(KeyError, match="the file has no layer 'counts'"):
         cx.tl.infercnv(path, layer="counts", inplace=False, verbose=False)

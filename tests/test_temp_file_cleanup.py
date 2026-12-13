@@ -12,9 +12,9 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import crispyx.data
+import crispyx.io.convert as cxm_io_convert
 from crispyx import qc
-from crispyx.data import sort_by_perturbation
+from crispyx.io.subset import sort_by_perturbation
 
 
 def _write_counts(path: Path, *, n_cells: int = 60, n_genes: int = 12) -> Path:
@@ -57,7 +57,7 @@ def test_a_failed_sort_leaves_no_file(tmp_path, monkeypatch):
     def failing_write(*args, **kwargs):
         raise RuntimeError("injected")
 
-    monkeypatch.setattr(crispyx.data, "_write_band", failing_write)
+    monkeypatch.setattr(cxm_io_convert, "_write_band", failing_write)
     with pytest.raises(RuntimeError, match="injected"):
         sort_by_perturbation(path, "perturbation", "ctrl", output_path=output, force=True)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["counts.h5ad"]

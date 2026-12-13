@@ -13,18 +13,11 @@ import pandas as pd
 from ._core.grouping import REST, resolve_group_reference_aliases
 from ._preflight import estimate_disk_usage
 from .batch import BatchReducer, batch_process
-from .data import (
-    AnnData,
-    compute_overlap,
-    convert_to_csc,
-    convert_to_csr,
-    concat_h5ad,
-    downsample_counts,
-    recover_counts,
-    collapse_genes,
-    normalize_total_log1p,
-    resolve_data_path,
-)
+from .io.backed import AnnData, resolve_data_path
+from .de import compute_overlap
+from .io.convert import convert_to_csc, convert_to_csr
+from .io.subset import concat_h5ad
+from .preprocessing.normalize import downsample_counts, recover_counts, collapse_genes, normalize_total_log1p
 from .de import (
     RankGenesGroupsResult,
     nb_glm_test,
@@ -455,7 +448,7 @@ class _PreprocessingNamespace:
     ) -> AnnData:
         """Stream-thin every cell's counts down to at most ``counts_per_cell``.
 
-        See :func:`crispyx.data.downsample_counts` for the full parameter
+        See :func:`crispyx.preprocessing.normalize.downsample_counts` for the full parameter
         documentation. Dependency-free streaming equivalent of
         ``scanpy.pp.downsample_counts(..., replace=False)``.
         """
@@ -483,7 +476,7 @@ class _PreprocessingNamespace:
         """Recover the integer counts behind a ``log1p(normalize_total(counts))``
         matrix, streamed.
 
-        See :func:`crispyx.data.recover_counts` for the full parameter
+        See :func:`crispyx.preprocessing.normalize.recover_counts` for the full parameter
         documentation.
         """
         return recover_counts(
@@ -510,7 +503,7 @@ class _PreprocessingNamespace:
         """Sum the rows of ``var`` that are one gene, under a caller-supplied
         key, streamed.
 
-        See :func:`crispyx.data.collapse_genes` for the full parameter
+        See :func:`crispyx.preprocessing.normalize.collapse_genes` for the full parameter
         documentation.
         """
         return collapse_genes(
@@ -539,7 +532,7 @@ class _PreprocessingNamespace:
     ) -> AnnData:
         """Concatenate h5ad files along cells on disk, dropping shared cells.
 
-        See :func:`crispyx.data.concat_h5ad` for the full parameter
+        See :func:`crispyx.io.subset.concat_h5ad` for the full parameter
         documentation.
         """
         return concat_h5ad(

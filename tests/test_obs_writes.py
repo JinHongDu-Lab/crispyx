@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 from anndata.io import write_elem
 
-from crispyx.data import load_obs, write_obs
+from crispyx.io.h5 import load_obs, write_obs
 
 
 def _obs_file(tmp_path, n=40):
@@ -74,7 +74,7 @@ def test_a_swap_killed_between_its_moves_is_finished_by_any_crispyx_read(tmp_pat
     import os
     import stat
 
-    from crispyx.data import read_backed
+    from crispyx.io.backed import read_backed
 
     def interrupted():
         path = _obs_file(tmp_path)

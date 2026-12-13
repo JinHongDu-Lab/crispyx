@@ -25,23 +25,17 @@ from ._core import messages as _messages
 from ._core.checkpoint import _create_progress_context
 from ._core.budget import warn_if_disk_space_low
 from ._core.budget import _EvictEvery, _releasing, _resolve_memory_limit_bytes
-from .data import (
+from .io.backed import (
     AnnData,
-    _append_sparse_block,
     _check_results_writable,
-    _close_wrappers_on,
-    _open_matrix,
     _results_open_elsewhere,
-    _scratch_root,
-    iter_matrix_chunks,
-    load_obs,
-    load_var,
     resolve_data_path,
     resolve_path_to_update,
-    write_obs_columns,
-    write_obsm_to_h5ad,
-    write_var_columns,
 )
+from .io.readers import _append_sparse_block
+from .io.h5 import _close_wrappers_on, load_obs, load_var, write_obs_columns, write_obsm_to_h5ad, write_var_columns
+from .io.stream import _open_matrix, iter_matrix_chunks
+from .io.files import _scratch_root
 
 #: GTF lines parsed per block.
 _GTF_BLOCK_LINES = 200_000

@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import crispyx.data as cxm_data
+import crispyx.io.convert as cxm_io_convert
 import crispyx as cx
 
 
@@ -34,7 +34,7 @@ def test_sparse_profiles_are_written_as_csr_and_dense_ones_dense(tmp_path):
     expected = pd.DataFrame(counts, index=obs.index).groupby([obs["perturbation"], obs["unit"]]).sum()
     assert sp.isspmatrix_csr(got.X)
     np.testing.assert_allclose(np.sort(got.X.toarray().sum(axis=1)), np.sort(expected.to_numpy().sum(axis=1)))
-    cxm_data.check_sparse_layout(summed.filename)
+    cxm_io_convert.check_sparse_layout(summed.filename)
     # averages of log values are mostly non-zero: dense
     means = cx.pb.aggregate(tmp_path / "cells.h5ad", groupby=["perturbation"], method="mean_log1p", min_cells=1,
                             output_path=tmp_path / "pb_mean.h5ad", verbose=False)

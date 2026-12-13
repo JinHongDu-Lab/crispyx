@@ -11,10 +11,10 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import crispyx.data as cxm_data
+import crispyx.io.h5 as cxm_io_h5
 import crispyx as cx
-from crispyx import _h5codec
-from crispyx.data import compress_h5ad
+from crispyx.io import codec as _h5codec
+from crispyx.io.convert import compress_h5ad
 
 
 # ---------------------------------------------------------------------------
@@ -234,7 +234,7 @@ def test_reclaims_space_left_by_in_place_rewrites(tmp_path):
     _single_cell(n_obs=1500).write(path)
     rng = np.random.default_rng(0)
     for _ in range(5):  # e.g. rerunning pp.pca on the same file
-        cxm_data.write_obsm_to_h5ad(path, "X_pca", rng.standard_normal((1500, 50)).astype(np.float32))
+        cxm_io_h5.write_obsm_to_h5ad(path, "X_pca", rng.standard_normal((1500, 50)).astype(np.float32))
     bloated = path.stat().st_size
     compress_h5ad(path, tmp_path / "clean.h5ad")
     assert (tmp_path / "clean.h5ad").stat().st_size < bloated
@@ -289,7 +289,8 @@ def test_rejects_bad_arguments(tmp_path):
 
 
 def _blocks(path, *, axis, chunk_size, layer=None):
-    from crispyx.data import iter_matrix_chunks, read_backed
+    from crispyx.io.stream import iter_matrix_chunks
+    from crispyx.io.backed import read_backed
 
     backed = read_backed(path)
     try:
@@ -370,7 +371,8 @@ def test_decoder_falls_back_for_unwritten_chunks(tmp_path):
 
 
 def test_uncompressed_sparse_files_are_sliced_directly(tmp_path):
-    from crispyx.data import _decoded_block_reader, read_backed
+    from crispyx.io.stream import _decoded_block_reader
+    from crispyx.io.backed import read_backed
 
     path = tmp_path / "raw.h5ad"
     _single_cell(n_obs=500).write(path)

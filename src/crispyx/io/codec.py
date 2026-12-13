@@ -459,4 +459,3 @@ def read_rows(ds: h5py.Dataset, start: int, stop: int) -> np.ndarray:
     while pending:
         place_one()
     return out
-

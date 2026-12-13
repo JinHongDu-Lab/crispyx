@@ -13,7 +13,8 @@ import pandas as pd
 import scipy.sparse as sp
 
 from ._core.budget import _releasing
-from .data import iter_matrix_chunks, read_backed
+from .io.stream import iter_matrix_chunks
+from .io.backed import read_backed
 
 if TYPE_CHECKING:
     from numpy.typing import ArrayLike

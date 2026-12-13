@@ -18,9 +18,15 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx.io.backed as cxm_io_backed
+import crispyx.io.convert as cxm_io_convert
+import crispyx.io.h5 as cxm_io_h5
+import crispyx.io.readers as cxm_io_readers
+import crispyx.io.stream as cxm_io_stream
+import crispyx.io.subset as cxm_io_subset
+import crispyx.preprocessing.normalize as cxm_preprocessing_normalize
 import crispyx as cx
-from crispyx import data as cxdata
-from crispyx.data import _replace_on_success, check_sparse_layout
+from crispyx.io.convert import _replace_on_success, check_sparse_layout
 
 
 def _write_counts(path: Path, *, n_cells: int = 60, n_genes: int = 12, seed: int = 0) -> Path:
@@ -139,7 +145,8 @@ def test_streaming_writer_killed_midway_leaves_previous_output_intact(tmp_path, 
     src = _write_counts(tmp_path / "counts.h5ad")
     output = _write_counts(tmp_path / "out.h5ad", seed=3)
     before = output.read_bytes()
-    monkeypatch.setattr(cxdata, "_EvictEvery", _FailingEvict)
+    for _module in (cxm_io_backed, cxm_io_convert, cxm_io_h5, cxm_io_readers, cxm_io_stream, cxm_io_subset, cxm_preprocessing_normalize):
+        monkeypatch.setattr(_module, "_EvictEvery", _FailingEvict)
     with pytest.raises(RuntimeError, match="injected"):
         run(src, output)
     assert output.read_bytes() == before

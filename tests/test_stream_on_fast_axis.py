@@ -18,19 +18,20 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-import crispyx.data as cxd
-from crispyx.data import (
-    _HOST_TAG,
+import crispyx.io.convert as cxm_io_convert
+import crispyx.io.files as cxm_io_files
+import crispyx.io.h5 as cxm_io_h5
+import crispyx.io.stream as cxm_io_stream
+from crispyx.io.files import _HOST_TAG, _STALE_SCRATCH_SECONDS, _sweep_stale_scratch_copies
+from crispyx.io.convert import (
     _SLOW_AXIS_MIN_CHUNKS,
     _SLOW_AXIS_MIN_SAVING_SECONDS,
-    _matrix_shape_and_nbytes,
-    _STALE_SCRATCH_SECONDS,
     _measure_read_throughput,
-    _sweep_stale_scratch_copies,
     resolve_auto_format_mismatch_policy,
     scratch_copy_bytes,
     stream_on_fast_axis,
 )
+from crispyx.io.stream import _matrix_shape_and_nbytes
 
 
 def _write_csr(path: Path, *, n_obs: int = 40, n_vars: int = 60) -> Path:
@@ -41,12 +42,12 @@ def _write_csr(path: Path, *, n_obs: int = 40, n_vars: int = 60) -> Path:
 
 
 def _pin_throughput(monkeypatch, value):
-    monkeypatch.setattr(cxd, "_measure_read_throughput", lambda path: value)
+    monkeypatch.setattr(cxm_io_convert, "_measure_read_throughput", lambda path: value)
 
 
 def _throughput_for(path: Path, *, n_chunks: int, seconds: float) -> float:
     """Throughput at which ``n_chunks`` re-reads of ``path`` cost ``seconds``."""
-    _, nbytes = cxd._matrix_shape_and_nbytes(path)
+    _, nbytes = cxm_io_stream._matrix_shape_and_nbytes(path)
     return (n_chunks - 1) * nbytes / seconds
 
 
@@ -110,7 +111,7 @@ class TestAutoDecision:
         def _boom(_path):  # pragma: no cover - must never run
             raise AssertionError("re-probed a file already measured")
 
-        monkeypatch.setattr(cxd, "_probe_read_throughput", _boom)
+        monkeypatch.setattr(cxm_io_convert, "_probe_read_throughput", _boom)
         assert _measure_read_throughput(path) == first
 
     def test_rewriting_the_file_re_measures_it(self, tmp_path, monkeypatch):
@@ -120,9 +121,9 @@ class TestAutoDecision:
         _write_csr(path, n_obs=80, n_vars=120)
 
         probed = []
-        original = cxd._probe_read_throughput
+        original = cxm_io_convert._probe_read_throughput
         monkeypatch.setattr(
-            cxd, "_probe_read_throughput",
+            cxm_io_convert, "_probe_read_throughput",
             lambda p: (probed.append(p), original(p))[1],
         )
         _measure_read_throughput(path)
@@ -142,7 +143,7 @@ class TestStreamOnFastAxis:
             scratch_dir=scratch, chunk_size=10,
         ) as streamed:
             assert streamed != path
-            assert cxd.get_matrix_storage_format(streamed) == "csc"
+            assert cxm_io_h5.get_matrix_storage_format(streamed) == "csc"
             copy = streamed
         assert not copy.exists()
 
@@ -185,7 +186,7 @@ class TestStreamOnFastAxis:
         def _boom(_path):  # pragma: no cover - must never run
             raise AssertionError("throughput probed for a matched format")
 
-        monkeypatch.setattr(cxd, "_measure_read_throughput", _boom)
+        monkeypatch.setattr(cxm_io_convert, "_measure_read_throughput", _boom)
         with stream_on_fast_axis(
             path, axis=0, policy="auto", fn_name="demo",
             scratch_dir=tmp_path / "scratch", chunk_size=10,
@@ -251,7 +252,7 @@ class TestStaleScratchSweep:
     def _dead_pid(self) -> int:
         """A PID no process currently holds."""
         pid = 999_999
-        while cxd._process_is_alive(pid):  # pragma: no cover - practically never loops
+        while cxm_io_files._process_is_alive(pid):  # pragma: no cover - practically never loops
             pid -= 1
         return pid
 
@@ -378,7 +379,7 @@ def test_partial_name_of_a_scratch_copy_stays_sweepable(tmp_path):
     """The converter writes ``<name>.<pid>-<host>.partial`` beside its
     target; for a dot-prefixed scratch copy that must not become ``..cx_*`` --
     the sweep's pattern (and the user's eye) would both miss it."""
-    from crispyx.data import _replace_on_success
+    from crispyx.io.convert import _replace_on_success
 
     target = tmp_path / f".cx_demo_1234-{_HOST_TAG}_abc.csc.h5ad"
     with _replace_on_success(target) as partial:

@@ -11,7 +11,9 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-from crispyx.data import read_backed, standardize_dataset
+import crispyx.io.stream as cxm_io_stream
+from crispyx.io.backed import read_backed
+from crispyx.preprocessing.metadata import standardize_dataset
 
 
 @pytest.fixture
@@ -76,7 +78,7 @@ def test_writes_into_the_standardized_file_never_reach_the_source(raw, tmp_path)
 
 
 def test_data_bytes_count_the_linked_matrix(raw, tmp_path):
-    from crispyx.data import h5ad_data_bytes
+    from crispyx.io.stream import h5ad_data_bytes
 
     path, _ = raw
     std = _standardize(path, tmp_path / "results")
@@ -89,12 +91,11 @@ def test_qc_on_a_standardized_file_sizes_from_the_linked_matrix(raw, tmp_path, m
     """QC's in-memory/streaming choice uses the data's size, not the
     metadata file's (a 4.5M-cell screen was loaded whole and OOM-killed)."""
     from crispyx import qc
-    from crispyx import data as cxd
 
     path, _ = raw
     std = _standardize(path, tmp_path / "results")
     seen = []
-    real = cxd.h5ad_data_bytes
+    real = cxm_io_stream.h5ad_data_bytes
     monkeypatch.setattr(qc, "h5ad_data_bytes", lambda p: seen.append(real(p)) or seen[-1])
     qc.quality_control_summary(std, perturbation_column="perturbation", control_label="control",
                                min_genes=1, min_cells_per_perturbation=1, min_cells_per_gene=1,

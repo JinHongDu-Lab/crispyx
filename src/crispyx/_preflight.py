@@ -15,12 +15,12 @@ from pathlib import Path
 from typing import Callable
 
 from . import batch as _batch
-from . import data as _data
+from .io import convert as _convert
 from . import de as _de
 from . import pseudobulk as _pseudobulk
 from . import residual as _residual
 from ._core.budget import DiskEstimate, assess_bytes
-from .data import AnnData, resolve_data_path, resolve_output_path
+from .io.backed import AnnData, resolve_data_path, resolve_output_path
 
 _RESOLVERS: dict[str, Callable[..., dict[str, float]]] = {
     "compute_normalized_effects": _pseudobulk._estimate_shape_for_normalized_effects,
@@ -32,9 +32,9 @@ _RESOLVERS: dict[str, Callable[..., dict[str, float]]] = {
     "nb_glm_test": _de._estimate_shape_for_nb_glm_test,
     "shrink_lfc": _de._estimate_shape_for_shrink_lfc,
     "batch_process": _batch._estimate_shape_for_batch_process,
-    "convert_to_csc": _data._estimate_shape_for_conversion,
-    "convert_to_csr": _data._estimate_shape_for_conversion,
-    "normalize_total_log1p": _data._estimate_shape_for_normalize_total_log1p,
+    "convert_to_csc": _convert._estimate_shape_for_conversion,
+    "convert_to_csr": _convert._estimate_shape_for_conversion,
+    "normalize_total_log1p": _convert._estimate_shape_for_normalize_total_log1p,
 }
 
 # Locations that live in the system temp directory rather than next to the

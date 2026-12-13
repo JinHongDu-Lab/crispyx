@@ -14,7 +14,7 @@ import pandas as pd
 import pytest
 from anndata.io import write_elem
 
-from crispyx.data import (
+from crispyx.io.h5 import (
     _SWAP_SCRATCH,
     _SWAP_TARGET,
     _column_order,

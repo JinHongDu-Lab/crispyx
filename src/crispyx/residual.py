@@ -20,24 +20,23 @@ from ._kernels import _residual_effects_rows
 from ._core.budget import _resolve_memory_limit_bytes, _resolve_n_jobs
 from ._core.checkpoint import KEY as _PROVENANCE_KEY, call_fingerprint, reusable, stamp
 from ._statistics import _adjust_pvalue_matrix
-from .data import (
+from .io.backed import (
     accepts_in_memory,
     AnnData,
-    _ensure_csr,
-    _replace_on_success,
-    _validate_counts_chunk,
-    calculate_optimal_chunk_size,
-    chunk_starts,
     ensure_gene_symbol_column,
-    iter_matrix_chunks,
     read_backed,
     resolve_control_label,
     resolve_data_path,
     resolve_output_path,
-    scratch_copy_bytes,
-    stream_on_fast_axis,
-    validate_format_mismatch_policy,
 )
+from .io.stream import (
+    _ensure_csr,
+    _validate_counts_chunk,
+    calculate_optimal_chunk_size,
+    chunk_starts,
+    iter_matrix_chunks,
+)
+from .io.convert import _replace_on_success, scratch_copy_bytes, stream_on_fast_axis, validate_format_mismatch_policy
 
 ResidualNull = Literal["model", "robust"]
 
@@ -178,7 +177,7 @@ def residual_effects(
 
         * ``"auto"`` (default): measure the source's read throughput and
           convert only when the re-reads would cost more than one conversion.
-          See :func:`crispyx.data.resolve_auto_format_mismatch_policy`.
+          See :func:`crispyx.io.convert.resolve_auto_format_mismatch_policy`.
         * ``"warn"``: proceed but log a single actionable warning.
         * ``"convert"``: stream from a temporary CSR copy written beside the
           output (about the source's size in free disk), removed before

@@ -131,7 +131,7 @@ def test_qc_plotting_functions(small_dataset, tmp_path):
 # Feature 5: plot_overlap_heatmap
 # ============================================================================
 
-from crispyx.data import compute_overlap
+from crispyx.de import compute_overlap
 from crispyx.plotting import plot_overlap_heatmap
 
 

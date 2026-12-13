@@ -22,23 +22,23 @@ import scipy.sparse as sp
 
 from ._core import messages as _messages
 from ._core.checkpoint import _create_progress_context
-from .data import (
+from .io.backed import (
     AnnData,
-    _resolve_axis_mask,
-    _looks_like_counts,
-    _detect_backed_sparse_format,
-    calculate_optimal_chunk_size,
-    calculate_optimal_gene_chunk_size,
     ensure_gene_symbol_column,
-    iter_matrix_chunks,
-    load_obs,
-    load_var,
     read_backed,
     resolve_control_label,
     resolve_data_path,
     resolve_path_to_update,
-    write_var,
 )
+from .io.subset import _resolve_axis_mask
+from .io.stream import (
+    _looks_like_counts,
+    _detect_backed_sparse_format,
+    calculate_optimal_chunk_size,
+    calculate_optimal_gene_chunk_size,
+    iter_matrix_chunks,
+)
+from .io.h5 import load_obs, load_var, write_var
 
 
 def _stream_reduce(
@@ -463,7 +463,7 @@ def _resolve_cell_mask(
     verbose: int | bool,
 ) -> np.ndarray | None:
     """Resolve ``cell_mask`` to a plain boolean array (or ``None``) from ``obs`` alone:
-    ``"control"``, or as :func:`~crispyx.data._resolve_axis_mask` (a boolean array or obs names).
+    ``"control"``, or as :func:`~crispyx.io.subset._resolve_axis_mask` (a boolean array or obs names).
 
     Implements the ``cell_mask="control"`` default (Item 2): control cells
     only, so PCA embeddings built on the resulting HVG set reflect baseline

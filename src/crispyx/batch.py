@@ -31,21 +31,16 @@ from ._core.checkpoint import KEY as _PROVENANCE_KEY, reusable, reuse_mismatch, 
 from ._core.budget import estimate_bytes, warn_if_disk_space_low
 from ._core.grouping import resolve_group_reference_aliases
 from ._core.budget import _resolve_memory_limit_bytes
-from .data import (
+from .io.backed import (
     AnnData,
-    _update_h5ad_dataframe,
-    calculate_optimal_chunk_size,
-    calculate_wilcoxon_chunk_size,
     ensure_gene_symbol_column,
-    iter_matrix_chunks,
     read_backed,
     resolve_control_label,
     resolve_data_path,
     resolve_output_path,
-    scratch_copy_bytes,
-    stream_on_fast_axis,
-    validate_format_mismatch_policy,
 )
+from .io.convert import _update_h5ad_dataframe, scratch_copy_bytes, stream_on_fast_axis, validate_format_mismatch_policy
+from .io.stream import calculate_optimal_chunk_size, calculate_wilcoxon_chunk_size, iter_matrix_chunks
 
 
 @dataclass(frozen=True)
@@ -388,7 +383,7 @@ def batch_process(
     are combined as ``sum(weight * values) / sum(weight)``.
 
     The matrix is streamed gene-chunk by gene-chunk in a single pass
-    (:func:`crispyx.data.iter_matrix_chunks`, ``axis=1``) -- the same access
+    (:func:`crispyx.io.stream.iter_matrix_chunks`, ``axis=1``) -- the same access
     pattern ``wilcoxon_test`` uses. This is native and cheap for a
     CSC-stored source; see ``format_mismatch_policy`` for a CSR-stored one.
     Each gene chunk's result is also the unit of resumable progress; see
@@ -478,10 +473,10 @@ def batch_process(
           conversion does -- roughly, a large file on a slow (networked)
           filesystem streamed in many chunks. A file that re-reads in
           milliseconds is streamed as-is, silently. See
-          :func:`crispyx.data.resolve_auto_format_mismatch_policy`.
+          :func:`crispyx.io.convert.resolve_auto_format_mismatch_policy`.
         * ``"convert"``: always convert the source to CSC in a temporary file
           beside the output (bounded-memory streaming via
-          :func:`crispyx.data.convert_to_csc`, honouring ``memory_limit_gb``)
+          :func:`crispyx.io.convert.convert_to_csc`, honouring ``memory_limit_gb``)
           and stream from that; the temporary file is removed before
           returning. Needs ~2x the source file's size in free disk space
           there; when that is not available the call falls back to

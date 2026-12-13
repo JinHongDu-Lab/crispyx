@@ -11,6 +11,10 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx.io.convert as cxm_io_convert
+import crispyx.io.readers as cxm_io_readers
+import crispyx.io.stream as cxm_io_stream
+import crispyx.io.subset as cxm_io_subset
 from crispyx.qc import _qc_column_oriented, _qc_in_memory, _qc_row_oriented, quality_control_summary
 
 ADAMSON = {
@@ -131,7 +135,7 @@ def test_qc_against_scanpy(tmp_path):
     if not dataset["path"].exists():
         pytest.skip(f"data/{dataset['path'].name} not found")
     
-    from crispyx.data import resolve_control_label, read_backed
+    from crispyx.io.backed import resolve_control_label, read_backed
     
     # Get control label
     backed = read_backed(dataset["path"])
@@ -199,7 +203,7 @@ def test_masks_only_csc_matches_csr(tmp_path):
     path now uses column-oriented counting for CSC inputs, and must remain
     numerically identical to the CSR row-oriented path.
     """
-    from crispyx.data import get_matrix_storage_format
+    from crispyx.io.h5 import get_matrix_storage_format
 
     csr_p = _make_synthetic_h5ad(tmp_path, "csr")
     csc_p = _make_synthetic_h5ad(tmp_path, "csc")
@@ -223,15 +227,15 @@ def test_iter_matrix_chunks_slow_axis_warns_once(tmp_path, caplog):
     """Streaming a backed CSC matrix by rows should warn exactly once."""
     import logging
 
-    import crispyx.data as cxd
-    from crispyx.data import iter_matrix_chunks, read_backed
+    from crispyx.io.stream import iter_matrix_chunks
+    from crispyx.io.backed import read_backed
 
     csc_p = _make_synthetic_h5ad(tmp_path, "csc")
-    cxd._SLOW_AXIS_WARNED.clear()
+    cxm_io_stream._SLOW_AXIS_WARNED.clear()
 
     backed = read_backed(csc_p)
     try:
-        with caplog.at_level(logging.WARNING, logger="crispyx.data"):
+        with caplog.at_level(logging.WARNING, logger="crispyx"):
             for _ in iter_matrix_chunks(backed, axis=0, chunk_size=64, convert_to_dense=False):
                 pass
             for _ in iter_matrix_chunks(backed, axis=0, chunk_size=64, convert_to_dense=False):
@@ -345,8 +349,7 @@ class TestFilteringMessaging:
 @pytest.mark.parametrize("fmt", ["csr", "csc", "dense"])
 @pytest.mark.parametrize("strategy", ["memory", *_STRATEGIES, "row-disk-banded"])
 def test_sort_by_perturbation_writes_the_kept_cells_in_perturbation_order(tmp_path, monkeypatch, fmt, strategy):
-    import crispyx.data
-    from crispyx.data import needs_sorting_for_nbglm, perturbation_sort_order
+    from crispyx.io.subset import needs_sorting_for_nbglm, perturbation_sort_order
 
     path = _make_uneven_screen(tmp_path / f"{fmt}.h5ad", fmt)
     with_slots = ad.read_h5ad(path)
@@ -360,7 +363,8 @@ def test_sort_by_perturbation_writes_the_kept_cells_in_perturbation_order(tmp_pa
         result = _qc_in_memory(path, output_path=out, **kw)
     else:
         if strategy == "row-disk-banded":  # several row bands, one pass over the source each
-            monkeypatch.setattr(crispyx.data, "_conversion_buffer_budget_bytes", lambda _limit, _name=None: 4_000)
+            for _module in (cxm_io_convert, cxm_io_readers, cxm_io_subset):
+                monkeypatch.setattr(_module, "_conversion_buffer_budget_bytes", lambda _limit, _name=None: 4_000)
             strategy = "row-disk-delta"
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
@@ -397,7 +401,7 @@ def test_filtering_a_sorted_file_keeps_it_sorted(tmp_path, strategy):
     """A filter keeps a sorted file's order, so it keeps the sorted stamp and
     every kept label is still one contiguous run."""
     from crispyx._core.grouping import contiguous_ranges
-    from crispyx.data import sort_by_perturbation
+    from crispyx.io.subset import sort_by_perturbation
 
     path = sort_by_perturbation(_make_uneven_screen(tmp_path / "raw.h5ad", "csr"), "perturbation", "NTC",
                                 output_path=tmp_path / "sorted.h5ad", verbose=False)

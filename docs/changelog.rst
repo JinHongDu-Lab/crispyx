@@ -1593,7 +1593,7 @@ Version 0.1.3
   count) instead of only a logger line; ``"off"`` is unchanged. The three
   hand-rolled copies of this logic
   (``normalize_total_log1p``, ``batch_process``, and none for
-  ``wilcoxon_test``) are replaced by one ``crispyx.data.stream_on_fast_axis``
+  ``wilcoxon_test``) are replaced by one ``crispyx.io.convert.stream_on_fast_axis``
   helper. ``estimate_disk_usage`` reports the temporary copy under a new
   ``"scratch"`` location and assesses it (and ``"output"``) where the file
   will actually be written -- it resolves ``output_path`` / ``output_dir`` /

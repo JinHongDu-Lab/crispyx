@@ -11,8 +11,8 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
+import crispyx.io.readers as cxm_io_readers
 import crispyx as cx
-import crispyx.data as cx_data
 
 
 def _table(rng, n_rows=40, n_cols=25):
@@ -43,7 +43,7 @@ def _as_dense(path):
 
 @pytest.mark.parametrize("compressed", [False, True])
 def test_read_csv_matches_anndata(tmp_path, compressed, monkeypatch):
-    monkeypatch.setattr(cx_data, "_TEXT_BLOCK_LINES", 7)  # several blocks
+    monkeypatch.setattr(cxm_io_readers, "_TEXT_BLOCK_LINES", 7)  # several blocks
     counts = _table(np.random.default_rng(0))
     source = tmp_path / ("t.csv.gz" if compressed else "t.csv")
     _write(source, counts)
@@ -56,7 +56,7 @@ def test_read_csv_matches_anndata(tmp_path, compressed, monkeypatch):
 
 
 def test_transpose_takes_rows_as_genes(tmp_path, monkeypatch):
-    monkeypatch.setattr(cx_data, "_TEXT_BLOCK_LINES", 4)
+    monkeypatch.setattr(cxm_io_readers, "_TEXT_BLOCK_LINES", 4)
     counts = _table(np.random.default_rng(1), n_rows=30, n_cols=50)  # 30 genes x 50 cells
     _write(tmp_path / "g.csv.gz", counts)
     cx.read_csv(tmp_path / "g.csv.gz", output_path=tmp_path / "g.h5ad", transpose=True, verbose=False)

@@ -178,7 +178,7 @@ A subset of cells or genes
 
 ``cell_mask`` and ``gene_mask`` (a boolean array, or obs or var names) run
 the test on part of the file without writing the subset: the result is the
-one the file :func:`~crispyx.data.write_filtered_subset` would write gives,
+one the file :func:`~crispyx.io.subset.write_filtered_subset` would write gives,
 size factors and dispersions included (``"libsize"`` totals over the kept
 genes, a panel-restricted normalisation; pass ``size_factors`` for factors
 from all genes). The fits read the kept cells only, and the size-factor pass

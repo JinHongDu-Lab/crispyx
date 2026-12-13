@@ -12,14 +12,8 @@ import pandas as pd
 
 from ._core import messages as _messages
 from ._core.grouping import _group_seed
-from .data import (
-    accepts_in_memory,
-    AnnData,
-    read_backed,
-    resolve_data_path,
-    resolve_output_path,
-    write_filtered_subset,
-)
+from .io.backed import accepts_in_memory, AnnData, read_backed, resolve_data_path, resolve_output_path
+from .io.subset import write_filtered_subset
 
 
 @dataclass
@@ -64,7 +58,7 @@ def subsample(
 
     Cells are never loaded to decide the subset — the sampling mask is built
     entirely from ``.obs`` (fast, metadata-only), then handed to
-    :func:`crispyx.data.write_filtered_subset` to stream ``X``, ``layers``,
+    :func:`crispyx.io.subset.write_filtered_subset` to stream ``X``, ``layers``,
     ``obsm``/``obsp``/``varm``, and ``uns`` into the output the same way
     every other crispyx filtering function does.
 

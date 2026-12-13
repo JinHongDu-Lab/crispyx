@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 from crispyx._core import budget as _memory
-from crispyx.data import _conversion_buffer_budget_bytes
+from crispyx.io.convert import _conversion_buffer_budget_bytes
 
 GIB = 1024**3
 
@@ -284,7 +284,7 @@ def test_a_small_limit_runs_with_the_real_footprint(tmp_path, monkeypatch):
     import anndata as ad
     import scipy.sparse as sp
 
-    from crispyx.data import convert_to_csc, convert_to_csr
+    from crispyx.io.convert import convert_to_csc, convert_to_csr
 
     monkeypatch.undo()
     footprint = _memory._baseline_bytes()

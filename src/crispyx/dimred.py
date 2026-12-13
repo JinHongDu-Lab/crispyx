@@ -33,23 +33,25 @@ from ._core import messages as _messages
 from ._core.checkpoint import _create_progress_context
 from ._core import budget as _memory
 from ._core.budget import _given_limit_bytes, _resolve_memory_limit_bytes
-from .data import (
+from .io.backed import (
     _check_results_writable,
-    _close_wrappers_on,
     _results_open_elsewhere,
-    iter_matrix_chunks,
+    read_backed,
+    resolve_path_to_update,
+    AnnData as CrispyxAnnData,
+)
+from .io.h5 import (
+    _close_wrappers_on,
     _swap_dataframe,
     load_obs,
     load_var,
-    read_backed,
-    resolve_path_to_update,
     write_obs_columns,
     write_obsm_to_h5ad,
     write_varm_to_h5ad,
     write_uns_dict_to_h5ad,
     write_obsp_to_h5ad,
-    AnnData as CrispyxAnnData,
 )
+from .io.stream import iter_matrix_chunks
 
 logger = logging.getLogger(__name__)
 

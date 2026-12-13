@@ -8,8 +8,10 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import crispyx.data
-from crispyx.data import perturbation_sort_order, sort_by_perturbation
+import crispyx.io.convert as cxm_io_convert
+import crispyx.io.readers as cxm_io_readers
+import crispyx.io.subset as cxm_io_subset
+from crispyx.io.subset import perturbation_sort_order, sort_by_perturbation
 
 
 def _screen(tmp_path, fmt: str):
@@ -33,14 +35,16 @@ def _screen(tmp_path, fmt: str):
 def test_sorted_rows_match_the_reference(tmp_path, monkeypatch, fmt, bands):
     path, counts, labels = _screen(tmp_path, fmt)
     if bands != "one":  # several row bands: one pass over the source each, or one pass spilling the rest
-        monkeypatch.setattr(crispyx.data, "_conversion_buffer_budget_bytes", lambda _limit, _name=None: 2_000)
+        for _module in (cxm_io_convert, cxm_io_readers, cxm_io_subset):
+            monkeypatch.setattr(_module, "_conversion_buffer_budget_bytes", lambda _limit, _name=None: 2_000)
     if bands == "spilled":
-        monkeypatch.setattr(crispyx.data, "_page_cache_is_charged", lambda: True)  # as in a Slurm job
-        monkeypatch.setattr(crispyx.data, "_spill_dir", lambda *args: tmp_path)
+        monkeypatch.setattr(cxm_io_convert, "_page_cache_is_charged", lambda: True)  # as in a Slurm job
+        monkeypatch.setattr(cxm_io_convert, "_spill_dir", lambda *args: tmp_path)
         passes = []
-        real = crispyx.data._source_chunks
-        monkeypatch.setattr(crispyx.data, "_source_chunks",
-                            lambda *args: (passes.append(args), real(*args))[1])
+        real = cxm_io_convert._source_chunks
+        for _module in (cxm_io_convert, cxm_io_subset):
+            monkeypatch.setattr(_module, "_source_chunks",
+                                lambda *args: (passes.append(args), real(*args))[1])
     out = sort_by_perturbation(path, "perturbation", "ctrl", output_path=tmp_path / "sorted.h5ad",
                                chunk_size=64, verbose=False)
     order = perturbation_sort_order(labels, "ctrl")
@@ -92,7 +96,7 @@ def test_sorted_copy_of_an_older_layout_is_rewritten(tmp_path):
 
 
 def test_filtering_a_file_sorted_by_an_earlier_release_drops_its_row_map():
-    from crispyx.data import filtered_sorting_metadata
+    from crispyx.io.subset import filtered_sorting_metadata
 
     obs = pd.DataFrame({"perturbation": ["ctrl", "ctrl", "B"]})
     old = {"sorted_by": "perturbation", "control_label": "ctrl", "original_path": "raw.h5ad", "timestamp": "t",
@@ -103,7 +107,7 @@ def test_filtering_a_file_sorted_by_an_earlier_release_drops_its_row_map():
 
 
 def test_chunk_starts_follow_the_selected_runs():
-    from crispyx.data import chunk_starts
+    from crispyx.io.stream import chunk_starts
 
     assert chunk_starts(10, 4, selected=np.ones(10, dtype=bool)) == [0, 4, 8]  # all selected: the grid
     selected = np.zeros(20, dtype=bool)
@@ -154,10 +158,11 @@ def test_t_test_on_a_subset_reads_only_its_rows_of_a_sorted_file(tmp_path, monke
 def test_layers_and_cell_slots_follow_the_cells(tmp_path, monkeypatch, fmt, bands):
     path, counts, labels = _screen(tmp_path, fmt)
     if bands != "one":
-        monkeypatch.setattr(crispyx.data, "_conversion_buffer_budget_bytes", lambda _limit, _name=None: 2_000)
+        for _module in (cxm_io_convert, cxm_io_readers, cxm_io_subset):
+            monkeypatch.setattr(_module, "_conversion_buffer_budget_bytes", lambda _limit, _name=None: 2_000)
     if bands == "spilled":  # as in a Slurm job: the later bands spilled to a scratch folder named for the layer
-        monkeypatch.setattr(crispyx.data, "_page_cache_is_charged", lambda: True)
-        monkeypatch.setattr(crispyx.data, "_spill_dir", lambda *args: tmp_path)
+        monkeypatch.setattr(cxm_io_convert, "_page_cache_is_charged", lambda: True)
+        monkeypatch.setattr(cxm_io_convert, "_spill_dir", lambda *args: tmp_path)
     a = ad.read_h5ad(path)
     rng = np.random.default_rng(5)
     a.layers["dense"] = counts.toarray() * 2

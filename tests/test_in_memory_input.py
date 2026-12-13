@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx.io.files as cxm_io_files
 import crispyx as cx
 
 
@@ -110,9 +111,8 @@ def test_qc_summary_without_an_output_returns_masks_only(tmp_path, scratch_root)
 
 def test_scratch_copy_goes_beside_the_output_when_tmp_is_in_memory(tmp_path, scratch_root, monkeypatch):
     """A RAM-backed /tmp would hold the copy in memory, charged to the job."""
-    import crispyx.data as cxd
 
-    monkeypatch.setattr(cxd, "_is_ram_backed", lambda path: True)
+    monkeypatch.setattr(cxm_io_files, "_is_ram_backed", lambda path: True)
     seen = []
     real_write = ad.AnnData.write_h5ad
     monkeypatch.setattr(ad.AnnData, "write_h5ad", lambda self, path, **kw: (seen.append(path), real_write(self, path, **kw))[1])

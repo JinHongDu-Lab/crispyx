@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import crispyx.data as cxm_data
+import crispyx.io.subset as cxm_io_subset
 import crispyx as cx
 
 
@@ -43,7 +43,7 @@ def test_masks_give_the_result_of_the_subset_file(tmp_path, method):
     cells = np.random.default_rng(1).random(len(obs)) < 0.6
     genes = np.arange(30) % 4 != 0
     sub = tmp_path / "sub.h5ad"
-    cxm_data.write_filtered_subset(path, cell_mask=cells, gene_mask=genes, output_path=sub)
+    cxm_io_subset.write_filtered_subset(path, cell_mask=cells, gene_mask=genes, output_path=sub)
     want = _x(cx.pb.aggregate(sub, method=method, output_path=tmp_path / "want.h5ad", **AGG))
     got = _x(cx.pb.aggregate(path, method=method, cell_mask=cells, gene_mask=genes,
                              output_path=tmp_path / "got.h5ad", **AGG))
@@ -88,7 +88,7 @@ def test_masked_thinning_equals_the_subset_file_route(tmp_path):
     cells = np.arange(len(obs)) % 3 > 0
     genes = np.arange(30) % 5 > 0
     sub, thinned = tmp_path / "sub.h5ad", tmp_path / "thin.h5ad"
-    cxm_data.write_filtered_subset(path, cell_mask=cells, gene_mask=genes, output_path=sub)
+    cxm_io_subset.write_filtered_subset(path, cell_mask=cells, gene_mask=genes, output_path=sub)
     cx.pp.downsample_counts(sub, thinned, counts_per_cell=200, random_state=5, verbose=False)
     args = dict(method="sum", random_state=5, **AGG)
     want = _x(cx.pb.aggregate(thinned, output_path=tmp_path / "want.h5ad", **args))[0]

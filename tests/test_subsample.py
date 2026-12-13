@@ -18,9 +18,9 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import crispyx.data as cxm_data
+import crispyx.io.subset as cxm_io_subset
 import crispyx as cx
-from crispyx.data import write_filtered_subset
+from crispyx.io.subset import write_filtered_subset
 
 
 def _make_h5ad(
@@ -99,7 +99,7 @@ def test_output_path_equal_to_input_raises_and_keeps_input(tmp_path):
 @pytest.mark.parametrize("name, writer", [
     ("data.h5ad", lambda path: cx.pp.normalize_total_log1p(path, output_path=path, verbose=False)),
     ("data.h5ad", lambda path: cx.pp.convert_to_csc(path, output_path=path, verbose=False)),
-    ("data.h5ad", lambda path: cxm_data.sort_by_perturbation(path, perturbation_column="pert",
+    ("data.h5ad", lambda path: cxm_io_subset.sort_by_perturbation(path, perturbation_column="pert",
                                                              control_label="control", output_path=path)),
     # The default output name, given this data_name, is the input's own.
     ("data_cx_log1p.h5ad", lambda path: cx.pp.normalize_total_log1p(
@@ -116,7 +116,6 @@ def test_every_writer_refuses_to_overwrite_its_input(tmp_path, name, writer):
 
 def test_interrupted_subset_leaves_no_output(tmp_path, monkeypatch):
     """A subset killed mid-write leaves neither the output nor a partial."""
-    import crispyx.data as data
 
     path = _make_h5ad(tmp_path, n_cells_per_group={"A": 30, "control": 30})
     out = tmp_path / "out.h5ad"
@@ -124,7 +123,7 @@ def test_interrupted_subset_leaves_no_output(tmp_path, monkeypatch):
     def boom(*args, **kwargs):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(data, "_stream_write_matrix_subset", boom)
+    monkeypatch.setattr(cxm_io_subset, "_stream_write_matrix_subset", boom)
     with pytest.raises(KeyboardInterrupt):
         write_filtered_subset(
             path, cell_mask=np.ones(60, bool), gene_mask=np.ones(20, bool), output_path=out,

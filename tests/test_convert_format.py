@@ -1,4 +1,4 @@
-"""crispyx.data.convert_to_csc / convert_to_csr, tested symmetrically."""
+"""crispyx.io.convert.convert_to_csc / convert_to_csr, tested symmetrically."""
 
 from __future__ import annotations
 
@@ -13,15 +13,19 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx.io.backed as cxm_io_backed
+import crispyx.io.convert as cxm_io_convert
+import crispyx.io.files as cxm_io_files
+import crispyx.io.h5 as cxm_io_h5
+import crispyx.io.readers as cxm_io_readers
+import crispyx.io.stream as cxm_io_stream
+import crispyx.io.subset as cxm_io_subset
+import crispyx.preprocessing.normalize as cxm_preprocessing_normalize
+import crispyx.qc as cxm_qc
 import crispyx as cx
-import crispyx.data as cxd
-from crispyx.data import (
-    _contiguous_bands,
-    _conversion_buffer_budget_bytes,
-    convert_to_csc,
-    convert_to_csr,
-    get_matrix_storage_format,
-)
+from crispyx.io.stream import _contiguous_bands
+from crispyx.io.convert import _conversion_buffer_budget_bytes, convert_to_csc, convert_to_csr
+from crispyx.io.h5 import get_matrix_storage_format
 
 CONVERT = {"csc": convert_to_csc, "csr": convert_to_csr}
 OTHER = {"csc": "csr", "csr": "csc"}
@@ -118,8 +122,9 @@ def test_conversion_evicts_its_output_as_it_writes(tmp_path, monkeypatch, target
 
     dense = _dense()
     src = _write(tmp_path / "src.h5ad", dense, OTHER[target] if source_fmt == "other" else "dense")
-    monkeypatch.setattr(cxd, "_EvictEvery", Recorder)
-    monkeypatch.setattr(cxd, "_BAND_WRITE_BYTES", 64)
+    for _module in (cxm_io_backed, cxm_io_convert, cxm_io_h5, cxm_io_readers, cxm_io_stream, cxm_io_subset, cxm_preprocessing_normalize):
+        monkeypatch.setattr(_module, "_EvictEvery", Recorder)
+    monkeypatch.setattr(cxm_io_convert, "_BAND_WRITE_BYTES", 64)
     out = tmp_path / "out.h5ad"
     CONVERT[target](src, output_path=out, chunk_size=7, memory_limit_gb=1e-6, verbose=False).close()
     _assert_canonical(out, dense, target)
@@ -179,7 +184,8 @@ def test_interrupted_conversion_leaves_no_output_file(tmp_path, target, monkeypa
     def boom(*args, **kwargs):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(cxd, "_scatter_band", boom)
+    for _module in (cxm_io_convert, cxm_io_stream):
+        monkeypatch.setattr(_module, "_scatter_band", boom)
     with pytest.raises(KeyboardInterrupt):
         CONVERT[target](src, output_path=out, verbose=False)
     assert not out.exists()
@@ -222,12 +228,14 @@ def test_banded_conversion_reads_once_or_per_band_to_the_same_bytes(tmp_path, mo
     out_dir = tmp_path / "out"
     out_dir.mkdir()
     chosen = {"tmp": scratch_root, "beside_output": out_dir, "none": None}[spill]
-    monkeypatch.setattr(cxd, "_page_cache_is_charged", lambda: True)  # as in a Slurm job
-    monkeypatch.setattr(cxd, "_spill_dir", lambda *args: chosen)
-    monkeypatch.setattr(cxd, "_SPILL_READ_ITEMS", 5)  # several reads per band
+    monkeypatch.setattr(cxm_io_convert, "_page_cache_is_charged", lambda: True)  # as in a Slurm job
+    monkeypatch.setattr(cxm_io_convert, "_spill_dir", lambda *args: chosen)
+    for _module in (cxm_io_convert, cxm_io_readers):
+        monkeypatch.setattr(_module, "_SPILL_READ_ITEMS", 5)  # several reads per band
     reads = []
-    real_chunks = cxd._source_chunks
-    monkeypatch.setattr(cxd, "_source_chunks", lambda *a: (reads.append(1), real_chunks(*a))[1])
+    real_chunks = cxm_io_convert._source_chunks
+    for _module in (cxm_io_convert, cxm_io_subset):
+        monkeypatch.setattr(_module, "_source_chunks", lambda *a: (reads.append(1), real_chunks(*a))[1])
     dense = _dense()
     src = _write(tmp_path / "src.h5ad", dense, OTHER[target])
     out = out_dir / "out.h5ad"
@@ -246,13 +254,13 @@ def test_spill_files_are_removed_when_a_conversion_fails(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
     (tmp_path / "tmp").mkdir()
-    monkeypatch.setattr(cxd, "_page_cache_is_charged", lambda: True)
-    monkeypatch.setattr(cxd, "_spill_dir", lambda *args: tmp_path / "tmp")
+    monkeypatch.setattr(cxm_io_convert, "_page_cache_is_charged", lambda: True)
+    monkeypatch.setattr(cxm_io_convert, "_spill_dir", lambda *args: tmp_path / "tmp")
 
     def boom(*args, **kwargs):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(cxd, "_write_band", boom)  # after the spill files are written
+    monkeypatch.setattr(cxm_io_convert, "_write_band", boom)  # after the spill files are written
     src = _write(tmp_path / "src.h5ad", _dense(), OTHER[target])
     with pytest.raises(KeyboardInterrupt):
         CONVERT[target](src, output_path=tmp_path / "out.h5ad", memory_limit_gb=1e-6, verbose=False)
@@ -273,22 +281,22 @@ def test_spill_goes_where_there_is_room(tmp_path, monkeypatch):
     source.touch()
     monkeypatch.setattr(tempfile, "tempdir", str(tmp))
     free = {}
-    monkeypatch.setattr(cxd, "_free_bytes_at", lambda p: free[Path(p)])
+    monkeypatch.setattr(cxm_io_files, "_free_bytes_at", lambda p: free[Path(p)])
     output = out_dir / "x.h5ad"
     free.update({tmp: 2000.0, out_dir: 2000.0})
-    assert cxd._spill_dir(1000, output, 500, source, 1e9) == tmp
+    assert cxm_io_files._spill_dir(1000, output, 500, source, 1e9) == tmp
     # tmp and out share a filesystem here, so each needs 1.1 x spill + output = 1600
     free.update({tmp: 1500.0, out_dir: 1500.0})
-    assert cxd._spill_dir(1000, output, 500, source, 1e9) is None
+    assert cxm_io_files._spill_dir(1000, output, 500, source, 1e9) is None
     free.update({out_dir: 1700.0})
-    assert cxd._spill_dir(1000, output, 500, source, 1e9) == out_dir
+    assert cxm_io_files._spill_dir(1000, output, 500, source, 1e9) == out_dir
     free.update({tmp: None, out_dir: None})  # unknown free space: do not spill
-    assert cxd._spill_dir(1000, output, 500, source, 1e9) is None
+    assert cxm_io_files._spill_dir(1000, output, 500, source, 1e9) is None
     free.update({tmp: 2000.0, out_dir: 2000.0})
     # Same filesystem as the source: 2 x 1000 B of spill I/O vs 1500 B of re-reads.
-    assert cxd._spill_dir(1000, output, 500, source, 1500) is None
-    monkeypatch.setattr(cxd, "_is_ram_backed", lambda p: Path(p) == tmp)
-    assert cxd._spill_dir(1000, output, 500, source, 1e9) == out_dir
+    assert cxm_io_files._spill_dir(1000, output, 500, source, 1500) is None
+    monkeypatch.setattr(cxm_io_files, "_is_ram_backed", lambda p: Path(p) == tmp)
+    assert cxm_io_files._spill_dir(1000, output, 500, source, 1e9) == out_dir
 
 
 def test_ram_backed_filesystems_are_read_from_the_mount_table(tmp_path, monkeypatch):
@@ -310,9 +318,9 @@ def test_ram_backed_filesystems_are_read_from_the_mount_table(tmp_path, monkeypa
 def test_spilling_reserves_one_open_file_per_band(monkeypatch):
     resource = pytest.importorskip("resource")
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    assert cxd._reserve_open_files(10)
+    assert cxm_io_files._reserve_open_files(10)
     if hard != resource.RLIM_INFINITY:
-        assert not cxd._reserve_open_files(hard + 1)
+        assert not cxm_io_files._reserve_open_files(hard + 1)
     assert resource.getrlimit(resource.RLIMIT_NOFILE)[1] == hard
 
 
@@ -320,8 +328,8 @@ def test_spilling_reserves_one_open_file_per_band(monkeypatch):
 def test_bands_reread_the_source_where_page_cache_is_free(tmp_path, monkeypatch, target):
     """Without a memory limit that charges page cache, a band's re-read is
     served from cache and spilling would only add disk traffic."""
-    monkeypatch.setattr(cxd, "_page_cache_is_charged", lambda: False)
-    monkeypatch.setattr(cxd, "_spill_dir", lambda *args: pytest.fail("spilled"))
+    monkeypatch.setattr(cxm_io_convert, "_page_cache_is_charged", lambda: False)
+    monkeypatch.setattr(cxm_io_convert, "_spill_dir", lambda *args: pytest.fail("spilled"))
     dense = _dense()
     src = _write(tmp_path / "src.h5ad", dense, OTHER[target])
     CONVERT[target](src, output_path=tmp_path / "out.h5ad", memory_limit_gb=1e-6, verbose=False).close()
@@ -387,7 +395,7 @@ def test_temporary_copies_hold_x_alone(tmp_path, target):
     dense = _dense()
     src = _full_file(tmp_path / "src.h5ad", dense, OTHER[target])
     out = tmp_path / "x_only.h5ad"
-    cxd._convert_layout(src, out, target, keys=("X",), carry=False, chunk_size=None, memory_limit_gb=None,
+    cxm_io_convert._convert_layout(src, out, target, keys=("X",), carry=False, chunk_size=None, memory_limit_gb=None,
                         verbose=False, fn_name="test")
     _assert_canonical(out, dense, target)
     with h5py.File(out, "r") as f:
@@ -412,7 +420,7 @@ def test_a_raw_linked_to_another_file_is_copied_as_data(tmp_path, target):
         dest["raw/X"] = h5py.ExternalLink("source.h5ad", "/raw/X")
     with h5py.File(source, "r") as f:  # the disk check counts the linked data
         raw_bytes = sum(f["raw/X"][k].id.get_storage_size() for k in f["raw/X"])
-    assert cxd._converted_file_bytes(linked) >= 2 * raw_bytes
+    assert cxm_io_convert._converted_file_bytes(linked) >= 2 * raw_bytes
     out = tmp_path / "elsewhere" / "out.h5ad"
     out.parent.mkdir()
     CONVERT[target](linked, output_path=out, verbose=False).close()
@@ -435,7 +443,7 @@ def test_copies_large_datasets_in_blocks_with_their_storage(tmp_path):
         g["scalar"] = "s"
     moved = []
     with h5py.File(tmp_path / "src.h5", "r") as src, h5py.File(tmp_path / "dst.h5", "w") as dst:
-        cxd._copy_h5_object(src["g"], dst, "g", moved.append, block_bytes=4_000)
+        cxm_io_h5._copy_h5_object(src["g"], dst, "g", moved.append, block_bytes=4_000)
     with h5py.File(tmp_path / "dst.h5", "r") as f:
         big = f["g/big"]
         np.testing.assert_array_equal(big[()], values)
@@ -478,9 +486,10 @@ def test_auto_chunk_counts_columns_of_a_csc_source_against_its_cells(tmp_path, m
     """A CSC source is read by columns, each as long as there are cells: the
     automatic chunk is sized for that, rows for a CSR source."""
     calls = []
-    real = cxd.calculate_optimal_chunk_size
-    monkeypatch.setattr(cxd, "calculate_optimal_chunk_size",
-                        lambda n_read, n_across, **kw: calls.append((n_read, n_across)) or real(n_read, n_across, **kw))
+    real = cxm_io_stream.calculate_optimal_chunk_size
+    for _module in (cxm_io_convert, cxm_io_stream, cxm_io_subset, cxm_qc):
+        monkeypatch.setattr(_module, "calculate_optimal_chunk_size",
+                            lambda n_read, n_across, **kw: calls.append((n_read, n_across)) or real(n_read, n_across, **kw))
     dense = _dense()
     convert_to_csr(_write(tmp_path / "csc.h5ad", dense, "csc"), output_path=tmp_path / "a.h5ad", verbose=False).close()
     convert_to_csc(_write(tmp_path / "csr.h5ad", dense, "csr"), output_path=tmp_path / "b.h5ad", verbose=False).close()

@@ -15,7 +15,9 @@ import scanpy as sc
 import h5py
 from scipy.stats import norm, rankdata, t as t_dist
 
-from crispyx.data import ensure_gene_symbol_column
+import crispyx.io.h5 as cxm_io_h5
+import crispyx.io.stream as cxm_io_stream
+from crispyx.io.backed import ensure_gene_symbol_column
 from crispyx._statistics import _tie_correction
 from crispyx.de import t_test, wilcoxon_test
 from crispyx.pseudobulk import compute_normalized_effects
@@ -322,20 +324,19 @@ def test_wilcoxon_format_mismatch_policy(small_adata, tmp_path, caplog):
     emits one quantified UserWarning; the copy never outlives the call."""
     import logging
 
-    import crispyx.data as cxd
 
     path, adata = small_adata
     norm_path = tmp_path / "small_log_norm_wilcoxon.h5ad"
     _log_normalise_sparse(adata, norm_path)  # written as CSR
-    assert cxd.get_matrix_storage_format(norm_path) == "csr"
+    assert cxm_io_h5.get_matrix_storage_format(norm_path) == "csr"
     common = dict(
         perturbation_column="perturbation", control_label="ctrl",
         gene_name_column="gene_symbols", chunk_size=2,
     )
 
     out_dir = tmp_path / "converted"
-    cxd._SLOW_AXIS_WARNED.clear()
-    with caplog.at_level(logging.WARNING, logger="crispyx.data"), warnings.catch_warnings():
+    cxm_io_stream._SLOW_AXIS_WARNED.clear()
+    with caplog.at_level(logging.WARNING, logger="crispyx"), warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         converted = wilcoxon_test(
             norm_path, output_path=out_dir / "de.h5ad",
@@ -345,8 +346,8 @@ def test_wilcoxon_format_mismatch_policy(small_adata, tmp_path, caplog):
     assert sorted(p.name for p in out_dir.iterdir()) == ["de.h5ad"]
 
     caplog.clear()
-    cxd._SLOW_AXIS_WARNED.clear()
-    with caplog.at_level(logging.WARNING, logger="crispyx.data"):
+    cxm_io_stream._SLOW_AXIS_WARNED.clear()
+    with caplog.at_level(logging.WARNING, logger="crispyx"):
         native = wilcoxon_test(
             norm_path, output_path=tmp_path / "native.h5ad",
             format_mismatch_policy="off", **common,
@@ -362,8 +363,8 @@ def test_wilcoxon_format_mismatch_policy(small_adata, tmp_path, caplog):
             )
 
     caplog.clear()
-    cxd._SLOW_AXIS_WARNED.clear()
-    with caplog.at_level(logging.WARNING, logger="crispyx.data"), pytest.warns(
+    cxm_io_stream._SLOW_AXIS_WARNED.clear()
+    with caplog.at_level(logging.WARNING, logger="crispyx"), pytest.warns(
         UserWarning, match=r"wilcoxon_test: X is stored as CSR.*re-reads the whole matrix",
     ):
         wilcoxon_test(
@@ -523,8 +524,7 @@ def test_normalize_csc_format_mismatch_policy(tmp_path, caplog):
     import logging
     import tempfile
 
-    import crispyx.data as cxd
-    from crispyx.data import normalize_total_log1p
+    from crispyx.preprocessing.normalize import normalize_total_log1p
 
     rng = np.random.default_rng(3)
     n, g = 200, 30
@@ -544,8 +544,8 @@ def test_normalize_csc_format_mismatch_policy(tmp_path, caplog):
     ref = load(tmp_path / "ref.h5ad")
 
     # convert policy: identical output, no slow-axis warning, temp cleaned up.
-    cxd._SLOW_AXIS_WARNED.clear()
-    with caplog.at_level(logging.WARNING, logger="crispyx.data"):
+    cxm_io_stream._SLOW_AXIS_WARNED.clear()
+    with caplog.at_level(logging.WARNING, logger="crispyx"):
         normalize_total_log1p(csc_p, tmp_path / "conv.h5ad",
                               format_mismatch_policy="convert", verbose=False)
     assert np.allclose(ref, load(tmp_path / "conv.h5ad"), atol=1e-5)
@@ -554,8 +554,8 @@ def test_normalize_csc_format_mismatch_policy(tmp_path, caplog):
 
     # warn policy: exactly one warning, output still correct.
     caplog.clear()
-    cxd._SLOW_AXIS_WARNED.clear()
-    with caplog.at_level(logging.WARNING, logger="crispyx.data"):
+    cxm_io_stream._SLOW_AXIS_WARNED.clear()
+    with caplog.at_level(logging.WARNING, logger="crispyx"):
         normalize_total_log1p(csc_p, tmp_path / "warn.h5ad",
                               format_mismatch_policy="warn", verbose=False)
     assert len([r for r in caplog.records if "slower" in r.getMessage()]) == 1
@@ -563,15 +563,15 @@ def test_normalize_csc_format_mismatch_policy(tmp_path, caplog):
 
     # off policy: no warning.
     caplog.clear()
-    cxd._SLOW_AXIS_WARNED.clear()
-    with caplog.at_level(logging.WARNING, logger="crispyx.data"):
+    cxm_io_stream._SLOW_AXIS_WARNED.clear()
+    with caplog.at_level(logging.WARNING, logger="crispyx"):
         normalize_total_log1p(csc_p, tmp_path / "off.h5ad",
                               format_mismatch_policy="off", verbose=False)
     assert not [r for r in caplog.records if "slower" in r.getMessage()]
 
 
 def test_normalize_invalid_policy_raises(tmp_path):
-    from crispyx.data import normalize_total_log1p
+    from crispyx.preprocessing.normalize import normalize_total_log1p
 
     X = sp.random(20, 10, density=0.3, random_state=0).tocsr()
     X.data = X.data.astype(np.float32)
@@ -582,7 +582,9 @@ def test_normalize_invalid_policy_raises(tmp_path):
 
 
 def _make_h5ad_with_extra_slots(tmp_path, *, seed=0, n_obs=25, n_vars=9, with_raw=False):
-    from crispyx.data import normalize_total_log1p  # noqa: F401  (import kept local to mirror other tests)
+    from crispyx.preprocessing.normalize import (  # noqa: F401  (import kept local to mirror other tests)
+        normalize_total_log1p,
+    )
 
     rng = np.random.default_rng(seed)
     counts = sp.csr_matrix(rng.poisson(5.0, size=(n_obs, n_vars)).astype(np.float32))
@@ -604,7 +606,7 @@ def _make_h5ad_with_extra_slots(tmp_path, *, seed=0, n_obs=25, n_vars=9, with_ra
 
 
 def test_normalize_total_log1p_preserves_extra_slots(tmp_path):
-    from crispyx.data import normalize_total_log1p
+    from crispyx.preprocessing.normalize import normalize_total_log1p
 
     path = _make_h5ad_with_extra_slots(tmp_path, seed=20)
     src = ad.read_h5ad(path)
@@ -624,7 +626,7 @@ def test_normalize_total_log1p_preserves_extra_slots(tmp_path):
 
 
 def test_normalize_total_log1p_warns_and_drops_raw(tmp_path):
-    from crispyx.data import normalize_total_log1p
+    from crispyx.preprocessing.normalize import normalize_total_log1p
 
     path = _make_h5ad_with_extra_slots(tmp_path, seed=21, with_raw=True)
     with pytest.warns(UserWarning, match="raw"):
@@ -636,8 +638,8 @@ def test_normalize_total_log1p_empty_matrix_preserves_slots_and_returns_anndata(
     """Item 3-style regression: an all-zero X must not short-circuit before
     the slot copy-through, and the empty branch must return an AnnData
     handle (not a bare path)."""
-    from crispyx.data import AnnData as CxAnnData
-    from crispyx.data import normalize_total_log1p
+    from crispyx.io.backed import AnnData as CxAnnData
+    from crispyx.preprocessing.normalize import normalize_total_log1p
 
     path = _make_h5ad_with_extra_slots(tmp_path, seed=22, n_obs=15, n_vars=6)
     src_backed = ad.read_h5ad(path)
@@ -656,7 +658,7 @@ def test_normalize_total_log1p_empty_matrix_preserves_slots_and_returns_anndata(
 def test_normalize_convert_policy_keeps_non_x_slots_of_csc_source(tmp_path):
     """The temporary CSR copy carries X only; uns/layers/obsm must still come
     from the CSC source and reach the output, exactly as for a CSR source."""
-    from crispyx.data import normalize_total_log1p
+    from crispyx.preprocessing.normalize import normalize_total_log1p
 
     rng = np.random.default_rng(5)
     n, g = 40, 12

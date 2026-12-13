@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import crispyx.data as cxm_data
+import crispyx.io.subset as cxm_io_subset
 import crispyx as cx
 from crispyx.de import _offset_baseline
 
@@ -572,7 +572,7 @@ def test_the_moment_estimate_variance_matches_simulation():
 
 
 def _subset(path, out, cells, genes):
-    cxm_data.write_filtered_subset(path, cell_mask=cells, gene_mask=genes, output_path=out)
+    cxm_io_subset.write_filtered_subset(path, cell_mask=cells, gene_mask=genes, output_path=out)
     return out
 
 

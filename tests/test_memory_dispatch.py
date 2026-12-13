@@ -15,7 +15,7 @@ import anndata as ad
 
 import crispyx as cx
 from crispyx._core.budget import _resolve_memory_limit_bytes
-from crispyx.data import calculate_optimal_gene_chunk_size, calculate_wilcoxon_chunk_size
+from crispyx.io.stream import calculate_optimal_gene_chunk_size, calculate_wilcoxon_chunk_size
 
 # Benchmark dataset shapes: (name, n_groups, n_genes, n_cells)
 DATASETS = [

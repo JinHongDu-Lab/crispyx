@@ -8,24 +8,22 @@ import pandas as pd
 import pytest
 
 
-from crispyx.data import (
+from crispyx.io.backed import (
     AnnData,
-    OverlapResult,
-    compute_overlap,
-    detect_gene_symbol_column,
-    detect_perturbation_column,
     ensure_gene_symbol_column,
-    infer_columns,
-    load_obs,
-    load_var,
-    normalise_perturbation_labels,
     read_h5ad_ondisk,
     resolve_control_label,
     resolve_data_path,
-    standardise_gene_names,
-    write_obs,
-    write_var,
 )
+from crispyx.de import OverlapResult, compute_overlap
+from crispyx.preprocessing.metadata import (
+    detect_gene_symbol_column,
+    detect_perturbation_column,
+    infer_columns,
+    normalise_perturbation_labels,
+    standardise_gene_names,
+)
+from crispyx.io.h5 import load_obs, load_var, write_obs, write_var
 from crispyx.pseudobulk import compute_normalized_effects
 
 
@@ -52,7 +50,7 @@ def _create_dataset(tmp_path: Path) -> Path:
 
 
 def test_ensure_gene_symbol_column_uses_var_names(caplog):
-    caplog.set_level(logging.INFO, logger="crispyx.data")
+    caplog.set_level(logging.INFO, logger="crispyx")
     adata = ad.AnnData(np.ones((2, 2)))
     adata.var_names = pd.Index(["g1", "g2"])
 
@@ -63,7 +61,7 @@ def test_ensure_gene_symbol_column_uses_var_names(caplog):
 
 
 def test_resolve_control_label_infers_ctrl(caplog):
-    caplog.set_level(logging.INFO, logger="crispyx.data")
+    caplog.set_level(logging.INFO, logger="crispyx")
 
     inferred = resolve_control_label(["KO", "CTRL_cells"], None)
 
@@ -117,7 +115,7 @@ def test_read_h5ad_ondisk_returns_backed_object(tmp_path, capsys):
 
 
 def test_compute_normalized_effects_infers_control(tmp_path, caplog):
-    caplog.set_level(logging.INFO, logger="crispyx.data")
+    caplog.set_level(logging.INFO, logger="crispyx")
     path = _create_dataset(tmp_path)
 
     result = compute_normalized_effects(
@@ -476,7 +474,7 @@ class TestUpdateH5adDataframe:
     """
 
     def test_pandas_string_dtype_column_is_written_as_vlen_string(self, tmp_path):
-        from crispyx.data import _update_h5ad_dataframe
+        from crispyx.io.convert import _update_h5ad_dataframe
 
         df = pd.DataFrame(
             {
@@ -512,14 +510,14 @@ def test_in_memory_anndata_is_rejected_with_the_fix(tmp_path):
 
 
 def test_chunk_starts_rejects_a_mask_of_the_wrong_length():
-    from crispyx.data import chunk_starts
+    from crispyx.io.stream import chunk_starts
 
     with pytest.raises(ValueError, match="selected has 5 entries for an axis of 10"):
         chunk_starts(10, 3, selected=np.ones(5, dtype=bool))
 
 
 def test_rows_as_slice_turns_consecutive_rows_into_one_slice():
-    from crispyx.data import _rows_as_slice
+    from crispyx.io.backed import _rows_as_slice
 
     assert _rows_as_slice(np.arange(10, 15)) == slice(10, 15)
     assert _rows_as_slice(np.array([7])) == slice(7, 8)
@@ -530,7 +528,7 @@ def test_rows_as_slice_turns_consecutive_rows_into_one_slice():
 def test_inplace_label_rewrite_through_an_open_wrapper(tmp_path):
     """normalise_perturbation_labels takes a crispyx wrapper too (it is
     path-like); an open read handle must not block its in-place write."""
-    from crispyx.data import AnnData as CrispyxAnnData
+    from crispyx.io.backed import AnnData as CrispyxAnnData
 
     path = tmp_path / "pert.h5ad"
     obs = pd.DataFrame({"perturbation": ["sg-A", "ctrl", "sg-B"]}, index=["c0", "c1", "c2"])
@@ -543,7 +541,7 @@ def test_inplace_label_rewrite_through_an_open_wrapper(tmp_path):
 
 def test_a_preview_leaves_the_wrapper_open(tmp_path):
     """inplace=False writes nothing, so the caller's handle stays usable."""
-    from crispyx.data import AnnData as CrispyxAnnData
+    from crispyx.io.backed import AnnData as CrispyxAnnData
 
     path = tmp_path / "pert.h5ad"
     obs = pd.DataFrame({"perturbation": ["sg-A", "ctrl", "sg-B"]}, index=["c0", "c1", "c2"])

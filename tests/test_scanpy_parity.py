@@ -12,7 +12,8 @@ import scanpy as sc
 from crispyx.pseudobulk import compute_normalized_effects
 from crispyx.qc import quality_control_summary
 from crispyx.de import t_test, wilcoxon_test
-from crispyx.data import iter_matrix_chunks, normalize_total_block
+from crispyx.io.stream import iter_matrix_chunks
+from crispyx.preprocessing.normalize import normalize_total_block
 from crispyx._statistics import _tie_correction
 
 DATA_PATH = Path(__file__).resolve().parents[1] / "data" / "Adamson_subset.h5ad"

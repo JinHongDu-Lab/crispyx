@@ -22,7 +22,7 @@ import scipy.sparse as sp
 
 import crispyx as cx
 from crispyx._core.checkpoint import SCHEMAS, read_stamp, write_stamp
-from crispyx.data import sort_by_perturbation
+from crispyx.io.subset import sort_by_perturbation
 
 
 def _write_counts(path: Path, labels: np.ndarray, *, log_normalise: bool, seed: int = 0) -> Path:

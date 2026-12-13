@@ -10,7 +10,7 @@ import scipy.sparse as sp
 
 import crispyx as cx
 from crispyx._core import budget as _memory
-from crispyx.data import iter_matrix_chunks
+from crispyx.io.stream import iter_matrix_chunks
 
 
 def _count_releases(monkeypatch) -> list:

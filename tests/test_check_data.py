@@ -12,7 +12,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
-from crispyx.data import normalise_perturbation_labels
+from crispyx.preprocessing.metadata import normalise_perturbation_labels
 
 
 def _write(path: Path, labels, *, genes=None, n_counts=True, x=None) -> Path:

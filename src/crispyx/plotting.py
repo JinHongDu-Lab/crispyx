@@ -17,18 +17,10 @@ import pandas as pd
 import scipy.sparse as sp
 from anndata.io import read_elem
 
-from .data import (
-    AnnData,
-    _expression_source,
-    _open_matrix,
-    _selected_columns,
-    iter_matrix_chunks,
-    load_obs,
-    load_var,
-    normalize_total_block,
-    read_backed,
-    resolve_data_path,
-)
+from .io.backed import AnnData, read_backed, resolve_data_path
+from .io.stream import _expression_source, _open_matrix, _selected_columns, iter_matrix_chunks
+from .io.h5 import load_obs, load_var
+from .preprocessing.normalize import normalize_total_block
 from ._statistics import _rank_order
 from .qc import QualityControlResult
 
@@ -1717,8 +1709,8 @@ def plot_overlap_heatmap(
     Parameters
     ----------
     result
-        :class:`~crispyx.data.OverlapResult` from
-        :func:`~crispyx.data.compute_overlap`.
+        :class:`~crispyx.de.OverlapResult` from
+        :func:`~crispyx.de.compute_overlap`.
     metric
         ``"jaccard"`` (default) or ``"count"``.
     ax

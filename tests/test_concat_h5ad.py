@@ -15,7 +15,13 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import crispyx.data as cxm_data
+import crispyx.io.backed as cxm_io_backed
+import crispyx.io.convert as cxm_io_convert
+import crispyx.io.stream as cxm_io_stream
+import crispyx.io.subset as cxm_io_subset
+import crispyx.preprocessing.metadata as cxm_preprocessing_metadata
+import crispyx.preprocessing.normalize as cxm_preprocessing_normalize
+import crispyx.qc as cxm_qc
 import crispyx as cx
 
 
@@ -187,7 +193,7 @@ def test_label_clash_fails_before_reading_matrices(tmp_path, monkeypatch):
     def no_reads(*args, **kwargs):
         raise AssertionError("a matrix was read")
 
-    monkeypatch.setattr(cx.data, "_segment_blocks", no_reads)
+    monkeypatch.setattr(cxm_io_subset, "_segment_blocks", no_reads)
     with pytest.raises(ValueError, match="label column 'batch' already exists"):
         cx.pp.concat_h5ad(paths, output_path=tmp_path / "x.h5ad", label="batch", verbose=False)
 
@@ -196,13 +202,13 @@ def test_each_matrix_is_read_twice(tmp_path, monkeypatch):
     """One pass sizes the output and checks the shared cells, one writes it."""
     paths, _, _ = _pilot(tmp_path)
     reads = []
-    original = cxm_data._segment_blocks
+    original = cxm_io_stream._segment_blocks
 
     def counting(segment, chunk_size):
         reads.append(segment.source_path)
         return original(segment, chunk_size)
 
-    monkeypatch.setattr(cx.data, "_segment_blocks", counting)
+    monkeypatch.setattr(cxm_io_subset, "_segment_blocks", counting)
     cx.pp.concat_h5ad(paths, output_path=tmp_path / "x.h5ad", verbose=False)
     # X: scan + write per file; the "counts" layer: counting + write per file.
     assert reads.count(paths[0]) == 4 and reads.count(paths[1]) == 4
@@ -278,7 +284,7 @@ def test_csc_inputs(tmp_path, monkeypatch, policy):
         adata.write(path)
     out = tmp_path / "out"
     open_copies = []
-    original = cxm_data.stream_on_fast_axis
+    original = cxm_io_convert.stream_on_fast_axis
 
     @contextlib.contextmanager
     def counting(*args, **kwargs):
@@ -286,7 +292,8 @@ def test_csc_inputs(tmp_path, monkeypatch, policy):
             open_copies.append(sum(1 for p in out.iterdir() if not p.name.endswith(".partial")))
             yield path
 
-    monkeypatch.setattr(cx.data, "stream_on_fast_axis", counting)
+    for _module in (cxm_io_subset, cxm_preprocessing_normalize):
+        monkeypatch.setattr(_module, "stream_on_fast_axis", counting)
     context = pytest.warns(UserWarning, match="CSC") if policy == "warn" else warnings.catch_warnings()
     with context:
         result = cx.pp.concat_h5ad(paths, output_path=out / "x.h5ad",
@@ -306,7 +313,8 @@ def test_no_file_is_opened_as_a_backed_anndata(tmp_path, monkeypatch):
     def refuse(*args, **kwargs):
         raise AssertionError("read_backed loads layers into memory")
 
-    monkeypatch.setattr(cx.data, "read_backed", refuse)
+    for _module in (cxm_io_backed, cxm_io_stream, cxm_io_subset, cxm_preprocessing_metadata, cxm_preprocessing_normalize):
+        monkeypatch.setattr(_module, "read_backed", refuse)
     cx.pp.concat_h5ad(paths, output_path=tmp_path / "x.h5ad", verbose=False)
 
 
@@ -390,13 +398,13 @@ def test_outer_join_stores_a_var_column_with_numbers_and_text_as_text(tmp_path, 
 def test_memory_limit_sizes_the_chunk_from_the_budget(tmp_path, monkeypatch):
     """The block is sized from the call's budget, not from the memory the
     machine reports free, and the result does not depend on it."""
-    import crispyx.data as cxd
 
     paths, _, _ = _pilot(tmp_path)
     seen = []
-    real = cxd.calculate_optimal_chunk_size
-    monkeypatch.setattr(cxd, "calculate_optimal_chunk_size",
-                        lambda *a, **k: seen.append(k.get("available_memory_gb")) or real(*a, **k))
+    real = cxm_io_stream.calculate_optimal_chunk_size
+    for _module in (cxm_io_convert, cxm_io_stream, cxm_io_subset, cxm_qc):
+        monkeypatch.setattr(_module, "calculate_optimal_chunk_size",
+                            lambda *a, **k: seen.append(k.get("available_memory_gb")) or real(*a, **k))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         budgeted = cx.pp.concat_h5ad(paths, output_path=tmp_path / "budget.h5ad", memory_limit_gb=2, verbose=False)

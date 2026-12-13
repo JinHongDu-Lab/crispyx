@@ -44,23 +44,17 @@ from ._kernels import _count_kept_rows, _fill_kept_rows, _logistic_decision, _lo
 from ._core.grouping import _group_moments_csr
 from ._core.budget import _numba_threads, _page_cache_is_charged, _resolve_memory_limit_bytes
 from ._version import __version__
-from .data import (
-    _check_results_writable,
-    _close_wrappers_on,
+from .io.backed import _check_results_writable, resolve_data_path, resolve_path_to_update
+from .io.h5 import _close_wrappers_on, _swap_dataframe, load_obs, write_obsm_to_h5ad, write_uns_dict_to_h5ad
+from .io.stream import (
     _detect_backed_sparse_format,
     _expression_source,
     _open_matrix,
-    _scratch_root,
     _selected_columns,
-    _swap_dataframe,
     calculate_optimal_chunk_size,
     iter_matrix_chunks,
-    load_obs,
-    resolve_data_path,
-    resolve_path_to_update,
-    write_obsm_to_h5ad,
-    write_uns_dict_to_h5ad,
 )
+from .io.files import _scratch_root
 
 #: CellTypist's cap on the scaled values (``x > 10 -> 10``; none below).
 _CLIP = 10.0

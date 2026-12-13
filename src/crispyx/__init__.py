@@ -21,42 +21,20 @@ from ._version import __version__
 # ---------------------------------------------------------------------------
 
 from .batch import BatchReducer, BatchStatistic, batch_process
-from .data import (
-    AnnData,
-    OverlapResult,
-    compress_h5ad,
-    concat_h5ad,
-    compute_overlap,
-    convert_to_csc,
-    convert_to_csr,
+from .io.backed import AnnData, ensure_gene_symbol_column, read_h5ad_ondisk, read_backed, resolve_data_path
+from .de import OverlapResult, compute_overlap
+from .io.convert import compress_h5ad, convert_to_csc, convert_to_csr
+from .io.subset import concat_h5ad, write_filtered_subset
+from .preprocessing.metadata import (
     detect_gene_symbol_column,
     detect_perturbation_column,
-    downsample_counts,
-    ensure_gene_symbol_column,
     infer_columns,
-    load_obs,
-    load_var,
-    normalize_total_log1p,
     normalise_perturbation_labels,
-    read_h5ad_ondisk,
-    read_backed,
-    read_10x_h5,
-    H5adWriter,
-    read_10x_mtx,
-    read_csv,
-    read_mtx,
-    read_text,
-    recover_counts,
-    collapse_genes,
-    resolve_data_path,
     standardise_gene_names,
-    write_filtered_subset,
-    write_obs,
-    write_obs_columns,
-    write_var,
-    write_var_columns,
-    rename_obs_categories,
 )
+from .preprocessing.normalize import downsample_counts, normalize_total_log1p, recover_counts, collapse_genes
+from .io.h5 import load_obs, load_var, write_obs, write_obs_columns, write_var, write_var_columns, rename_obs_categories
+from .io.readers import read_10x_h5, H5adWriter, read_10x_mtx, read_csv, read_mtx, read_text
 from .de import (
     RankGenesGroupsResult,
     nb_glm_test,

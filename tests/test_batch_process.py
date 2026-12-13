@@ -15,9 +15,12 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+import crispyx.io.backed as cxm_io_backed
+import crispyx.io.convert as cxm_io_convert
+import crispyx.io.stream as cxm_io_stream
 import crispyx as cx
 from crispyx._core.checkpoint import _find_last_completed_gene_chunk, _pack_bool_matrix, _unpack_bool_matrix
-from crispyx.data import convert_to_csc
+from crispyx.io.convert import convert_to_csc
 
 
 def _write_data(tmp_path: Path, *, sparse: bool = True) -> tuple[Path, np.ndarray, np.ndarray, np.ndarray]:
@@ -729,11 +732,10 @@ def test_channels_mismatch_raises(tmp_path):
 def test_csr_source_warns_under_warn_policy_but_csc_does_not(tmp_path, caplog):
     import logging
 
-    import crispyx.data as cxd
 
     path, *_ = _write_data(tmp_path, sparse=True)  # written as CSR by default
-    cxd._SLOW_AXIS_WARNED.clear()
-    with caplog.at_level(logging.WARNING, logger="crispyx.data"), pytest.warns(
+    cxm_io_stream._SLOW_AXIS_WARNED.clear()
+    with caplog.at_level(logging.WARNING, logger="crispyx"), pytest.warns(
         UserWarning, match=r"tl\.batch_process: X is stored as CSR.*re-reads the whole matrix"
     ):
         result = cx.batch_process(
@@ -746,10 +748,10 @@ def test_csr_source_warns_under_warn_policy_but_csc_does_not(tmp_path, caplog):
     assert len([r for r in caplog.records if "slower" in r.getMessage()]) == 1
 
     caplog.clear()
-    cxd._SLOW_AXIS_WARNED.clear()
+    cxm_io_stream._SLOW_AXIS_WARNED.clear()
     csc_result = convert_to_csc(path, output_path=tmp_path / "csc_source.h5ad", verbose=False)
     csc_result.close()
-    with caplog.at_level(logging.WARNING, logger="crispyx.data"), warnings.catch_warnings():
+    with caplog.at_level(logging.WARNING, logger="crispyx"), warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         result = cx.batch_process(
             tmp_path / "csc_source.h5ad", _moment_reducer(),
@@ -764,12 +766,11 @@ def test_csr_source_warns_under_warn_policy_but_csc_does_not(tmp_path, caplog):
 def test_convert_policy_converts_csr_source_and_removes_scratch_copy(tmp_path, caplog):
     import logging
 
-    import crispyx.data as cxd
 
     path, *_ = _write_data(tmp_path, sparse=True)  # CSR
     out_dir = tmp_path / "out"
-    cxd._SLOW_AXIS_WARNED.clear()
-    with caplog.at_level(logging.WARNING, logger="crispyx.data"), warnings.catch_warnings():
+    cxm_io_stream._SLOW_AXIS_WARNED.clear()
+    with caplog.at_level(logging.WARNING, logger="crispyx"), warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         result = cx.batch_process(
             path, _moment_reducer(),
@@ -789,14 +790,13 @@ def test_default_auto_policy_streams_a_small_csr_source_without_converting(
 ):
     """On a file this small the re-reads cost microseconds, so "auto" must not
     pay for a conversion -- and must not warn about a cost that isn't there."""
-    import crispyx.data as cxd
 
     path, *_ = _write_data(tmp_path, sparse=True)  # CSR
     out_dir = tmp_path / "out"
     calls: list[object] = []
-    real_convert = cxd.convert_to_csc
+    real_convert = cxm_io_convert.convert_to_csc
     monkeypatch.setattr(
-        cxd, "convert_to_csc",
+        cxm_io_convert, "convert_to_csc",
         lambda *a, **k: (calls.append(a), real_convert(*a, **k))[1],
     )
     with warnings.catch_warnings():
@@ -957,20 +957,19 @@ def test_auto_chunk_size_is_capped_by_group_accumulators(tmp_path, monkeypatch):
 def test_off_policy_does_not_silence_slow_axis_warning_for_other_callers(tmp_path, caplog):
     import logging
 
-    import crispyx.data as cxd
 
     path, *_ = _write_data(tmp_path, sparse=True)  # CSR
-    cxd._SLOW_AXIS_WARNED.clear()
+    cxm_io_stream._SLOW_AXIS_WARNED.clear()
     result = cx.batch_process(
         path, _moment_reducer(), groupby="perturbation", batch_column="batch",
         statistic_name="off", chunk_size=2, format_mismatch_policy="off",
         output_path=tmp_path / "off.h5ad", force=True,
     )
     result.close()
-    backed = cxd.read_backed(path)
+    backed = cxm_io_backed.read_backed(path)
     try:
-        with caplog.at_level(logging.WARNING, logger="crispyx.data"):
-            for _ in cxd.iter_matrix_chunks(backed, axis=1, chunk_size=2, convert_to_dense=False):
+        with caplog.at_level(logging.WARNING, logger="crispyx"):
+            for _ in cxm_io_stream.iter_matrix_chunks(backed, axis=1, chunk_size=2, convert_to_dense=False):
                 pass
     finally:
         backed.file.close()
@@ -978,12 +977,11 @@ def test_off_policy_does_not_silence_slow_axis_warning_for_other_callers(tmp_pat
 
 
 def test_convert_policy_falls_back_to_warn_when_scratch_disk_is_short(tmp_path, monkeypatch):
-    import crispyx.data as cxd
     from crispyx._core.budget import DiskEstimate
 
     path, *_ = _write_data(tmp_path, sparse=True)  # CSR
     monkeypatch.setattr(
-        cxd, "assess_bytes",
+        cxm_io_convert, "assess_bytes",
         lambda required, p: DiskEstimate(required_bytes=required, free_bytes=1.0, path=Path(p)),
     )
     out_dir = tmp_path / "short"

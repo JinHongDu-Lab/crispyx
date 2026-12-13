@@ -14,7 +14,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-from crispyx.data import AnnData
+from crispyx.io.backed import AnnData
 from crispyx.de import DifferentialExpressionResult, wilcoxon_test
 
 

@@ -20,12 +20,7 @@ from sklearn.neighbors import NearestNeighbors
 
 import crispyx as cx
 from crispyx._core import budget as _memory
-from crispyx.data import (
-    write_obsm_to_h5ad,
-    write_obsp_to_h5ad,
-    write_uns_dict_to_h5ad,
-    write_varm_to_h5ad,
-)
+from crispyx.io.h5 import write_obsm_to_h5ad, write_obsp_to_h5ad, write_uns_dict_to_h5ad, write_varm_to_h5ad
 from crispyx.dimred import _fit_pca, _pca_chunk_size, _pca_peak_bytes, _pca_scratch_path, neighbors, umap
 
 
@@ -238,7 +233,7 @@ def test_pca_leaves_an_in_memory_matrix_untouched(order):
 def test_pca_on_a_linked_file_with_a_read_only_source(tmp_path):
     """A standardized file's X is an external link: PCA writes to the linked
     file and only reads the source, which may be read-only."""
-    from crispyx.data import _write_linked_h5ad
+    from crispyx.io.convert import _write_linked_h5ad
 
     source, linked = tmp_path / "source.h5ad", tmp_path / "linked.h5ad"
     adata = ad.AnnData(sparse.csr_matrix(_counts()))

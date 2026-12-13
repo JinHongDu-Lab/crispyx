@@ -27,26 +27,20 @@ from ._core.grouping import (
     label_strings,
     resolve_group_reference_aliases,
 )
-from .data import (
-    _convert_layout,
-    _resolve_axis_mask,
-    _row_seeds,
-    _thin_csr_chunk,
-    _x_copy_bytes,
+from .io.convert import _convert_layout, _replace_on_success
+from .io.subset import _resolve_axis_mask
+from .preprocessing.normalize import _row_seeds, _thin_csr_chunk, normalize_total_block
+from .io.stream import _x_copy_bytes, calculate_optimal_chunk_size, iter_matrix_chunks, read_rows_csc
+from .io.backed import (
     accepts_in_memory,
     AnnData,
-    calculate_optimal_chunk_size,
     ensure_gene_symbol_column,
-    get_matrix_storage_format,
-    iter_matrix_chunks,
-    normalize_total_block,
     read_backed,
-    read_rows_csc,
     resolve_control_label,
     resolve_data_path,
     resolve_output_path,
-    _replace_on_success,
 )
+from .io.h5 import get_matrix_storage_format
 
 
 # What aggregate_pseudobulk (and compute_pseudobulk_effects, which aggregates
@@ -808,7 +802,7 @@ def aggregate_pseudobulk(
         The cells and genes to aggregate: a boolean array over the file's
         cells (genes), or a sequence of obs (var) names. The result is the
         one this function gives on the file
-        :func:`~crispyx.data.write_filtered_subset` would write with these
+        :func:`~crispyx.io.subset.write_filtered_subset` would write with these
         masks, without writing it; stretches of cells outside ``cell_mask``
         are not read.
     min_cells

@@ -30,38 +30,44 @@ from ._core.budget import (
 from ._core.checkpoint import _create_progress_context
 from ._core.budget import estimate_bytes, warn_if_disk_space_low
 from ._kernels import _dominant_guide_csr
-from .data import (
+from .io.backed import (
     accepts_in_memory,
-    h5ad_data_bytes,
     AnnData,
-    _detect_backed_sparse_format,
-    _ensure_csr,
-    _open_matrix,
-    _selected_columns,
-    _replace_on_success,
-    check_sparse_layout,
-    detect_gene_symbol_column,
-    calculate_optimal_chunk_size,
-    calculate_optimal_gene_chunk_size,
     ensure_gene_symbol_column,
-    get_matrix_storage_format,
-    is_dense_storage,
-    iter_matrix_chunks,
     read_backed,
     resolve_control_label,
     resolve_data_path,
     resolve_output_path,
     resolve_path_to_update,
-    write_filtered_subset,
+)
+from .io.stream import (
+    h5ad_data_bytes,
+    _detect_backed_sparse_format,
+    _ensure_csr,
+    _open_matrix,
+    _selected_columns,
+    calculate_optimal_chunk_size,
+    calculate_optimal_gene_chunk_size,
+    iter_matrix_chunks,
+)
+from .io.convert import _replace_on_success, check_sparse_layout
+from .preprocessing.metadata import detect_gene_symbol_column
+from .io.h5 import (
+    get_matrix_storage_format,
+    is_dense_storage,
     load_obs,
     load_var,
     write_obs,
     write_obs_columns,
     write_var_columns,
-    filtered_sorting_metadata,
-    perturbation_sort_order,
-    sorting_metadata,
 )
+from .io.subset import write_filtered_subset, filtered_sorting_metadata, perturbation_sort_order, sorting_metadata
+
+
+
+
+
+
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +80,7 @@ def _kept_order(labels: np.ndarray, cell_mask: np.ndarray, control_label: str, s
 
 def _stamp_sorted(output_path: Path, *, perturbation_column: str, control_label: str, source_path: Path) -> None:
     """Record in a filtered file written in perturbation order that its
-    cells are, as :func:`~crispyx.data.sort_by_perturbation` does."""
+    cells are, as :func:`~crispyx.io.subset.sort_by_perturbation` does."""
     with h5py.File(output_path, "r+") as handle:
         write_elem(handle["uns"], "sorting_metadata", sorting_metadata(
             perturbation_column=perturbation_column, control_label=control_label, original_path=source_path,
@@ -2165,7 +2171,7 @@ def quality_control_summary(
         Useful for testing or memory-constrained environments.
     sort_by_perturbation
         Write the filtered file with its cells in perturbation order, the
-        controls first, as :func:`~crispyx.data.sort_by_perturbation` would
+        controls first, as :func:`~crispyx.io.subset.sort_by_perturbation` would
         (``uns["sorting_metadata"]`` included), so ``nb_glm_test`` and
         ``nb_offset_test`` read each perturbation as one block without a
         separate sort. The kept cells are placed from the same passes over
@@ -2813,7 +2819,7 @@ def check_perturbation_data(
       checked when the names are Ensembl IDs without a symbol column);
     * ``X`` not holding integer counts, or cells whose row sum exceeds their
       recorded total (``n_counts_column``);
-    * inconsistent compressed-sparse pointers (:func:`crispyx.data.check_sparse_layout`).
+    * inconsistent compressed-sparse pointers (:func:`crispyx.io.convert.check_sparse_layout`).
 
     Parameters
     ----------
@@ -2823,12 +2829,12 @@ def check_perturbation_data(
         ``obs`` column with the perturbation labels; ``None`` (a dataset that
         is not a screen) skips the label checks.
     control_label
-        The control label; inferred as in :func:`crispyx.data.resolve_control_label`
+        The control label; inferred as in :func:`crispyx.io.backed.resolve_control_label`
         when omitted (an ambiguous inference is itself an error). Given
         without ``perturbation_column``, a ``ValueError``.
     gene_name_column
         ``var`` column with gene symbols, if ``var_names`` are not symbols;
-        detected (:func:`crispyx.data.detect_gene_symbol_column`) for the
+        detected (:func:`crispyx.preprocessing.metadata.detect_gene_symbol_column`) for the
         repeated-symbol and mitochondrial checks when omitted.
     n_counts_column
         ``obs`` column with each cell's total count, if any; ``n_counts`` or
@@ -2845,7 +2851,8 @@ def check_perturbation_data(
         Every finding, errors first. Empty when the file passes. Pass the
         list to :func:`raise_on_errors` to stop a pipeline on an error.
     """
-    from .data import load_obs, load_var, resolve_control_label
+    from .io.h5 import load_obs, load_var
+    from .io.backed import resolve_control_label
 
     name = "pp.check_data"
     if control_label is not None and perturbation_column is None:
@@ -3028,3 +3035,137 @@ def raise_on_errors(issues: "Iterable[Issue]", *, context: str = "check_perturba
     if errors:
         raise ValueError(f"{context}: {len(errors)} error(s):\n" + "\n".join(f"- {e.message}" for e in errors))
 
+
+
+
+def calculate_adaptive_qc_thresholds(
+    adata: ad.AnnData,
+    perturbation_column: str,
+    mode: str = "conservative",
+    sample_size: int = 10000,
+    chunk_size: int | None = None,
+) -> dict:
+    """Calculate adaptive QC thresholds based on data distribution.
+    
+    Uses percentile-based approach to determine appropriate QC parameters
+    that retain most of the data while filtering outliers.
+    
+    Parameters
+    ----------
+    adata
+        AnnData object (can be backed).
+    perturbation_column
+        Column in adata.obs containing perturbation labels.
+    mode
+        'conservative' (10th percentile, retains ~90%) or 
+        'aggressive' (5th percentile, retains ~95%).
+    sample_size
+        Maximum number of cells to sample for gene expression analysis.
+    chunk_size
+        Optional fixed chunk size to use. If None, calculated adaptively.
+    
+    Returns
+    -------
+    dict
+        Dictionary with keys: min_genes, min_cells_per_perturbation,
+        min_cells_per_gene, chunk_size.
+    
+    Examples
+    --------
+    >>> adata = ad.read_h5ad("data.h5ad", backed='r')
+    >>> thresholds = calculate_adaptive_qc_thresholds(adata, "perturbation")
+    >>> adata.file.close()
+    """
+    percentile = 10.0 if mode == "conservative" else 5.0
+    
+    # Analyze perturbation sizes
+    if perturbation_column not in adata.obs.columns:
+        raise KeyError(
+            f"Perturbation column '{perturbation_column}' not found in adata.obs. "
+            f"Available columns: {list(adata.obs.columns)}"
+        )
+    
+    pert_counts = adata.obs[perturbation_column].value_counts()
+    p_percentile = pert_counts.quantile(percentile / 100.0)
+    min_cells_per_pert = int(max(5, min(50, p_percentile)))
+    
+    # Analyze gene expression (sample if dataset is large)
+    n_sample = min(sample_size, adata.n_obs)
+    if n_sample < adata.n_obs:
+        sample_idx = np.random.choice(adata.n_obs, n_sample, replace=False)
+        sample_idx = np.sort(sample_idx)  # Sort for efficient backed access
+    else:
+        sample_idx = None
+    
+    # Calculate cells per gene and genes per cell efficiently
+    # Use chunked processing to handle backed datasets
+    cells_per_gene = np.zeros(adata.n_vars, dtype=np.int64)
+    genes_per_cell = np.zeros(n_sample if sample_idx is not None else adata.n_obs, dtype=np.int64)
+    
+    if chunk_size is None:
+        chunk_size = calculate_optimal_chunk_size(adata.n_obs, adata.n_vars)
+    cell_idx = 0
+    
+    for chunk_start in range(0, adata.n_obs, chunk_size):
+        chunk_end = min(chunk_start + chunk_size, adata.n_obs)
+        
+        # Get the chunk indices
+        if sample_idx is not None:
+            # Get indices that fall in this chunk
+            mask = (sample_idx >= chunk_start) & (sample_idx < chunk_end)
+            if not mask.any():
+                continue
+            chunk_indices = sample_idx[mask] - chunk_start
+            X_chunk = adata.X[chunk_start:chunk_end][chunk_indices]
+        else:
+            X_chunk = adata.X[chunk_start:chunk_end]
+        
+        # Process chunk (works with both sparse and dense)
+        if sp.issparse(X_chunk):
+            # Count non-zeros per gene (column)
+            cells_per_gene += np.asarray(np.diff(X_chunk.tocsc().indptr))
+            # Count non-zeros per cell (row)
+            chunk_genes_per_cell = np.asarray(np.diff(X_chunk.tocsr().indptr))
+        else:
+            # Dense matrix
+            X_chunk_bool = X_chunk > 0
+            cells_per_gene += np.asarray(X_chunk_bool.sum(axis=0)).ravel()
+            chunk_genes_per_cell = np.asarray(X_chunk_bool.sum(axis=1)).ravel()
+        
+        # Store genes per cell for this chunk
+        n_cells_in_chunk = chunk_genes_per_cell.shape[0]
+        genes_per_cell[cell_idx:cell_idx + n_cells_in_chunk] = chunk_genes_per_cell
+        cell_idx += n_cells_in_chunk
+    
+    # Trim genes_per_cell if we didn't fill it completely
+    genes_per_cell = genes_per_cell[:cell_idx]
+    
+    # Calculate thresholds from the collected statistics
+    gene_percentile = np.percentile(cells_per_gene, percentile)
+    min_cells_per_gene = int(max(5, min(100, gene_percentile)))
+    
+    median_genes = int(np.median(genes_per_cell))
+    min_genes = max(5, min(50, median_genes // 10))  # 10% of median
+    
+    # Calculate optimal chunk size if not provided
+    if chunk_size is None:
+        chunk_size = calculate_optimal_chunk_size(adata.n_obs, adata.n_vars)
+    
+    thresholds = {
+        "min_genes": min_genes,
+        "min_cells_per_perturbation": min_cells_per_pert,
+        "min_cells_per_gene": min_cells_per_gene,
+        "chunk_size": chunk_size,
+    }
+    
+    logger.info(
+        f"Adaptive QC thresholds ({mode} mode):\n"
+        f"  - min_genes: {min_genes}\n"
+        f"  - min_cells_per_perturbation: {min_cells_per_pert} "
+        f"({percentile}th percentile: {p_percentile:.1f})\n"
+        f"  - min_cells_per_gene: {min_cells_per_gene} "
+        f"({percentile}th percentile: {gene_percentile:.1f})\n"
+        f"  - chunk_size: {chunk_size}"
+    )
+    
+    return thresholds

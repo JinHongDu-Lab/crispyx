@@ -10,7 +10,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
-from crispyx.data import read_backed
+from crispyx.io.backed import read_backed
 
 
 @pytest.fixture
@@ -79,7 +79,7 @@ def _dense(matrix):
 def test_read_rows_csc_is_the_rows_as_csc(tmp_path, dense):
     """read_rows_csc builds the selected rows' CSC in two passes over chunks of
     rows; it is the CSR rows converted, with stored zeros dropped."""
-    from crispyx.data import read_rows_csc
+    from crispyx.io.stream import read_rows_csc
 
     rng = np.random.default_rng(0)
     counts = sp.random(97, 23, density=0.2, random_state=1, format="csr", dtype=np.float32)

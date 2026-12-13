@@ -13,8 +13,10 @@ import pytest
 import scanpy as sc
 import scipy.sparse as sp
 
+import crispyx.io.convert as cxm_io_convert
+import crispyx.io.readers as cxm_io_readers
+import crispyx.io.subset as cxm_io_subset
 import crispyx as cx
-import crispyx.data as cx_data
 
 # Gene symbols repeated on purpose, compared with make_unique=False.
 pytestmark = pytest.mark.filterwarnings("ignore:Variable names are not unique")
@@ -178,9 +180,10 @@ def test_bands_give_the_same_file(tmp_path, monkeypatch):
     path = _write_v3(tmp_path / "m.h5", _counts(6))
     whole = _read(path, tmp_path / "whole.h5ad", gex_only=False)
     appended = []
-    append = cx_data._append_sparse_block
-    monkeypatch.setattr(cx_data, "_append_sparse_block", lambda h5, block: appended.append(block.shape[0]) or append(h5, block))
-    monkeypatch.setattr(cx_data, "_conversion_buffer_budget_bytes", lambda limit, name=None: 40 * 40)  # ~40 non-zeros
+    append = cxm_io_readers._append_sparse_block
+    monkeypatch.setattr(cxm_io_readers, "_append_sparse_block", lambda h5, block: appended.append(block.shape[0]) or append(h5, block))
+    for _module in (cxm_io_convert, cxm_io_readers, cxm_io_subset):
+        monkeypatch.setattr(_module, "_conversion_buffer_budget_bytes", lambda limit, name=None: 40 * 40)  # ~40 non-zeros
     for gex_only in (False, True):
         appended.clear()
         banded = _read(path, tmp_path / f"banded_{gex_only}.h5ad", gex_only=gex_only)

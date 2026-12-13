@@ -12,7 +12,7 @@ import pytest
 import scanpy as sc
 import scipy.sparse as sp
 
-from crispyx.data import get_matrix_storage_format, load_var
+from crispyx.io.h5 import get_matrix_storage_format, load_var
 from crispyx.hvg import _stream_gene_moments, highly_variable_genes
 
 
@@ -481,7 +481,7 @@ if __name__ == "__main__":
 def test_hvg_writes_to_a_file_its_wrapper_holds_open(tmp_path):
     """A crispyx wrapper whose handle is open (any .shape or .obs access opens
     it) must not block the in-place var write, and sees the new column."""
-    from crispyx.data import AnnData as CrispyxAnnData
+    from crispyx.io.backed import AnnData as CrispyxAnnData
 
     import crispyx as cx
 

@@ -1,4 +1,4 @@
-"""Tests for cx.pp.downsample_counts / crispyx.data.downsample_counts.
+"""Tests for cx.pp.downsample_counts / crispyx.preprocessing.normalize.downsample_counts.
 
 Native, dependency-free streaming equivalent of
 ``scanpy.pp.downsample_counts(..., replace=False)``.

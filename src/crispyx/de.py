@@ -29,33 +29,26 @@ import scipy.sparse as sp
 import h5py
 from scipy.stats import norm, t as t_dist
 
-from .data import (
+from .io.backed import (
     accepts_in_memory,
     AnnData,
-    calculate_optimal_chunk_size,
-    calculate_wilcoxon_chunk_size,
     ensure_gene_symbol_column,
-    get_matrix_storage_format,
-    iter_matrix_chunks,
-    needs_sorting_for_nbglm,
     read_backed,
-    read_rows_csc,
     resolve_control_label,
     resolve_data_path,
-    _resolve_axis_mask,
-    _write_columns,
     resolve_output_path,
-    scratch_copy_bytes,
-    sort_by_perturbation,
-    perturbation_sort_order,
-    stream_on_fast_axis,
-    validate_format_mismatch_policy,
-    _read_h5_1d,
     _rows_as_slice,
-    write_obs,
-    _replace_on_success,
+)
+from .io.stream import (
+    calculate_optimal_chunk_size,
+    calculate_wilcoxon_chunk_size,
+    iter_matrix_chunks,
+    read_rows_csc,
     _validate_counts_chunk,
 )
+from .io.h5 import get_matrix_storage_format, _write_columns, _read_h5_1d, write_obs
+from .io.subset import needs_sorting_for_nbglm, _resolve_axis_mask, sort_by_perturbation, perturbation_sort_order
+from .io.convert import scratch_copy_bytes, stream_on_fast_axis, validate_format_mismatch_policy, _replace_on_success
 from .glm import (
     build_design_matrix,
     check_full_rank,
@@ -124,6 +117,12 @@ from ._statistics import (
     _rank_order,
 )
 from ._core.budget import _estimate_max_workers, _worker_base_mb
+
+
+
+
+
+
 
 logger = logging.getLogger(__name__)
 
@@ -3194,7 +3193,7 @@ def nb_offset_test(
     cell_mask, gene_mask
         The cells and genes to analyse: a boolean array over the file's
         cells (genes), or a sequence of obs (var) names. The result is the
-        one this function gives on the file :func:`~crispyx.data.write_filtered_subset`
+        one this function gives on the file :func:`~crispyx.io.subset.write_filtered_subset`
         would write with these masks, without writing it: the controls, the
         size factors (``"libsize"``: totals over the kept genes) and the
         dispersions come from the kept cells and genes only, and the result
@@ -4468,10 +4467,10 @@ def wilcoxon_test(
           conversion does -- roughly, a large file on a slow (networked)
           filesystem streamed in many chunks. A file that re-reads in
           milliseconds is streamed as-is, silently. See
-          :func:`crispyx.data.resolve_auto_format_mismatch_policy`.
+          :func:`crispyx.io.convert.resolve_auto_format_mismatch_policy`.
         * ``"convert"``: always convert the source to CSC in a temporary file
           beside ``output_path`` (bounded-memory streaming via
-          :func:`crispyx.data.convert_to_csc`, honouring ``memory_limit_gb``)
+          :func:`crispyx.io.convert.convert_to_csc`, honouring ``memory_limit_gb``)
           and stream from that; the temporary file is removed before
           returning. Needs ~2x the source file's size in free disk space
           there; when that is not available the call falls back to ``"warn"``
@@ -5980,7 +5979,7 @@ def logreg_test(
     call_args = dict(locals())  # for the result fingerprint, before any other local
     from .classify import _expression, _row_chunks, _train
     from ._core.grouping import _group_moments_csr
-    from .data import load_obs
+    from .io.h5 import load_obs
 
     perturbation_column, control_label = resolve_group_reference_aliases(
         perturbation_column=perturbation_column, groupby=groupby, control_label=control_label,
@@ -6070,4 +6069,81 @@ def logreg_test(
     return _finish_result(
         run, output_path, obs=result_obs, method="logreg", corr_method="benjamini-hochberg",
         scanpy_format=scanpy_format, fingerprint=fingerprint,
+    )
+
+
+
+
+# =============================================================================
+# Feature 5 — Overlap analysis utilities
+# =============================================================================
+
+@dataclass
+class OverlapResult:
+    """Pairwise overlap statistics between named sets.
+
+    Attributes
+    ----------
+    count_matrix
+        (n_sets × n_sets) DataFrame of pairwise intersection sizes.
+    jaccard_matrix
+        (n_sets × n_sets) DataFrame of Jaccard similarity coefficients.
+    set_sizes
+        Series of sizes for each input set.
+    """
+
+    count_matrix: pd.DataFrame
+    jaccard_matrix: pd.DataFrame
+    set_sizes: pd.Series
+
+
+def compute_overlap(
+    sets_dict: dict[str, "set | list"],
+    *,
+    metric: Literal["count", "jaccard", "both"] = "both",
+) -> OverlapResult:
+    """Compute pairwise overlap statistics between named sets.
+
+    Parameters
+    ----------
+    sets_dict
+        Mapping of name → set (or list, converted to set).
+    metric
+        Which matrices to populate: ``"count"``, ``"jaccard"``, or
+        ``"both"`` (default).
+
+    Returns
+    -------
+    OverlapResult
+        Object with ``count_matrix``, ``jaccard_matrix``, and ``set_sizes``.
+
+    Examples
+    --------
+    >>> result = cx.tl.compute_overlap({
+    ...     "dataset_A": {"BRCA1", "TP53", "EGFR"},
+    ...     "dataset_B": {"TP53", "KRAS"},
+    ... })
+    >>> result.jaccard_matrix
+    """
+    names = list(sets_dict.keys())
+    sets: dict[str, set] = {k: set(v) for k, v in sets_dict.items()}
+    n = len(names)
+
+    count_arr = np.zeros((n, n), dtype=np.int64)
+    jaccard_arr = np.zeros((n, n), dtype=np.float64)
+
+    for i, name_i in enumerate(names):
+        for j, name_j in enumerate(names):
+            inter = len(sets[name_i] & sets[name_j])
+            if metric in ("count", "both"):
+                count_arr[i, j] = inter
+            if metric in ("jaccard", "both"):
+                union = len(sets[name_i] | sets[name_j])
+                jaccard_arr[i, j] = inter / union if union > 0 else 0.0
+
+    sizes = pd.Series({k: len(v) for k, v in sets.items()}, name="set_size")
+    return OverlapResult(
+        count_matrix=pd.DataFrame(count_arr, index=names, columns=names),
+        jaccard_matrix=pd.DataFrame(jaccard_arr, index=names, columns=names),
+        set_sizes=sizes,
     )

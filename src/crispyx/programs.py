@@ -26,19 +26,10 @@ from ._core.checkpoint import _create_progress_context
 from ._core.budget import _releasing, _resolve_memory_limit_bytes, _resolve_n_jobs, release_freed_memory
 from ._nmf import BYTES_PER_NONZERO, SparseOperand, nmf
 from ._core.grouping import _add_group_moments
-from .data import (
-    AnnData,
-    _ensure_csr,
-    calculate_optimal_chunk_size,
-    chunk_starts,
-    iter_matrix_chunks,
-    load_obs,
-    load_var,
-    read_backed,
-    resolve_data_path,
-    stream_on_fast_axis,
-    validate_format_mismatch_policy,
-)
+from .io.backed import AnnData, read_backed, resolve_data_path
+from .io.stream import _ensure_csr, calculate_optimal_chunk_size, chunk_starts, iter_matrix_chunks
+from .io.h5 import load_obs, load_var
+from .io.convert import stream_on_fast_axis, validate_format_mismatch_policy
 
 #: Bytes per stored value of a sample's pieces while read (CSR, float32 and int32), until joined.
 _READ_BYTES_PER_NONZERO = 8
@@ -151,7 +142,7 @@ def nmf_programs(
         Memory limit of the process in GB; ``None`` uses the memory
         detected as available.
     format_mismatch_policy
-        What to do with a CSC file (see :func:`crispyx.data.stream_on_fast_axis`).
+        What to do with a CSC file (see :func:`crispyx.io.convert.stream_on_fast_axis`).
     verbose
         Print progress.
 

@@ -13,8 +13,11 @@ import pytest
 import scanpy as sc
 import scipy.sparse as sp
 
+import crispyx.io.convert as cxm_io_convert
+import crispyx.io.readers as cxm_io_readers
+import crispyx.io.subset as cxm_io_subset
+import crispyx.preprocessing.normalize as cxm_preprocessing_normalize
 import crispyx as cx
-import crispyx.data as cx_data
 
 N_GENES, N_CELLS = 30, 23
 
@@ -112,7 +115,7 @@ def test_read_10x_mtx_matches_scanpy(tmp_path, var_names, gex_only):
 @pytest.mark.parametrize("order", ["column", "row", "shuffled"])
 @pytest.mark.parametrize("memory_limit_gb", [None, 1e-7])
 def test_any_entry_order_blocks_and_bands_give_the_same_matrix(tmp_path, monkeypatch, order, memory_limit_gb):
-    monkeypatch.setattr(cx_data, "_MTX_BLOCK_ENTRIES", 11)  # several blocks
+    monkeypatch.setattr(cxm_io_readers, "_MTX_BLOCK_ENTRIES", 11)  # several blocks
     matrix = _counts(2)
     folder = _write_folder(tmp_path / "mex", matrix, order=order)
     # at 1e-7 GB a band holds two non-zeros: one band per cell, most of them split
@@ -130,9 +133,10 @@ def test_a_band_over_budget_is_split_by_its_cells(tmp_path, monkeypatch):
     matrix = sp.coo_matrix(counts)
     _write_mtx(tmp_path / "m.mtx", matrix, order="row")
     blocks = []
-    append = cx_data._append_sparse_block
-    monkeypatch.setattr(cx_data, "_append_sparse_block", lambda h5, block: blocks.append(block.shape[0]) or append(h5, block))
-    monkeypatch.setattr(cx_data, "_conversion_buffer_budget_bytes", lambda limit, name=None: 40 * 2 * 12)  # 40 non-zeros a band
+    append = cxm_io_readers._append_sparse_block
+    monkeypatch.setattr(cxm_io_readers, "_append_sparse_block", lambda h5, block: blocks.append(block.shape[0]) or append(h5, block))
+    for _module in (cxm_io_convert, cxm_io_readers, cxm_io_subset):
+        monkeypatch.setattr(_module, "_conversion_buffer_budget_bytes", lambda limit, name=None: 40 * 2 * 12)  # 40 non-zeros a band
     cx.read_mtx(tmp_path / "m.mtx", output_path=tmp_path / "m.h5ad", transpose=True, verbose=False)
     np.testing.assert_array_equal(_x(tmp_path / "m.h5ad"), counts.T)
     # four bands of ten cells; the first is built in parts of at most 40 non-zeros (a full cell has 30)
@@ -262,7 +266,7 @@ def test_sixty_four_bit_sums_are_judged_exactly(tmp_path):
 
 def test_a_dtype_scipy_cannot_store_is_refused_before_the_file_is_read(tmp_path, monkeypatch):
     _write_mtx(tmp_path / "m.mtx", _counts())
-    monkeypatch.setattr(cx_data, "_mtx_header", lambda *args: pytest.fail("the file was read"))
+    monkeypatch.setattr(cxm_io_readers, "_mtx_header", lambda *args: pytest.fail("the file was read"))
     with pytest.raises(ValueError, match="read_mtx: dtype float16 is not one scipy.sparse stores"):
         cx.read_mtx(tmp_path / "m.mtx", output_path=tmp_path / "m.h5ad", dtype="float16", verbose=False)
     assert not (tmp_path / "m.h5ad").exists()
@@ -320,7 +324,8 @@ def test_the_progress_bar_of_a_small_file_reaches_its_total(tmp_path, monkeypatc
         def update(self, n):
             self.done += n
 
-    monkeypatch.setattr(cx_data, "_create_progress_context", lambda total, *args, **kwargs: Bar(total))
+    for _module in (cxm_io_convert, cxm_io_readers, cxm_io_subset, cxm_preprocessing_normalize):
+        monkeypatch.setattr(_module, "_create_progress_context", lambda total, *args, **kwargs: Bar(total))
     _write_mtx(tmp_path / "m.mtx", _counts())
     cx.read_mtx(tmp_path / "m.mtx", output_path=tmp_path / "m.h5ad", verbose=False)
     (tmp_path / "t.csv").write_text("gene,c1,c2\ng1,1,0\ng2,0,3\n")
@@ -393,12 +398,12 @@ def test_the_output_is_reused_until_a_file_or_the_call_changes(tmp_path, capsys,
         assert not reused(gex_only=False)
     assert reused(gex_only=False) and not reused(gex_only=False, force=True)
     # a reused output is returned without reading the barcode and feature tables again
-    monkeypatch.setattr(cx_data, "_read_name_table", lambda *args: pytest.fail("the tables were read"))
+    monkeypatch.setattr(cxm_io_readers, "_read_name_table", lambda *args: pytest.fail("the tables were read"))
     assert reused(gex_only=False)
 
 
 def test_a_truncated_gzip_raises_and_leaves_nothing(tmp_path, monkeypatch):
-    monkeypatch.setattr(cx_data, "_MTX_BLOCK_ENTRIES", 50)
+    monkeypatch.setattr(cxm_io_readers, "_MTX_BLOCK_ENTRIES", 50)
     _write_mtx(tmp_path / "m.mtx.gz", _counts(6, n_genes=200, n_cells=60))
     whole = (tmp_path / "m.mtx.gz").read_bytes()
     (tmp_path / "m.mtx.gz").write_bytes(whole[: len(whole) // 2])  # a download that stopped halfway
