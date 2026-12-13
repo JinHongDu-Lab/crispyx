@@ -422,7 +422,10 @@ def test_shrink_lfc_on_a_file_matches_the_arrays_with_its_options(tmp_path):
     assert shrunk.uns["shrinkage_centre"] == "pooled"
     assert shrunk.uns["apeglm_prior_scale"] == pytest.approx(expected.prior_scale)
     plain = ad.read_h5ad(cx.shrink_lfc(source, data_name="plain", verbose=False).result_path)
-    assert cx.tl.shrink_lfc(source, output_path=tmp_path / "exact.h5ad", verbose=False).result_path == tmp_path / "exact.h5ad"
+    exact = tmp_path / "new" / "exact.h5ad"  # its folder is created
+    assert cx.tl.shrink_lfc(source, output_path=exact, verbose=False).result_path == exact
+    with pytest.raises(ValueError, match="is the input file"):
+        cx.tl.shrink_lfc(source, output_path=source, verbose=False)
     np.testing.assert_allclose(plain.X * np.log(2), cx.tl.shrink_lfc_arrays(ln, se).lfc, rtol=1e-10, equal_nan=True)
     # Re-shrinking the pooled result toward zero drops its stale centre.
     again = ad.read_h5ad(cx.shrink_lfc(tmp_path / "pooled.h5ad", data_name="again", verbose=False).result_path)
