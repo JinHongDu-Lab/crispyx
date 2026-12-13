@@ -101,7 +101,7 @@ sorted by perturbation next to the input (``<name>_sorted.h5ad``, the
 controls first) in one streaming pass, and run on that. The step is printed
 when ``verbose`` is on; the copy is reused by later runs on the same input,
 and passing it as the input skips the check. Sort once up front with
-``cx.data.sort_by_perturbation`` for a file under those thresholds that is
+``crispyx.io.subset.sort_by_perturbation`` for a file under those thresholds that is
 still slow (a smaller screen on a network filesystem), or for a script of
 your own that reads the cells of each perturbation. When the file goes
 through QC first, ``cx.pp.qc_summary(..., sort_by_perturbation=True)`` writes

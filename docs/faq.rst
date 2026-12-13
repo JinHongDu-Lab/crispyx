@@ -147,7 +147,7 @@ crispyx mitigates this for you:
 .. code-block:: python
 
    # "auto" is the default: converted when it pays off, streamed when not.
-   cx.de.wilcoxon_test(csr_path, ..., memory_limit_gb=128)
+   cx.wilcoxon_test(csr_path, ..., memory_limit_gb=128)
 
    # Always convert, whatever the measurement says.
    cx.tl.batch_process(csr_path, reducer, format_mismatch_policy="convert", ...)
@@ -184,7 +184,7 @@ per call or per restart:
 
    # Both steps now stream their fast axis with no per-call copy at all,
    # and a resumed run starts on the first unfinished chunk.
-   cx.de.wilcoxon_test(csc, ..., batch_column="batch", memory_limit_gb=160)
+   cx.wilcoxon_test(csc, ..., batch_column="batch", memory_limit_gb=160)
    cx.tl.batch_process(csc, reducer, ..., resume=True, memory_limit_gb=160)
 
 The cost is one persistent file of roughly the source's size, against one

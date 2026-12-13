@@ -66,6 +66,7 @@ from .._core.grouping import (
 from .._version import __version__
 from ..io.backed import (
     AnnData,
+    _refuse_overwriting_input,
     _rows_as_slice,
     accepts_in_memory,
     ensure_gene_symbol_column,
@@ -5477,7 +5478,12 @@ def shrink_lfc(
         if data_name is None:
             data_name = path.stem if path.stem.endswith("_shrunk") else f"{path.stem}_shrunk"
         output_path = path.parent / f"{data_name}.h5ad"
+    else:
+        # An explicit path may not be the input; the default may (an input
+        # already named *_shrunk is shrunk again in place).
+        _refuse_overwriting_input([path], output_path)
     output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     _shrink_lfc_disk_estimate = warn_if_disk_space_low(
         path.stat().st_size + estimate_bytes(n_groups, n_genes, 2),
         output_path,
