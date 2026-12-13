@@ -21,6 +21,7 @@ import anndata as ad
 import h5py
 
 from ._checkpoint import fingerprint_difference, run_fingerprint
+from ._version import __version__
 
 KEY = "crispyx"
 
@@ -59,8 +60,6 @@ def call_fingerprint(path: Path, call_args: dict, operational: frozenset, **extr
 def stamp(kind: str, fingerprint: dict) -> dict:
     """The ``uns["crispyx"]`` entry for an output of ``kind`` made by the
     call whose identity is ``fingerprint``."""
-    from . import __version__
-
     return {
         "version": __version__,
         "kind": kind,
