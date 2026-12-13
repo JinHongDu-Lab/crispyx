@@ -1140,10 +1140,16 @@ def _graph_without_self(distances, n_neighbors: int) -> sparse.csr_matrix:
 
 def _ingest_class():
     """Scanpy's :class:`~scanpy.tl.Ingest`, its neighbour index built as Scanpy
-    1.12 builds it. Scanpy 1.11 (the newest for Python 3.10 and 3.11) then
-    rebuilds pynndescent's search forest with a call pynndescent 0.7 changed,
-    and fails; the index needs no such rebuild. Drop with Python 3.11."""
+    1.12 builds it. Scanpy 1.11 (the newest for Python 3.11) then rebuilds
+    pynndescent's search forest with a call pynndescent 0.7 changed, and
+    fails; the index needs no such rebuild. Scanpy 1.13, whose method takes
+    an ``rng``, builds it so itself. Drop with Python 3.11."""
+    import inspect
+
     import scanpy as sc
+
+    if "rng" in inspect.signature(sc.tl.Ingest._init_pynndescent).parameters:
+        return sc.tl.Ingest
 
     class Ingest(sc.tl.Ingest):
         def _init_pynndescent(self, distances):
