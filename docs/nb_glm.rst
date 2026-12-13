@@ -132,6 +132,65 @@ while a gene that the controls' depth shows is absent from a stratum keeps a
 small baseline there. Cells of a stratum without any control
 carry no baseline and are left out, with a warning.
 
+Cells that share a guide, donor or clone
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The Wald standard error treats a perturbation's cells as independent. Cells
+that share a guide also share its knockdown, so each guide's fold change
+departs from the perturbation's by its own amount: a variance ``tau^2`` that
+more cells do not average out, while the Wald variance ``1/I`` shrinks with
+them. The larger the perturbation, the more its z-scores are inflated, which
+one genomic-control factor for the whole screen cannot correct. ``cluster``
+adds that variance:
+
+.. code-block:: python
+
+   result = cx.tl.nb_offset_test(
+       "data/counts.h5ad",
+       perturbation_column="perturbation",
+       control_label="control",
+       strata="stratum",
+       cluster="guide",             # or "donor", "clone": one string column
+   )
+
+The standard error becomes ``sqrt(1/I + tau^2 sum_c (I_c/I)^2)``, ``I_c``
+cluster ``c``'s share of the information: a perturbation with one guide gets
+the whole ``tau^2``, one with four equal guides a quarter. ``tau^2`` is
+estimated per gene by the method of moments from each cluster's score at the
+fitted ``beta``, pooled over every perturbation with cells in two or more
+clusters, so it is stable where a sandwich estimate from one perturbation's
+2-4 guides is not (and defined for a perturbation with one guide). A gene
+with fewer than 10 such perturbations gets the estimate pooled over all
+genes. ``beta`` is unchanged; the result also holds ``standard_error_model``
+(Wald), ``standard_error_robust`` (the CR2 sandwich of each perturbation
+alone), ``clusters_effective`` and ``var["cluster_variance"]``.
+
+On 48 simulated null perturbations of 20-600 cells with 1, 2 or 4 guides,
+each guide shifting every gene by ``N(0, 0.05)``, the Wald z-scores of the
+600-cell perturbations had a variance above 5; with ``cluster="guide"`` the
+variance was 0.8-1.25 at every size, and the median estimated ``tau^2`` 0.035-0.065
+(``tests/test_nb_offset_cluster.py``). The pooled ``tau^2`` fits the genes a
+perturbation leaves alone, which decide the false-discovery rate; unequal
+knockdown also spreads a strong effect in proportion to its size, which it
+understates.
+
+A subset of cells or genes
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``cell_mask`` and ``gene_mask`` (a boolean array, or obs or var names) run
+the test on part of the file without writing the subset: the result is the
+one the file :func:`~crispyx.data.write_filtered_subset` would write gives,
+size factors and dispersions included (``"libsize"`` totals over the kept
+genes, a panel-restricted normalisation; pass ``size_factors`` for factors
+from all genes). The fits read the kept cells only, and the size-factor pass
+skips stretches of cells outside the mask.
+
+.. code-block:: python
+
+   cm = cx.load_obs("data/counts.h5ad")["cell_type"].eq("cardiomyocyte").to_numpy()
+   result = cx.tl.nb_offset_test("data/counts.h5ad", strata="stratum", cell_mask=cm,
+                                 perturbation_column="perturbation", control_label="control")
+
 Other options
 -------------
 

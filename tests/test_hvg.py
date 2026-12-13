@@ -343,7 +343,7 @@ class TestGuardErrors:
         path = _make_hvg_dataset(tmp_path, "csr", seed=9, raw_counts=True)
         adata = ad.read_h5ad(path)
         mask = np.zeros(adata.n_obs, dtype=bool)
-        with pytest.raises(ValueError, match="cell_mask selects zero cells"):
+        with pytest.raises(ValueError, match="cell_mask selects no cells"):
             highly_variable_genes(path, n_top_genes=10, cell_mask=mask, verbose=False)
 
     def test_unknown_cell_mask_string_raises(self, tmp_path):

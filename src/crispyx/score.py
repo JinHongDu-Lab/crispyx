@@ -28,7 +28,7 @@ from .data import (
     load_obs,
     resolve_data_path,
     resolve_path_to_update,
-    write_obs,
+    write_obs_columns,
 )
 
 
@@ -246,7 +246,7 @@ def score_genes(
     _messages.print_done(verbose, "tl.score_genes", f"obs[{score_name!r}] for {len(scores):,} cells")
     if not inplace:
         return scores[score_name]
-    write_obs(path, load_obs(path).assign(**{score_name: scores[score_name]}))
+    write_obs_columns(path, {score_name: scores[score_name].to_numpy()})
     return None
 
 
@@ -336,5 +336,5 @@ def score_genes_cell_cycle(
     )
     if not inplace:
         return scores
-    write_obs(path, load_obs(path).assign(**scores))
+    write_obs_columns(path, {name: values.to_numpy() for name, values in scores.items()})
     return None

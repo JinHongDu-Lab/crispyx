@@ -568,3 +568,51 @@ def test_the_moment_estimate_variance_matches_simulation():
                                 dispersion=None, shrink=False)
         model = _moment_variance(alpha, mean, n, n - 1)
         assert 0.85 < base.dispersion_raw.var() / model < 1.15, (alpha, mean)
+
+
+def _subset(path, out, cells, genes):
+    cx.data.write_filtered_subset(path, cell_mask=cells, gene_mask=genes, output_path=out)
+    return out
+
+
+@pytest.mark.parametrize("method", ["libsize", "geomeans", "deseq2"])
+@pytest.mark.parametrize("design", [{}, {"strata": "stratum"}, {"covariates": ["stratum"]}])
+def test_masks_give_the_result_of_the_subset_file(tmp_path, method, design):
+    """cell_mask / gene_mask: the function on the file write_filtered_subset
+    would write, size factors and dispersions included."""
+    _screen(tmp_path / "s.h5ad", n_ctrl=1500, n_genes=40)
+    obs = cx.load_obs(tmp_path / "s.h5ad")
+    rng = np.random.default_rng(3)
+    cells = rng.random(len(obs)) < 0.7
+    cells &= ~obs["perturbation"].eq("p9").to_numpy()  # a perturbation the mask drops altogether
+    genes = np.ones(40, dtype=bool)
+    genes[[3, 17, 25]] = False
+    sub = _subset(tmp_path / "s.h5ad", tmp_path / "sub.h5ad", cells, genes)
+    args = dict(size_factor_method=method, **design, **NO_FILTERS)
+    want = _run(sub, tmp_path / "want.h5ad", **args)
+    got = _run(tmp_path / "s.h5ad", tmp_path / "got.h5ad", cell_mask=cells, gene_mask=genes, **args)
+    assert list(got.obs_names) == list(want.obs_names) and "p9" not in got.obs_names
+    assert list(got.var_names) == list(want.var_names)
+    for layer in ("standard_error", "dispersion", "pvalue"):
+        np.testing.assert_allclose(got.layers[layer], want.layers[layer], rtol=1e-6, equal_nan=True)
+    np.testing.assert_allclose(got.X, want.X, rtol=1e-6, atol=1e-9, equal_nan=True)
+
+
+def test_masks_by_name_agree_with_boolean_masks_and_enter_the_fingerprint(tmp_path):
+    _screen(tmp_path / "s.h5ad", n_ctrl=800, n_genes=20)
+    obs, var = cx.load_obs(tmp_path / "s.h5ad"), cx.load_var(tmp_path / "s.h5ad")
+    cells = np.arange(len(obs)) % 3 > 0
+    genes = np.arange(20) < 15
+    by_bool = _run(tmp_path / "s.h5ad", tmp_path / "a.h5ad", cell_mask=cells, gene_mask=genes, **NO_FILTERS)
+    by_name = _run(tmp_path / "s.h5ad", tmp_path / "b.h5ad", cell_mask=list(obs.index[cells]),
+                   gene_mask=list(var.index[genes]), **NO_FILTERS)
+    np.testing.assert_array_equal(by_bool.X, by_name.X)
+    out = tmp_path / "c.h5ad"
+    kwargs = dict(perturbation_column="perturbation", control_label="control", output_path=out, verbose=False)
+    first = ad.read_h5ad(cx.tl.nb_offset_test(tmp_path / "s.h5ad", cell_mask=cells, **kwargs).result_path).X
+    other = ad.read_h5ad(cx.tl.nb_offset_test(tmp_path / "s.h5ad", cell_mask=~cells, **kwargs).result_path).X
+    assert not np.allclose(first, other, equal_nan=True)  # another mask is not the reused result
+    with pytest.raises(KeyError, match="not obs_names"):
+        _run(tmp_path / "s.h5ad", tmp_path / "d.h5ad", cell_mask=["nope"])
+    with pytest.raises(ValueError, match="shape"):
+        _run(tmp_path / "s.h5ad", tmp_path / "d.h5ad", gene_mask=np.ones(3, dtype=bool))

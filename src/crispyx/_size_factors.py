@@ -20,6 +20,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# The label of cells outside a ``cells`` mask in DESeq2's per-label tables.
+_OUTSIDE = "\x00crispyx: not selected"
+
 def _validate_size_factors(size_factors: "ArrayLike", n_cells: int) -> np.ndarray:
     """User-provided size factors: one per cell, non-positive or non-finite
     ones replaced by the median of the others, at geometric mean 1."""
@@ -45,33 +48,60 @@ def _unit_geometric_mean(size_factors: np.ndarray) -> np.ndarray:
     return size_factors / np.exp(np.mean(np.log(size_factors)))
 
 
-def _library_size_factors(path: str | Path, *, chunk_size: int = 2048) -> np.ndarray:
-    """Each cell's total count, at geometric mean 1, in one pass over ``path``."""
+def _chunks(backed, chunk_size: int, cells: np.ndarray | None, genes: np.ndarray | None):
+    """Row blocks of ``backed.X`` as CSR, skipping stretches without a
+    selected cell (a block may still hold some) and keeping the ``genes``
+    columns only."""
+    for slc, block in iter_matrix_chunks(
+        backed, axis=0, chunk_size=chunk_size, convert_to_dense=False, selected=cells,
+    ):
+        csr = sp.csr_matrix(block, dtype=np.float64)
+        yield slc, (csr if genes is None else csr[:, genes])
+
+
+def _unit_geometric_mean_of(size_factors: np.ndarray, cells: np.ndarray | None) -> np.ndarray:
+    """:func:`_unit_geometric_mean` over the selected cells, NaN for the others."""
+    if cells is None:
+        return _unit_geometric_mean(size_factors)
+    out = np.full(size_factors.shape[0], np.nan)
+    out[cells] = _unit_geometric_mean(size_factors[cells])
+    return out
+
+
+def _library_size_factors(
+    path: str | Path, *, chunk_size: int = 2048, cells: np.ndarray | None = None, genes: np.ndarray | None = None,
+) -> np.ndarray:
+    """Each cell's total count, at geometric mean 1, in one pass over ``path``.
+    ``cells`` (boolean) and ``genes`` (column indices) restrict the factors to
+    those cells, over those genes, as if the file held no others; the other
+    cells' factors are NaN."""
     backed = read_backed(path)
     totals = np.zeros(backed.n_obs, dtype=np.float64)
     try:
-        for slc, block in iter_matrix_chunks(backed, axis=0, chunk_size=chunk_size, convert_to_dense=False):
+        for slc, block in _chunks(backed, chunk_size, cells, genes):
             totals[slc] = np.asarray(block.sum(axis=1)).ravel()
     finally:
         backed.file.close()
-    return _unit_geometric_mean(totals)
+    return _unit_geometric_mean_of(totals, cells)
 
 
 def _control_statistics(
-    path: str | Path, is_control: np.ndarray, chunk_size: int
+    path: str | Path, is_control: np.ndarray, chunk_size: int, genes: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Per gene over the control cells: the sum of counts, the number of
     cells with a count, and the sum of the log non-zero counts. Reads only
     the control rows (contiguous in a file sorted by perturbation)."""
     control_rows = np.flatnonzero(is_control)
     backed = read_backed(path)
-    n_genes = backed.n_vars
+    n_genes = backed.n_vars if genes is None else len(genes)
     total = np.zeros(n_genes, dtype=np.float64)
     nnz = np.zeros(n_genes, dtype=np.int64)
     log_sum = np.zeros(n_genes, dtype=np.float64)
     try:
         for start in _releasing(range(0, control_rows.size, chunk_size)):
             csc = sp.csc_matrix(backed.X[control_rows[start:start + chunk_size], :], dtype=np.float64)
+            if genes is not None:
+                csc = csc[:, genes]
             csc.sum_duplicates()
             csc.eliminate_zeros()
             counted = np.diff(csc.indptr)
@@ -85,7 +115,8 @@ def _control_statistics(
 
 
 def _row_median_ratios(
-    path: str | Path, geo_means: np.ndarray, chunk_size: int
+    path: str | Path, geo_means: np.ndarray, chunk_size: int,
+    cells: np.ndarray | None = None, genes: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Each cell's median ratio to ``geo_means`` over the genes it counts with
     a non-zero reference (NaN without one), and its total count; one pass."""
@@ -95,8 +126,7 @@ def _row_median_ratios(
     medians = np.full(backed.n_obs, np.nan, dtype=np.float64)
     totals = np.zeros(backed.n_obs, dtype=np.float64)
     try:
-        for slc, block in iter_matrix_chunks(backed, axis=0, chunk_size=chunk_size, convert_to_dense=False):
-            csr = sp.csr_matrix(block, dtype=np.float64)
+        for slc, csr in _chunks(backed, chunk_size, cells, genes):
             medians[slc] = _compute_row_medians_csr(
                 csr.data, csr.indices.astype(np.int64), csr.indptr.astype(np.int64), geo_means, csr.shape[0]
             )
@@ -115,6 +145,8 @@ def _control_geomeans_size_factors(
     min_genes: int = 100,
     chunk_size: int = 2048,
     control_statistics: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    cells: np.ndarray | None = None,
+    genes: np.ndarray | None = None,
 ) -> np.ndarray:
     """causarray's ``comp_size_factor(method="geomeans")`` with the controls as reference.
 
@@ -130,11 +162,14 @@ def _control_geomeans_size_factors(
     the ratios are mostly of counts 1 and 2 and follow only part of a depth
     difference. Reads the control rows, then every row once;
     ``control_statistics`` (from :func:`_control_statistics`) skips the first.
+    ``cells`` and ``genes`` as in :func:`_library_size_factors`.
     """
     is_control = np.asarray(labels) == control_label
+    if cells is not None:
+        is_control &= cells
     n_control = int(is_control.sum())
     if control_statistics is None:
-        control_statistics = _control_statistics(path, is_control, chunk_size)
+        control_statistics = _control_statistics(path, is_control, chunk_size, genes)
     control_sum, control_nnz, control_log_sum = control_statistics
     n_genes = control_sum.size
 
@@ -147,13 +182,16 @@ def _control_geomeans_size_factors(
     geo_means = np.zeros(n_genes, dtype=np.float64)  # 0 leaves a gene out of the ratios
     geo_means[keep] = np.exp(control_log_sum[keep] / control_nnz[keep])
 
-    size_factors, totals = _row_median_ratios(path, geo_means, chunk_size)
+    size_factors, totals = _row_median_ratios(path, geo_means, chunk_size, cells, genes)
     found = np.isfinite(size_factors) & (size_factors > 0)
     missing = ~found & (totals > 0)
+    if cells is not None:
+        found &= cells
+        missing &= cells
     if missing.any() and found.any():
         size_factors[missing] = totals[missing] * np.median(size_factors[found] / totals[found])
     logger.info("Control geometric-mean size factors: %d reference genes", int(keep.sum()))
-    return _unit_geometric_mean(size_factors)
+    return _unit_geometric_mean_of(size_factors, cells)
 
 
 def _control_reference_size_factors(
@@ -162,6 +200,8 @@ def _control_reference_size_factors(
     control_label: str,
     *,
     chunk_size: int = 2048,
+    cells: np.ndarray | None = None,
+    genes: np.ndarray | None = None,
 ) -> np.ndarray:
     """DESeq2 median-of-ratios size factors against a reference made of the controls.
 
@@ -202,13 +242,17 @@ def _control_reference_size_factors(
         The label of the control cells.
     chunk_size
         Rows per chunk.
+    cells, genes
+        As in :func:`_library_size_factors`.
     """
     from ._kernels import _compute_row_medians_csr
 
     labels = np.asarray(labels)
+    if cells is not None:  # the other cells in a label of their own, which no other label's genes depend on
+        labels = np.where(cells, labels.astype(object), _OUTSIDE)
     is_control = labels == control_label
     n_control = int(is_control.sum())
-    statistics = _control_statistics(path, is_control, chunk_size)
+    statistics = _control_statistics(path, is_control, chunk_size, genes)
     _, control_nnz, control_log_sum = statistics
     in_every_control = control_nnz == n_control
     if int(in_every_control.sum()) < 5:
@@ -217,7 +261,8 @@ def _control_reference_size_factors(
             int(in_every_control.sum()),
         )
         return _control_geomeans_size_factors(
-            path, labels, control_label, chunk_size=chunk_size, control_statistics=statistics
+            path, labels, control_label, chunk_size=chunk_size, control_statistics=statistics, cells=cells,
+            genes=genes,
         )
     geo_means = np.zeros(control_nnz.size, dtype=np.float64)  # 0 marks a gene outside the reference
     geo_means[in_every_control] = np.exp(control_log_sum[in_every_control] / n_control)
@@ -232,8 +277,7 @@ def _control_reference_size_factors(
     counted = np.zeros((len(uniques), reference.size), dtype=np.int32)  # labels x reference genes
     backed = read_backed(path)
     try:
-        for slc, block in iter_matrix_chunks(backed, axis=0, chunk_size=chunk_size, convert_to_dense=False):
-            csr = sp.csr_matrix(block, dtype=np.float64)
+        for slc, csr in _chunks(backed, chunk_size, cells, genes):
             csr.sum_duplicates()
             csr.eliminate_zeros()
             size_factors[slc] = _compute_row_medians_csr(
@@ -261,12 +305,12 @@ def _control_reference_size_factors(
         rows_per_block = max(1, (1 << 22) // reference.size)  # bounds the dense ratios
         backed = read_backed(path)
         try:
-            for slc, block in iter_matrix_chunks(backed, axis=0, chunk_size=chunk_size, convert_to_dense=False):
+            for slc, csr in _chunks(backed, chunk_size, cells, genes):
                 block_codes = codes[slc]
                 rows = np.flatnonzero(has_own[block_codes])
                 if rows.size == 0:
                     continue
-                counts = sp.csr_matrix(block, dtype=np.float64)[rows][:, reference]
+                counts = csr[rows][:, reference]
                 for start in range(0, rows.size, rows_per_block):
                     part = slice(start, start + rows_per_block)
                     ratios = counts[part].toarray() * inverse_reference
@@ -275,4 +319,4 @@ def _control_reference_size_factors(
         finally:
             backed.file.close()
     logger.info("Control-reference size factors: %d genes counted in every control", reference.size)
-    return _unit_geometric_mean(size_factors)
+    return _unit_geometric_mean_of(size_factors, cells)

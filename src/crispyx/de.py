@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import logging
 import os
@@ -11,7 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, Iterable, Literal, Mapping, Tuple
+from typing import Callable, Dict, Iterable, Literal, Mapping, Sequence, Tuple
 
 from joblib import Parallel, delayed
 try:
@@ -44,6 +45,8 @@ from .data import (
     read_rows_csc,
     resolve_control_label,
     resolve_data_path,
+    _resolve_axis_mask,
+    _write_columns,
     resolve_output_path,
     scratch_copy_bytes,
     sort_by_perturbation,
@@ -101,6 +104,8 @@ from ._memory import (
 )
 from ._irls import ETA_MAX, ETA_MIN
 from ._size_factors import (
+    _OUTSIDE as _OUTSIDE_MASK,
+    _unit_geometric_mean_of,
     _validate_size_factors,
     _library_size_factors,
     _control_geomeans_size_factors,
@@ -505,15 +510,18 @@ _SIZE_FACTOR_METHODS = ("libsize", "geomeans", "deseq2")
 
 
 def _global_size_factors(
-    path: Path, method: str, chunk_size: int, labels: np.ndarray, control_label: str
+    path: Path, method: str, chunk_size: int, labels: np.ndarray, control_label: str,
+    *, cells: np.ndarray | None = None, genes: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Every cell's size factor by ``method`` (see ``nb_glm_test``), at geometric mean 1."""
+    """Every cell's size factor by ``method`` (see ``nb_glm_test``), at geometric mean 1;
+    with ``cells`` and ``genes``, as if the file held only those (NaN for the other cells)."""
+    masks = dict(chunk_size=chunk_size, cells=cells, genes=genes)
     if method == "libsize":
-        return _library_size_factors(path, chunk_size=chunk_size)
+        return _library_size_factors(path, **masks)
     if method == "geomeans":
-        return _control_geomeans_size_factors(path, labels, control_label, chunk_size=chunk_size)
+        return _control_geomeans_size_factors(path, labels, control_label, **masks)
     if method == "deseq2":
-        return _control_reference_size_factors(path, labels, control_label, chunk_size=chunk_size)
+        return _control_reference_size_factors(path, labels, control_label, **masks)
     raise ValueError(f"size_factor_method must be 'libsize', 'geomeans' or 'deseq2', not {method!r}")
 
 
@@ -936,13 +944,15 @@ def _sorted_input(
     fn_name: str,
     verbose: int | bool,
     memory_limit_gb: float | None,
-) -> "tuple[Path, np.ndarray | None]":
+    cell_mask: "np.ndarray | None" = None,
+) -> "tuple[Path, np.ndarray | None, np.ndarray | None]":
     """``path``, or a perturbation-sorted copy of it when the file is large
     and its cells scattered (:func:`needs_sorting_for_nbglm`), with the
-    given size factors reordered to follow their cells: ``input_labels``
-    are the labels in the input's row order, needed only with them."""
+    given size factors and cell mask reordered to follow their cells:
+    ``input_labels`` are the labels in the input's row order, needed only
+    with them."""
     if not needs_sorting_for_nbglm(path, perturbation_column=perturbation_column):
-        return path, size_factors
+        return path, size_factors, cell_mask
     _messages.vprint(
         verbose, fn_name,
         f"the cells of each perturbation are scattered through {path.name}, which makes reading "
@@ -955,10 +965,11 @@ def _sorted_input(
         path, perturbation_column=perturbation_column, control_label=control_label,
         output_path=path.parent / f"{path.stem}_sorted.h5ad", memory_limit_gb=memory_limit_gb, verbose=verbose,
     )
-    if size_factors is not None:
-        size_factors = size_factors[perturbation_sort_order(
-            input_labels, control_label or resolve_control_label(input_labels, None))]
-    return path, size_factors
+    if size_factors is not None or cell_mask is not None:
+        order = perturbation_sort_order(input_labels, control_label or resolve_control_label(input_labels, None))
+        size_factors = None if size_factors is None else size_factors[order]
+        cell_mask = None if cell_mask is None else cell_mask[order]
+    return path, size_factors, cell_mask
 
 
 def _try_load_existing_de_result(
@@ -1960,7 +1971,7 @@ def nb_glm_test(
     if min_mu is None:
         min_mu = _default_min_mu(sample, verbose=verbose, name="nb_glm_test")
 
-    path, size_factors = _sorted_input(
+    path, size_factors, _ = _sorted_input(
         path, perturbation_column=perturbation_column, control_label=control_label, size_factors=size_factors,
         input_labels=input_labels if size_factors is not None else None, fn_name="nb_glm_test", verbose=verbose,
         memory_limit_gb=memory_limit_gb,
@@ -2856,7 +2867,7 @@ def _design_baseline(
 
 def _fit_offset_group(
     y: sp.csr_matrix, base_of: "Callable[[slice, np.ndarray], np.ndarray]", alpha: np.ndarray, genes: np.ndarray,
-    *, min_mu: float, max_iter: int, tol: float, block_cells: int,
+    *, min_mu: float, max_iter: int, tol: float, block_cells: int, clusters: np.ndarray | None = None,
 ) -> dict:
     """One perturbation's cells against a baseline: for each gene the
     one-parameter NB fit of ``y_i ~ NB(base_i exp(beta), alpha_g)`` by Fisher
@@ -2872,7 +2883,16 @@ def _fit_offset_group(
     once. Returns natural-log ``lfc``, ``se``, ``converged`` and
     ``intercept`` (the log of the cells' mean expected count under the
     baseline), NaN off ``genes`` and where the baseline is zero or
-    undefined."""
+    undefined.
+
+    With ``clusters`` (each cell's cluster, coded ``0 .. G-1``), also each
+    cluster's score ``U_c`` and information ``I_c`` at the optimum, reduced
+    per gene to what :func:`_cluster_variance` needs (see there):
+    ``cluster_excess`` (``sum U_c^2`` less its expectation without a
+    cluster effect), ``cluster_b`` (the coefficient of ``tau^2`` in that
+    expectation), ``cluster_w2`` (``sum (I_c / I)^2``), ``robust_var`` (the
+    CR2 sandwich variance, NaN with one cluster) and ``informative``
+    (cells in two clusters, and ``beta`` converged inside its bounds)."""
     n_cells, n_genes = y.shape
     blocks = [slice(start, min(start + block_cells, n_cells)) for start in range(0, n_cells, block_cells)]
     genes = np.asarray(genes, dtype=np.intp)
@@ -2916,9 +2936,20 @@ def _fit_offset_group(
         converged[update] = np.abs(new[moving] - beta[update]) < tol
         beta[update] = new[moving]
     info = np.zeros(len(genes))
+    if clusters is not None:
+        n_clusters = int(clusters.max()) + 1 if clusters.size else 0
+        score_c = np.zeros((n_clusters, len(genes)))
+        info_c = np.zeros((n_clusters, len(genes)))
     for sl in blocks:
         mu = base_of(sl, genes) * np.exp(beta)
-        info += (mu / (1.0 + alpha[genes] * mu)).sum(axis=0)
+        w = 1.0 / (1.0 + alpha[genes] * mu)
+        mu_w = mu * w
+        info += mu_w.sum(axis=0)
+        if clusters is not None:
+            n_sl = mu.shape[0]
+            onehot = sp.csr_matrix((np.ones(n_sl), (clusters[sl], np.arange(n_sl))), shape=(n_clusters, n_sl))
+            score_c += np.asarray((onehot @ y[sl].multiply(w)).todense()) - onehot @ mu_w
+            info_c += onehot @ mu_w
     out = {key: np.full(n_genes, np.nan) for key in ("lfc", "se", "intercept")}
     out["converged"] = np.zeros(n_genes, dtype=bool)
     out["lfc"][genes] = beta
@@ -2927,7 +2958,48 @@ def _fit_offset_group(
     out["intercept"][genes] = np.log(bsum / n_cells)
     out["converged"][genes] = converged
     out["n_fit"] = int(genes.size)
+    if clusters is not None:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            sq = (info_c ** 2).sum(axis=0)
+            share = info_c / info
+            excess = (score_c ** 2).sum(axis=0) - (info - sq / info)
+            b = sq - 2.0 * (info_c ** 3).sum(axis=0) / info + sq ** 2 / info ** 2
+            w2 = sq / info ** 2
+            single = (share >= 1.0 - 1e-12).any(axis=0)
+            robust = np.where(single, np.nan, (score_c ** 2 / (1.0 - share)).sum(axis=0) / info ** 2)
+        interior = converged & (beta > lo + 1e-8) & (beta < ETA_MAX)
+        for key, value in (("cluster_excess", excess), ("cluster_b", b), ("cluster_w2", w2), ("robust_var", robust)):
+            out[key] = np.full(n_genes, np.nan)
+            out[key][genes] = value
+        out["informative"] = np.zeros(n_genes, dtype=bool)
+        out["informative"][genes] = ((info_c > 0).sum(axis=0) >= 2) & interior & (b > 0)
     return out
+
+
+def _cluster_variance(excess: np.ndarray, b: np.ndarray, n_informative: np.ndarray, *, min_perturbations: int):
+    """The between-cluster variance ``tau^2`` of each gene's fold change, by
+    the method of moments pooled over perturbations.
+
+    In cluster ``c`` of a perturbation the fold change is ``beta + b_c``,
+    ``Var b_c = tau^2``. With ``U_c`` and ``I_c`` the cluster's score and
+    information at the fitted ``beta`` (``I = sum I_c``), ``E sum U_c^2 =
+    sum I_c (1 - I_c / I) + tau^2 (sum I_c^2 - 2 sum I_c^3 / I + (sum
+    I_c^2)^2 / I^2)``: the first term is the expectation without a cluster
+    effect, less the degree of freedom ``beta`` takes, as for the controls'
+    dispersion. ``excess`` and ``b`` are each gene's sums over its
+    informative perturbations of ``sum U_c^2`` less the first term, and of
+    the coefficient of ``tau^2``. A gene with at least ``min_perturbations``
+    informative perturbations gets its own estimate, the others the one
+    pooled over every gene; estimates are clipped at 0. Returns
+    ``(tau2, pooled)``; ``pooled`` is NaN when no perturbation is
+    informative (and ``tau2`` 0)."""
+    total_b = float(b.sum())
+    if total_b <= 0:
+        return np.zeros_like(excess), float("nan")
+    pooled = max(float(excess.sum()) / total_b, 0.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        own = np.clip(excess / b, 0.0, None)
+    return np.where(n_informative >= min_perturbations, own, pooled), pooled
 
 
 def _default_min_mu(sample, *, verbose: int | bool, name: str) -> float:
@@ -2955,8 +3027,11 @@ def nb_offset_test(
     reference: str | None = None,
     strata: str | None = None,
     covariates: Iterable[str] | None = None,
+    cluster: str | None = None,
     gene_name_column: str | None = None,
     perturbations: Iterable[str] | None = None,
+    cell_mask: "ArrayLike | Sequence[str] | None" = None,
+    gene_mask: "ArrayLike | Sequence[str] | None" = None,
     size_factors: ArrayLike | None = None,
     size_factor_method: Literal["libsize", "geomeans", "deseq2"] = "libsize",
     dispersion: float | ArrayLike | None = None,
@@ -3085,17 +3160,58 @@ def nb_offset_test(
         obs columns of the controls' design instead of ``strata`` (not
         both): string or categorical columns are one-hot encoded, numeric
         ones enter as they are. The controls' design must have full rank.
+    cluster
+        obs column of the unit a perturbation's cells share beyond the
+        model: the guide (guides knock down unequally), the donor or the
+        clone (combine columns into one first, as for ``strata``). The
+        Wald standard error treats a perturbation's cells as independent,
+        so it understates the uncertainty more the more cells a
+        perturbation has: its variance ``1/I`` shrinks with the cells,
+        while a cluster's own departure from the perturbation's effect
+        does not average out. With ``cluster``, each cluster's fold change
+        is ``beta + b_c`` with ``Var b_c = tau^2``, and the standard error is
+        ``sqrt(1/I + tau^2 sum_c (I_c/I)^2)``, ``I_c`` the cluster's share of
+        the information: a perturbation with one guide gets the whole
+        ``tau^2``, one with four equal guides a quarter. ``tau^2`` is
+        estimated per gene by the method of moments from the clusters'
+        scores, pooled over the perturbations with cells in at least two
+        clusters (a sandwich estimate from a perturbation's 2-4 guides
+        alone is too variable to test with, and undefined for one guide);
+        a gene with fewer than 10 such perturbations gets the estimate
+        pooled over all genes. ``beta`` is unchanged. Also stored:
+        ``standard_error_model`` (the Wald SE), ``standard_error_robust``
+        (the CR2 cluster-robust sandwich SE of each perturbation alone, NaN
+        with one cluster), ``clusters_effective`` (``1 / sum_c (I_c/I)^2``),
+        ``var["cluster_variance"]`` (``tau^2``, natural-log scale),
+        ``obs["n_clusters"]`` and ``uns["cluster_variance_pooled"]``.
+        ``tau^2`` pooled over perturbations is right for the genes a
+        perturbation leaves alone, which decide the false-discovery rate;
+        unequal knockdown also spreads a strong effect in proportion to its
+        size, which it understates. With ``strata`` on the same column
+        (donor), the donors' main effects are in the baseline and ``tau^2``
+        is the donor-by-perturbation spread.
     gene_name_column
         var column with gene symbols; None uses ``var_names``.
     perturbations
         The perturbations to test; None tests every non-control label. An
         empty list writes an empty result.
+    cell_mask, gene_mask
+        The cells and genes to analyse: a boolean array over the file's
+        cells (genes), or a sequence of obs (var) names. The result is the
+        one this function gives on the file :func:`~crispyx.data.write_filtered_subset`
+        would write with these masks, without writing it: the controls, the
+        size factors (``"libsize"``: totals over the kept genes) and the
+        dispersions come from the kept cells and genes only, and the result
+        holds the kept genes. The fits read the kept cells only; the
+        size-factor pass skips stretches of cells outside ``cell_mask``.
     size_factors, size_factor_method
-        As in :func:`nb_glm_test`: per-cell factors as given, or computed
-        once for all cells by the method.
+        As in :func:`nb_glm_test`: per-cell factors as given (one per cell
+        of the file; with ``cell_mask``, those of the kept cells are used),
+        or computed once for all (kept) cells by the method.
     dispersion
-        The NB dispersion to test at, one value or one per gene (e.g. a
-        control-only estimate). None estimates it from the controls as
+        The NB dispersion to test at, one value or one per gene of the file
+        (with ``gene_mask``, those of the kept genes are used), e.g. a
+        control-only estimate. None estimates it from the controls as
         described above.
     shrink_dispersion
         If True (default), test at the MAP dispersions toward the trend
@@ -3179,6 +3295,9 @@ def nb_offset_test(
 
     path = resolve_data_path(data)
     output_path = resolve_output_path(path, suffix="nb_offset", data_name=data_name, output_path=output_path)
+    cell_mask = _resolve_axis_mask(cell_mask, path, "obs", name="cell_mask")
+    gene_mask = _resolve_axis_mask(gene_mask, path, "var", name="gene_mask")
+    call_args.update(cell_mask=cell_mask, gene_mask=gene_mask)  # names and booleans that agree, one result
     fingerprint = _de_fingerprint(
         path, call_args, method="nb_offset", perturbation_column=perturbation_column, control_label=control_label,
     )
@@ -3189,34 +3308,52 @@ def nb_offset_test(
     storage_format = _storage_format_warning_csc(path, name)
     backed = read_backed(path)
     try:
-        sample = backed.X[:, :256] if storage_format == "csc" else backed.X[:1024]
-        for column in (perturbation_column, strata, *covariates):
+        kept_genes = np.arange(backed.n_vars) if gene_mask is None else np.flatnonzero(gene_mask)
+        if storage_format == "csc":
+            sample = backed.X[:, kept_genes[:256]]
+            if cell_mask is not None:
+                sample = sample[cell_mask]
+        else:
+            sample = backed.X[np.flatnonzero(cell_mask)[:1024] if cell_mask is not None else slice(0, 1024)]
+            if gene_mask is not None:
+                sample = sample[:, kept_genes]
+        for column in (perturbation_column, strata, cluster, *covariates):
             if column is not None and column not in backed.obs.columns:
                 raise KeyError(f"Column '{column}' was not found in adata.obs. Available columns: {list(backed.obs.columns)}")
         if size_factors is not None:
             size_factors = _validate_size_factors(size_factors, backed.n_obs)
+        if size_factors is not None or cell_mask is not None:
             input_labels = backed.obs[perturbation_column].astype(str).to_numpy()
-        n_genes = backed.n_vars
-        if dispersion is not None and dispersion.ndim and dispersion.shape != (n_genes,):
-            raise ValueError(f"{name}: dispersion has shape {dispersion.shape}; expected one value or ({n_genes},)")
+        if dispersion is not None and dispersion.ndim and dispersion.shape != (backed.n_vars,):
+            raise ValueError(
+                f"{name}: dispersion has shape {dispersion.shape}; expected one value or ({backed.n_vars},)"
+            )
     finally:
         backed.file.close()
+    gene_columns = None if gene_mask is None else kept_genes  # the columns read from every block
+    n_genes = kept_genes.size
+    if dispersion is not None and dispersion.ndim:
+        dispersion = dispersion[kept_genes]
     _validate_counts_chunk(sample, context=name)
     if min_mu is None:
         min_mu = _default_min_mu(sample, verbose=verbose, name=name)
 
-    path, size_factors = _sorted_input(
+    path, size_factors, cell_mask = _sorted_input(
         path, perturbation_column=perturbation_column, control_label=control_label, size_factors=size_factors,
-        input_labels=input_labels if size_factors is not None else None, fn_name=name, verbose=verbose,
-        memory_limit_gb=memory_limit_gb,
+        input_labels=input_labels if size_factors is not None or cell_mask is not None else None, fn_name=name,
+        verbose=verbose, memory_limit_gb=memory_limit_gb, cell_mask=cell_mask,
     )
 
     backed = read_backed(path)
     try:
-        gene_symbols = ensure_gene_symbol_column(backed, gene_name_column)
+        gene_symbols = np.asarray(ensure_gene_symbol_column(backed, gene_name_column))[kept_genes]
         labels = label_strings(backed.obs[perturbation_column])
-        control_label = resolve_control_label(list(labels), control_label)
-        candidates = _resolve_candidates(labels, control_label, perturbations)
+        if cell_mask is not None:
+            # Cells outside the mask carry a label no candidate or control has.
+            labels = np.where(cell_mask, labels.astype(object), _OUTSIDE_MASK)
+        kept_labels = labels if cell_mask is None else labels[cell_mask]
+        control_label = resolve_control_label(list(kept_labels), control_label)
+        candidates = _resolve_candidates(kept_labels, control_label, perturbations)
         control_mask = labels == control_label
         control_rows = np.flatnonzero(control_mask)
         if control_rows.size == 0:
@@ -3228,8 +3365,20 @@ def nb_offset_test(
         if strata is None:
             stratum_codes, stratum_names = np.zeros(labels.size, dtype=np.int64), np.array(["all"])
         else:
-            stratum_codes, stratum_names = pd.factorize(backed.obs[strata].astype(str).to_numpy())
+            values = backed.obs[strata].astype(str).to_numpy()
+            if cell_mask is None:
+                stratum_codes, stratum_names = pd.factorize(values)
+            else:  # the strata of the kept cells; the others' code is never read
+                stratum_codes = np.zeros(labels.size, dtype=np.int64)
+                stratum_codes[cell_mask], stratum_names = pd.factorize(values[cell_mask])
             stratum_codes = stratum_codes.astype(np.int64)
+        cluster_codes = None
+        if cluster is not None:
+            values = backed.obs[cluster]
+            unlabelled = int((values.isna().to_numpy() & ~control_mask & (labels != _OUTSIDE_MASK)).sum())
+            if unlabelled:
+                raise ValueError(f"{name}: obs[{cluster!r}] is missing for {unlabelled} perturbed cells")
+            cluster_codes = pd.factorize(values.astype(str).to_numpy())[0].astype(np.int64)
         design_all = None
         if covariates:
             # The controls' design, with the same columns for every cell. A
@@ -3245,6 +3394,9 @@ def nb_offset_test(
                 if series.dtype.kind in {"O", "U"} or isinstance(series.dtype, pd.CategoricalDtype):
                     values = series.astype(str).to_numpy()
                     missing = ~np.isin(values, np.unique(values[control_rows]))
+                    if cell_mask is not None:
+                        missing &= cell_mask
+                        values = np.where(cell_mask, values, values[control_rows[0]])  # no level of their own
                     if missing.any():
                         unsupported_cell |= missing
                         values = values.copy()
@@ -3277,7 +3429,11 @@ def nb_offset_test(
         backed.file.close()
     n_strata = len(stratum_names)
     if size_factors is None:
-        size_factors = _global_size_factors(path, size_factor_method, chunk_size, labels, control_label)
+        size_factors = _global_size_factors(
+            path, size_factor_method, chunk_size, labels, control_label, cells=cell_mask, genes=gene_columns,
+        )
+    elif cell_mask is not None:
+        size_factors = _unit_geometric_mean_of(size_factors, cell_mask)
     size_factors = np.asarray(size_factors, dtype=np.float64)
 
     budget = _resolve_memory_limit_bytes(memory_limit_gb, name)
@@ -3288,7 +3444,8 @@ def nb_offset_test(
             def control_blocks():
                 for start in _releasing(range(0, control_rows.size, 4096)):
                     rows = control_rows[start:start + 4096]
-                    yield rows, backed.X[_rows_as_slice(rows), :]
+                    block = backed.X[_rows_as_slice(rows), :]
+                    yield rows, (block if gene_columns is None else sp.csr_matrix(block)[:, gene_columns])
 
             baseline = _offset_baseline(
                 control_blocks(), size_factors, stratum_codes, n_strata, n_genes, dispersion=dispersion,
@@ -3303,6 +3460,8 @@ def nb_offset_test(
         # path holds them), fitted a block of genes at a time within half
         # the budget: _DENSE_ARRAYS_PER_FIT dense arrays of controls x genes.
         control_counts = read_rows_csc(path, control_rows)
+        if gene_columns is not None:
+            control_counts = control_counts[:, gene_columns]
         block_genes = int(min(n_genes, max(_MIN_BLOCK_GENES, budget * 0.5 / (control_rows.size * 8 * _DENSE_ARRAYS_PER_FIT))))
         _messages.vprint(verbose, name, f"fitting the {control_rows.size} controls on {design_all.shape[1]} columns, "
                                         f"{block_genes} genes at a time")
@@ -3314,7 +3473,7 @@ def nb_offset_test(
         has_baseline_cell = ~unsupported_cell
         no_baseline = "some covariate levels have no control cell"
     drop_file_cache(path)
-    orphan_cells = int((~has_baseline_cell & ~control_mask).sum())
+    orphan_cells = int((~has_baseline_cell & ~control_mask & (labels != _OUTSIDE_MASK)).sum())
     if orphan_cells:
         _messages.warn(
             name, f"{no_baseline}; their {orphan_cells} perturbed cells carry no baseline and are left out of the fits.",
@@ -3336,6 +3495,11 @@ def nb_offset_test(
         verbose, name, warn_if_disk_space_low(_nb_glm_disk_bytes(*shape), output_path, context=name),
     )
     obs = _result_obs(candidates, perturbation_column)
+    if cluster is not None:
+        obs["n_clusters"] = [
+            np.unique(cluster_codes[rows][has_baseline_cell[rows]]).size
+            for rows in (group_rows[label] for label in candidates)
+        ]
     var = pd.DataFrame({"pts_rest": pts_rest}, index=pd.Index(gene_symbols).astype(str))
     layers = {"z_score": np.float64, "pvalue": np.float64, "pvalue_adj": np.float64, "intercept": np.float64,
               "standard_error": np.float64}
@@ -3345,6 +3509,8 @@ def nb_offset_test(
     layers.update(dispersion=np.float64, dispersion_raw=np.float64, dispersion_trend=np.float64)
     layers["converged"] = np.bool_
     layers["pts"] = np.float32
+    if cluster is not None:
+        layers.update(standard_error_model=np.float64, standard_error_robust=np.float64, clusters_effective=np.float32)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     run = _resumable_result(
         output_path, output_path.with_suffix(".progress.json"),
@@ -3356,6 +3522,7 @@ def nb_offset_test(
             "perturbation_column": perturbation_column,
             "strata": strata if strata is not None else "",
             "covariates": covariates,
+            "cluster": cluster if cluster is not None else "",
             "n_strata": int(n_strata),
             "pvalue_correction": corr_method,
             "size_factors": size_factors,
@@ -3383,6 +3550,18 @@ def nb_offset_test(
     if run.resumed:
         _messages.vprint(verbose, name, f"Resuming: {len(completed)}/{n_groups} perturbations already done")
     interval = _get_checkpoint_interval(n_groups, checkpoint_interval)
+    # Each gene's sums over its informative perturbations for tau^2 (see
+    # _cluster_variance), saved with every checkpoint so a resumed run has
+    # exactly those of the perturbations it lists as done.
+    cluster_sums = None
+    if cluster is not None:
+        cluster_sums = {"excess": np.zeros(n_genes), "b": np.zeros(n_genes), "n": np.zeros(n_genes)}
+        for key, packed in run.progress.get("cluster_sums", {}).items():
+            cluster_sums[key] = _unpack_floats(packed, n_genes)
+
+    def save_progress() -> None:
+        extra = {} if cluster_sums is None else {"cluster_sums": {k: _pack_floats(v) for k, v in cluster_sums.items()}}
+        run.save(total=n_groups, completed=completed, failed=failed, **extra)
 
     def fit(label: str, y: sp.csr_matrix, rows: np.ndarray) -> dict:
         # The cells without a baseline leave before the filters and ``pts``
@@ -3417,21 +3596,27 @@ def nb_offset_test(
                 with np.errstate(over="ignore", invalid="ignore"):
                     eta = np.clip(design_rows[sl] @ baseline.coef[cols].T, ETA_MIN, ETA_MAX)
                 return s[sl, None] * np.maximum(np.exp(eta), min_mu)
+        clusters = None if cluster_codes is None else np.unique(cluster_codes[rows], return_inverse=True)[1]
         result = _fit_offset_group(
             y, base_of, baseline.dispersion, np.flatnonzero(valid), min_mu=min_mu, max_iter=max_iter, tol=tol,
-            block_cells=block_cells,
+            block_cells=block_cells, clusters=clusters,
         )
         tested = np.isfinite(result["lfc"]) & np.isfinite(result["se"]) & (result["se"] > 0)
         lfc = np.where(tested, result["lfc"], np.nan)
         se = np.where(tested, result["se"], np.nan)
         with np.errstate(invalid="ignore"):
             statistic = lfc / se
-        return {
+        res = {
             "label": label, "n_tested": int(tested.sum()), "lfc": lfc, "se": se, "statistic": statistic,
             "pvalue": np.where(tested, 2.0 * norm.sf(np.abs(statistic)), np.nan),
             "intercept": np.where(tested, result["intercept"], np.nan),
             "converged": tested & result["converged"], "pts": (expr_counts / max(n_pert, 1)).astype(np.float32),
         }
+        if clusters is not None:
+            res["informative"] = tested & result["informative"]
+            for key in ("cluster_excess", "cluster_b", "cluster_w2", "robust_var"):
+                res[key] = np.where(tested, result[key], np.nan)
+        return res
 
     def write(res: dict) -> None:
         idx = candidate_to_idx[res["label"]]
@@ -3448,6 +3633,15 @@ def nb_offset_test(
         out["layers/dispersion_trend"][idx] = baseline.dispersion_trend
         out["layers/converged"][idx] = res["converged"]
         out["layers/pts"][idx] = res["pts"]
+        if cluster_sums is not None:
+            out["layers/standard_error_model"][idx] = res["se"] / lfc_scale
+            out["layers/standard_error_robust"][idx] = np.sqrt(res["robust_var"]) / lfc_scale
+            with np.errstate(divide="ignore"):
+                out["layers/clusters_effective"][idx] = 1.0 / res["cluster_w2"]
+            informative = res["informative"]
+            cluster_sums["excess"][informative] += res["cluster_excess"][informative]
+            cluster_sums["b"][informative] += res["cluster_b"][informative]
+            cluster_sums["n"][informative] += 1
 
     def write_failed(label: str) -> None:
         idx = candidate_to_idx[label]
@@ -3471,6 +3665,8 @@ def nb_offset_test(
             for label in to_run:
                 rows = group_rows[label]
                 y = sp.csr_matrix(backed.X[rows, :], dtype=np.float64)
+                if gene_columns is not None:
+                    y = y[:, gene_columns]
                 y.sum_duplicates()
                 y.eliminate_zeros()
                 if isinstance(rows, slice):
@@ -3491,7 +3687,7 @@ def nb_offset_test(
                     _print_de_perturbation_verbose(verbose, label, res["n_tested"], n_genes)
                 pbar.update(1)
                 if (len(completed) + len(failed)) % interval == 0:
-                    run.save(total=n_groups, completed=completed, failed=failed)
+                    save_progress()
     finally:
         backed.file.close()
     _print_de_summary(verbose, name, len(completed), n_groups, n_tested_list, n_genes)
@@ -3501,11 +3697,63 @@ def nb_offset_test(
             f"{len(failed)} perturbation(s) failed and are NaN in the result (each error is logged): "
             f"{failed[:5]}{'...' if len(failed) > 5 else ''}",
         )
+    late_uns = None
+    if cluster_sums is not None:
+        tau2, pooled = _cluster_variance(
+            cluster_sums["excess"], cluster_sums["b"], cluster_sums["n"], min_perturbations=_MIN_CLUSTER_PERTURBATIONS,
+        )
+        if np.isnan(pooled):
+            _messages.warn(
+                name, f"no perturbation has fitted cells in two clusters of obs[{cluster!r}], so tau^2 cannot be "
+                      "estimated; the standard errors are the Wald ones.",
+            )
+        else:
+            own = int((cluster_sums["n"] >= _MIN_CLUSTER_PERTURBATIONS).sum())
+            _messages.vprint(
+                verbose, name, f"cluster variance tau^2 (ln scale): median {np.median(tau2):.3g} over genes, "
+                               f"pooled {pooled:.3g}; {own} of {n_genes} genes with their own estimate",
+            )
+        _apply_cluster_variance(run.file, tau2, lfc_scale=lfc_scale, log2=lfc_base == "log2")
+        _write_columns(run.file, run.file["var"], {"cluster_variance": tau2}, unit="genes")
+        late_uns = {"cluster_variance_pooled": pooled}
     _messages.print_saving(verbose, name, output_path)
     return _finish_result(
         run, output_path, obs=obs, method="nb_offset", corr_method=corr_method, scanpy_format=scanpy_format,
-        fingerprint=fingerprint,
+        fingerprint=fingerprint, uns=late_uns,
     )
+
+
+# Informative perturbations (cells in two clusters) a gene needs for its own tau^2.
+_MIN_CLUSTER_PERTURBATIONS = 10
+
+
+def _pack_floats(values: np.ndarray) -> str:
+    return base64.b64encode(np.ascontiguousarray(values, dtype="<f8").tobytes()).decode("ascii")
+
+
+def _unpack_floats(packed: str, n: int) -> np.ndarray:
+    values = np.frombuffer(base64.b64decode(packed), dtype="<f8").astype(np.float64)
+    if values.shape != (n,):
+        raise ValueError(f"checkpoint holds {values.size} values where {n} were expected")
+    return values
+
+
+def _apply_cluster_variance(handle: h5py.File, tau2: np.ndarray, *, lfc_scale: float, log2: bool) -> None:
+    """Rewrite the standard errors, z-scores and p-values of an
+    ``nb_offset_test`` result with ``cluster`` from its Wald standard errors
+    (``standard_error_model``) and ``clusters_effective``: ``se^2 = se_model^2
+    + tau^2 / clusters_effective``, on the natural-log scale. Reads only those
+    layers and ``X``, so it can run again after an interruption."""
+    se_model, effective = handle["layers/standard_error_model"], handle["layers/clusters_effective"]
+    for sl in _row_blocks(*se_model.shape, _chunk_rows(se_model)):
+        with np.errstate(divide="ignore", invalid="ignore"):
+            se_ln = np.sqrt((se_model[sl] * lfc_scale) ** 2 + tau2[None, :] / effective[sl].astype(np.float64))
+            z = handle["X"][sl] * lfc_scale / se_ln
+        handle["layers/standard_error"][sl] = se_ln / lfc_scale
+        if log2:
+            handle["layers/standard_error_ln"][sl] = se_ln
+        handle["layers/z_score"][sl] = z
+        handle["layers/pvalue"][sl] = np.where(np.isfinite(z), 2.0 * norm.sf(np.abs(z)), np.nan)
 
 
 def _result_obs(candidates: list[str], perturbation_column: str) -> pd.DataFrame:

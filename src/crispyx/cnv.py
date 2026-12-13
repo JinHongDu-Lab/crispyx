@@ -38,9 +38,9 @@ from .data import (
     load_var,
     resolve_data_path,
     resolve_path_to_update,
-    write_obs,
+    write_obs_columns,
     write_obsm_to_h5ad,
-    write_var,
+    write_var_columns,
 )
 
 #: GTF lines parsed per block.
@@ -179,7 +179,7 @@ def genomic_position_from_gtf(
     _messages.print_done(verbose, name, f"{n_placed:,}/{len(var):,} genes placed")
     if not inplace:
         return positions
-    write_var(path, var.assign(**positions))
+    write_var_columns(path, positions)
     return None
 
 
@@ -1472,8 +1472,9 @@ def copykat(
             if key_added in parent:
                 del parent[key_added]
             write_elem(parent, key_added, uns)
-        obs[f"{key_added}_pred"] = pd.Categorical(calls, categories=["aneuploid", "diploid", "not defined"])
-        write_obs(path, obs)
+        write_obs_columns(
+            path, {f"{key_added}_pred": pd.Categorical(calls, categories=["aneuploid", "diploid", "not defined"])},
+        )
         _messages.print_done(
             verbose, name, f"{int(kept.sum()):,} of {n_obs:,} cells x {n_windows:,} windows of {n_kept:,} genes; "
                            f"{int((calls == 'aneuploid').sum()):,} aneuploid",

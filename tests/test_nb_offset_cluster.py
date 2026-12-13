@@ -1,0 +1,136 @@
+"""nb_offset_test(cluster=...): a between-cluster variance of the fold
+change, pooled over perturbations, added to the Wald variance."""
+
+from __future__ import annotations
+
+import anndata as ad
+import numpy as np
+import pandas as pd
+import pytest
+import scipy.sparse as sp
+
+import crispyx as cx
+from crispyx.de import _cluster_variance, _fit_offset_group
+
+
+def _clustered_screen(path, *, tau2, n_ctrl=4000, n_genes=150, alpha=0.2, seed=0):
+    """Null perturbations (no effect) whose guides each shift every gene by
+    b ~ N(0, tau2); sizes and guides per perturbation vary."""
+    rng = np.random.default_rng(seed)
+    sizes, guides = [20, 60, 200, 600], [1, 2, 4]
+    labels, guide, effect = ["control"] * n_ctrl, ["ntc"] * n_ctrl, [np.zeros(n_genes)] * n_ctrl
+    k = 0
+    for size in sizes:
+        for n_guides in guides:
+            for rep in range(4):
+                shifts = rng.normal(0, np.sqrt(tau2), (n_guides, n_genes))
+                for cell in range(size):
+                    g = cell % n_guides
+                    labels.append(f"p{k}")
+                    guide.append(f"p{k}_g{g}")
+                    effect.append(shifts[g])
+                k += 1
+    effect = np.asarray(effect)
+    n = len(labels)
+    base = np.exp(rng.uniform(np.log(0.5), np.log(20), n_genes))
+    depth = np.exp(rng.normal(0, 0.3, n))
+    mu = depth[:, None] * base[None, :] * np.exp(effect)
+    counts = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * mu)).astype(np.float32)
+    obs = pd.DataFrame({"perturbation": labels, "guide": guide}, index=[f"c{i}" for i in range(n)])
+    ad.AnnData(sp.csr_matrix(counts), obs=obs, var=pd.DataFrame(index=[f"g{j}" for j in range(n_genes)])).write(path)
+    return obs
+
+
+NO_FILTERS = dict(min_pct_ctrl=0, min_pct_pert=0, min_mean_ctrl=0, min_mean_pert=0, min_total_count=0)
+
+
+def _fit(path, out, **kwargs):
+    return ad.read_h5ad(cx.tl.nb_offset_test(
+        path, perturbation_column="perturbation", control_label="control", output_path=out, verbose=False,
+        lfc_base="ln", **NO_FILTERS, **kwargs,
+    ).result_path)
+
+
+def _z_variance_by_size(result, obs):
+    size = obs["perturbation"].value_counts()[result.obs_names].to_numpy()
+    z = result.layers["z_score"]
+    return {s: float(np.nanvar(z[size == s])) for s in np.unique(size)}
+
+
+def test_the_cluster_variance_calibrates_z_at_every_perturbation_size(tmp_path):
+    obs = _clustered_screen(tmp_path / "s.h5ad", tau2=0.05)
+    wald = _fit(tmp_path / "s.h5ad", tmp_path / "wald.h5ad")
+    clustered = _fit(tmp_path / "s.h5ad", tmp_path / "cl.h5ad", cluster="guide")
+    wald_var, cl_var = _z_variance_by_size(wald, obs), _z_variance_by_size(clustered, obs)
+    assert wald_var[600] > 5 and wald_var[600] > wald_var[20]  # the inflation grows with the cells
+    for size, var in cl_var.items():
+        assert 0.8 < var < 1.25, (size, var)
+    tau2 = clustered.var["cluster_variance"].to_numpy()
+    assert 0.035 < np.median(tau2) < 0.065
+    np.testing.assert_array_equal(clustered.X, wald.X)  # beta is unchanged
+    np.testing.assert_allclose(clustered.layers["standard_error_model"], wald.layers["standard_error"])
+    n_guides = obs.groupby("perturbation")["guide"].nunique()[clustered.obs_names].to_numpy()
+    np.testing.assert_array_equal(clustered.obs["n_clusters"], n_guides)
+    one_guide = n_guides == 1
+    assert np.isnan(clustered.layers["standard_error_robust"][one_guide]).all()
+    assert np.isfinite(clustered.layers["standard_error_robust"][~one_guide]).mean() > 0.95
+    effective = clustered.layers["clusters_effective"]
+    assert np.allclose(np.nanmedian(effective, axis=1), n_guides, rtol=0.05)
+    assert np.isfinite(clustered.uns["cluster_variance_pooled"]) and clustered.uns["cluster"] == "guide"
+
+
+def test_without_a_cluster_effect_the_standard_error_stays_the_wald_one(tmp_path):
+    _clustered_screen(tmp_path / "s.h5ad", tau2=0.0, n_genes=60)
+    clustered = _fit(tmp_path / "s.h5ad", tmp_path / "cl.h5ad", cluster="guide")
+    assert np.median(clustered.var["cluster_variance"]) < 0.003
+    ratio = clustered.layers["standard_error"] / clustered.layers["standard_error_model"]
+    assert np.nanmedian(ratio) < 1.05
+
+
+def test_cluster_scores_and_information_match_statsmodels():
+    """U_c and I_c behind the CR2 variance are the per-cell GLM scores and
+    expected information statsmodels computes, summed by cluster."""
+    sm = pytest.importorskip("statsmodels.api")
+    rng = np.random.default_rng(4)
+    n, alpha = 300, 0.3
+    base = np.exp(rng.normal(1.0, 0.3, n))
+    clusters = rng.integers(0, 4, n)
+    y = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * base * np.exp(0.4 + 0.3 * (clusters - 1.5))))
+    fit = _fit_offset_group(
+        sp.csr_matrix(y[:, None].astype(np.float64)), lambda sl, cols: base[sl, None], np.array([alpha]),
+        np.array([0]), min_mu=1e-6, max_iter=100, tol=1e-12, block_cells=64, clusters=clusters,
+    )
+    model = sm.GLM(y, np.ones((n, 1)), family=sm.families.NegativeBinomial(alpha=alpha), offset=np.log(base))
+    params = model.fit(tol=1e-12).params
+    np.testing.assert_allclose(fit["lfc"][0], params[0], atol=1e-8)
+    score = model.score_obs(params)[:, 0]
+    info = np.abs(model.hessian_factor(params, observed=False))  # mu / (1 + alpha mu) per cell
+    u_c = np.bincount(clusters, weights=score)
+    i_c = np.bincount(clusters, weights=info)
+    total = i_c.sum()
+    np.testing.assert_allclose(fit["se"][0], 1 / np.sqrt(total), rtol=1e-6)
+    np.testing.assert_allclose(fit["robust_var"][0], (u_c ** 2 / (1 - i_c / total)).sum() / total ** 2, rtol=1e-6)
+    np.testing.assert_allclose(fit["cluster_w2"][0], (i_c ** 2).sum() / total ** 2, rtol=1e-6)
+    np.testing.assert_allclose(fit["cluster_excess"][0], (u_c ** 2).sum() - (total - (i_c ** 2).sum() / total),
+                               rtol=1e-6)
+
+
+def test_the_moment_estimate_pools_and_falls_back():
+    excess = np.array([1.0, 2.0, -5.0, 0.3])
+    b = np.array([10.0, 10.0, 10.0, 1.0])
+    n = np.array([12, 12, 12, 3])
+    tau2, pooled = _cluster_variance(excess, b, n, min_perturbations=10)
+    assert pooled == pytest.approx(max((1 + 2 - 5 + 0.3) / 31, 0))
+    np.testing.assert_allclose(tau2[:3], [0.1, 0.2, 0.0])
+    assert tau2[3] == pooled
+    zero, nan = _cluster_variance(np.zeros(2), np.zeros(2), np.zeros(2), min_perturbations=10)
+    assert np.isnan(nan) and (zero == 0).all()
+
+
+def test_missing_cluster_labels_among_perturbed_cells_are_refused(tmp_path):
+    obs = _clustered_screen(tmp_path / "s.h5ad", tau2=0.0, n_genes=10, n_ctrl=300)
+    adata = ad.read_h5ad(tmp_path / "s.h5ad")
+    adata.obs.loc[adata.obs_names[-1], "guide"] = None
+    adata.write(tmp_path / "m.h5ad")
+    with pytest.raises(ValueError, match="missing for 1 perturbed cells"):
+        _fit(tmp_path / "m.h5ad", tmp_path / "o.h5ad", cluster="guide")

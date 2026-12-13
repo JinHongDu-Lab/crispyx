@@ -1,6 +1,27 @@
 Changelog
 =========
 
+Version 0.2.18
+--------------
+
+*Released 2026-12-13.* A standard error in ``nb_offset_test`` that accounts for cells sharing a guide, donor or clone. ``nb_offset_test`` and ``cx.pb.aggregate`` on part of a file without writing the subset, and aggregation of thinned counts without the thinned copy. Metadata columns written without rewriting, and growing, the whole ``obs`` table.
+
+**Added**
+
+* ``cluster`` in ``cx.tl.nb_offset_test``: an obs column (guide, donor, clone) whose units a perturbation's cells share. Each cluster's fold change departs from the perturbation's with a variance ``tau^2``, estimated per gene by the method of moments from the clusters' scores at the fitted ``beta`` and pooled over every perturbation with cells in two or more clusters (a gene with fewer than 10 such perturbations takes the estimate pooled over all genes); the standard error becomes ``sqrt(1/I + tau^2 sum_c (I_c/I)^2)``, so it no longer shrinks to zero as a perturbation's cells grow, and a one-guide perturbation gets the whole ``tau^2``. ``beta`` is unchanged. Also stored: ``standard_error_model`` (the Wald SE), ``standard_error_robust`` (the CR2 cluster-robust sandwich SE of each perturbation alone, NaN with one cluster), ``clusters_effective``, ``var["cluster_variance"]``, ``obs["n_clusters"]`` and ``uns["cluster_variance_pooled"]``. On 48 simulated null perturbations of 20-600 cells with 1-4 guides (guide shifts ``N(0, 0.05)``), the variance of the Wald z-scores rose to above 5 at 600 cells; with ``cluster="guide"`` it was 0.8-1.25 at every size. The per-cluster scores and information equal statsmodels' per-cell GLM scores and expected information summed by cluster. An interrupted run resumes to the same result.
+* ``cell_mask`` and ``gene_mask`` in ``cx.tl.nb_offset_test`` and ``cx.pb.aggregate``: a boolean array, or obs or var names. The result is the one the function gives on the file ``write_filtered_subset`` would write with those masks, without writing it: the controls, size factors (each of ``libsize``, ``geomeans``, ``deseq2``), dispersions, strata and covariate levels come from the kept cells and genes. The fits read the kept cells only, and the passes over the file skip stretches of cells outside the mask. Given ``size_factors`` and ``dispersion`` stay one per cell and per gene of the file. ``highly_variable_genes`` also takes obs names as ``cell_mask``.
+* ``counts_per_cell`` in ``cx.pb.aggregate``: each cell thinned to at most that many counts before summing, by the draws ``cx.pp.downsample_counts`` makes for the same ``random_state``, so the result equals aggregating its output, without the full-size thinned file.
+* ``cx.write_obs_columns``, ``cx.write_var_columns`` and ``cx.rename_obs_categories``: write the named columns alone, or rewrite only a categorical column's category names (its codes too when two categories merge), each swapped in by renames that the next crispyx read finishes after a kill. ``write_obs`` rewrites the whole table and HDF5 does not reuse the old table's space: on a file of 1M cells, three calls grew it from 61 to 232 MB, against a few bytes per cell for a column.
+
+**Changed**
+
+* ``calculate_qc_metrics``, ``scrublet``, ``score_genes``, ``score_genes_cell_cycle``, ``leiden``, ``copykat``, ``genomic_position_from_gtf`` and ``normalise_perturbation_labels`` write the columns they add rather than the whole ``obs`` or ``var`` table, so they no longer grow the file by the table's size on each call.
+* ``load_obs`` and ``load_var`` finish an interrupted table or column swap before reading.
+
+**Fixed**
+
+* ``write_uns_dict_to_h5ad`` (and so ``uns`` of ``pca``, ``neighbors``, ``umap``, ``leiden`` and ``celltypist``) writes through anndata's encoder: its groups carried no encoding, and anndata warned ``OldFormatWarning`` on reading the file. Files written before are not rewritten.
+
 Version 0.2.17
 --------------
 

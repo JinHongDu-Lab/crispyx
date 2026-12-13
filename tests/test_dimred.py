@@ -989,3 +989,19 @@ def test_a_sparse_representation(tmp_path):
     dense = ad.AnnData(sparse.csr_matrix((len(pcs), 5)), obsm={"X_sparse": adata.obsm["X_sparse"].toarray()})
     neighbors(dense, n_neighbors=10, method="sklearn", use_rep="X_sparse", show_progress=False)
     np.testing.assert_allclose(dense.obsp["distances"].toarray(), stored.obsp["sparse_distances"].toarray(), atol=1e-4)
+
+
+def test_uns_is_written_with_anndata_encoding(tmp_path):
+    """Every group carries anndata's encoding, so reading it back does not
+    warn that the file was written in an old format."""
+    import warnings
+
+    path = _write(tmp_path / "uns.h5ad", _counts())
+    write_uns_dict_to_h5ad(path, "k", {"a": 1, "t": (1, 2), "nested": {"b": np.arange(3), "s": "x"}})
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        stored = ad.read_h5ad(path).uns["k"]
+    assert not [w for w in caught if "encoding metadata" in str(w.message)]
+    assert stored["a"] == 1 and stored["nested"]["s"] == "x"
+    np.testing.assert_array_equal(stored["t"], [1, 2])
+    np.testing.assert_array_equal(stored["nested"]["b"], np.arange(3))

@@ -138,3 +138,15 @@ def test_the_output_is_reused_until_the_table_or_call_changes(tmp_path, capsys):
     cx.read_csv(tmp_path / "t.csv", output_path=out)
     assert "Loading existing result" not in capsys.readouterr().out
     assert ad.read_h5ad(out).shape == counts.shape
+
+
+def test_integer_column_names_over_integer_row_names(tmp_path):
+    """A first line one value short of the next is the column names, and the
+    first column the row names, as anndata reads it."""
+    path = tmp_path / "ints.txt"
+    path.write_text("1 2 3\n10 4 5 6\n11 7 8 9\n")
+    cx.read_text(path, output_path=tmp_path / "ints.h5ad", verbose=False)
+    adata = ad.read_h5ad(tmp_path / "ints.h5ad")
+    assert list(adata.obs_names) == ["10", "11"] and list(adata.var_names) == ["1", "2", "3"]
+    x = adata.X.toarray() if sp.issparse(adata.X) else adata.X
+    np.testing.assert_array_equal(x, [[4, 5, 6], [7, 8, 9]])

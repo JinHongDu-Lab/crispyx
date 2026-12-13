@@ -33,7 +33,9 @@ def screen(tmp_path_factory):
     effect[1:, :20] = rng.lognormal(0, 0.8, (6, 20))
     group = np.array([0 if lab == "control" else int(lab[1:]) + 1 for lab in labels])
     counts = rng.negative_binomial(2, 2 / (2 + mu[None] * effect[group])).astype(np.float32)
-    obs = pd.DataFrame({"perturbation": labels, "batch": batch}, index=[f"c{i}" for i in range(labels.size)])
+    guide = [f"{lab}_{i % 3}" for i, lab in enumerate(labels)]
+    obs = pd.DataFrame({"perturbation": labels, "batch": batch, "guide": guide},
+                       index=[f"c{i}" for i in range(labels.size)])
     var = pd.DataFrame(index=[f"g{i}" for i in range(n_genes)])
     ad.AnnData(sp.csr_matrix(counts), obs=obs, var=var).write(root / "counts.h5ad")
     norm = np.log1p(counts / counts.sum(1, keepdims=True) * 1e4).astype(np.float32)
@@ -49,9 +51,10 @@ def _run(method, screen, out: Path, **kw):
         return de.t_test(screen / "norm.h5ad", n_jobs=1, checkpoint_interval=1, **common, **kw)
     if method == "nb_glm":
         return de.nb_glm_test(screen / "counts.h5ad", n_jobs=1, checkpoint_interval=1, **common, **kw)
-    if method == "nb_offset":
+    if method in ("nb_offset", "nb_offset_cluster"):
+        cluster = {"cluster": "guide"} if method == "nb_offset_cluster" else {}
         return de.nb_offset_test(
-            screen / "counts.h5ad", strata="batch", n_jobs=1, checkpoint_interval=1, **common, **kw,
+            screen / "counts.h5ad", strata="batch", n_jobs=1, checkpoint_interval=1, **cluster, **common, **kw,
         )
     extra = {"batch_column": "batch"} if method == "wilcoxon_stratified" else {}
     return de.wilcoxon_test(
@@ -122,7 +125,7 @@ def _resume_dir(out: Path) -> Path:
     return out.with_name(f".{out.name}.resume")
 
 
-CASES = ["t_test", "nb_glm", "nb_offset", "wilcoxon", "wilcoxon_stratified"]
+CASES = ["t_test", "nb_glm", "nb_offset", "nb_offset_cluster", "wilcoxon", "wilcoxon_stratified"]
 
 
 @pytest.mark.parametrize("method", CASES + ["wilcoxon_rest", "t_test_rest"])

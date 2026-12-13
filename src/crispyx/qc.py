@@ -51,7 +51,8 @@ from .data import (
     load_obs,
     load_var,
     write_obs,
-    write_var,
+    write_obs_columns,
+    write_var_columns,
     filtered_sorting_metadata,
     perturbation_sort_order,
     sorting_metadata,
@@ -535,8 +536,8 @@ def calculate_qc_metrics(
     obs = load_obs(path)
     if not inplace:
         return pd.DataFrame(obs_metrics, index=obs.index), pd.DataFrame(var_metrics, index=var.index)
-    write_obs(path, obs.assign(**obs_metrics))
-    write_var(path, var.assign(**var_metrics))
+    write_obs_columns(path, obs_metrics)
+    write_var_columns(path, var_metrics)
     return None
 
 
@@ -578,7 +579,7 @@ def mad_outliers(
         ``<key>_high``, indexed like ``obs``. A missing value is never
         flagged; in a group whose MAD is 0, every value off the median is.
         To keep them in the file, join them to its ``obs``:
-        ``cx.write_obs(path, cx.load_obs(path).join(flags))``.
+        ``cx.write_obs_columns(path, flags)``.
     """
     if side not in ("both", "low", "high"):
         raise ValueError(f"side must be 'both', 'low' or 'high'; received {side!r}")
@@ -726,7 +727,7 @@ def scrublet(
     )
     if not inplace:
         return result
-    write_obs(path, obs.assign(**result))
+    write_obs_columns(path, {name: values.to_numpy() for name, values in result.items()})
     return None
 
 

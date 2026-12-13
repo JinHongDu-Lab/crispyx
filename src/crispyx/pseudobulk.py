@@ -25,6 +25,9 @@ from ._grouping import (
 )
 from .data import (
     _convert_layout,
+    _resolve_axis_mask,
+    _row_seeds,
+    _thin_csr_chunk,
     _x_copy_bytes,
     accepts_in_memory,
     AnnData,
@@ -746,8 +749,11 @@ def aggregate_pseudobulk(
     layer: str | None = None,
     gene_name_column: str | None = None,
     perturbations: Iterable[str] | None = None,
+    cell_mask: "np.ndarray | Sequence[str] | None" = None,
+    gene_mask: "np.ndarray | Sequence[str] | None" = None,
     min_cells: int = 5,
     bootstrap_size: int | None = None,
+    counts_per_cell: int | None = None,
     random_state: int = 0,
     chunk_size: int | None = None,
     memory_limit_gb: float | None = None,
@@ -794,6 +800,13 @@ def aggregate_pseudobulk(
         combination of the remaining columns is preserved. With
         ``groupby=["perturbation", "batch"]``, ``perturbations=["KO_A"]``
         therefore returns one profile per batch for ``KO_A``.
+    cell_mask, gene_mask
+        The cells and genes to aggregate: a boolean array over the file's
+        cells (genes), or a sequence of obs (var) names. The result is the
+        one this function gives on the file
+        :func:`~crispyx.data.write_filtered_subset` would write with these
+        masks, without writing it; stretches of cells outside ``cell_mask``
+        are not read.
     min_cells
         Minimum number of source cells required for an observed group.
         Defaults to 5.
@@ -801,8 +814,15 @@ def aggregate_pseudobulk(
         If provided, draw exactly this many cells once with replacement from
         every retained group before aggregation. Sampling is deterministic for
         a fixed ``random_state`` and independent of streaming chunk sizes.
+    counts_per_cell
+        Thin each cell's counts to at most this many before summing, as
+        :func:`~crispyx.pp.downsample_counts` does (the same draws for the
+        same ``random_state``), without writing the thinned copy: the
+        result equals aggregating ``downsample_counts``'s output. With
+        ``gene_mask``, a cell's counts over the kept genes are thinned.
+        Needs integer counts.
     random_state
-        Seed for bootstrap sampling.
+        Seed for bootstrap sampling and for thinning.
     chunk_size
         Number of cells read per streaming block. Automatically selected when
         omitted.
@@ -843,9 +863,14 @@ def aggregate_pseudobulk(
         raise ValueError("bootstrap_size must be at least 1")
     if not isinstance(random_state, (int, np.integer)):
         raise TypeError("random_state must be an integer")
+    if counts_per_cell is not None and counts_per_cell < 1:
+        raise ValueError("counts_per_cell must be at least 1")
 
     columns = _normalise_groupby(groupby)
     path = resolve_data_path(data)
+    cell_mask = _resolve_axis_mask(cell_mask, path, "obs", name="cell_mask")
+    gene_mask = _resolve_axis_mask(gene_mask, path, "var", name="gene_mask")
+    call_args.update(cell_mask=cell_mask, gene_mask=gene_mask)  # names and booleans that agree, one result
     resolved_output = resolve_output_path(
         path,
         suffix=f"pseudobulk_{method}",
@@ -869,11 +894,21 @@ def aggregate_pseudobulk(
                 f"Layer '{layer}' was not found. Available layers: {[k for k in backed.layers.keys() if k is not None]}"
             )
         matrix = backed.X if layer is None else backed.layers[layer]
+        kept_genes = None if gene_mask is None else np.flatnonzero(gene_mask)
+        n_genes = backed.n_vars if kept_genes is None else kept_genes.size
         gene_symbols = ensure_gene_symbol_column(backed, gene_name_column).astype(str)
+        if kept_genes is not None:
+            gene_symbols = gene_symbols[kept_genes]
+
+        def block_of(start: int, end: int, rows: np.ndarray):
+            block = _matrix_block(matrix, start, end)[rows]
+            return block if kept_genes is None else block[:, kept_genes]
 
         grouping = backed.obs[columns]
         usable = ~grouping.isna().any(axis=1).to_numpy()
-        n_missing = int((~usable).sum())
+        if cell_mask is not None:
+            usable &= cell_mask
+        n_missing = int((~usable).sum()) - (0 if cell_mask is None else int((~cell_mask).sum()))
         if n_missing:
             _messages.warn(
                 "pb.aggregate",
@@ -936,7 +971,7 @@ def aggregate_pseudobulk(
         if chunk_size is None:
             chunk_size = calculate_optimal_chunk_size(
                 backed.n_obs,
-                backed.n_vars,
+                n_genes,
                 available_memory_gb=memory_limit_gb,
             )
             _messages.vprint(verbose, "pb.aggregate", f"chunk_size={chunk_size} (auto)")
@@ -949,7 +984,7 @@ def aggregate_pseudobulk(
             # In a function, as add_chunk below: no block outlives its chunk.
             end = min(start + chunk_size, backed.n_obs)
             local = multiplicity[start:end] > 0
-            return not local.any() or _validate_expression_block(_matrix_block(matrix, start, end)[local], context=context)
+            return not local.any() or _validate_expression_block(block_of(start, end, local), context=context)
 
         all_integer = all([chunk_is_integer(start) for start in _releasing(range(0, backed.n_obs, chunk_size))])
         if method == "sum" and not all_integer:
@@ -957,6 +992,12 @@ def aggregate_pseudobulk(
                 "method='sum' requires raw non-negative integer counts; the selected "
                 f"{context} contains continuous values. Supply a raw-count layer."
             )
+        if counts_per_cell is not None and not all_integer:
+            raise ValueError(
+                f"counts_per_cell thins raw counts, but the selected {context} contains continuous values. "
+                "Supply a raw-count layer."
+            )
+        seeds = None if counts_per_cell is None else _row_seeds(int(random_state), backed.n_obs)
         input_scale = "counts" if all_integer else "log1p"
         if method == "mean_log1p" and all_integer and int(verbose) >= 1:
             print("[cx] pb.aggregate: detected count data; applying log1p before averaging")
@@ -970,19 +1011,20 @@ def aggregate_pseudobulk(
             "min_cells": int(min_cells),
             "sampling": "none" if bootstrap_size is None else "bootstrap_with_replacement",
             "bootstrap_size": -1 if bootstrap_size is None else int(bootstrap_size),
+            "counts_per_cell": -1 if counts_per_cell is None else int(counts_per_cell),
             "random_state": int(random_state),
-            "n_input_cells": int(backed.n_obs),
+            "n_input_cells": int(backed.n_obs if cell_mask is None else cell_mask.sum()),
             "n_profiles": int(len(keys)),
         }
 
         resolved_output.parent.mkdir(parents=True, exist_ok=True)
         _accumulator_disk_estimate = warn_if_disk_space_low(
-            estimate_bytes(max(len(keys), 1), backed.n_vars), tempfile.gettempdir(),
+            estimate_bytes(max(len(keys), 1), n_genes), tempfile.gettempdir(),
             context="pb.aggregate accumulator",
         )
         _messages.print_disk_estimate(verbose, "pb.aggregate accumulator", _accumulator_disk_estimate)
         _output_disk_estimate = warn_if_disk_space_low(
-            estimate_bytes(max(len(keys), 1), backed.n_vars, overhead=1.10), resolved_output,
+            estimate_bytes(max(len(keys), 1), n_genes, overhead=1.10), resolved_output,
             context="pb.aggregate",
         )
         _messages.print_disk_estimate(verbose, "pb.aggregate", _output_disk_estimate)
@@ -992,7 +1034,7 @@ def aggregate_pseudobulk(
                 sums_path,
                 dtype=np.float64,
                 mode="w+",
-                shape=(max(len(keys), 1), backed.n_vars),
+                shape=(max(len(keys), 1), n_genes),
             )
             profiles.fill(0)
             n_chunks = (backed.n_obs + chunk_size - 1) // chunk_size
@@ -1005,7 +1047,13 @@ def aggregate_pseudobulk(
                 local = (local_codes >= 0) & (local_mult > 0)
                 if not local.any():
                     return
-                block = _densify_block(_matrix_block(matrix, start, end)[local])
+                block = block_of(start, end, local)
+                if seeds is not None:
+                    block = sparse.csr_matrix(block)
+                    thinned = np.rint(block.data).astype(np.int64)
+                    _thin_csr_chunk(block.indptr, thinned, int(counts_per_cell), seeds[start:end][local])
+                    block = sparse.csr_matrix((thinned, block.indices, block.indptr), shape=block.shape)
+                block = _densify_block(block)
                 if method == "mean_log1p" and all_integer:
                     np.log1p(block, out=block)
                 codes = local_codes[local]
@@ -1041,7 +1089,7 @@ def aggregate_pseudobulk(
             obs["n_cells"] = counts
             obs["n_cells_aggregated"] = aggregated_counts
             obs["sampled_with_replacement"] = bootstrap_size is not None
-            var = backed.var.copy()
+            var = backed.var.copy() if kept_genes is None else backed.var.iloc[kept_genes].copy()
             # rename, not name=: name=None would keep the symbol column's name, which
             # anndata refuses to write beside that column
             var.index = pd.Index(gene_symbols).rename(backed.var_names.name)
@@ -1049,7 +1097,7 @@ def aggregate_pseudobulk(
             with _replace_on_success(resolved_output) as partial:
                 ad.AnnData(obs=obs, var=var, uns=uns).write(partial)
                 with h5py.File(partial, "r+") as handle:
-                    stored = _write_profiles(handle, profiles, (len(keys), backed.n_vars))
+                    stored = _write_profiles(handle, profiles, (len(keys), n_genes))
             _messages.vprint(verbose, "pb.aggregate", f"X written {stored}")
             profiles._mmap.close()  # type: ignore[attr-defined]
     finally:
