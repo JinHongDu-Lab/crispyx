@@ -192,17 +192,6 @@ conversion per call per restart. On a scheduler, also budget the walltime for
 the *whole* computation rather than relying on resume to make up the
 difference.
 
-``tomllib`` / ``tomli`` import errors
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-If building docs on Python 3.10, install the backport:
-
-.. code-block:: bash
-
-   pip install tomli
-
-Python 3.11+ includes ``tomllib`` in the standard library.
-
 Control label not detected
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 

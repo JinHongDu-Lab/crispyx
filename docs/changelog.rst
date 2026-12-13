@@ -1,6 +1,15 @@
 Changelog
 =========
 
+Version 0.3.0
+-------------
+
+*Unreleased.* A breaking release: no compatibility with 0.2.x code paths or files.
+
+**Breaking**
+
+* Python 3.11-3.13. Python 3.10, whose support ended in October 2026, is no longer supported.
+
 Version 0.2.18
 --------------
 

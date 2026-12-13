@@ -50,8 +50,8 @@ def pydeseq2_helper():
     """Look up one of PyDESeq2's GLM helpers by name (skipping the test
     without PyDESeq2). 0.6.0 moved ``irls_solver``, ``fit_lin_mu`` and
     ``wald_test`` to ``pydeseq2.glm`` and ``nb_nll`` to
-    ``pydeseq2.distributions``; it needs Python 3.12, so CI's 3.10 and 3.11
-    jobs keep 0.5's ``pydeseq2.utils``."""
+    ``pydeseq2.distributions``; it needs Python 3.12, so the 3.11 job keeps
+    0.5's ``pydeseq2.utils``."""
     import importlib
 
     pytest.importorskip("pydeseq2")

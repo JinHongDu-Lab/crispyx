@@ -4,7 +4,7 @@ Installation
 Requirements
 ------------
 
-* **Python ≥ 3.10**
+* **Python ≥ 3.11**
 * A working C compiler for Numba JIT (usually ships with your OS)
 * Memory: the streaming steps hold a chunk of cells or genes, sized from
   ``memory_limit_gb`` where the function takes it, rather than the whole

@@ -1,7 +1,7 @@
 # crispyx
 
 [![License: Modified MIT](https://img.shields.io/badge/License-Modified%20MIT-yellow.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![PyPI](https://img.shields.io/pypi/v/crispyx?label=pypi&color=orange)](https://pypi.org/project/crispyx)
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/crispyx?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=BRIGHTGREEN&left_text=downloads)](https://pepy.tech/project/crispyx)
 [![Tests](https://github.com/jinhongdu-lab/crispyx/actions/workflows/tests.yml/badge.svg)](https://github.com/jinhongdu-lab/crispyx/actions/workflows/tests.yml)
@@ -29,7 +29,7 @@ cd crispyx
 pip install -e ".[test,benchmark,docs]"
 ```
 
-crispyx supports Python 3.10–3.12 and is compatible with recent releases of the
+crispyx supports Python 3.11–3.13 and is compatible with recent releases of the
 scientific stack, including `anndata >= 0.13` and `pandas >= 3.0` (where string
 metadata is stored on disk using the nullable-string encoding).
 

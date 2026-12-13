@@ -9,7 +9,7 @@ description = "Memory-efficient streaming analysis of large-scale CRISPR and Per
 readme = "README.md"
 license = {file = "LICENSE"}
 authors = [{name = "Jin-Hong Du"}]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 keywords = [
     "CRISPR",
     "Perturb-seq",
@@ -27,9 +27,9 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
