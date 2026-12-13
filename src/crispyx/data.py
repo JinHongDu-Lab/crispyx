@@ -7776,7 +7776,7 @@ def _write_columns(f: h5py.File, group: h5py.Group, columns, *, unit: str) -> No
         if len(values) != n_rows:
             raise ValueError(f"column {name!r} has {len(values)} values but the file has {n_rows} {unit}.")
         frame[name] = values
-    holder = pd.DataFrame(frame, index=pd.RangeIndex(n_rows))
+    holder = pd.DataFrame(frame, index=pd.RangeIndex(n_rows).astype(str))  # AnnData warns on any other
     # As AnnData.write: text with fewer distinct values than rows becomes categorical.
     ad.AnnData(obs=holder).strings_to_categoricals(holder)
     order = _column_order(group)

@@ -5,6 +5,7 @@ point leaves a table the next crispyx call finishes."""
 from __future__ import annotations
 
 import os
+import warnings
 
 import anndata as ad
 import h5py
@@ -237,3 +238,13 @@ def test_a_read_only_file_with_harmless_leftovers_reads(tmp_path):
         pd.testing.assert_frame_equal(load_obs(path), before)
     finally:
         path.chmod(0o644)
+
+
+def test_column_writes_raise_no_warning(tmp_path):
+    """The categorical conversion goes through AnnData, which warns about a
+    non-text index; a column write shows nothing."""
+    path = _file(tmp_path)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        write_obs_columns(path, {"x": np.zeros(2_000), "label": np.where(np.arange(2_000) % 2, "a", "b")})
+    assert not caught, [str(w.message) for w in caught]
