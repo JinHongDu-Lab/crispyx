@@ -895,7 +895,9 @@ def test_umap_takes_the_graph_as_scanpy_would(tmp_path, monkeypatch):
     cx.tl.umap(tmp_path / "pieces.h5ad", n_jobs=1)
     stored = ad.read_h5ad(tmp_path / "pieces.h5ad")
     np.testing.assert_array_equal(stored.obsm["X_umap"], expected.obsm["X_umap"])
-    assert stored.uns["umap"]["params"] == expected.uns["umap"]["params"]
+    # Scanpy 1.13 also records its defaults, which an absent key means to every Scanpy
+    defaults = {"compatibility_layout": True, "random_state": 0}
+    assert {**defaults, **stored.uns["umap"]["params"]} == {**defaults, **expected.uns["umap"]["params"]}
     seen = _starts(monkeypatch)
     on_x = ad.AnnData(rng.normal(size=(200, 30)).astype(np.float32))
     sc.pp.neighbors(on_x, n_neighbors=10)  # 30 genes: Scanpy takes X, and records no representation
