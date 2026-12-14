@@ -720,7 +720,7 @@ def test_the_covariate_baseline_information_is_the_glm_covariance():
     mu = s[:, None] * np.exp(design @ np.array([[1.5, 2.0], [0.4, -0.3], [0.6, 0.2]]))
     counts = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * mu)).astype(float)
     base = _design_baseline(sp.csc_matrix(counts), s, design, dispersion=alpha, shrink=False, min_mu=1e-8,
-                            block_genes=2, threads=2)
+                            block_genes=2, threads=2, spare_bytes=1e9)
     for g in range(2):
         fit = sm.GLM(counts[:, g], design, family=sm.families.NegativeBinomial(alpha=alpha), offset=np.log(s)).fit(
             tol=1e-12)
@@ -756,11 +756,36 @@ def test_the_covariate_baseline_information_does_not_depend_on_the_threads(n, k,
     counts = sp.csc_matrix(rng.negative_binomial(5, 5 / (5 + mu)).astype(float))
     for block_genes in blocks:
         one = _design_baseline(counts, s, design, dispersion=0.2, shrink=False, min_mu=0.5, block_genes=block_genes,
-                               threads=1)
+                               threads=1, spare_bytes=1e9)
         for threads in (2, 64):
             got = _design_baseline(counts, s, design, dispersion=0.2, shrink=False, min_mu=0.5,
-                                   block_genes=block_genes, threads=threads)
+                                   block_genes=block_genes, threads=threads, spare_bytes=1e9)
             assert np.array_equal(got.information, one.information), (block_genes, threads)
+
+
+def test_the_covariate_baseline_information_fits_what_the_budget_leaves(monkeypatch):
+    """With little beside the information, the waves, their sums and
+    gram_batched's buffer each take at most a quarter of it, for the same
+    information."""
+    import crispyx.de.methods as methods
+
+    rng = np.random.default_rng(8)
+    n, k, n_genes, spare = 300, 6, 200, 2e5
+    design = np.column_stack([np.ones(n), rng.normal(0, 0.5, (n, k - 1))])
+    s = np.exp(rng.normal(0, 0.3, n))
+    mu = s[:, None] * np.exp(1.0 + design[:, 1:] @ rng.normal(0, 0.1, (k - 1, n_genes)))
+    counts = sp.csc_matrix(rng.negative_binomial(5, 5 / (5 + mu)).astype(float))
+    kw = dict(dispersion=0.2, shrink=False, min_mu=0.5, block_genes=n_genes, threads=4)
+    roomy = _design_baseline(counts, s, design, spare_bytes=1e9, **kw)
+    calls = []
+    gram = methods.gram_batched
+    monkeypatch.setattr(methods, "gram_batched", lambda x, w, target_mb: calls.append((w.shape, target_mb))
+                        or gram(x, w, target_mb=target_mb))
+    tight = _design_baseline(counts, s, design, spare_bytes=spare, **kw)
+    assert len(calls) > 1
+    for (cells, genes), target_mb in calls:
+        assert 8 * cells * genes <= spare / 4 and 16 * genes * k * k <= spare / 4 and target_mb * 1e6 <= spare / 4
+    np.testing.assert_allclose(tight.information, roomy.information, rtol=1e-12)
 
 
 @pytest.mark.parametrize("design", ["strata", "covariates"])
