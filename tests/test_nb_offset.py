@@ -720,7 +720,7 @@ def test_the_covariate_baseline_information_is_the_glm_covariance():
     mu = s[:, None] * np.exp(design @ np.array([[1.5, 2.0], [0.4, -0.3], [0.6, 0.2]]))
     counts = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * mu)).astype(float)
     base = _design_baseline(sp.csc_matrix(counts), s, design, dispersion=alpha, shrink=False, min_mu=1e-8,
-                            block_genes=1)
+                            block_genes=2, threads=2)  # a gene per thread
     for g in range(2):
         fit = sm.GLM(counts[:, g], design, family=sm.families.NegativeBinomial(alpha=alpha), offset=np.log(s)).fit(
             tol=1e-12)
