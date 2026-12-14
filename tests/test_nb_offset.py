@@ -739,14 +739,15 @@ def test_the_covariate_baseline_information_is_the_glm_covariance():
                                sum(variance.form(a, a, cols) for a in by_cluster), rtol=1e-10)
 
 
-def test_the_covariate_baseline_information_does_not_depend_on_the_threads():
-    """The slices follow from block_genes alone: BLAS sums a product of
-    another shape in another order."""
+@pytest.mark.parametrize("n, k", [(300, 4), (12_000, 20)])  # the second over five of gram_batched's 8 MB chunks
+def test_the_covariate_baseline_information_does_not_depend_on_the_threads(n, k):
+    """The slices and the buffer follow from block_genes alone: BLAS sums a
+    product of another shape in another order."""
     rng = np.random.default_rng(7)
-    n, n_genes = 300, 7
-    design = np.column_stack([np.ones(n), rng.normal(0, 0.5, (n, 3))])
+    n_genes = 7
+    design = np.column_stack([np.ones(n), rng.normal(0, 0.5, (n, k - 1))])
     s = np.exp(rng.normal(0, 0.3, n))
-    mu = s[:, None] * np.exp(1.0 + design[:, 1:] @ rng.normal(0, 0.3, (3, n_genes)))
+    mu = s[:, None] * np.exp(1.0 + design[:, 1:] @ rng.normal(0, 0.3 / np.sqrt(k - 1), (k - 1, n_genes)))
     counts = sp.csc_matrix(rng.negative_binomial(5, 5 / (5 + mu)).astype(float))
     for block_genes in (2, 5, n_genes):
         one = _design_baseline(counts, s, design, dispersion=0.2, shrink=False, min_mu=0.5, block_genes=block_genes,
