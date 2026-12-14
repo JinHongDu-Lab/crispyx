@@ -4,7 +4,7 @@ Changelog
 Version 0.3.0
 -------------
 
-*Unreleased.* A breaking release: no compatibility with 0.2.x code paths or files.
+*Released 2026-12-14.* A breaking release: no compatibility with 0.2.x code paths or files.
 
 **Breaking**
 
