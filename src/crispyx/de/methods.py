@@ -3630,8 +3630,9 @@ def nb_offset_test(
         no_baseline = f"{int((~baseline.has_controls).sum())} of {n_strata} strata have no control cell"
     else:
         # The controls' counts sparse in memory (as nb_glm_test's covariate
-        # path holds them), fitted a block of genes at a time within half
-        # the budget: _DENSE_ARRAYS_PER_FIT dense arrays of controls x genes.
+        # path holds them), fitted a block of genes at a time within half of
+        # what they and the designs leave: _DENSE_ARRAYS_PER_FIT dense arrays
+        # of controls x genes.
         information_bytes = 8 * n_genes * design_all.shape[1] ** 2  # held for the run (_design_baseline)
         if information_bytes > 0.9 * budget:
             raise MemoryError(
@@ -3643,18 +3644,21 @@ def nb_offset_test(
         control_counts = read_rows_csc(path, control_rows)
         if gene_columns is not None:
             control_counts = control_counts[:, gene_columns]
-        block_genes = int(min(n_genes, max(_MIN_BLOCK_GENES, budget * 0.5 / (control_rows.size * 8 * _DENSE_ARRAYS_PER_FIT))))
+        control_design = design_all[control_rows]
+        inputs_bytes = (
+            sum(a.nbytes for a in (control_counts.data, control_counts.indices, control_counts.indptr))
+            + design_all.nbytes + control_design.nbytes
+        )
+        block_genes = int(min(n_genes, max(
+            _MIN_BLOCK_GENES, (budget - inputs_bytes) * 0.5 / (control_rows.size * 8 * _DENSE_ARRAYS_PER_FIT),
+        )))
         _messages.vprint(verbose, name, f"fitting the {control_rows.size} controls on {design_all.shape[1]} columns, "
                                         f"{block_genes} genes at a time")
-        control_design = design_all[control_rows]
         # held while the information is formed: it, the controls' counts, the
         # designs, and the fit's per-gene arrays (coefficients, their errors
         # and converged copy, dispersions and the like); the step's waves take
         # what is left, and never less than a twentieth of the budget
-        held = (
-            information_bytes + sum(a.nbytes for a in (control_counts.data, control_counts.indices, control_counts.indptr))
-            + design_all.nbytes + control_design.nbytes + 8 * n_genes * (3 * design_all.shape[1] + 16)
-        )
+        held = information_bytes + inputs_bytes + 8 * n_genes * (3 * design_all.shape[1] + 16)
         baseline = _design_baseline(
             control_counts, size_factors[control_rows], control_design, dispersion=dispersion,
             shrink=shrink_dispersion, min_mu=min_mu, block_genes=block_genes, threads=max(1, _resolve_n_jobs(n_jobs)),
