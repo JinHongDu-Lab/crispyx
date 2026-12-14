@@ -2834,13 +2834,14 @@ def _design_baseline(
     coefficients' information ``X0' W0 X0`` takes the weights
     ``mu / (1 + alpha mu)`` from the fitted means alone (held at ``min_mu``
     as the baseline holds them), so it needs no pass over the counts; it is
-    formed in slices of an eighth of ``block_genes``, on up to eight of
-    ``threads`` threads, each with an 8 MB :func:`gram_batched` buffer, so
-    together they hold one block's arrays and its default 64 MB buffer. The
-    slices follow from ``block_genes`` alone, since BLAS's sums depend on a
-    product's shape, and hold at least two genes (but for a one-gene run),
-    since numpy takes a one-column product another way: the result does not
-    depend on ``threads``."""
+    formed in slices of an eighth of ``block_genes`` and at most 256 genes, on
+    up to eight of ``threads`` threads, each with an 8 MB
+    :func:`gram_batched` buffer, so together they hold no more than one
+    block's arrays and its default 64 MB buffer, and on a large budget
+    little beside the fit's own peak. The slices follow from ``block_genes``
+    alone, since BLAS's sums depend on a product's shape, and hold at least
+    two genes (but for a one-gene run), since numpy takes a one-column
+    product another way: the result does not depend on ``threads``."""
     fit = fit_glm_deseq2(
         design, [control_counts], size_factors, 0, dispersion=dispersion, shrink=shrink, min_mu=min_mu,
         block_genes=block_genes,
@@ -2849,7 +2850,7 @@ def _design_baseline(
     n_genes, k = coef.shape
     information = np.empty((n_genes, k, k))
 
-    size = max(2, -(-block_genes // 8))
+    size = max(2, min(-(-block_genes // 8), 256))
     n_parts = max(1, min(-(-n_genes // size), n_genes // 2))  # slices of about size genes, at least two
     bounds = np.linspace(0, n_genes, n_parts + 1).astype(int)
     workers = max(1, min(threads, 8, n_parts))
