@@ -2834,8 +2834,12 @@ def _design_baseline(
     coefficients' information ``X0' W0 X0`` takes the weights
     ``mu / (1 + alpha mu)`` from the fitted means alone (held at ``min_mu``
     as the baseline holds them), so it needs no pass over the counts; it is
-    formed on ``threads`` threads, each ``block_genes / threads`` genes at a
-    time, so together they hold one block's arrays."""
+    formed on up to eight of ``threads`` threads, each about ``block_genes``
+    over their number at a time with an 8 MB :func:`gram_batched` buffer, so
+    together they hold one block's arrays and its default 64 MB buffer. The
+    buffer is fixed and no slice holds a lone gene (but for a one-gene run),
+    since numpy sums a one-column product in another order: the result does
+    not depend on ``threads``."""
     fit = fit_glm_deseq2(
         design, [control_counts], size_factors, 0, dispersion=dispersion, shrink=shrink, min_mu=min_mu,
         block_genes=block_genes,
@@ -2844,14 +2848,19 @@ def _design_baseline(
     n_genes, k = coef.shape
     information = np.empty((n_genes, k, k))
 
-    def form(start: int) -> None:
-        cols = slice(start, min(start + step, n_genes))
+    workers = max(1, min(threads, 8))
+    size = max(2, -(-block_genes // workers))
+    n_parts = max(1, min(-(-n_genes // size), n_genes // 2))  # slices of at most size genes, at least two
+    bounds = np.linspace(0, n_genes, n_parts + 1).astype(int)
+    workers = min(workers, n_parts)
+
+    def form(start: int, stop: int) -> None:
+        cols = slice(start, stop)
         with np.errstate(over="ignore", invalid="ignore"):
             mu = size_factors[:, None] * np.maximum(np.exp(np.clip(design @ coef[cols].T, ETA_MIN, ETA_MAX)), min_mu)
-        information[cols] = gram_batched(design, mu / (1.0 + fit.dispersion[cols] * mu))
+        information[cols] = gram_batched(design, mu / (1.0 + fit.dispersion[cols] * mu), target_mb=8.0)
 
-    step = max(1, -(-block_genes // threads))
-    Parallel(n_jobs=threads, backend="threading")(delayed(form)(start) for start in range(0, n_genes, step))
+    Parallel(n_jobs=workers, backend="threading")(delayed(form)(a, b) for a, b in zip(bounds[:-1], bounds[1:]))
     return _DesignBaseline(
         coef=coef, information=information, dispersion=fit.dispersion, dispersion_raw=fit.genewise_dispersion,
         dispersion_trend=fit.trend,
