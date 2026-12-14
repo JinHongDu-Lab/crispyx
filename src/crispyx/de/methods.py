@@ -3070,7 +3070,7 @@ def _fit_offset_group(
     for start in range(0, len(genes), step):
         part = slice(start, start + step)
         cols, beta_part = genes[part], beta[part]
-        y_part = y if step >= len(genes) else y[:, part]
+        y_part = y if clusters is None or step >= len(genes) else y[:, part]  # read for the clusters' scores
         info, pairs = np.zeros(cols.size), np.zeros((pair_keys.size, cols.size))
         if clusters is not None:
             score_c, info_c = np.zeros((n_groups, cols.size)), np.zeros((n_groups, cols.size))
@@ -3856,7 +3856,7 @@ def nb_offset_test(
         if np.isnan(pooled):
             _messages.warn(
                 name, f"no perturbation has fitted cells in two clusters of obs[{cluster!r}], so tau^2 cannot be "
-                      "estimated; the standard errors are the Wald ones.",
+                      "estimated; the standard errors are the model's, sqrt(1/I + V_base).",
             )
         else:
             own = int((cluster_sums["n"] >= _MIN_CLUSTER_PERTURBATIONS).sum())
@@ -3891,8 +3891,8 @@ def _unpack_floats(packed: str, n: int) -> np.ndarray:
 
 def _apply_cluster_variance(handle: h5py.File, tau2: np.ndarray, *, lfc_scale: float, log2: bool) -> None:
     """Rewrite the standard errors, z-scores and p-values of an
-    ``nb_offset_test`` result with ``cluster`` from its Wald standard errors
-    (``standard_error_model``) and ``clusters_effective``: ``se^2 = se_model^2
+    ``nb_offset_test`` result with ``cluster`` from its model standard errors
+    (``standard_error_model``, ``sqrt(1/I + V_base)``) and ``clusters_effective``: ``se^2 = se_model^2
     + tau^2 / clusters_effective``, on the natural-log scale. Reads only those
     layers and ``X``, so it can run again after an interruption."""
     se_model, effective = handle["layers/standard_error_model"], handle["layers/clusters_effective"]

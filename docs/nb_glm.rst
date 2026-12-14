@@ -152,10 +152,10 @@ per perturbation, the standard error is within a few percent of
 Cells that share a guide, donor or clone
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The Wald standard error treats a perturbation's cells as independent. Cells
+The model's standard error treats a perturbation's cells as independent. Cells
 that share a guide also share its knockdown, so each guide's fold change
 departs from the perturbation's by its own amount: a variance ``tau^2`` that
-more cells do not average out, while the Wald variance ``1/I`` shrinks with
+more cells do not average out, while the fit's variance ``1/I`` shrinks with
 them. The larger the perturbation, the more its z-scores are inflated, which
 one genomic-control factor for the whole screen cannot correct. ``cluster``
 adds that variance:
@@ -186,7 +186,7 @@ genes. ``beta`` is unchanged; the result also holds ``standard_error_model``
 (``sqrt(1/I + V_base)``), ``clusters_effective`` and ``var["cluster_variance"]``.
 
 On 48 simulated null perturbations of 20-600 cells with 1, 2 or 4 guides,
-each guide shifting every gene by ``N(0, 0.05)``, the Wald z-scores of the
+each guide shifting every gene by ``N(0, 0.05)``, the model's z-scores of the
 600-cell perturbations had a variance above 5; with ``cluster="guide"`` the
 variance was 0.8-1.25 at every size, and the median estimated ``tau^2`` 0.035-0.065
 (``tests/test_nb_offset_cluster.py``). The pooled ``tau^2`` fits the genes a
