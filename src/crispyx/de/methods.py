@@ -115,6 +115,7 @@ from .kernels import (
     ETA_MAX,
     ETA_MIN,
     _compute_ctrl_tie_sums,
+    gram_batched,
     _presort_control_nonzeros,
     _rank_sums_by_group_csc,
     _wilcoxon_batch_perts_presorted_numba,
@@ -2654,11 +2655,25 @@ def nb_glm_test(
 class _OffsetBaseline:
     """The control cells of a screen reduced to what :func:`nb_offset_test`
     needs: per stratum and gene the baseline mean ``mean[b, g]`` (NaN for a
-    stratum without controls), the per-gene dispersion to test at, and the
-    controls' per-gene expressing-cell counts and totals for the filters."""
+    stratum without controls), the per-gene dispersion to test at, the
+    controls' per-gene expressing-cell counts and totals for the filters, and
+    the delta method's pieces of the baseline's variance (0 for a stratum
+    without controls). With ``Y_b`` the stratum's control total, ``eta_b =
+    ln mean[b]`` moves with ``Y_b'`` as ``inv_y[b] delta(b, b') + shrink[b]``,
+    ``inv_y[b] = 1 / (Y_b + 1)`` and ``shrink[b] = (1 - gamma_b) / (S m)``,
+    ``gamma_b = m S1_b / (m S1_b + 1)`` (the pooled mean ``m = sum Y / S``
+    moves every stratum's baseline), all taken at the fitted totals ``Y_b =
+    S1_b mu_b`` (the observed ones with one stratum): at the observed totals
+    a sparse stratum whose controls saw fewer counts than expected would
+    weigh far more than its expectation does. ``Var Y_b = v[b] = S1_b mu_b +
+    alpha S2_b mu_b^2``. Held as the products :class:`_StrataVariance` uses."""
 
     mean: np.ndarray            # (strata, genes)
     has_controls: np.ndarray    # (strata,)
+    var_own: np.ndarray         # (strata, genes): inv_y^2 v
+    var_cross: np.ndarray       # (strata, genes): inv_y v
+    shrink: np.ndarray          # (strata, genes)
+    var_sum: np.ndarray         # (genes,): v summed over strata
     pooled_mean: np.ndarray     # (genes,): sum y / sum s over every control
     dispersion: np.ndarray      # (genes,)
     dispersion_raw: np.ndarray  # (genes,)
@@ -2774,19 +2789,37 @@ def _offset_baseline(
             final[genewise], prior_var = map_moment_dispersion(
                 estimate[genewise], mean_count, trend[genewise], n_used, df,
             )
+    # The delta method's pieces of the baseline's variance, its derivative
+    # taken at the strata's fitted control totals and the variance at the
+    # dispersion tested at; a stratum without controls, and a gene without
+    # control counts (pooled mean 0, never fitted), take none.
+    held = has_controls[:, None]
+    mu = np.where(held, mean, 0.0)
+    fitted = s1[:, None] * mu
+    var_total = fitted + final * s2[:, None] * mu ** 2
+    inv_y = np.where(held, 1.0 / (fitted + 1.0), 0.0)
+    var_cross = inv_y * var_total
+    pooled_fit = fitted.sum(axis=0) / s1.sum()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        shrink_term = 1.0 / ((pooled_fit * s1[:, None] + 1.0) * (s1.sum() * pooled_fit))
+    shrink_term = np.where(held & (pooled_fit > 0), shrink_term, 0.0)
     return _OffsetBaseline(
-        mean=mean, has_controls=has_controls, pooled_mean=pooled, dispersion=final, dispersion_raw=raw,
-        dispersion_trend=trend, prior_var=prior_var, nnz=nnz, total=total, n_cells=n_cells,
+        mean=mean, has_controls=has_controls, var_own=inv_y * var_cross, var_cross=var_cross, shrink=shrink_term,
+        var_sum=var_total.sum(axis=0), pooled_mean=pooled, dispersion=final, dispersion_raw=raw, dispersion_trend=trend,
+        prior_var=prior_var, nnz=nnz, total=total, n_cells=n_cells,
     )
 
 
 @dataclass(frozen=True)
 class _DesignBaseline:
     """The controls fitted once on a covariate design: per gene the
-    coefficients (NaN where the fit did not converge), the dispersion to
-    test at, and the controls' per-gene counts for the filters."""
+    coefficients (NaN where the fit did not converge), their Fisher
+    information ``X0' W0 X0`` (the inverse of their covariance), the
+    dispersion to test at, and the controls' per-gene counts for the
+    filters."""
 
     coef: np.ndarray            # (genes, columns)
+    information: np.ndarray     # (genes, columns, columns)
     dispersion: np.ndarray
     dispersion_raw: np.ndarray
     dispersion_trend: np.ndarray
@@ -2804,22 +2837,120 @@ def _design_baseline(
     dispersion steps on the controls alone unless ``dispersion`` is given
     (the MAP step only with ``shrink``):
     :func:`~crispyx.de.glm.fit_glm_deseq2` with no coefficient under test. Its
-    fitted means are the baseline of any cell with the same covariates."""
+    fitted means are the baseline of any cell with the same covariates. The
+    coefficients' information ``X0' W0 X0`` takes the weights
+    ``mu / (1 + alpha mu)`` from the fitted means alone (held at ``min_mu``
+    as the baseline holds them), so it needs no pass over the counts; it is
+    formed ``block_genes`` genes at a time."""
     fit = fit_glm_deseq2(
         design, [control_counts], size_factors, 0, dispersion=dispersion, shrink=shrink, min_mu=min_mu,
         block_genes=block_genes,
     )
     coef = np.where(fit.coef_converged[:, None], fit.coef, np.nan)
+    n_genes, k = coef.shape
+    information = np.empty((n_genes, k, k))
+    for start in range(0, n_genes, block_genes):
+        cols = slice(start, min(start + block_genes, n_genes))
+        with np.errstate(over="ignore", invalid="ignore"):
+            mu = size_factors[:, None] * np.maximum(np.exp(np.clip(design @ coef[cols].T, ETA_MIN, ETA_MAX)), min_mu)
+        information[cols] = gram_batched(design, mu / (1.0 + fit.dispersion[cols] * mu))
     return _DesignBaseline(
-        coef=coef, dispersion=fit.dispersion, dispersion_raw=fit.genewise_dispersion, dispersion_trend=fit.trend,
+        coef=coef, information=information, dispersion=fit.dispersion, dispersion_raw=fit.genewise_dispersion,
+        dispersion_trend=fit.trend,
         prior_var=float(fit.prior_var), nnz=np.asarray(control_counts.getnnz(axis=0)).ravel(),
         total=np.asarray(control_counts.sum(axis=0), dtype=np.float64).ravel(), n_cells=control_counts.shape[0],
     )
 
 
+class _StrataVariance:
+    """The stratified baseline's variance as one perturbation's fit sees it.
+
+    Its units are the strata of the perturbation's cells, a cell's row of
+    :meth:`unit_rows` marking its stratum. An error ``eta_err`` in the
+    strata's log baselines moves ``beta`` by ``-sum_b q_b eta_err_b``, ``q_b
+    = I_b / I`` the strata's shares of the information, so ``Var beta`` gains
+    ``q' C q``, ``C = D diag(v) D'`` with ``D[b, b'] = inv_y[b] delta(b, b')
+    + shrink[b]`` (:class:`_OffsetBaseline`): ``sum_b' (q_b' inv_y[b'] +
+    sum_b q_b shrink[b])^2 v[b']``, the
+    outer sum over every stratum with controls, since the pooled mean ties
+    them all. :meth:`form` is the bilinear form ``a' C b`` of two sums by
+    unit (units x genes); :meth:`grouped_form` is ``sum_c A_c' C A_c`` over
+    several such sums, one per cluster, given by (cluster, unit) pair."""
+
+    def __init__(self, baseline: _OffsetBaseline, codes: np.ndarray):
+        self._baseline = baseline
+        self._strata, self._units = np.unique(codes, return_inverse=True)
+        self.n_units = self._strata.size
+        self._cols = None
+
+    def unit_rows(self, cells: "slice | np.ndarray") -> sp.csr_matrix:
+        units = self._units[cells]
+        return sp.csr_matrix((np.ones(units.size), units, np.arange(units.size + 1)), shape=(units.size, self.n_units))
+
+    def _pieces(self, cols: np.ndarray) -> tuple[np.ndarray, ...]:
+        if self._cols is not cols:
+            base, strata = self._baseline, self._strata  # rows first, then columns: three times np.ix_'s speed
+            self._cols = cols
+            self._cache = (base.var_own[strata][:, cols], base.var_cross[strata][:, cols], base.shrink[strata][:, cols],
+                           base.var_sum[cols])
+        return self._cache
+
+    def form(self, a: np.ndarray, b: np.ndarray, cols: np.ndarray) -> np.ndarray:
+        diagonal, cross, shrink, var_sum = self._pieces(cols)
+        pull_a, cross_a = np.einsum("ug,ug->g", a, shrink), np.einsum("ug,ug->g", a, cross)
+        if b is a:
+            pull_b, cross_b = pull_a, cross_a
+        else:
+            pull_b, cross_b = np.einsum("ug,ug->g", b, shrink), np.einsum("ug,ug->g", b, cross)
+        return (np.einsum("ug,ug,ug->g", a, b, diagonal) + pull_a * cross_b + pull_b * cross_a
+                + pull_a * pull_b * var_sum)
+
+    def grouped_form(self, pairs: np.ndarray, pair_unit: np.ndarray, pair_group: np.ndarray, n_groups: int,
+                     cols: np.ndarray) -> np.ndarray:
+        diagonal, cross, shrink, var_sum = self._pieces(cols)
+        by_group = group_indicator(pair_group, n_groups)
+        pull = by_group @ (pairs * shrink[pair_unit])
+        crossed = by_group @ (pairs * cross[pair_unit])
+        return (np.einsum("pg,pg,pg->g", pairs, pairs, diagonal[pair_unit]) + 2.0 * np.einsum("cg,cg->g", pull, crossed)
+                + np.einsum("cg,cg->g", pull, pull) * var_sum)
+
+
+class _DesignVariance:
+    """The covariate baseline's variance as one perturbation's fit sees it:
+    its units are the design's columns, a cell's row of :meth:`unit_rows`
+    its design row, and an error in the coefficients moves ``beta`` by
+    ``-xbar' coef_err``, ``xbar = sum_i I_i x_i / I``, so ``Var beta`` gains
+    ``xbar' (X0' W0 X0)^-1 xbar``. The forms (as :class:`_StrataVariance`'s)
+    solve with each gene's information rather than inverting it."""
+
+    def __init__(self, baseline: _DesignBaseline, design_rows: np.ndarray):
+        self._baseline, self._design = baseline, design_rows
+        self.n_units = design_rows.shape[1]
+        self._cols = None
+
+    def unit_rows(self, cells: "slice | np.ndarray") -> sp.csr_matrix:
+        return sp.csr_matrix(self._design[cells])
+
+    def _solve(self, rhs: np.ndarray, cols: np.ndarray) -> np.ndarray:
+        """``(X0' W0 X0)^-1 rhs`` per gene of ``cols``, ``rhs`` (genes x columns x m)."""
+        if self._cols is not cols:
+            self._cols, self._information = cols, self._baseline.information[cols]
+        return np.linalg.solve(self._information, rhs)
+
+    def form(self, a: np.ndarray, b: np.ndarray, cols: np.ndarray) -> np.ndarray:
+        return np.einsum("kg,gk->g", a, self._solve(b.T[:, :, None], cols)[:, :, 0])
+
+    def grouped_form(self, pairs: np.ndarray, pair_unit: np.ndarray, pair_group: np.ndarray, n_groups: int,
+                     cols: np.ndarray) -> np.ndarray:
+        sums = np.zeros((cols.size, self.n_units, n_groups))
+        sums[:, pair_unit, pair_group] = pairs.T
+        return np.einsum("gkc,gkc->g", sums, self._solve(sums, cols))
+
+
 def _fit_offset_group(
     y: sp.csr_matrix, base_of: "Callable[[slice, np.ndarray], np.ndarray]", alpha: np.ndarray, genes: np.ndarray,
-    *, min_mu: float, max_iter: int, tol: float, block_cells: int, clusters: np.ndarray | None = None,
+    variance: "_StrataVariance | _DesignVariance", *, min_mu: float, max_iter: int, tol: float, block_cells: int,
+    clusters: np.ndarray | None = None,
 ) -> dict:
     """One perturbation's cells against a baseline: for each gene the
     one-parameter NB fit of ``y_i ~ NB(base_i exp(beta), alpha_g)`` by Fisher
@@ -2827,8 +2958,10 @@ def _fit_offset_group(
     ``base_of(cells, genes)`` gives the cells' baseline means (size factor
     times the control mean) for those genes as a dense block. ``beta`` is
     held above ``ln(min_mu) - ln(mean baseline)`` (the fitted-mean floor) and
-    below ``ETA_MAX``; its standard error is one over the root of the Fisher
-    information at the optimum. A gene whose step falls below ``tol`` is
+    below ``ETA_MAX``; its variance is ``1/I``, ``I`` the Fisher information
+    at the optimum, plus the baseline's own, ``variance.form(A, A) / I^2``
+    with ``A`` the information summed by ``variance``'s units (the cells'
+    strata, or their design rows). A gene whose step falls below ``tol`` is
     final, and the iterations cover only the tested genes still moving, so
     their cost follows those rather than every gene. The cells are taken
     ``block_cells`` at a time, so a large perturbation is never dense at
@@ -2843,7 +2976,14 @@ def _fit_offset_group(
     ``cluster_excess`` (``sum U_c^2`` less its expectation without a
     cluster effect), ``cluster_b`` (the coefficient of ``tau^2`` in that
     expectation), ``cluster_w2`` (``sum (I_c / I)^2``) and ``informative``
-    (cells in two clusters, and ``beta`` converged inside its bounds)."""
+    (cells in two clusters, and ``beta`` converged inside its bounds). The
+    expectation includes the baseline's error, which moves ``U_c`` by
+    ``-a_c' eta_err``, ``a_c = A_c - (I_c / I) A``: ``sum_c form(a_c, a_c)``,
+    which vanishes when every cluster has the perturbation's shares of the
+    units. Expanded, ``sum_c form(a_c, a_c) = sum_c form(A_c, A_c) - 2 form(B,
+    A) / I + form(A, A) sum_c I_c^2 / I^2`` with ``B = sum_c I_c A_c``; the
+    ``A_c`` are summed by (cluster, unit) pair, as many as the pairs the
+    cells hold (guides x lanes, or the donors), never clusters x units."""
     n_cells, n_genes = y.shape
     blocks = [slice(start, min(start + block_cells, n_cells)) for start in range(0, n_cells, block_cells)]
     genes = np.asarray(genes, dtype=np.intp)
@@ -2886,32 +3026,46 @@ def _fit_offset_group(
         update = work[moving]
         converged[update] = np.abs(new[moving] - beta[update]) < tol
         beta[update] = new[moving]
-    info = np.zeros(len(genes))
+    # The final pass: the information, summed by (cluster, unit) pair (by
+    # unit, without clusters) through each cell's row of unit_rows.
+    groups = np.zeros(n_cells, dtype=np.intp) if clusters is None else clusters
+    n_groups = int(groups.max()) + 1 if n_cells else 0
+    rows = variance.unit_rows(slice(None))
+    keys = np.repeat(groups, np.diff(rows.indptr)) * variance.n_units + rows.indices
+    pair_keys, pair_of = np.unique(keys, return_inverse=True)
+    pair_group, pair_unit = np.divmod(pair_keys, variance.n_units)
+    rows = sp.csr_matrix((rows.data, pair_of, rows.indptr), shape=(n_cells, pair_keys.size))
+    info, pairs = np.zeros(len(genes)), np.zeros((pair_keys.size, len(genes)))
     if clusters is not None:
-        n_clusters = int(clusters.max()) + 1 if clusters.size else 0
-        score_c = np.zeros((n_clusters, len(genes)))
-        info_c = np.zeros((n_clusters, len(genes)))
+        score_c, info_c = np.zeros((n_groups, len(genes))), np.zeros((n_groups, len(genes)))
     for sl in blocks:
         mu = base_of(sl, genes) * np.exp(beta)
         w = 1.0 / (1.0 + alpha[genes] * mu)
         mu_w = mu * w
         info += mu_w.sum(axis=0)
+        pairs += rows[sl].T @ mu_w
         if clusters is not None:
-            onehot = group_indicator(clusters[sl], n_clusters)
+            onehot = group_indicator(clusters[sl], n_groups)
             score_c += np.asarray((onehot @ y[sl].multiply(w)).todense()) - onehot @ mu_w
             info_c += onehot @ mu_w
+    units = group_indicator(pair_unit, variance.n_units) @ pairs
+    with np.errstate(divide="ignore", invalid="ignore"):
+        baseline_quad = variance.form(units, units, genes)
+        se = np.where(info > 0, np.sqrt(1.0 / info + baseline_quad / info ** 2), np.nan)
     out = {key: np.full(n_genes, np.nan) for key in ("lfc", "se", "intercept")}
     out["converged"] = np.zeros(n_genes, dtype=bool)
     out["lfc"][genes] = beta
-    with np.errstate(divide="ignore"):
-        out["se"][genes] = np.where(info > 0, 1.0 / np.sqrt(info), np.nan)
+    out["se"][genes] = se
     out["intercept"][genes] = np.log(bsum / n_cells)
     out["converged"][genes] = converged
     out["n_fit"] = int(genes.size)
     if clusters is not None:
+        own = variance.grouped_form(pairs, pair_unit, pair_group, n_groups, genes)
+        weighted = group_indicator(pair_unit, variance.n_units) @ (info_c[pair_group] * pairs)  # B
         with np.errstate(divide="ignore", invalid="ignore"):
             sq = (info_c ** 2).sum(axis=0)
-            excess = (score_c ** 2).sum(axis=0) - (info - sq / info)
+            baseline_part = own - 2.0 * variance.form(weighted, units, genes) / info + sq / info ** 2 * baseline_quad
+            excess = (score_c ** 2).sum(axis=0) - (info - sq / info) - baseline_part
             b = sq - 2.0 * (info_c ** 3).sum(axis=0) / info + sq ** 2 / info ** 2
             w2 = sq / info ** 2
         interior = converged & (beta > lo + 1e-8) & (beta < ETA_MAX)
@@ -3073,7 +3227,14 @@ def nb_offset_test(
     stratum or level has no control carry no baseline and are left out,
     with a warning. ``beta`` is fitted by Fisher scoring from its Poisson
     start, held above the fitted-mean floor implied by ``min_mu`` and below
-    ``exp(20)``; its standard error is the Wald one at the optimum.
+    ``exp(20)``. Its standard error is ``sqrt(1/I + V_base)``: the Wald
+    variance at the optimum plus the baseline's own, by the delta method
+    (with ``strata``, through each stratum's control total and the pooled
+    mean; with ``covariates``, ``xbar' (X0' W0 X0)^-1 xbar`` for the
+    perturbation's information-weighted mean design row ``xbar``). Its
+    share is about ``N_pert / N_ctrl``: negligible with many controls, as
+    large as the Wald variance when the controls are as few as a
+    perturbation's cells.
 
     The result has the layout of :func:`nb_glm_test`'s (``X`` the fold
     change in ``lfc_base``, ``standard_error``, ``z_score``, ``pvalue``,
@@ -3111,13 +3272,13 @@ def nb_offset_test(
         obs column of the unit a perturbation's cells share beyond the
         model: the guide (guides knock down unequally), the donor or the
         clone (combine columns into one first, as for ``strata``). The
-        Wald standard error treats a perturbation's cells as independent,
+        model's standard error treats a perturbation's cells as independent,
         so it understates the uncertainty more the more cells a
         perturbation has: its variance ``1/I`` shrinks with the cells,
         while a cluster's own departure from the perturbation's effect
         does not average out. With ``cluster``, each cluster's fold change
         is ``beta + b_c`` with ``Var b_c = tau^2``, and the standard error is
-        ``sqrt(1/I + tau^2 sum_c (I_c/I)^2)``, ``I_c`` the cluster's share of
+        ``sqrt(1/I + V_base + tau^2 sum_c (I_c/I)^2)``, ``I_c`` the cluster's share of
         the information: a perturbation with one guide gets the whole
         ``tau^2``, one with four equal guides a quarter. ``tau^2`` is
         estimated per gene by the method of moments from the clusters'
@@ -3125,8 +3286,9 @@ def nb_offset_test(
         clusters (a sandwich estimate from a perturbation's 2-4 guides
         alone is too variable to test with, and undefined for one guide);
         a gene with fewer than 10 such perturbations gets the estimate
-        pooled over all genes. ``beta`` is unchanged. Also stored:
-        ``standard_error_model`` (the Wald SE), ``clusters_effective``
+        pooled over all genes; the clusters' scores' share of the
+        baseline's error is taken out first. ``beta`` is unchanged. Also
+        stored: ``standard_error_model`` (``sqrt(1/I + V_base)``), ``clusters_effective``
         (``1 / sum_c (I_c/I)^2``),
         ``var["cluster_variance"]`` (``tau^2``, natural-log scale),
         ``obs["n_clusters"]`` and ``uns["cluster_variance_pooled"]``.
@@ -3540,10 +3702,11 @@ def nb_offset_test(
                 with np.errstate(over="ignore", invalid="ignore"):
                     eta = np.clip(design_rows[sl] @ baseline.coef[cols].T, ETA_MIN, ETA_MAX)
                 return s[sl, None] * np.maximum(np.exp(eta), min_mu)
+        variance = _StrataVariance(baseline, codes) if design_all is None else _DesignVariance(baseline, design_rows)
         clusters = None if cluster_codes is None else np.unique(cluster_codes[rows], return_inverse=True)[1]
         result = _fit_offset_group(
-            y, base_of, baseline.dispersion, np.flatnonzero(valid), min_mu=min_mu, max_iter=max_iter, tol=tol,
-            block_cells=block_cells, clusters=clusters,
+            y, base_of, baseline.dispersion, np.flatnonzero(valid), variance, min_mu=min_mu, max_iter=max_iter,
+            tol=tol, block_cells=block_cells, clusters=clusters,
         )
         tested = np.isfinite(result["lfc"]) & np.isfinite(result["se"]) & (result["se"] > 0)
         lfc = np.where(tested, result["lfc"], np.nan)

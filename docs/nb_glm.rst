@@ -132,6 +132,23 @@ while a gene that the controls' depth shows is absent from a stratum keeps a
 small baseline there. Cells of a stratum without any control
 carry no baseline and are left out, with a warning.
 
+The baseline is itself estimated, and its error moves every perturbation's
+``beta`` alike. Its variance is about ``1/I_ctrl`` against the fit's
+``1/I``, so leaving it out understates the standard error by a factor of
+about ``sqrt(1 + N_pert/N_ctrl)``: nothing with tens of thousands of
+controls, but on a screen of 437 controls over four strata the z-scores of
+the largest perturbations had a variance near 1.5. The standard error is
+therefore ``sqrt(1/I + V_base)``, ``V_base`` the delta-method variance of
+the baseline as the perturbation's cells weigh it: with ``strata``, each
+stratum's control total enters through its own mean and, through the pooled
+mean in the prior, every other stratum's, the derivatives taken at the
+fitted totals; with ``covariates``, ``xbar' (X0' W0 X0)^-1 xbar``, ``xbar``
+the perturbation's information-weighted mean design row. Neither needs a
+further pass over the controls. With 50-200 controls against 20-200 cells
+per perturbation, the standard error is within a few percent of
+``nb_glm_test``'s and the null z-scores have variance near 1, where without
+``V_base`` they reached 5.
+
 Cells that share a guide, donor or clone
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -153,16 +170,20 @@ adds that variance:
        cluster="guide",             # or "donor", "clone": one string column
    )
 
-The standard error becomes ``sqrt(1/I + tau^2 sum_c (I_c/I)^2)``, ``I_c``
+The standard error becomes ``sqrt(1/I + V_base + tau^2 sum_c (I_c/I)^2)``, ``I_c``
 cluster ``c``'s share of the information: a perturbation with one guide gets
 the whole ``tau^2``, one with four equal guides a quarter. ``tau^2`` is
 estimated per gene by the method of moments from each cluster's score at the
 fitted ``beta``, pooled over every perturbation with cells in two or more
 clusters, so it is stable where a sandwich estimate from one perturbation's
-2-4 guides is not (and defined for a perturbation with one guide). A gene
+2-4 guides is not (and defined for a perturbation with one guide). A
+cluster's score also moves with the baseline's error when its cells' strata
+differ from the perturbation's (most, with ``cluster`` and ``strata`` on the
+same donor column), and its expected share is taken out first, so that
+estimation noise in the baseline is not counted as ``tau^2``. A gene
 with fewer than 10 such perturbations gets the estimate pooled over all
 genes. ``beta`` is unchanged; the result also holds ``standard_error_model``
-(Wald), ``clusters_effective`` and ``var["cluster_variance"]``.
+(``sqrt(1/I + V_base)``), ``clusters_effective`` and ``var["cluster_variance"]``.
 
 On 48 simulated null perturbations of 20-600 cells with 1, 2 or 4 guides,
 each guide shifting every gene by ``N(0, 0.05)``, the Wald z-scores of the
