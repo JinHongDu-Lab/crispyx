@@ -2837,7 +2837,7 @@ def _design_baseline(
     as the baseline holds them), so it needs no pass over the counts. It is
     formed in one genes x cells array, as many genes at a time as fill 256 MB
     (at most ``block_genes``, and fewer when the design's columns would make
-    the sums' arrays pass 32 MB): one product gives the linear predictors, up
+    the sums' two arrays pass 256 MB): one product gives the linear predictors, up
     to eight of ``threads`` threads turn rows of them into weights in place
     (each value alike on any split, so the result does not depend on
     ``threads``), and one :func:`gram_batched` call sums them. BLAS is called
@@ -2850,7 +2850,7 @@ def _design_baseline(
     coef = np.where(fit.coef_converged[:, None], fit.coef, np.nan)
     n_genes, k = coef.shape
     information = np.empty((n_genes, k, k))
-    step = max(1, min(block_genes, int(256e6 // (8 * design.shape[0])), int(32e6 // (8 * k * k))))
+    step = max(1, min(block_genes, int(256e6 // (8 * design.shape[0])), int(256e6 // (16 * k * k))))
     workers = max(1, min(threads, 8))
 
     def to_weights(rows: np.ndarray, alpha: np.ndarray) -> None:
