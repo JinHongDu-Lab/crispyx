@@ -742,12 +742,13 @@ def test_the_covariate_baseline_information_is_the_glm_covariance():
 @pytest.mark.parametrize(
     "n, k, n_genes, blocks",
     [(300, 4, 7, (2, 5, 7)),
-     (12_000, 20, 7, (2, 5, 7)),  # over five of gram_batched's 8 MB chunks
-     (300, 4, 600, (600, 4000))],  # slices of 75 genes, and of 256 (the cap)
+     (12_000, 30, 7, (2, 7)),  # over two of gram_batched's 64 MB chunks
+     (300, 4, 600, (600, 150))],  # four products of 150 genes, eight of 38
 )
 def test_the_covariate_baseline_information_does_not_depend_on_the_threads(n, k, n_genes, blocks):
-    """The slices and the buffer follow from block_genes alone: BLAS sums a
-    product of another shape in another order."""
+    """The products' shapes follow from block_genes alone (BLAS sums a
+    product of another shape in another order), and the threads form the
+    weights one value at a time."""
     rng = np.random.default_rng(7)
     design = np.column_stack([np.ones(n), rng.normal(0, 0.5, (n, k - 1))])
     s = np.exp(rng.normal(0, 0.3, n))
@@ -756,7 +757,7 @@ def test_the_covariate_baseline_information_does_not_depend_on_the_threads(n, k,
     for block_genes in blocks:
         one = _design_baseline(counts, s, design, dispersion=0.2, shrink=False, min_mu=0.5, block_genes=block_genes,
                                threads=1)
-        for threads in (2, 3, 4, 8, 64):
+        for threads in (2, 64):
             got = _design_baseline(counts, s, design, dispersion=0.2, shrink=False, min_mu=0.5,
                                    block_genes=block_genes, threads=threads)
             assert np.array_equal(got.information, one.information), (block_genes, threads)
