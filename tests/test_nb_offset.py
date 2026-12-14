@@ -791,7 +791,8 @@ def test_the_covariate_baseline_information_fits_what_the_budget_leaves(monkeypa
 
 def test_nb_offset_test_leaves_the_covariate_information_what_it_does_not_hold(tmp_path, monkeypatch):
     """nb_offset_test gives the information's waves the budget less what is
-    held beside them: the information, the controls' counts and designs."""
+    held beside them (the information, the controls' counts, the designs),
+    and a twentieth of the budget where that leaves less."""
     _units(tmp_path / "s.h5ad", n_ctrl=300, n_pert=4, n_genes=30)
     budget, seen = 1e6, {}
     baseline = cxm_de_methods._design_baseline
@@ -809,6 +810,12 @@ def test_nb_offset_test_leaves_the_covariate_information_what_it_does_not_hold(t
          min_mu=0.5, **NO_FILTERS)
     held = seen["information"] + seen["counts"] + 2 * seen["design"]
     assert 0.05 * budget < seen["spare"] <= budget - held
+    # held past 95% of a budget the information alone fits: the floor
+    budget = held / 0.98
+    assert seen["information"] <= 0.9 * budget
+    _run(tmp_path / "s.h5ad", tmp_path / "out.h5ad", n_jobs=1, covariates=["stratum", "logn"], dispersion=0.2,
+         min_mu=0.5, **NO_FILTERS)
+    assert seen["spare"] == 0.05 * budget
 
 @pytest.mark.parametrize("design", ["strata", "covariates"])
 def test_the_final_pass_by_gene_blocks_gives_the_one_block_result(tmp_path, monkeypatch, design):
