@@ -3644,11 +3644,21 @@ def nb_offset_test(
         block_genes = int(min(n_genes, max(_MIN_BLOCK_GENES, budget * 0.5 / (control_rows.size * 8 * _DENSE_ARRAYS_PER_FIT))))
         _messages.vprint(verbose, name, f"fitting the {control_rows.size} controls on {design_all.shape[1]} columns, "
                                         f"{block_genes} genes at a time")
-        baseline = _design_baseline(
-            control_counts, size_factors[control_rows], design_all[control_rows], dispersion=dispersion,
-            shrink=shrink_dispersion, min_mu=min_mu, block_genes=block_genes, threads=max(1, _resolve_n_jobs(n_jobs)),
-            spare_bytes=budget - information_bytes,
+        control_design = design_all[control_rows]
+        # held while the information is formed: it, the controls' counts and
+        # designs, and the fit's per-gene arrays (coefficients, their errors
+        # and converged copy, dispersions and the like); the step's waves take
+        # what is left, and never less than a twentieth of the budget
+        held = (
+            information_bytes + sum(a.nbytes for a in (control_counts.data, control_counts.indices, control_counts.indptr))
+            + design_all.nbytes + control_design.nbytes + 8 * n_genes * (3 * design_all.shape[1] + 16)
         )
+        baseline = _design_baseline(
+            control_counts, size_factors[control_rows], control_design, dispersion=dispersion,
+            shrink=shrink_dispersion, min_mu=min_mu, block_genes=block_genes, threads=max(1, _resolve_n_jobs(n_jobs)),
+            spare_bytes=max(budget - held, 0.05 * budget),
+        )
+        del control_design
         del control_counts
         has_baseline_cell = ~unsupported_cell
         no_baseline = "some covariate levels have no control cell"
