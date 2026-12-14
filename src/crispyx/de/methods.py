@@ -1925,6 +1925,7 @@ def nb_glm_test(
     _validate_counts_chunk(sample, context="nb_glm_test")
     if min_mu is None:
         min_mu = _default_min_mu(sample, verbose=verbose, name="nb_glm_test")
+    del sample  # 1024 cells' (or 256 genes') counts, unbudgeted
 
     path, size_factors, _ = _sorted_input(
         path, perturbation_column=perturbation_column, control_label=control_label, size_factors=size_factors,
