@@ -72,7 +72,7 @@ def test_untouched_columns_and_the_index_are_not_rewritten(tmp_path):
 def test_the_file_grows_by_the_column_not_the_table(tmp_path):
     """write_obs leaves the old table's space unused; a column write adds
     about the column."""
-    n = 200_000
+    n = 50_000  # the ~10 kB of metadata three writes add stays well under n
     obs = pd.DataFrame({"x": np.random.default_rng(0).random(n)}, index=[f"CELL{i:09d}" for i in range(n)])
     path = tmp_path / "big.h5ad"
     ad.AnnData(np.ones((n, 1), dtype=np.float32), obs=obs).write(path)

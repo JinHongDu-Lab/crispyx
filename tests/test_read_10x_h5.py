@@ -161,19 +161,16 @@ def test_same_as_read_10x_mtx_of_the_same_library(tmp_path):
     pd.DataFrame({k: features[k] for k in ("id", "name", "feature_type")}).to_csv(
         folder / "features.tsv", sep="\t", header=False, index=False)
     pd.Series([f"BC{c:03d}-1" for c in range(N_CELLS)]).to_csv(folder / "barcodes.tsv", header=False, index=False)
-    for gex_only in (True, False):
-        ours = _read(path, tmp_path / f"h5_{gex_only}.h5ad", gex_only=gex_only)
-        mtx = ad.read_h5ad(cx.read_10x_mtx(folder, output_path=tmp_path / f"mtx_{gex_only}.h5ad", gex_only=gex_only,
-                                           verbose=False).path)
+    for gex_only, var_names in ((True, "gene_symbols"), (False, "gene_symbols"), (True, "gene_ids")):
+        kwargs = {"gex_only": gex_only, "var_names": var_names}
+        ours = _read(path, tmp_path / f"h5_{gex_only}_{var_names}.h5ad", **kwargs)
+        mtx = ad.read_h5ad(cx.read_10x_mtx(folder, output_path=tmp_path / f"mtx_{gex_only}_{var_names}.h5ad",
+                                           verbose=False, **kwargs).path)
         assert np.array_equal(ours.X.toarray(), mtx.X.toarray())
         assert list(ours.obs_names) == list(mtx.obs_names) and list(ours.var_names) == list(mtx.var_names)
-        assert "G1-1" in ours.var_names
+        assert ("G1-1" in ours.var_names) == (var_names == "gene_symbols")
         for column in mtx.var.columns:
             assert list(ours.var[column]) == list(mtx.var[column])
-    for var_names in ("gene_symbols", "gene_ids"):
-        mtx = ad.read_h5ad(cx.read_10x_mtx(folder, output_path=tmp_path / f"mtx_{var_names}.h5ad", var_names=var_names,
-                                           verbose=False).path)
-        assert list(_read(path, tmp_path / f"h5_{var_names}.h5ad", var_names=var_names).var_names) == list(mtx.var_names)
 
 
 def test_bands_give_the_same_file(tmp_path, monkeypatch):

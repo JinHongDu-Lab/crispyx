@@ -106,9 +106,9 @@ def test_read_10x_mtx_matches_scanpy(tmp_path, var_names, gex_only):
     for column in expected.var.columns:
         assert list(got.var[column]) == list(expected.var[column])
     assert got.n_vars == (N_GENES - 5 if gex_only else N_GENES)
-    # make_unique=False keeps the repeated symbol
-    cx.read_10x_mtx(folder, output_path=tmp_path / "d.h5ad", var_names=var_names, make_unique=False, verbose=False)
-    assert ("DUP" in cx.load_var(tmp_path / "d.h5ad").index) == (var_names == "gene_symbols")
+    if gex_only:  # make_unique=False keeps the repeated symbol (a call that takes the default gex_only)
+        cx.read_10x_mtx(folder, output_path=tmp_path / "d.h5ad", var_names=var_names, make_unique=False, verbose=False)
+        assert ("DUP" in cx.load_var(tmp_path / "d.h5ad").index) == (var_names == "gene_symbols")
     assert _no_scratch(tmp_path)
 
 
@@ -116,7 +116,8 @@ def test_read_10x_mtx_matches_scanpy(tmp_path, var_names, gex_only):
 @pytest.mark.parametrize("memory_limit_gb", [None, 1e-7])
 def test_any_entry_order_blocks_and_bands_give_the_same_matrix(tmp_path, monkeypatch, order, memory_limit_gb):
     monkeypatch.setattr(cxm_io_readers, "_MTX_BLOCK_ENTRIES", 11)  # several blocks
-    matrix = _counts(2)
+    # Few cells: every band costs a garbage collection, and six give six bands.
+    matrix = _counts(2, n_cells=6)
     folder = _write_folder(tmp_path / "mex", matrix, order=order)
     # at 1e-7 GB a band holds two non-zeros: one band per cell, most of them split
     cx.read_10x_mtx(folder, output_path=tmp_path / "x.h5ad", gex_only=False, memory_limit_gb=memory_limit_gb,
