@@ -84,6 +84,24 @@ def test_without_a_cluster_effect_the_standard_error_stays_the_wald_one(tmp_path
     assert np.nanmedian(ratio) < 1.05
 
 
+class _KnownBaseline:
+    """A baseline known without error: one unit, no variance."""
+
+    n_units = 1
+
+    def __init__(self, n_cells):
+        self._cells = np.arange(n_cells)
+
+    def unit_rows(self, cells):
+        return sp.csr_matrix(np.ones((self._cells[cells].size, 1)))
+
+    def form(self, a, b, cols):
+        return np.zeros(cols.size)
+
+    def grouped_form(self, pairs, pair_unit, pair_group, n_groups, cols):
+        return np.zeros(cols.size)
+
+
 def test_cluster_scores_and_information_match_statsmodels():
     """U_c and I_c behind the cluster variance are the per-cell GLM scores
     and expected information statsmodels computes, summed by cluster."""
@@ -95,7 +113,7 @@ def test_cluster_scores_and_information_match_statsmodels():
     y = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * base * np.exp(0.4 + 0.3 * (clusters - 1.5))))
     fit = _fit_offset_group(
         sp.csr_matrix(y[:, None].astype(np.float64)), lambda sl, cols: base[sl, None], np.array([alpha]),
-        np.array([0]), min_mu=1e-6, max_iter=100, tol=1e-12, block_cells=64, clusters=clusters,
+        np.array([0]), _KnownBaseline(n), min_mu=1e-6, max_iter=100, tol=1e-12, block_cells=64, clusters=clusters,
     )
     model = sm.GLM(y, np.ones((n, 1)), family=sm.families.NegativeBinomial(alpha=alpha), offset=np.log(base))
     params = model.fit(tol=1e-12).params
@@ -130,3 +148,23 @@ def test_missing_cluster_labels_among_perturbed_cells_are_refused(tmp_path):
     adata.write(tmp_path / "m.h5ad")
     with pytest.raises(ValueError, match="missing for 1 perturbed cells"):
         _fit(tmp_path / "m.h5ad", tmp_path / "o.h5ad", cluster="guide")
+
+
+def test_with_cluster_on_the_strata_tau2_leaves_out_the_baseline_variance(tmp_path):
+    """Donors as strata and clusters, 30 controls each: every perturbed cell's
+    baseline is its donor's, so each donor's score also carries that
+    baseline's error, which tau^2 must not take for a cluster effect."""
+    rng = np.random.default_rng(2)
+    n_donors, n_ctrl, n_pert, per_donor, n_genes, alpha = 4, 30, 24, 25, 80, 0.3
+    donor = np.concatenate([np.repeat(np.arange(n_donors), n_ctrl),
+                            np.tile(np.repeat(np.arange(n_donors), per_donor), n_pert)])
+    labels = ["control"] * (n_donors * n_ctrl) + [f"p{k}" for k in range(n_pert) for _ in range(n_donors * per_donor)]
+    base = np.exp(rng.uniform(np.log(0.5), np.log(10), n_genes))
+    mu = np.exp(rng.normal(0, 0.3, donor.size))[:, None] * base * np.exp(rng.normal(0, 0.4, (n_donors, n_genes))[donor])
+    counts = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * mu)).astype(np.float32)
+    obs = pd.DataFrame({"perturbation": labels, "donor": [f"d{d}" for d in donor]},
+                       index=[f"c{i}" for i in range(donor.size)])
+    ad.AnnData(sp.csr_matrix(counts), obs=obs, var=pd.DataFrame(index=[f"g{j}" for j in range(n_genes)])).write(
+        tmp_path / "d.h5ad")
+    result = _fit(tmp_path / "d.h5ad", tmp_path / "o.h5ad", strata="donor", cluster="donor", dispersion=alpha)
+    assert result.uns["cluster_variance_pooled"] < 0.005  # 0.02 when the baseline's error is left in

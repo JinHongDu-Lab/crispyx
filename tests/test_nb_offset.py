@@ -15,7 +15,7 @@ import crispyx as cx
 import crispyx.de.methods as cxm_de_methods
 import crispyx.io.backed as cxm_io_backed
 import crispyx.io.subset as cxm_io_subset
-from crispyx.de.methods import _offset_baseline
+from crispyx.de.methods import _design_baseline, _DesignVariance, _offset_baseline, _StrataVariance
 
 NO_FILTERS = dict(min_pct_ctrl=0, min_pct_pert=0, min_mean_ctrl=0, min_mean_pert=0, min_total_count=0)
 
@@ -96,6 +96,8 @@ def test_a_stratum_without_control_counts_of_a_gene_does_not_send_beta_to_the_bo
     offset = _run(tmp_path / "s.h5ad", tmp_path / "off.h5ad", strata="stratum", lfc_base="ln", **NO_FILTERS)
     value = offset.X[0, 30]
     assert np.isfinite(value) and value < 10  # the prior keeps the baseline above zero
+    se = offset.layers["standard_error"]
+    assert np.isfinite(se[0, 30]) and se[0, 30] < 5 * np.nanmedian(se[:, 30])  # and its variance finite
 
 
 def test_cells_of_strata_without_controls_are_left_out(tmp_path):
@@ -641,3 +643,97 @@ def test_masks_by_name_agree_with_boolean_masks_and_enter_the_fingerprint(tmp_pa
         _run(tmp_path / "s.h5ad", tmp_path / "d.h5ad", cell_mask=["nope"])
     with pytest.raises(ValueError, match="shape"):
         _run(tmp_path / "s.h5ad", tmp_path / "d.h5ad", gene_mask=np.ones(3, dtype=bool))
+
+
+@pytest.mark.parametrize("design", ["none", "strata", "covariates"])
+def test_with_few_controls_the_standard_error_carries_the_baseline_variance(tmp_path, design):
+    """With 60 controls against 100 cells per perturbation the baseline's own
+    variance is as large as the fit's; the standard error then matches the
+    joint GLM's, where a fixed baseline would put it about 0.6 times lower.
+    Genes under 0.5 counts are left out, where the joint fit's ``min_mu``
+    floor raises its information."""
+    _, base = _screen(tmp_path / "s.h5ad", n_ctrl=60, n_strata=1 if design == "none" else 3, n_pert=4, cells_per=100,
+            n_genes=80)
+    covariates = {"none": None, "strata": ["stratum"], "covariates": ["stratum"]}[design]
+    offset = _run(tmp_path / "s.h5ad", tmp_path / "off.h5ad", dispersion=0.3, lfc_base="ln", **NO_FILTERS,
+                  **({"strata": "stratum"} if design == "strata" else {"covariates": covariates} if covariates else {}))
+    joint = ad.read_h5ad(cx.nb_glm_test(
+        tmp_path / "s.h5ad", perturbation_column="perturbation", control_label="control", covariates=covariates,
+        dispersion=0.3, lfc_base="ln", output_path=tmp_path / "glm.h5ad", verbose=False, **NO_FILTERS,
+    ).result_path)
+    ok = np.isfinite(offset.X) & np.isfinite(joint.X) & (base >= 0.5)
+    ratio = (offset.layers["standard_error"] / joint.layers["standard_error"])[ok]
+    assert 0.98 < np.median(ratio) < 1.07
+
+
+def _baseline_mean(sy, s1):
+    """_offset_baseline's closed form: the strata's means from their control totals."""
+    pooled = sy.sum(0) / s1.sum()
+    return pooled * (sy + 1) / (pooled * s1[:, None] + 1)
+
+
+def test_the_stratum_baseline_variance_is_the_delta_method_of_its_closed_form():
+    rng = np.random.default_rng(3)
+    n, alpha = 300, 0.4
+    strata = rng.integers(0, 3, n)
+    s = np.exp(rng.normal(0, 0.3, n))
+    counts = sp.csr_matrix(rng.negative_binomial(2, 0.4, (n, 4)).astype(float))
+    base = _offset_baseline([(np.arange(n), counts)], s, strata, 3, 4, dispersion=alpha, shrink=False)
+    s1, s2 = np.bincount(strata, s), np.bincount(strata, s * s)
+    sy = np.vstack([np.asarray(counts[strata == b].sum(0)).ravel() for b in range(3)])
+    np.testing.assert_allclose(base.mean, _baseline_mean(sy, s1))
+    # d ln mean[b] / d Y[b'] by central differences, gene by gene, at the fitted totals
+    fitted = s1[:, None] * base.mean
+    jac = np.zeros((4, 3, 3))
+    for b in range(3):
+        step = np.zeros_like(fitted)
+        step[b] = 1e-4 * fitted[b]
+        diff = np.log(_baseline_mean(fitted + step, s1)) - np.log(_baseline_mean(fitted - step, s1))
+        jac[:, :, b] = (diff / (2 * step[b])).T
+    v = s1[:, None] * base.mean + alpha * s2[:, None] * base.mean ** 2
+    # a perturbation whose cells are in strata 0 and 2 only: stratum 1 still enters through the pooled mean
+    codes = np.array([0, 2, 2, 0])
+    sums = rng.uniform(1, 5, (2, 4))  # its information by stratum (0, 2)
+    q = np.zeros((4, 3))
+    q[:, [0, 2]] = sums.T
+    expected = np.einsum("gb,gbc,cg,gdc,gd->g", q, jac, v, jac, q)
+    variance = _StrataVariance(base, codes)
+    cols = np.arange(4)
+    np.testing.assert_allclose(variance.form(sums, sums, cols), expected, rtol=1e-6)
+    other = rng.uniform(1, 5, (2, 4))
+    np.testing.assert_allclose(variance.form(sums, other, cols), variance.form(other, sums, cols))
+    # the clusters' forms in one pass, from (cluster, unit) pair sums
+    pairs, pair_unit, pair_group = rng.uniform(1, 5, (3, 4)), np.array([0, 1, 0]), np.array([0, 0, 1])
+    by_cluster = [np.zeros((2, 4)) for _ in range(2)]
+    for row, unit, group in zip(pairs, pair_unit, pair_group):
+        by_cluster[group][unit] += row
+    np.testing.assert_allclose(variance.grouped_form(pairs, pair_unit, pair_group, 2, cols),
+                               sum(variance.form(a, a, cols) for a in by_cluster))
+
+
+def test_the_covariate_baseline_information_is_the_glm_covariance():
+    sm = pytest.importorskip("statsmodels.api")
+    rng = np.random.default_rng(6)
+    n, alpha = 400, 0.2
+    design = np.column_stack([np.ones(n), rng.integers(0, 2, n), rng.normal(0, 0.5, n)])
+    s = np.exp(rng.normal(0, 0.3, n))
+    mu = s[:, None] * np.exp(design @ np.array([[1.5, 2.0], [0.4, -0.3], [0.6, 0.2]]))
+    counts = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * mu)).astype(float)
+    base = _design_baseline(sp.csc_matrix(counts), s, design, dispersion=alpha, shrink=False, min_mu=1e-8,
+                            block_genes=1)
+    for g in range(2):
+        fit = sm.GLM(counts[:, g], design, family=sm.families.NegativeBinomial(alpha=alpha), offset=np.log(s)).fit(
+            tol=1e-12)
+        np.testing.assert_allclose(base.coef[g], fit.params, rtol=1e-5)
+        np.testing.assert_allclose(np.linalg.inv(base.information[g]), fit.cov_params(), rtol=1e-4)
+    variance = _DesignVariance(base, design[:5])
+    cols = np.arange(2)
+    xbar = rng.normal(0, 1, (3, 2))
+    expected = [xbar[:, g] @ np.linalg.inv(base.information[g]) @ xbar[:, g] for g in range(2)]
+    np.testing.assert_allclose(variance.form(xbar, xbar, cols), expected, rtol=1e-10)
+    pairs, pair_unit, pair_group = rng.normal(0, 1, (4, 2)), np.array([0, 2, 1, 2]), np.array([0, 0, 1, 1])
+    by_cluster = [np.zeros((3, 2)) for _ in range(2)]
+    for row, unit, group in zip(pairs, pair_unit, pair_group):
+        by_cluster[group][unit] += row
+    np.testing.assert_allclose(variance.grouped_form(pairs, pair_unit, pair_group, 2, cols),
+                               sum(variance.form(a, a, cols) for a in by_cluster), rtol=1e-10)
