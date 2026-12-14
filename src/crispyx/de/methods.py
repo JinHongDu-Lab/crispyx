@@ -2826,6 +2826,7 @@ class _DesignBaseline:
 def _design_baseline(
     control_counts: sp.csc_matrix, size_factors: np.ndarray, design: np.ndarray,
     *, dispersion: "float | np.ndarray | None", shrink: bool, min_mu: float, block_genes: int, threads: int,
+    spare_bytes: float,
 ) -> _DesignBaseline:
     """The controls' GLM on ``design`` (intercept first), with DESeq2's
     dispersion steps on the controls alone unless ``dispersion`` is given
@@ -2835,9 +2836,12 @@ def _design_baseline(
     coefficients' information ``X0' W0 X0`` takes the weights
     ``mu / (1 + alpha mu)`` from the fitted means alone (held at ``min_mu``
     as the baseline holds them), so it needs no pass over the counts. It is
-    formed in one genes x cells array, as many genes at a time as fill 256 MB
-    (at most ``block_genes``, and fewer when the design's columns would make
-    the sums' two arrays pass 256 MB): one product gives the linear predictors, up
+    formed in waves, each held in one genes x cells array: as many genes as
+    fill 256 MB, at most ``block_genes``, and fewer when the design's columns
+    would make the sums' two arrays pass 256 MB. Both 256 MB, and
+    :func:`gram_batched`'s 64 MB buffer, shrink to a quarter of
+    ``spare_bytes`` (what the budget leaves beside the information) when
+    that is less. In each wave one product gives the linear predictors, up
     to eight of ``threads`` threads turn rows of them into weights in place
     (each value alike on any split, so the result does not depend on
     ``threads``), and one :func:`gram_batched` call sums them. BLAS is called
@@ -2850,7 +2854,9 @@ def _design_baseline(
     coef = np.where(fit.coef_converged[:, None], fit.coef, np.nan)
     n_genes, k = coef.shape
     information = np.empty((n_genes, k, k))
-    step = max(1, min(block_genes, int(256e6 // (8 * design.shape[0])), int(256e6 // (16 * k * k))))
+    share = min(256e6, spare_bytes / 4)
+    step = max(1, min(block_genes, int(share // (8 * design.shape[0])), int(share // (16 * k * k))))
+    buffer_mb = min(64.0, spare_bytes / 4e6)
     workers = max(1, min(threads, 8))
 
     def to_weights(rows: np.ndarray, alpha: np.ndarray) -> None:
@@ -2872,7 +2878,7 @@ def _design_baseline(
             alpha = fit.dispersion[cols]
             rows = [slice(a, b) for a, b in zip(bounds[:-1], bounds[1:])]
             list(pool.map(to_weights, [weights[r] for r in rows], [alpha[r] for r in rows]))
-            information[cols] = gram_batched(design, weights.T)
+            information[cols] = gram_batched(design, weights.T, target_mb=buffer_mb)
             del weights
     return _DesignBaseline(
         coef=coef, information=information, dispersion=fit.dispersion, dispersion_raw=fit.genewise_dispersion,
@@ -3641,6 +3647,7 @@ def nb_offset_test(
         baseline = _design_baseline(
             control_counts, size_factors[control_rows], design_all[control_rows], dispersion=dispersion,
             shrink=shrink_dispersion, min_mu=min_mu, block_genes=block_genes, threads=max(1, _resolve_n_jobs(n_jobs)),
+            spare_bytes=budget - information_bytes,
         )
         del control_counts
         has_baseline_cell = ~unsupported_cell
