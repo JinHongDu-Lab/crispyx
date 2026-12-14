@@ -743,7 +743,7 @@ def test_the_covariate_baseline_information_is_the_glm_covariance():
     "n, k, n_genes, blocks",
     [(300, 4, 7, (2, 5, 7)),
      (12_000, 30, 7, (2, 7)),  # over two of gram_batched's 64 MB chunks
-     (300, 4, 600, (600, 150))],  # four products of 150 genes, eight of 38
+     (300, 4, 600, (600, 150))],  # one product of 600 genes, four of 150
 )
 def test_the_covariate_baseline_information_does_not_depend_on_the_threads(n, k, n_genes, blocks):
     """The products' shapes follow from block_genes alone (BLAS sums a
