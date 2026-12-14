@@ -788,6 +788,28 @@ def test_the_covariate_baseline_information_fits_what_the_budget_leaves(monkeypa
     np.testing.assert_allclose(tight.information, roomy.information, rtol=1e-12)
 
 
+
+def test_nb_offset_test_leaves_the_covariate_information_what_it_does_not_hold(tmp_path, monkeypatch):
+    """nb_offset_test gives the information's waves the budget less what is
+    held beside them: the information, the controls' counts and designs."""
+    _units(tmp_path / "s.h5ad", n_ctrl=300, n_pert=4, n_genes=30)
+    budget, seen = 1e6, {}
+    baseline = cxm_de_methods._design_baseline
+
+    def spy(counts, s, design, **kw):
+        seen.update(spare=kw["spare_bytes"], design=design.nbytes,
+                    counts=counts.data.nbytes + counts.indices.nbytes + counts.indptr.nbytes)
+        out = baseline(counts, s, design, **kw)
+        seen["information"] = out.information.nbytes
+        return out
+
+    monkeypatch.setattr(cxm_de_methods, "_design_baseline", spy)
+    monkeypatch.setattr(cxm_de_methods, "_resolve_memory_limit_bytes", lambda *args, **kw: budget)
+    _run(tmp_path / "s.h5ad", tmp_path / "out.h5ad", n_jobs=1, covariates=["stratum", "logn"], dispersion=0.2,
+         min_mu=0.5, **NO_FILTERS)
+    held = seen["information"] + seen["counts"] + 2 * seen["design"]
+    assert 0.05 * budget < seen["spare"] <= budget - held
+
 @pytest.mark.parametrize("design", ["strata", "covariates"])
 def test_the_final_pass_by_gene_blocks_gives_the_one_block_result(tmp_path, monkeypatch, design):
     """A budget of 30 kB leaves the final pass a gene or two at a time; on
