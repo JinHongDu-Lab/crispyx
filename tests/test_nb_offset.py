@@ -746,9 +746,9 @@ def test_the_covariate_baseline_information_is_the_glm_covariance():
      (300, 4, 600, (600, 150))],  # one product of 600 genes, four of 150
 )
 def test_the_covariate_baseline_information_does_not_depend_on_the_threads(n, k, n_genes, blocks):
-    """The products' shapes follow from block_genes alone (BLAS sums a
-    product of another shape in another order), and the threads form the
-    weights one value at a time."""
+    """The products' shapes follow from block_genes and the design's shape,
+    never the threads (BLAS sums a product of another shape in another
+    order), and the threads form the weights one value at a time."""
     rng = np.random.default_rng(7)
     design = np.column_stack([np.ones(n), rng.normal(0, 0.5, (n, k - 1))])
     s = np.exp(rng.normal(0, 0.3, n))
