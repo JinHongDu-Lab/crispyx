@@ -817,6 +817,30 @@ def test_nb_offset_test_leaves_the_covariate_information_what_it_does_not_hold(t
          min_mu=0.5, **NO_FILTERS)
     assert seen["spare"] == 0.05 * budget
 
+
+def test_nb_offset_test_fits_the_covariate_controls_within_what_their_inputs_leave(tmp_path, monkeypatch):
+    """The controls' fit takes gene blocks of eight dense controls x genes
+    arrays within half of the budget less the counts and designs it holds:
+    100 genes where the budget is those inputs and 100 genes' arrays twice."""
+    _units(tmp_path / "s.h5ad", n_ctrl=300, n_pert=4, n_genes=400)
+    seen = {}
+    baseline = cxm_de_methods._design_baseline
+
+    def spy(counts, s, design, **kw):
+        seen.update(block_genes=kw["block_genes"], n_ctrl=design.shape[0], design=design.nbytes,
+                    counts=counts.data.nbytes + counts.indices.nbytes + counts.indptr.nbytes)
+        return baseline(counts, s, design, **kw)
+
+    monkeypatch.setattr(cxm_de_methods, "_design_baseline", spy)
+    kwargs = dict(covariates=["stratum", "logn"], dispersion=0.2, min_mu=0.5, n_jobs=1, **NO_FILTERS)
+    _run(tmp_path / "s.h5ad", tmp_path / "out.h5ad", **kwargs)
+    one_gene = seen["n_ctrl"] * 8 * 8
+    budget = seen["counts"] + 2 * seen["design"] + 2 * 100 * one_gene
+    assert budget * 0.5 / one_gene > 110  # the whole budget would give the fit more genes
+    monkeypatch.setattr(cxm_de_methods, "_resolve_memory_limit_bytes", lambda *args, **kw: budget)
+    _run(tmp_path / "s.h5ad", tmp_path / "out.h5ad", **kwargs)
+    assert 64 <= seen["block_genes"] <= 100
+
 @pytest.mark.parametrize("design", ["strata", "covariates"])
 def test_the_final_pass_by_gene_blocks_gives_the_one_block_result(tmp_path, monkeypatch, design):
     """A budget of 30 kB leaves the final pass a gene or two at a time; on
