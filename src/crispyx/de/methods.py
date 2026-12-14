@@ -2883,6 +2883,11 @@ class _StrataVariance:
         self.n_units = self._strata.size
         self._cols = None
 
+    def floats_per_gene(self, n_pairs: int, n_groups: int) -> int:
+        """The dense floats the final pass holds per gene: the pair sums and
+        their products, the unit sums and this form's pieces, the clusters'."""
+        return 3 * n_pairs + 6 * self.n_units + 6 * n_groups
+
     def unit_rows(self, cells: "slice | np.ndarray") -> sp.csr_matrix:
         units = self._units[cells]
         return sp.csr_matrix((np.ones(units.size), units, np.arange(units.size + 1)), shape=(units.size, self.n_units))
@@ -2928,6 +2933,13 @@ class _DesignVariance:
         self.n_units = design_rows.shape[1]
         self._cols = None
 
+    def floats_per_gene(self, n_pairs: int, n_groups: int) -> int:
+        """The dense floats the final pass holds per gene: the pair sums, the
+        unit sums, the information gathered for the genes, the clusters'
+        sums by column and their solve."""
+        k = self.n_units
+        return 2 * n_pairs + 4 * k + k * k + 2 * k * n_groups + 6 * n_groups
+
     def unit_rows(self, cells: "slice | np.ndarray") -> sp.csr_matrix:
         return sp.csr_matrix(self._design[cells])
 
@@ -2950,7 +2962,7 @@ class _DesignVariance:
 def _fit_offset_group(
     y: sp.csr_matrix, base_of: "Callable[[slice, np.ndarray], np.ndarray]", alpha: np.ndarray, genes: np.ndarray,
     variance: "_StrataVariance | _DesignVariance", *, min_mu: float, max_iter: int, tol: float, block_cells: int,
-    clusters: np.ndarray | None = None,
+    block_bytes: float, clusters: np.ndarray | None = None,
 ) -> dict:
     """One perturbation's cells against a baseline: for each gene the
     one-parameter NB fit of ``y_i ~ NB(base_i exp(beta), alpha_g)`` by Fisher
@@ -2983,7 +2995,11 @@ def _fit_offset_group(
     units. Expanded, ``sum_c form(a_c, a_c) = sum_c form(A_c, A_c) - 2 form(B,
     A) / I + form(A, A) sum_c I_c^2 / I^2`` with ``B = sum_c I_c A_c``; the
     ``A_c`` are summed by (cluster, unit) pair, as many as the pairs the
-    cells hold (guides x lanes, or the donors), never clusters x units."""
+    cells hold (guides x lanes, or the donors), never clusters x units, and
+    this final pass runs over blocks of genes, as many at a time as keep
+    its arrays (``variance.floats_per_gene`` of them per gene) within
+    ``block_bytes``: one block, unless the pairs or the design's columns
+    are many."""
     n_cells, n_genes = y.shape
     blocks = [slice(start, min(start + block_cells, n_cells)) for start in range(0, n_cells, block_cells)]
     genes = np.asarray(genes, dtype=np.intp)
@@ -3035,45 +3051,51 @@ def _fit_offset_group(
     pair_keys, pair_of = np.unique(keys, return_inverse=True)
     pair_group, pair_unit = np.divmod(pair_keys, variance.n_units)
     rows = sp.csr_matrix((rows.data, pair_of, rows.indptr), shape=(n_cells, pair_keys.size))
-    info, pairs = np.zeros(len(genes)), np.zeros((pair_keys.size, len(genes)))
-    if clusters is not None:
-        score_c, info_c = np.zeros((n_groups, len(genes))), np.zeros((n_groups, len(genes)))
-    for sl in blocks:
-        mu = base_of(sl, genes) * np.exp(beta)
-        w = 1.0 / (1.0 + alpha[genes] * mu)
-        mu_w = mu * w
-        info += mu_w.sum(axis=0)
-        pairs += rows[sl].T @ mu_w
-        if clusters is not None:
-            onehot = group_indicator(clusters[sl], n_groups)
-            score_c += np.asarray((onehot @ y[sl].multiply(w)).todense()) - onehot @ mu_w
-            info_c += onehot @ mu_w
-    units = group_indicator(pair_unit, variance.n_units) @ pairs
-    with np.errstate(divide="ignore", invalid="ignore"):
-        baseline_quad = variance.form(units, units, genes)
-        se = np.where(info > 0, np.sqrt(1.0 / info + baseline_quad / info ** 2), np.nan)
+    by_unit = group_indicator(pair_unit, variance.n_units)
     out = {key: np.full(n_genes, np.nan) for key in ("lfc", "se", "intercept")}
+    if clusters is not None:
+        out.update({key: np.full(n_genes, np.nan) for key in ("cluster_excess", "cluster_b", "cluster_w2")})
+        out["informative"] = np.zeros(n_genes, dtype=bool)
+    step = max(1, int(block_bytes // (8 * variance.floats_per_gene(pair_keys.size, n_groups))))
+    for start in range(0, len(genes), step):
+        part = slice(start, start + step)
+        cols, beta_part = genes[part], beta[part]
+        y_part = y if step >= len(genes) else y[:, part]
+        info, pairs = np.zeros(cols.size), np.zeros((pair_keys.size, cols.size))
+        if clusters is not None:
+            score_c, info_c = np.zeros((n_groups, cols.size)), np.zeros((n_groups, cols.size))
+        for sl in blocks:
+            mu = base_of(sl, cols) * np.exp(beta_part)
+            w = 1.0 / (1.0 + alpha[cols] * mu)
+            mu_w = mu * w
+            info += mu_w.sum(axis=0)
+            pairs += rows[sl].T @ mu_w
+            if clusters is not None:
+                onehot = group_indicator(clusters[sl], n_groups)
+                score_c += np.asarray((onehot @ y_part[sl].multiply(w)).todense()) - onehot @ mu_w
+                info_c += onehot @ mu_w
+        units = by_unit @ pairs
+        with np.errstate(divide="ignore", invalid="ignore"):
+            baseline_quad = variance.form(units, units, cols)
+            out["se"][cols] = np.where(info > 0, np.sqrt(1.0 / info + baseline_quad / info ** 2), np.nan)
+        if clusters is None:
+            continue
+        own = variance.grouped_form(pairs, pair_unit, pair_group, n_groups, cols)
+        weighted = by_unit @ (info_c[pair_group] * pairs)  # B
+        with np.errstate(divide="ignore", invalid="ignore"):
+            sq = (info_c ** 2).sum(axis=0)
+            baseline_part = own - 2.0 * variance.form(weighted, units, cols) / info + sq / info ** 2 * baseline_quad
+            out["cluster_excess"][cols] = (score_c ** 2).sum(axis=0) - (info - sq / info) - baseline_part
+            b = sq - 2.0 * (info_c ** 3).sum(axis=0) / info + sq ** 2 / info ** 2
+            out["cluster_b"][cols] = b
+            out["cluster_w2"][cols] = sq / info ** 2
+        interior = converged[part] & (beta_part > lo[part] + 1e-8) & (beta_part < ETA_MAX)
+        out["informative"][cols] = ((info_c > 0).sum(axis=0) >= 2) & interior & (b > 0)
     out["converged"] = np.zeros(n_genes, dtype=bool)
     out["lfc"][genes] = beta
-    out["se"][genes] = se
     out["intercept"][genes] = np.log(bsum / n_cells)
     out["converged"][genes] = converged
     out["n_fit"] = int(genes.size)
-    if clusters is not None:
-        own = variance.grouped_form(pairs, pair_unit, pair_group, n_groups, genes)
-        weighted = group_indicator(pair_unit, variance.n_units) @ (info_c[pair_group] * pairs)  # B
-        with np.errstate(divide="ignore", invalid="ignore"):
-            sq = (info_c ** 2).sum(axis=0)
-            baseline_part = own - 2.0 * variance.form(weighted, units, genes) / info + sq / info ** 2 * baseline_quad
-            excess = (score_c ** 2).sum(axis=0) - (info - sq / info) - baseline_part
-            b = sq - 2.0 * (info_c ** 3).sum(axis=0) / info + sq ** 2 / info ** 2
-            w2 = sq / info ** 2
-        interior = converged & (beta > lo + 1e-8) & (beta < ETA_MAX)
-        for key, value in (("cluster_excess", excess), ("cluster_b", b), ("cluster_w2", w2)):
-            out[key] = np.full(n_genes, np.nan)
-            out[key][genes] = value
-        out["informative"] = np.zeros(n_genes, dtype=bool)
-        out["informative"][genes] = ((info_c > 0).sum(axis=0) >= 2) & interior & (b > 0)
     return out
 
 
@@ -3576,6 +3598,12 @@ def nb_offset_test(
             shrink=shrink_dispersion, min_mu=min_mu, block_genes=block_genes,
         )
         del control_counts
+        if baseline.information.nbytes > budget / 2:
+            _messages.warn(
+                name, f"the controls' coefficient information, held for the run, takes "
+                f"{baseline.information.nbytes / 1e9:.1f} GB ({n_genes} genes x {design_all.shape[1]}^2 design "
+                f"columns), over half the memory budget; with one categorical covariate, strata= needs none.",
+            )
         has_baseline_cell = ~unsupported_cell
         no_baseline = "some covariate levels have no control cell"
     drop_file_cache(path)
@@ -3590,10 +3618,15 @@ def nb_offset_test(
     group_rows = _group_rows(labels, candidates)
     # A fit holds a block of cells dense in about five cells x genes arrays
     # (baseline, mean, weight, their products), and every thread fits at
-    # once: the threads' blocks together take a tenth of the budget, so
-    # they fit beside the baseline.
+    # once: the threads' blocks together take a tenth of the budget left
+    # beside the covariate baseline's information, held for the run, so
+    # they fit beside the baseline; so do the final passes' arrays, a gene
+    # block at a time within block_bytes.
     n_threads = max(1, _resolve_n_jobs(n_jobs))
-    block_cells = int(max(16, min(65536, budget * 0.1 / (n_threads * n_genes * 8 * 5))))
+    held = 0 if design_all is None else baseline.information.nbytes
+    free = max(budget - held, 0.1 * budget)
+    block_cells = int(max(16, min(65536, free * 0.1 / (n_threads * n_genes * 8 * 5))))
+    block_bytes = free * 0.1 / n_threads
 
     n_groups = len(candidates)
     shape = (n_groups, n_genes)
@@ -3706,7 +3739,7 @@ def nb_offset_test(
         clusters = None if cluster_codes is None else np.unique(cluster_codes[rows], return_inverse=True)[1]
         result = _fit_offset_group(
             y, base_of, baseline.dispersion, np.flatnonzero(valid), variance, min_mu=min_mu, max_iter=max_iter,
-            tol=tol, block_cells=block_cells, clusters=clusters,
+            tol=tol, block_cells=block_cells, block_bytes=block_bytes, clusters=clusters,
         )
         tested = np.isfinite(result["lfc"]) & np.isfinite(result["se"]) & (result["se"] > 0)
         lfc = np.where(tested, result["lfc"], np.nan)
