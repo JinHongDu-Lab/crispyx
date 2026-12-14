@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+import shutil
+
 import anndata as ad
 import numpy as np
 import pandas as pd
@@ -82,9 +85,15 @@ def _checked(path, **kwargs):
     return ad.read_h5ad(path), [message for message in own if "7,000" not in message]
 
 
-def test_a_split_by_copy_number_is_checked_against_the_reference_groups(tmp_path):
-    path, obs = _cell_types(tmp_path, {"s1": True})
-    stored, warned = _checked(path)
+@pytest.fixture(scope="module")
+def checked_split(tmp_path_factory):
+    """:func:`_checked` on the cell types with a tumour in one sample."""
+    path, obs = _cell_types(tmp_path_factory.mktemp("split"), {"s1": True})
+    return (*_checked(path), obs)
+
+
+def test_a_split_by_copy_number_is_checked_against_the_reference_groups(checked_split):
+    stored, warned, obs = checked_split
     assert warned == []
     calls = stored.obs["copykat_pred"].to_numpy()
     assert (calls == np.where(obs["type"] == "other", "aneuploid", "diploid")).all()
@@ -95,25 +104,20 @@ def test_a_split_by_copy_number_is_checked_against_the_reference_groups(tmp_path
     assert uns["cutoff"] == groups["genome_share"].max()
 
 
-def test_a_split_without_copy_number_change_calls_every_cell_diploid(tmp_path):
-    path, _ = _cell_types(tmp_path, {"s1": False})
-    stored, warned = _checked(path)
-    assert (stored.obs["copykat_pred"] == "diploid").all()
-    clusters = stored.uns["copykat"]["clusters"].iloc[0]
-    assert not clusters["aneuploid_found"] and clusters["genome_share"] <= stored.uns["copykat"]["cutoff"]
-    assert clusters["aneuploid"] > 0  # the split was made, and found to be no copy-number change
-    assert len(warned) == 1 and "all cells (0." in warned[0] and "every cell of these batches is called diploid" in warned[0]
-
-
 def test_each_batch_gets_its_own_verdict_against_the_pooled_groups(tmp_path):
+    """s2 has no copy-number change: its split is made, found to be none, and
+    every cell of it called diploid."""
     path, obs = _cell_types(tmp_path, {"s1": True, "s2": False})
     stored, warned = _checked(path, batch_key="sample")
     calls, sample = stored.obs["copykat_pred"].to_numpy(), obs["sample"].to_numpy()
     assert (calls[sample == "s1"] == np.where(obs["type"][sample == "s1"] == "other", "aneuploid", "diploid")).all()
     assert (calls[sample == "s2"] == "diploid").all()
-    clusters = stored.uns["copykat"]["clusters"].set_index("batch")["aneuploid_found"]
-    assert clusters.to_dict() == {"s1": True, "s2": False}
+    table = stored.uns["copykat"]["clusters"].set_index("batch")
+    assert table["aneuploid_found"].to_dict() == {"s1": True, "s2": False}
+    assert table.loc["s2", "genome_share"] <= stored.uns["copykat"]["cutoff"]
+    assert table.loc["s2", "aneuploid"] > 0  # the split was made, and found to be no copy-number change
     assert len(warned) == 1 and warned[0].startswith("tl.copykat: s2 (0.")
+    assert "every cell of these batches is called diploid" in warned[0]
     assert stored.uns["copykat"]["reference_groups"]["batch"].value_counts().to_dict() == {"s1": 9, "s2": 9}
 
 
@@ -128,7 +132,7 @@ def test_an_aneuploid_cluster_smaller_than_the_reference_groups_is_not_confirmed
     assert len(warned) == 1 and "smaller than min_group_cells=100" in warned[0] and "all cells (" in warned[0]
 
 
-def test_a_high_cut_off_names_the_reference_group_setting_it(tmp_path):
+def test_a_high_cut_off_names_the_reference_group_setting_it(tmp_path, checked_split):
     path, _ = _cell_types(tmp_path, {"s1": True}, odd_reference=True)
     stored, warned = _checked(path)
     cutoff = stored.uns["copykat"]["cutoff"]
@@ -138,43 +142,83 @@ def test_a_high_cut_off_names_the_reference_group_setting_it(tmp_path):
     assert len(high) == 1 and "reference group 'n1' (100 cells)" in high[0]
     assert f"over {cutoff:.0%} of the genome" in high[0]
     # The usual reference stays below it, with no such warning.
-    path, _ = _cell_types(tmp_path, {"s1": True})
-    stored, warned = _checked(path)
+    stored, warned, _ = checked_split
     assert stored.uns["copykat"]["cutoff"] <= 0.25 and not any("cut-off is" in w for w in warned)
 
 
-def test_too_few_reference_groups_leave_the_split_unchecked(tmp_path):
-    path, _, _ = _tumour(tmp_path)
+@pytest.fixture(scope="module")
+def tumour(tmp_path_factory):
+    """:func:`_tumour`, written once and read-only: a test that runs copykat on
+    it, or changes it, works on its own copy (:func:`_copy`)."""
+    path, obs, var = _tumour(tmp_path_factory.mktemp("tumour"))
+    path.chmod(0o444)
+    return path, obs, var
+
+
+def _copy(tumour, directory):
+    path = directory / "tumour.h5ad"
+    shutil.copyfile(tumour[0], path)
+    return path
+
+
+def _run_warned(path, **kwargs):
+    """copykat on ``path``; the file read back and the messages of the warnings."""
+    kwargs = {"reference_key": "known", "reference_cat": "normal", "min_reference_cells": 50, "verbose": False, **kwargs}
+    with pytest.warns(UserWarning) as record:  # the reference here is one cell type: the split goes unchecked
+        cx.tl.copykat(path, **kwargs)
+    messages = [str(w.message) for w in record]
+    assert any("CopyKAT asks for 7,000" in m for m in messages)
+    return ad.read_h5ad(path), messages
+
+
+def _run(path, **kwargs):
+    return _run_warned(path, **kwargs)[0]
+
+
+@pytest.fixture(scope="module")
+def plain(tumour, tmp_path_factory):
+    """:func:`_run_warned` on the tumour without groups."""
+    return _run_warned(_copy(tumour, tmp_path_factory.mktemp("plain")))
+
+
+@pytest.fixture(scope="module")
+def by_kind(tumour, tmp_path_factory):
+    """:func:`_run_warned` on the tumour grouped by kind, and its file."""
+    path = _copy(tumour, tmp_path_factory.mktemp("by_kind"))
+    return (*_run_warned(path, groupby="kind"), path)
+
+
+# Every placed gene kept, so that a sample alone keeps the same ones.
+_BATCHED = {"batch_key": "sample", "groupby": "kind", "chunk_size": 90, "low_dr": 0, "up_dr": 0}
+
+
+@pytest.fixture(scope="module")
+def batched(tumour, tmp_path_factory):
+    """:func:`_run` on the tumour by sample and kind, in chunks of 90 cells."""
+    return _run(_copy(tumour, tmp_path_factory.mktemp("batched")), **_BATCHED)
+
+
+def test_too_few_reference_groups_leave_the_split_unchecked(tumour, plain, by_kind, tmp_path):
     # The reference cells are one group, with no other reference cells beside it.
-    with pytest.warns(UserWarning, match=r"0 group\(s\) of at least min_group_cells=100 reference cells, fewer than "
-                                         r"the 9 needed .* without checking"):
-        cx.tl.copykat(path, reference_key="known", reference_cat="normal", groupby="kind", min_reference_cells=50,
-                      verbose=False)
+    assert any(re.search(r"0 group\(s\) of at least min_group_cells=100 reference cells, fewer than "
+                         r"the 9 needed .* without checking", m) for m in by_kind[1])
     # Three groups of about 70 reference cells, beside about 140 others: eligible at min_group_cells=50, still too few.
+    path = _copy(tumour, tmp_path)
     cx.write_obs(path, cx.load_obs(path).assign(kind=lambda o: np.where(
         o["kind"] == "normal", "normal" + pd.Series(np.arange(len(o)) % 3, index=o.index).astype(str), o["kind"])))
     with pytest.warns(UserWarning, match=r"3 group\(s\) of at least min_group_cells=50 .* fewer than the 9"):
         cx.tl.copykat(path, reference_key="known", reference_cat="normal", groupby="kind", min_reference_cells=50,
                       min_group_cells=50, verbose=False)
-    with pytest.warns(UserWarning, match=r"0 group\(s\) .* \(no groupby\), fewer than the 9"):
-        cx.tl.copykat(path, reference_key="known", reference_cat="normal", min_reference_cells=50, verbose=False)
-
-
-def _run(path, **kwargs):
-    kwargs = {"reference_key": "known", "reference_cat": "normal", "min_reference_cells": 50, "verbose": False, **kwargs}
-    with pytest.warns(UserWarning) as record:  # the reference here is one cell type: the split goes unchecked
-        cx.tl.copykat(path, **kwargs)
-    assert any("CopyKAT asks for 7,000" in str(w.message) for w in record)
-    return ad.read_h5ad(path)
+    assert any(re.search(r"0 group\(s\) .* \(no groupby\), fewer than the 9", m) for m in plain[1])
 
 
 def test_smoothing_is_the_local_level_smoother():
     """The banded solve gives the smoothed state of a random walk observed
     with noise, as statsmodels' Kalman smoother does."""
-    sm = pytest.importorskip("statsmodels.api")
+    structural = pytest.importorskip("statsmodels.tsa.statespace.structural")
     rng = np.random.default_rng(0)
     y = np.cumsum(rng.normal(0, 0.1, 120)) + rng.normal(0, 1, 120)
-    model = sm.tsa.UnobservedComponents(y, "local level")
+    model = structural.UnobservedComponents(y, "local level")
     expected = model.smooth([1.0, 0.01]).smoothed_state[0]  # irregular and level variances
     got = cnv._dlm_smooth(y[None, :], [0, 120], 0.01)[0]
     np.testing.assert_allclose(got, expected, atol=1e-4)
@@ -209,9 +253,9 @@ def test_windows_are_blocks_of_genes():
     assert cnv._gene_blocks(var, 100)[3]["genes"].tolist() == [3, 7]  # fewer genes than a window: one block
 
 
-def test_aneuploid_cells_and_their_segments(tmp_path):
-    path, obs, _ = _tumour(tmp_path)
-    stored = _run(path, groupby="kind")
+def test_aneuploid_cells_and_their_segments(tumour, by_kind):
+    obs = tumour[1]
+    stored, _, path = by_kind
     calls = stored.obs["copykat_pred"]
     assert calls.cat.categories.tolist() == ["aneuploid", "diploid", "not defined"]
     assert (calls[obs["kind"] == "normal"] == "diploid").all() and (calls[obs["kind"] != "normal"] == "aneuploid").all()
@@ -239,30 +283,37 @@ def test_aneuploid_cells_and_their_segments(tmp_path):
     np.testing.assert_allclose(values @ windows["genes"].to_numpy(), 0, atol=1e-2)
 
 
-def test_one_excluded_gene_as_a_string(tmp_path):
-    path, _, _ = _tumour(tmp_path)
-    assert _run(path, exclude_genes="g0").uns["copykat"]["windows"]["first_gene"].iloc[0] != "g0"
-    assert _run(path).uns["copykat"]["windows"]["first_gene"].iloc[0] == "g0"
+def test_one_excluded_gene_as_a_string(tumour, plain, tmp_path):
+    assert _run(_copy(tumour, tmp_path), exclude_genes="g0").uns["copykat"]["windows"]["first_gene"].iloc[0] != "g0"
+    assert plain[0].uns["copykat"]["windows"]["first_gene"].iloc[0] == "g0"
 
 
-def test_cells_left_out_are_not_defined(tmp_path):
-    path, obs, var = _tumour(tmp_path)
+def test_cells_and_chromosomes_left_out(tumour, tmp_path):
+    """Cells left out are not defined; a chromosome with fewer genes than a
+    cell must detect there is left out, rather than every cell."""
+    path, _, var = tumour
     adata = ad.read_h5ad(path)
     X = adata.X.toarray()
     X[5, 30:] = 0                                           # fewer than min_genes genes
     X[9, (var["chromosome"] == "chr2").to_numpy()] = 0      # no gene on one chromosome
     adata.X = sp.csr_matrix(X)
+    chromosome = adata.var["chromosome"].astype(str).to_numpy()
+    chromosome[:3] = "chr7"
+    adata.var["chromosome"] = chromosome
+    path = tmp_path / "left_out.h5ad"
     adata.write_h5ad(path)
-    stored = _run(path)
+    stored, warned = _run_warned(path)
+    assert any("chr7 left out: fewer than n_gene_chr=5 genes" in m for m in warned)
+    assert "chr7" not in stored.uns["copykat"]["chr_pos"]
     assert stored.obs["copykat_pred"].iloc[[5, 9]].tolist() == ["not defined", "not defined"]
     assert not stored.obsm["X_copykat"][[5, 9]].any() and (stored.obs["copykat_pred"] == "not defined").sum() == 2
 
 
-def test_batches_are_run_apart_and_chunks_do_not_matter(tmp_path, monkeypatch):
-    path, obs, _ = _tumour(tmp_path)
-    # Every placed gene kept, so that a sample alone keeps the same ones.
+def test_batches_are_run_apart_and_chunks_do_not_matter(tumour, batched, tmp_path, monkeypatch):
+    obs = tumour[1]
+    path = _copy(tumour, tmp_path)
     genes = {"low_dr": 0, "up_dr": 0}
-    together = _run(path, batch_key="sample", groupby="kind", chunk_size=90, **genes)
+    together = batched
     assert sorted(together.uns["copykat"]["clusters"]["batch"]) == ["s1", "s2"]
     for sample in ("s1", "s2"):
         rows = (obs["sample"] == sample).to_numpy()
@@ -273,10 +324,10 @@ def test_batches_are_run_apart_and_chunks_do_not_matter(tmp_path, monkeypatch):
         assert (together.obs["copykat_pred"][rows].to_numpy() == expected.obs["copykat_pred"].to_numpy()).all()
     # Nor does the memory limit, which decides how many batches' reference cells are read at a time.
     monkeypatch.setattr(cnv, "_resolve_memory_limit_bytes", lambda *a: 1e12)
-    one_read = _run(path, batch_key="sample", groupby="kind", chunk_size=90, **genes)
+    one_read = _run(path, **_BATCHED)
     np.testing.assert_array_equal(one_read.obsm["X_copykat"], together.obsm["X_copykat"])
     monkeypatch.undo()
-    other = _run(path, batch_key="sample", groupby="kind", chunk_size=700, **genes)
+    other = _run(path, **{**_BATCHED, "chunk_size": 700})
     np.testing.assert_allclose(other.obsm["X_copykat"], together.obsm["X_copykat"], atol=1e-5)
     # More cells than Ward's method takes: the others join the nearer cluster.
     monkeypatch.setattr(cnv, "_WARD_CELLS", 120)
@@ -285,42 +336,32 @@ def test_batches_are_run_apart_and_chunks_do_not_matter(tmp_path, monkeypatch):
     assert (sampled.obs["copykat_pred"].to_numpy() == np.where(kind == "normal", "diploid", "aneuploid")).all()
 
 
-def test_groups_that_occur_and_cells_without_one(tmp_path):
+def test_groups_that_occur_and_cells_without_one(tumour, batched, tmp_path):
     """The consensus profiles are those of the batch and group pairs that
     occur; a cell without a group still gets its values and call."""
-    path, obs, _ = _tumour(tmp_path)
-    plain = _run(path, batch_key="sample", groupby="kind")
+    obs = tumour[1]
+    path = _copy(tumour, tmp_path)
+    plain = batched
+    by_own = {**_BATCHED, "groupby": "own"}
     # Each sample its own group labels: 6 pairs of 2 x 6, none shared.
     cx.write_obs(path, obs.assign(own=obs["sample"] + "_" + obs["kind"]))
-    own = _run(path, batch_key="sample", groupby="own")
+    own = _run(path, **by_own)
     np.testing.assert_array_equal(own.obsm["X_copykat"], plain.obsm["X_copykat"])
     unlabelled = obs.assign(own=(obs["sample"] + "_" + obs["kind"]).where(np.arange(len(obs)) % 5 > 0))
     cx.write_obs(path, unlabelled)
-    some = _run(path, batch_key="sample", groupby="own")
+    some = _run(path, **by_own)
     assert (some.obs["copykat_pred"] != "not defined").all()
     assert (some.obs["copykat_pred"].to_numpy() == plain.obs["copykat_pred"].to_numpy()).mean() > 0.99
     cx.write_obs(path, obs.assign(own=np.nan))  # no group at all: each batch as one
-    assert (_run(path, batch_key="sample", groupby="own").obs["copykat_pred"] != "not defined").all()
+    assert (_run(path, **by_own).obs["copykat_pred"] != "not defined").all()
 
 
-def test_a_chromosome_with_too_few_genes_is_left_out(tmp_path):
-    """Fewer genes than a cell must detect there would leave every cell out."""
-    path, _, var = _tumour(tmp_path)
-    var = var.copy()
-    var.loc[var.index[:3], "chromosome"] = "chr7"
-    cx.write_var(path, var)
-    with pytest.warns(UserWarning, match="chr7 left out: fewer than n_gene_chr=5 genes"):
-        cx.tl.copykat(path, reference_key="known", reference_cat="normal", min_reference_cells=50, verbose=False)
-    stored = ad.read_h5ad(path)
-    assert "chr7" not in stored.uns["copykat"]["chr_pos"] and (stored.obs["copykat_pred"] != "not defined").all()
-
-
-def test_arguments_and_memory_are_checked_before_the_passes(tmp_path, monkeypatch):
+def test_arguments_and_memory_are_checked_before_the_passes(tumour, plain, tmp_path, monkeypatch):
     """A wrong chunk_size before any read; a limit the result, or the result
     and the fewest cells of a chunk, do not fit in before the smoothing."""
-    path, _, _ = _tumour(tmp_path)
+    path = _copy(tumour, tmp_path)
     kwargs = {"reference_key": "known", "reference_cat": "normal", "min_reference_cells": 50, "verbose": False}
-    windows = len(_run(path).uns["copykat"]["windows"])
+    windows = len(plain[0].uns["copykat"]["windows"])
     monkeypatch.setattr(cnv, "_dlm_smooth", lambda *a: pytest.fail("the smoothing pass ran"))
     for limit, message in [
         (1_000, rf"the values of 700 cells on {windows} windows need 0.00 GB, more than the 0.00 GB available"),
@@ -335,8 +376,8 @@ def test_arguments_and_memory_are_checked_before_the_passes(tmp_path, monkeypatc
         cx.tl.copykat(path, chunk_size=-3, **kwargs)
 
 
-def test_copykat_errors(tmp_path):
-    path, _, var = _tumour(tmp_path)
+def test_copykat_errors(tumour, tmp_path):
+    path, var = _copy(tumour, tmp_path), tumour[2]
     kwargs = {"reference_key": "known", "reference_cat": "normal", "verbose": False}
     with pytest.raises(ValueError, match=r"obs\['known'\] has no \['nromal'\]"):
         cx.tl.copykat(path, reference_key="known", reference_cat=["normal", "nromal"], verbose=False)
