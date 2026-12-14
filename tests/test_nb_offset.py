@@ -720,7 +720,7 @@ def test_the_covariate_baseline_information_is_the_glm_covariance():
     mu = s[:, None] * np.exp(design @ np.array([[1.5, 2.0], [0.4, -0.3], [0.6, 0.2]]))
     counts = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * mu)).astype(float)
     base = _design_baseline(sp.csc_matrix(counts), s, design, dispersion=alpha, shrink=False, min_mu=1e-8,
-                            block_genes=2, threads=2)  # a gene per thread
+                            block_genes=2, threads=2)
     for g in range(2):
         fit = sm.GLM(counts[:, g], design, family=sm.families.NegativeBinomial(alpha=alpha), offset=np.log(s)).fit(
             tol=1e-12)
@@ -740,19 +740,21 @@ def test_the_covariate_baseline_information_is_the_glm_covariance():
 
 
 def test_the_covariate_baseline_information_does_not_depend_on_the_threads():
-    """Slices of one gene would take numpy's one-column products, which sum
-    in another order."""
+    """The slices follow from block_genes alone: BLAS sums a product of
+    another shape in another order."""
     rng = np.random.default_rng(7)
     n, n_genes = 300, 7
     design = np.column_stack([np.ones(n), rng.normal(0, 0.5, (n, 3))])
     s = np.exp(rng.normal(0, 0.3, n))
     mu = s[:, None] * np.exp(1.0 + design[:, 1:] @ rng.normal(0, 0.3, (3, n_genes)))
     counts = sp.csc_matrix(rng.negative_binomial(5, 5 / (5 + mu)).astype(float))
-    one = _design_baseline(counts, s, design, dispersion=0.2, shrink=False, min_mu=0.5, block_genes=n_genes, threads=1)
-    for block_genes, threads in [(n_genes, 3), (2, 2), (n_genes, 64)]:
-        got = _design_baseline(counts, s, design, dispersion=0.2, shrink=False, min_mu=0.5, block_genes=block_genes,
-                               threads=threads)
-        assert np.array_equal(got.information, one.information), (block_genes, threads)
+    for block_genes in (2, 5, n_genes):
+        one = _design_baseline(counts, s, design, dispersion=0.2, shrink=False, min_mu=0.5, block_genes=block_genes,
+                               threads=1)
+        for threads in (2, 3, 4, 8, 64):
+            got = _design_baseline(counts, s, design, dispersion=0.2, shrink=False, min_mu=0.5,
+                                   block_genes=block_genes, threads=threads)
+            assert np.array_equal(got.information, one.information), (block_genes, threads)
 
 
 @pytest.mark.parametrize("design", ["strata", "covariates"])
