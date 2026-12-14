@@ -89,6 +89,9 @@ class _KnownBaseline:
 
     n_units = 1
 
+    def floats_per_gene(self, n_pairs, n_groups):
+        return 1
+
     def __init__(self, n_cells):
         self._cells = np.arange(n_cells)
 
@@ -113,7 +116,8 @@ def test_cluster_scores_and_information_match_statsmodels():
     y = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * base * np.exp(0.4 + 0.3 * (clusters - 1.5))))
     fit = _fit_offset_group(
         sp.csr_matrix(y[:, None].astype(np.float64)), lambda sl, cols: base[sl, None], np.array([alpha]),
-        np.array([0]), _KnownBaseline(n), min_mu=1e-6, max_iter=100, tol=1e-12, block_cells=64, clusters=clusters,
+        np.array([0]), _KnownBaseline(n), min_mu=1e-6, max_iter=100, tol=1e-12, block_cells=64, block_bytes=1e9,
+        clusters=clusters,
     )
     model = sm.GLM(y, np.ones((n, 1)), family=sm.families.NegativeBinomial(alpha=alpha), offset=np.log(base))
     params = model.fit(tol=1e-12).params
