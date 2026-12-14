@@ -741,8 +741,8 @@ def test_the_covariate_baseline_information_is_the_glm_covariance():
 
 @pytest.mark.parametrize("design", ["strata", "covariates"])
 def test_the_final_pass_by_gene_blocks_gives_the_one_block_result(tmp_path, monkeypatch, design):
-    """A budget of 20 kB leaves the final pass a gene or two at a time; the
-    covariate baseline's information, over half of it, is warned about."""
+    """A budget of 30 kB leaves the final pass a gene or two at a time; on
+    20 kB the covariate baseline's information alone (19 kB) is refused."""
     if design == "strata":
         _screen(tmp_path / "s.h5ad", n_ctrl=300, n_pert=4, cells_per=40, n_genes=30)
         kwargs = dict(strata="stratum", cluster="stratum", dispersion=0.3)
@@ -750,14 +750,14 @@ def test_the_final_pass_by_gene_blocks_gives_the_one_block_result(tmp_path, monk
         _units(tmp_path / "s.h5ad", n_ctrl=300, n_pert=4, n_genes=30)
         kwargs = dict(covariates=["stratum", "logn"], cluster="stratum", dispersion=0.2, min_mu=0.5)
     whole = _run(tmp_path / "s.h5ad", tmp_path / "whole.h5ad", n_jobs=1, **kwargs, **NO_FILTERS)
-    monkeypatch.setattr(cxm_de_methods, "_resolve_memory_limit_bytes", lambda *args, **kw: 2e4)
-    if design == "covariates":
-        with pytest.warns(UserWarning, match="coefficient information"):
-            blocked = _run(tmp_path / "s.h5ad", tmp_path / "blocked.h5ad", n_jobs=1, **kwargs, **NO_FILTERS)
-    else:
-        blocked = _run(tmp_path / "s.h5ad", tmp_path / "blocked.h5ad", n_jobs=1, **kwargs, **NO_FILTERS)
+    monkeypatch.setattr(cxm_de_methods, "_resolve_memory_limit_bytes", lambda *args, **kw: 3e4)
+    blocked = _run(tmp_path / "s.h5ad", tmp_path / "blocked.h5ad", n_jobs=1, **kwargs, **NO_FILTERS)
     # the cell blocks shrink with the budget too, so sums may differ in their last bits
     np.testing.assert_allclose(blocked.X, whole.X, rtol=1e-10, equal_nan=True)
     for layer in whole.layers:
         np.testing.assert_allclose(blocked.layers[layer], whole.layers[layer], rtol=1e-10, equal_nan=True)
     np.testing.assert_allclose(blocked.var["cluster_variance"], whole.var["cluster_variance"], rtol=1e-10)
+    if design == "covariates":
+        monkeypatch.setattr(cxm_de_methods, "_resolve_memory_limit_bytes", lambda *args, **kw: 2e4)
+        with pytest.raises(MemoryError, match="coefficient information"):
+            _run(tmp_path / "s.h5ad", tmp_path / "refused.h5ad", n_jobs=1, **kwargs, **NO_FILTERS)
