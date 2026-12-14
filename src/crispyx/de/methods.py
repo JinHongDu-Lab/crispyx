@@ -2833,15 +2833,13 @@ def _design_baseline(
     fitted means are the baseline of any cell with the same covariates. The
     coefficients' information ``X0' W0 X0`` takes the weights
     ``mu / (1 + alpha mu)`` from the fitted means alone (held at ``min_mu``
-    as the baseline holds them), so it needs no pass over the counts; it is
-    formed in slices of an eighth of ``block_genes`` and at most 256 genes, on
-    up to eight of ``threads`` threads, each with an 8 MB
-    :func:`gram_batched` buffer, so together they hold no more than one
-    block's arrays and its default 64 MB buffer, and on a large budget
-    little beside the fit's own peak. The slices follow from ``block_genes``
-    alone, since BLAS's sums depend on a product's shape, and hold at least
-    two genes (but for a one-gene run), since numpy takes a one-column
-    product another way: the result does not depend on ``threads``."""
+    as the baseline holds them), so it needs no pass over the counts. It is
+    formed a quarter of ``block_genes`` at a time in one genes x cells array:
+    one product gives the linear predictors, ``threads`` threads turn rows of
+    them into weights in place (each value alike on any split, so the result
+    does not depend on ``threads``), and one :func:`gram_batched` call sums
+    them. BLAS is called from this thread alone, a few times a block: OpenBLAS
+    called from several threads at once costs much per call."""
     fit = fit_glm_deseq2(
         design, [control_counts], size_factors, 0, dispersion=dispersion, shrink=shrink, min_mu=min_mu,
         block_genes=block_genes,
@@ -2849,19 +2847,29 @@ def _design_baseline(
     coef = np.where(fit.coef_converged[:, None], fit.coef, np.nan)
     n_genes, k = coef.shape
     information = np.empty((n_genes, k, k))
+    step = max(1, -(-block_genes // 4))
+    workers = max(1, min(threads, 8))
 
-    size = max(2, min(-(-block_genes // 8), 256))
-    n_parts = max(1, min(-(-n_genes // size), n_genes // 2))  # slices of about size genes, at least two
-    bounds = np.linspace(0, n_genes, n_parts + 1).astype(int)
-    workers = max(1, min(threads, 8, n_parts))
-
-    def form(start: int, stop: int) -> None:
-        cols = slice(start, stop)
+    def to_weights(rows: np.ndarray, alpha: np.ndarray) -> None:
+        # mu = s exp(eta) held at min_mu, then mu / (1 + alpha mu) as 1 / (1/mu + alpha)
         with np.errstate(over="ignore", invalid="ignore"):
-            mu = size_factors[:, None] * np.maximum(np.exp(np.clip(design @ coef[cols].T, ETA_MIN, ETA_MAX)), min_mu)
-        information[cols] = gram_batched(design, mu / (1.0 + fit.dispersion[cols] * mu), target_mb=8.0)
+            np.clip(rows, ETA_MIN, ETA_MAX, out=rows)
+            np.exp(rows, out=rows)
+            np.maximum(rows, min_mu, out=rows)
+            rows *= size_factors
+            np.reciprocal(rows, out=rows)
+            rows += alpha[:, None]
+            np.reciprocal(rows, out=rows)
 
-    Parallel(n_jobs=workers, backend="threading")(delayed(form)(a, b) for a, b in zip(bounds[:-1], bounds[1:]))
+    with Parallel(n_jobs=workers, backend="threading") as parallel:
+        for start in range(0, n_genes, step):
+            cols = slice(start, min(start + step, n_genes))
+            weights = coef[cols] @ design.T
+            bounds = np.linspace(0, weights.shape[0], min(workers, weights.shape[0]) + 1).astype(int)
+            alpha = fit.dispersion[cols]
+            parallel(delayed(to_weights)(weights[a:b], alpha[a:b]) for a, b in zip(bounds[:-1], bounds[1:]))
+            information[cols] = gram_batched(design, weights.T)
+            del weights
     return _DesignBaseline(
         coef=coef, information=information, dispersion=fit.dispersion, dispersion_raw=fit.genewise_dispersion,
         dispersion_trend=fit.trend,
