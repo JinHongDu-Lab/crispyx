@@ -3510,6 +3510,7 @@ def nb_offset_test(
     _validate_counts_chunk(sample, context=name)
     if min_mu is None:
         min_mu = _default_min_mu(sample, verbose=verbose, name=name)
+    del sample  # 1024 cells' (or 256 genes') counts, unbudgeted
 
     path, size_factors, cell_mask = _sorted_input(
         path, perturbation_column=perturbation_column, control_label=control_label, size_factors=size_factors,
@@ -3645,7 +3646,7 @@ def nb_offset_test(
         _messages.vprint(verbose, name, f"fitting the {control_rows.size} controls on {design_all.shape[1]} columns, "
                                         f"{block_genes} genes at a time")
         control_design = design_all[control_rows]
-        # held while the information is formed: it, the controls' counts and
+        # held while the information is formed: it, the controls' counts, the
         # designs, and the fit's per-gene arrays (coefficients, their errors
         # and converged copy, dispersions and the like); the step's waves take
         # what is left, and never less than a twentieth of the budget
