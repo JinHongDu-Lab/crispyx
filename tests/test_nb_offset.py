@@ -739,6 +739,22 @@ def test_the_covariate_baseline_information_is_the_glm_covariance():
                                sum(variance.form(a, a, cols) for a in by_cluster), rtol=1e-10)
 
 
+def test_the_covariate_baseline_information_does_not_depend_on_the_threads():
+    """Slices of one gene would take numpy's one-column products, which sum
+    in another order."""
+    rng = np.random.default_rng(7)
+    n, n_genes = 300, 7
+    design = np.column_stack([np.ones(n), rng.normal(0, 0.5, (n, 3))])
+    s = np.exp(rng.normal(0, 0.3, n))
+    mu = s[:, None] * np.exp(1.0 + design[:, 1:] @ rng.normal(0, 0.3, (3, n_genes)))
+    counts = sp.csc_matrix(rng.negative_binomial(5, 5 / (5 + mu)).astype(float))
+    one = _design_baseline(counts, s, design, dispersion=0.2, shrink=False, min_mu=0.5, block_genes=n_genes, threads=1)
+    for block_genes, threads in [(n_genes, 3), (2, 2), (n_genes, 64)]:
+        got = _design_baseline(counts, s, design, dispersion=0.2, shrink=False, min_mu=0.5, block_genes=block_genes,
+                               threads=threads)
+        assert np.array_equal(got.information, one.information), (block_genes, threads)
+
+
 @pytest.mark.parametrize("design", ["strata", "covariates"])
 def test_the_final_pass_by_gene_blocks_gives_the_one_block_result(tmp_path, monkeypatch, design):
     """A budget of 30 kB leaves the final pass a gene or two at a time; on
