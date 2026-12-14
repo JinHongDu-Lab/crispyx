@@ -2850,7 +2850,7 @@ def _design_baseline(
     information = np.empty((n_genes, k, k))
 
     size = max(2, -(-block_genes // 8))
-    n_parts = max(1, min(-(-n_genes // size), n_genes // 2))  # slices of at most size genes, at least two
+    n_parts = max(1, min(-(-n_genes // size), n_genes // 2))  # slices of about size genes, at least two
     bounds = np.linspace(0, n_genes, n_parts + 1).astype(int)
     workers = max(1, min(threads, 8, n_parts))
 
