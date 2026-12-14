@@ -9,6 +9,7 @@ import logging
 import os
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Literal, Mapping, Sequence
@@ -2834,12 +2835,14 @@ def _design_baseline(
     coefficients' information ``X0' W0 X0`` takes the weights
     ``mu / (1 + alpha mu)`` from the fitted means alone (held at ``min_mu``
     as the baseline holds them), so it needs no pass over the counts. It is
-    formed a quarter of ``block_genes`` at a time in one genes x cells array:
-    one product gives the linear predictors, ``threads`` threads turn rows of
-    them into weights in place (each value alike on any split, so the result
-    does not depend on ``threads``), and one :func:`gram_batched` call sums
-    them. BLAS is called from this thread alone, a few times a block: OpenBLAS
-    called from several threads at once costs much per call."""
+    formed in one genes x cells array, as many genes at a time as fill 256 MB
+    (at most ``block_genes``, and fewer when the design's columns would make
+    the sums' arrays pass 32 MB): one product gives the linear predictors, up
+    to eight of ``threads`` threads turn rows of them into weights in place
+    (each value alike on any split, so the result does not depend on
+    ``threads``), and one :func:`gram_batched` call sums them. BLAS is called
+    from this thread alone: OpenBLAS called from several threads at once
+    costs much per call."""
     fit = fit_glm_deseq2(
         design, [control_counts], size_factors, 0, dispersion=dispersion, shrink=shrink, min_mu=min_mu,
         block_genes=block_genes,
@@ -2847,7 +2850,7 @@ def _design_baseline(
     coef = np.where(fit.coef_converged[:, None], fit.coef, np.nan)
     n_genes, k = coef.shape
     information = np.empty((n_genes, k, k))
-    step = max(1, -(-block_genes // 4))
+    step = max(1, min(block_genes, int(256e6 // (8 * design.shape[0])), int(32e6 // (8 * k * k))))
     workers = max(1, min(threads, 8))
 
     def to_weights(rows: np.ndarray, alpha: np.ndarray) -> None:
@@ -2861,13 +2864,14 @@ def _design_baseline(
             rows += alpha[:, None]
             np.reciprocal(rows, out=rows)
 
-    with Parallel(n_jobs=workers, backend="threading") as parallel:
+    with ThreadPoolExecutor(max_workers=workers) as pool:  # joblib waits ~10 ms a call, and there are many
         for start in range(0, n_genes, step):
             cols = slice(start, min(start + step, n_genes))
             weights = coef[cols] @ design.T
             bounds = np.linspace(0, weights.shape[0], min(workers, weights.shape[0]) + 1).astype(int)
             alpha = fit.dispersion[cols]
-            parallel(delayed(to_weights)(weights[a:b], alpha[a:b]) for a, b in zip(bounds[:-1], bounds[1:]))
+            rows = [slice(a, b) for a, b in zip(bounds[:-1], bounds[1:])]
+            list(pool.map(to_weights, [weights[r] for r in rows], [alpha[r] for r in rows]))
             information[cols] = gram_batched(design, weights.T)
             del weights
     return _DesignBaseline(
