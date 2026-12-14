@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import shutil
 import tempfile
 import warnings
 
@@ -69,10 +70,18 @@ def _train(data, **kwargs):
                             **{"tol": 1e-10, "max_iter": 10000, "verbose": False, **kwargs})
 
 
-@pytest.fixture
-def reference_path(tmp_path):
-    path = tmp_path / "reference.h5ad"
+@pytest.fixture(scope="module")
+def reference_path(tmp_path_factory):
+    """:func:`_reference`, written once and read-only: a test that writes to it works on a copy."""
+    path = tmp_path_factory.mktemp("reference") / "reference.h5ad"
     _reference().write(path)
+    path.chmod(0o444)
+    return path
+
+
+def _writable(reference_path, tmp_path):
+    path = tmp_path / "reference.h5ad"
+    shutil.copyfile(reference_path, path)
     return path
 
 
@@ -367,9 +376,10 @@ def test_majority_voting_on_given_clusters(reference_path):
     np.testing.assert_array_equal(table["over_clustering"].astype(str), clusters)
 
 
-def test_majority_voting_over_clusters_the_graph(reference_path):
+def test_majority_voting_over_clusters_the_graph(reference_path, tmp_path):
     pytest.importorskip("igraph")
     model = _train(reference_path, max_iter=100)
+    reference_path = _writable(reference_path, tmp_path)
     cx.pp.pca(reference_path, n_comps=10, use_highly_variable=False, show_progress=False)
     cx.pp.neighbors(reference_path, n_neighbors=15, show_progress=False)
     cx.tl.celltypist(reference_path, model, majority_voting=True, verbose=False)
@@ -640,13 +650,13 @@ def test_majority_voting_refuses_cells_without_a_cluster(reference_path):
     assert "predicted_labels" not in adata.obs
 
 
-def test_majority_voting_without_igraph_says_how_to_install_it(reference_path, monkeypatch):
+def test_majority_voting_without_igraph_says_how_to_install_it(reference_path, monkeypatch, tmp_path):
     import sys
 
     model = _train(reference_path, max_iter=20)
     monkeypatch.setitem(sys.modules, "igraph", None)
     with pytest.raises(ImportError, match=r"crispyx\[leiden\]"):
-        cx.tl.celltypist(reference_path, model, majority_voting=True, verbose=False)
+        cx.tl.celltypist(_writable(reference_path, tmp_path), model, majority_voting=True, verbose=False)
 
 
 def test_labels_are_written_as_categories(reference_path, tmp_path):
@@ -1000,7 +1010,9 @@ def test_logreg_markers_are_scikit_learns(reference_path, tmp_path):
     X = adata.X.toarray().astype(np.float64)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        sk = LogisticRegression(C=1.0, tol=1e-12, max_iter=10000).fit(X, adata.obs["cell_type"].astype(str))
+        # Newton-CG: the same multinomial fit as the default L-BFGS, reached exactly and sooner.
+        sk = LogisticRegression(C=1.0, solver="newton-cg", tol=1e-12, max_iter=10000).fit(
+            X, adata.obs["cell_type"].astype(str))
     scores = np.asarray(result.X)
     assert list(result.obs_names) == list(CLASSES)
     np.testing.assert_allclose(scores, sk.coef_, atol=1e-4)

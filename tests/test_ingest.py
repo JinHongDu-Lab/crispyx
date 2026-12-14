@@ -31,13 +31,17 @@ def _cells(n_per_cluster, seed, genes=None):
     return adata if genes is None else adata[:, genes].copy()
 
 
-@pytest.fixture
-def reference(tmp_path):
-    path = tmp_path / "reference.h5ad"
+@pytest.fixture(scope="module")
+def reference(tmp_path_factory):
+    """A reference with PCA, a neighbour graph and UMAP, built once and
+    read-only: tl.ingest leaves it as it was, and a test that changes it
+    works on a copy."""
+    path = tmp_path_factory.mktemp("reference") / "reference.h5ad"
     _cells(150, seed=0).write(path)
     cx.pp.pca(path, n_comps=10, use_highly_variable=False, show_progress=False)
     cx.pp.neighbors(path, n_neighbors=15, show_progress=False)
     cx.tl.umap(path)
+    path.chmod(0o444)
     return path
 
 
@@ -70,16 +74,16 @@ def test_query_is_placed_and_labelled(reference, tmp_path):
     assert (np.asarray(_nearest_type(ref, got.obsm["X_umap"])) == truth).mean() >= 0.95
 
 
-def test_the_reference_itself_keeps_its_components(reference, tmp_path):
+def test_the_reference_itself_keeps_its_components(reference):
     """Ingesting the reference's own cells reproduces its X_pca; in memory, and
     the reference file is left as it was."""
-    before = (tmp_path / "reference.h5ad").read_bytes()
+    before = reference.read_bytes()
     query = ad.read_h5ad(reference)
     query.obsm.clear()
     cx.tl.ingest(query, reference, embedding_method="pca", show_progress=False)
     np.testing.assert_allclose(query.obsm["X_pca"], ad.read_h5ad(reference).obsm["X_pca"], rtol=1e-4, atol=1e-4)
     assert "X_umap" not in query.obsm
-    assert (tmp_path / "reference.h5ad").read_bytes() == before
+    assert reference.read_bytes() == before
 
 
 def test_a_missing_gene_or_an_old_pca_is_an_error(reference, tmp_path):
@@ -87,7 +91,7 @@ def test_a_missing_gene_or_an_old_pca_is_an_error(reference, tmp_path):
     with pytest.raises(ValueError, match=r"lacks 1 of the reference's 60 PCA genes \(\['g0'\]\)"):
         cx.tl.ingest(query, reference, show_progress=False)
     old = tmp_path / "old.h5ad"
-    shutil.copy(reference, old)
+    shutil.copyfile(reference, old)
     cx.write_var(old, cx.load_var(old).drop(columns="pca_mean"))
     with pytest.raises(ValueError, match="run cx.pp.pca"):
         cx.tl.ingest(_cells(5, seed=2), old, show_progress=False)
