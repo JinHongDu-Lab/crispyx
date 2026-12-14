@@ -21,8 +21,17 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
+import crispyx.de.methods as cxm_de_methods
 from crispyx._core.checkpoint import SCHEMAS, read_stamp, write_stamp
 from crispyx.io.subset import sort_by_perturbation
+
+
+@pytest.fixture(autouse=True)
+def _no_garbage_collection(monkeypatch):
+    """The Wilcoxon test collects garbage after each gene chunk, which is
+    most of a run's time at this size and changes no value
+    (``test_release_freed_memory.py`` covers the call itself)."""
+    monkeypatch.setattr(cxm_de_methods, "release_freed_memory", lambda: None)
 
 
 def _write_counts(path: Path, labels: np.ndarray, *, log_normalise: bool, seed: int = 0) -> Path:
@@ -85,7 +94,7 @@ _RESULT_FIELDS = (
 )
 
 
-def test_identical_rerun_reuses_the_result(de_setup, capsys):
+def test_identical_rerun_reuses_the_result_unless_forced(de_setup, capsys):
     method, path, output = de_setup
     first = _run(method, path, output)
     mtime = output.stat().st_mtime_ns
@@ -103,12 +112,7 @@ def test_identical_rerun_reuses_the_result(de_setup, capsys):
     assert second.groups == first.groups
     assert second.method == first.method
 
-
-def test_force_recomputes(de_setup, capsys):
-    method, path, output = de_setup
-    _run(method, path, output)
     os.utime(output, ns=(0, 0))
-    capsys.readouterr()
     _run(method, path, output, force=True)
     assert "Loading existing result" not in capsys.readouterr().out
     assert output.stat().st_mtime_ns != 0

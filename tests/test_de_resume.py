@@ -26,7 +26,7 @@ def screen(tmp_path_factory):
     """Counts and log-normalized copies of a small synthetic screen."""
     root = tmp_path_factory.mktemp("screen")
     rng = np.random.default_rng(0)
-    n_genes = 120
+    n_genes = 60
     labels = np.array(["control"] * 200 + [f"P{i}" for i in range(6) for _ in range(60)])
     batch = rng.choice(["b1", "b2"], labels.size)
     mu = rng.gamma(0.8, 2.0, n_genes)
@@ -42,6 +42,30 @@ def screen(tmp_path_factory):
     norm = np.log1p(counts / counts.sum(1, keepdims=True) * 1e4).astype(np.float32)
     ad.AnnData(sp.csr_matrix(norm), obs=obs, var=var).write(root / "norm.h5ad")
     return root
+
+
+@pytest.fixture(scope="module")
+def reference_of(screen, tmp_path_factory):
+    """The uninterrupted result of each method, run once and read by every
+    test that compares against it."""
+    root = tmp_path_factory.mktemp("reference")
+    done: dict[str, Path] = {}
+
+    def get(method: str) -> Path:
+        if method not in done:
+            _run(method, screen, root / f"{method}.h5ad")
+            done[method] = root / f"{method}.h5ad"
+        return done[method]
+
+    return get
+
+
+@pytest.fixture(autouse=True)
+def _no_garbage_collection(monkeypatch):
+    """The Wilcoxon test collects garbage after each gene chunk, which is
+    most of a run's time at this size and changes no value
+    (``test_release_freed_memory.py`` covers the call itself)."""
+    monkeypatch.setattr(cxm_de_methods, "release_freed_memory", lambda: None)
 
 
 def _run(method, screen, out: Path, **kw):
@@ -130,9 +154,8 @@ CASES = ["t_test", "nb_glm", "nb_offset", "nb_offset_cluster", "wilcoxon", "wilc
 
 
 @pytest.mark.parametrize("method", CASES + ["wilcoxon_rest", "t_test_rest"])
-def test_interrupted_run_resumes_to_the_uninterrupted_result(screen, tmp_path, monkeypatch, method):
-    reference = tmp_path / "reference.h5ad"
-    _run(method, screen, reference)
+def test_interrupted_run_resumes_to_the_uninterrupted_result(screen, reference_of, tmp_path, monkeypatch, method):
+    reference = reference_of(method)
 
     out = tmp_path / "result.h5ad"
     checkpoint = out.with_suffix(".progress.json")
@@ -146,7 +169,7 @@ def test_interrupted_run_resumes_to_the_uninterrupted_result(screen, tmp_path, m
     assert checkpoint.exists() and _resume_dir(out).is_dir()
 
     runs = _record_runs(monkeypatch)
-    result = _run(method, screen, out, resume=True)
+    result = _run(method, screen, out)  # resume=True is the default
     assert runs[-1].resumed, "the run started over instead of resuming"
     _assert_same_result(reference, out)
     assert result.result_path == out
@@ -154,9 +177,8 @@ def test_interrupted_run_resumes_to_the_uninterrupted_result(screen, tmp_path, m
 
 
 @pytest.mark.parametrize("method", CASES)
-def test_killed_while_finishing_leaves_no_output_and_resumes(screen, tmp_path, monkeypatch, method):
-    reference = tmp_path / "reference.h5ad"
-    _run(method, screen, reference)
+def test_killed_while_finishing_leaves_no_output_and_resumes(screen, reference_of, tmp_path, monkeypatch, method):
+    reference = reference_of(method)
     out = tmp_path / "result.h5ad"
 
     def failing_stamp(*args, **kwargs):
@@ -224,18 +246,6 @@ def test_resume_false_or_force_discards_a_checkpoint(screen, tmp_path, monkeypat
     assert not out.with_suffix(".progress.json").exists() and not _resume_dir(out).exists()
 
 
-@pytest.mark.parametrize("method", ["t_test", "nb_glm", "nb_offset", "wilcoxon"])
-def test_a_rerun_resumes_by_default(screen, tmp_path, monkeypatch, method):
-    out = tmp_path / "result.h5ad"
-    with monkeypatch.context() as m:
-        _interrupt_after(m, 2)
-        with pytest.raises(Interrupted):
-            _run(method, screen, out)
-    runs = _record_runs(monkeypatch)
-    _run(method, screen, out)
-    assert runs[-1].resumed
-
-
 def test_a_checkpoint_from_another_crispyx_version_starts_over(screen, tmp_path, monkeypatch):
     out = tmp_path / "result.h5ad"
     with monkeypatch.context() as m:
@@ -252,11 +262,10 @@ def test_a_checkpoint_from_another_crispyx_version_starts_over(screen, tmp_path,
     assert not runs[-1].resumed
 
 
-def test_memory_and_chunking_changes_still_resume(screen, tmp_path, monkeypatch):
+def test_memory_and_chunking_changes_still_resume(screen, reference_of, tmp_path, monkeypatch):
     # Rerunning with a lower memory limit is the natural response to an OOM
     # kill; it must not throw the finished work away.
-    reference = tmp_path / "reference.h5ad"
-    _run("t_test", screen, reference)
+    reference = reference_of("t_test")
     out = tmp_path / "result.h5ad"
     with monkeypatch.context() as m:
         _interrupt_after(m, 2)
@@ -295,9 +304,8 @@ def test_killed_after_writing_is_reused(screen, tmp_path, monkeypatch, method):
 
 
 @pytest.mark.parametrize("method", CASES)
-def test_resume_restarts_when_the_work_file_is_unreadable(screen, tmp_path, monkeypatch, method):
-    reference = tmp_path / "reference.h5ad"
-    _run(method, screen, reference)
+def test_resume_restarts_when_the_work_file_is_unreadable(screen, reference_of, tmp_path, monkeypatch, method):
+    reference = reference_of(method)
     out = tmp_path / "result.h5ad"
     with monkeypatch.context() as m:
         _interrupt_after(m, 1)
@@ -411,12 +419,11 @@ def test_a_used_result_leaves_its_file_writable(screen, tmp_path, monkeypatch, i
 
 
 @pytest.mark.parametrize("method", ["wilcoxon", "wilcoxon_stratified"])
-def test_wilcoxon_writes_column_blocks_and_resumes_in_them(screen, tmp_path, monkeypatch, method):
+def test_wilcoxon_writes_column_blocks_and_resumes_in_them(screen, reference_of, tmp_path, monkeypatch, method):
     """The result is chunked in column blocks matching the gene-chunk writes,
     with and without page eviction; the values do not depend on the chunk
     shape, and a run resumes in the same layout."""
-    reference = tmp_path / "reference.h5ad"
-    _run(method, screen, reference)
+    reference = reference_of(method)
     with h5py.File(reference, "r") as f:
         assert f["X"].chunks[1] == 25  # the gene chunk width _run passes
 

@@ -251,21 +251,6 @@ def test_explicit_limit_leaves_out_what_the_process_holds(monkeypatch):
         _memory._resolve_memory_limit_bytes(0.1)
 
 
-def test_the_import_footprint_does_not_depend_on_the_import_order():
-    """The footprint is what the process holds once crispyx is imported, so
-    libraries the caller imported first (Scanpy) are in it all the same."""
-    import subprocess
-    import sys
-
-    def footprint(first):
-        code = f"{first}\nimport crispyx\nfrom crispyx import _memory\nprint(_memory._baseline_bytes())"
-        return int(subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
-                                  cwd=Path(_memory.__file__).parents[1]).stdout.split()[-1])
-
-    alone, after = footprint(""), footprint("import numpy, pandas, scipy, anndata, scanpy")
-    assert alone > 0.1e9 and abs(after - alone) < 0.1e9
-
-
 def test_a_limit_as_given_is_capped_by_the_cgroup_ceiling_not_its_headroom(monkeypatch):
     """PCA's method and chunk take the limit as given: under a 16 GB cgroup,
     12 GB stays 12 GB however much the job holds, while a call's budget is
@@ -302,10 +287,38 @@ def test_a_small_limit_runs_with_the_real_footprint(tmp_path, monkeypatch):
                        verbose=False)
 
 
-def test_a_worker_is_sized_without_the_callers_data(monkeypatch):
+@pytest.fixture(scope="module")
+def import_footprints():
+    """The import footprint of a fresh interpreter importing crispyx alone,
+    and after Scanpy and its stack. Each interpreter takes seconds to start,
+    so both start at once, and run while the test that first asks for them
+    goes on."""
+    import subprocess
+    import sys
+
+    def start(first):
+        code = f"{first}\nimport crispyx\nfrom crispyx import _memory\nprint(_memory._baseline_bytes())"
+        return subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, cwd=Path(_memory.__file__).parents[1])
+
+    started = {"alone": start(""), "after": start("import numpy, pandas, scipy, anndata, scanpy")}
+
+    def footprint(name):
+        out, err = started[name].communicate()
+        assert started[name].returncode == 0, err
+        return int(out.split()[-1])
+
+    yield footprint
+    for process in started.values():
+        process.kill()
+        process.communicate()
+
+
+def test_a_worker_is_sized_without_the_callers_data(monkeypatch, import_footprints):
     """A worker imports crispyx and holds none of the caller's data: 20 GB
     loaded before crispyx does not make each worker 20 GB. When no fresh
-    interpreter can run, the footprint stands in."""
+    interpreter can run, the footprint stands in. (Takes
+    ``import_footprints`` so that its interpreters start meanwhile.)"""
     monkeypatch.setattr(_memory, "_import_footprint", int(20e9))
     monkeypatch.setattr(_memory, "_measured_worker_mb", None)
     real_run = _memory.subprocess.run
@@ -323,6 +336,13 @@ def test_a_worker_is_sized_without_the_callers_data(monkeypatch):
     assert 100 < measured < 2000 and _memory._measured_worker_mb == measured
     monkeypatch.setattr(_memory.subprocess, "run", no_interpreter)
     assert _memory._worker_base_mb() == measured
+
+
+def test_the_import_footprint_does_not_depend_on_the_import_order(import_footprints):
+    """The footprint is what the process holds once crispyx is imported, so
+    libraries the caller imported first (Scanpy) are in it all the same."""
+    alone, after = import_footprints("alone"), import_footprints("after")
+    assert alone > 0.1e9 and abs(after - alone) < 0.1e9
 
 
 def test_a_single_worker_does_not_probe_the_worker_size(monkeypatch):

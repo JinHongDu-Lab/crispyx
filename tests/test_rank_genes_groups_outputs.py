@@ -13,6 +13,14 @@ import crispyx as cx
 import crispyx.de.methods as cxm_de_methods
 
 
+@pytest.fixture(autouse=True)
+def _no_garbage_collection(monkeypatch):
+    """The Wilcoxon test collects garbage after each gene chunk, which is
+    most of a run's time at this size and changes no value
+    (``test_release_freed_memory.py`` covers the call itself)."""
+    monkeypatch.setattr(cxm_de_methods, "release_freed_memory", lambda: None)
+
+
 @pytest.fixture(scope="module")
 def screen(tmp_path_factory):
     root = tmp_path_factory.mktemp("rgg")
@@ -40,11 +48,16 @@ METHODS = {
 
 
 @pytest.mark.parametrize("method", list(METHODS))
-@pytest.mark.parametrize("scanpy_format", [False, True])
-def test_rank_genes_groups_and_readers_report_the_stored_values(screen, tmp_path, method, scanpy_format):
+def test_rank_genes_groups_and_readers_report_the_stored_values(screen, tmp_path, method):
+    """With and without Scanpy's structure in the file. The wrapper's result
+    does not depend on scanpy_format, so it runs once and is held to both."""
     fn, source = METHODS[method]
     common = dict(perturbation_column="perturbation", control_label="control", verbose=False)
-    direct = fn(screen / source, output_path=tmp_path / "direct.h5ad", scanpy_format=scanpy_format, **common)
+    direct = {
+        scanpy_format: fn(screen / source, output_path=tmp_path / f"direct_{scanpy_format}.h5ad",
+                          scanpy_format=scanpy_format, **common)
+        for scanpy_format in (False, True)
+    }
     wrapped = cx.tl.rank_genes_groups(
         screen / source, method=method, output_path=tmp_path / "wrapped.h5ad", **common,
     )
@@ -53,33 +66,37 @@ def test_rank_genes_groups_and_readers_report_the_stored_values(screen, tmp_path
     assert wrapped_mem.uns["method"] == ("t_test" if method == "t-test" else method)
     # X holds the method's own effect size.
     x_field = {"t-test": "mean_difference", "wilcoxon": "auc", "nb_glm": "logfoldchanges"}[method]
-    np.testing.assert_array_equal(wrapped_mem.X, getattr(direct, x_field))
-    np.testing.assert_array_equal(wrapped_mem.var["pts_rest"].to_numpy(), direct.pts_rest[0])
+    for result in direct.values():
+        np.testing.assert_array_equal(wrapped_mem.X, getattr(result, x_field))
+        np.testing.assert_array_equal(wrapped_mem.var["pts_rest"].to_numpy(), result.pts_rest[0])
     wrapped.close()
 
-    order_of = {g: i for i, g in enumerate(direct.groups)}
-    for path in (direct.result_path, wrapped.path):
+    for path, expected in (
+        (direct[False].result_path, [direct[False]]),
+        (direct[True].result_path, [direct[True]]),
+        (wrapped.path, list(direct.values())),
+    ):
         for group in ("A", "B"):
-            row = order_of[group]
             df = cx.pl.rank_genes_groups_df(path, group=group)
-            genes = list(direct.genes)
-            idx = np.array([genes.index(name) for name in df["names"]])
-            np.testing.assert_array_equal(df["pvals"].to_numpy(), direct.pvalues[row, idx])
-            np.testing.assert_array_equal(df["logfoldchanges"].to_numpy(), direct.logfoldchanges[row, idx])
-            np.testing.assert_array_equal(df["pts"].to_numpy(), direct.pts[row, idx])
-            np.testing.assert_array_equal(df["pts_rest"].to_numpy(), direct.pts_rest[row, idx])
             assert (df["pts_rest"] > 0).any()
+            for result in expected:
+                row = list(result.groups).index(group)
+                genes = list(result.genes)
+                idx = np.array([genes.index(name) for name in df["names"]])
+                np.testing.assert_array_equal(df["pvals"].to_numpy(), result.pvalues[row, idx])
+                np.testing.assert_array_equal(df["logfoldchanges"].to_numpy(), result.logfoldchanges[row, idx])
+                np.testing.assert_array_equal(df["pts"].to_numpy(), result.pts[row, idx])
+                np.testing.assert_array_equal(df["pts_rest"].to_numpy(), result.pts_rest[row, idx])
 
         mat = cx.pl.materialize_rank_genes_groups(path, n_genes=5)
         rgg = mat.uns["rank_genes_groups"]
         assert {"names", "scores", "logfoldchanges", "pvals", "pts", "pts_rest"} <= set(rgg)
         assert set(rgg["pts_rest"].dtype.names) == {"A", "B"}
 
-    if scanpy_format:
-        with h5py.File(direct.result_path, "r") as f:
-            full = f["uns/rank_genes_groups/full"]
-            np.testing.assert_array_equal(full["pts_rest"][()], np.asarray(direct.pts_rest))
-            np.testing.assert_array_equal(full["logfoldchanges"][()], direct.logfoldchanges)
+    with h5py.File(direct[True].result_path, "r") as f:
+        full = f["uns/rank_genes_groups/full"]
+        np.testing.assert_array_equal(full["pts_rest"][()], np.asarray(direct[True].pts_rest))
+        np.testing.assert_array_equal(full["logfoldchanges"][()], direct[True].logfoldchanges)
 
 
 def test_an_nb_offset_result_materialises_its_log_fold_changes(screen, tmp_path):

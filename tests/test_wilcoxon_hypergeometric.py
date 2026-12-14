@@ -35,26 +35,22 @@ def _screen(path: Path, n_strata: int, seed: int = 0):
     return x, labels == "A", strata
 
 
-def _permutation_pvalues(x, in_group, strata, n_perm=20000, seed=1):
+def _permutation_pvalues(x, in_group, strata, n_perm=100_000, seed=1):
     """Two-sided p of sum_b (R_b - E_b), labels permuted within strata. The
-    ranks within a stratum do not change under a permutation, so each draw
-    only sums the ranks at new positions."""
+    ranks within a stratum do not change under a permutation, so a draw only
+    decides how many cells of each distinct rank land in the group: a
+    multivariate hypergeometric draw per stratum."""
     rng = np.random.default_rng(seed)
     out = []
     for g in range(x.shape[1]):
-        ranks = np.empty(len(x))
+        observed, null = 0.0, np.zeros(n_perm)
         for b in np.unique(strata):
             rows = strata == b
-            ranks[rows] = rankdata(x[rows, g]) - (rows.sum() + 1) / 2   # centred: R_b - E_b sums them
-        observed = abs(ranks[in_group].sum())
-        null = np.zeros(n_perm)
-        for b in np.unique(strata):
-            rows = np.flatnonzero(strata == b)
-            n1 = int(in_group[rows].sum())
-            if n1:
-                pick = rng.random((n_perm, rows.size)).argpartition(n1, axis=1)[:, :n1]
-                null += ranks[rows][pick].sum(axis=1)
-        out.append(np.mean(np.abs(null) >= observed - 1e-9))
+            ranks = rankdata(x[rows, g]) - (rows.sum() + 1) / 2   # centred: R_b - E_b sums them
+            observed += ranks[in_group[rows]].sum()
+            values, counts = np.unique(ranks, return_counts=True)
+            null += rng.multivariate_hypergeometric(counts, int(in_group[rows].sum()), size=n_perm) @ values
+        out.append(np.mean(np.abs(null) >= abs(observed) - 1e-9))
     return np.array(out)
 
 
@@ -69,8 +65,8 @@ def test_the_hypergeometric_null_matches_permutation_p_values(tmp_path, n_strata
     normal, hyper = run("normal", "n.h5ad"), run("hypergeometric", "h.h5ad")
     order = hyper.genes.get_indexer([f"g{g}" for g in range(x.shape[1])])
     p_normal, p_hyper = normal.pvalues[0][order], hyper.pvalues[0][order]
-    p_perm = _permutation_pvalues(x, in_group, strata)
     sparse = slice(0, len(SPARSE))
+    p_perm = _permutation_pvalues(x[:, sparse], in_group, strata)
     assert (p_normal[sparse] < p_perm[sparse] / 10).any()                   # the failure this fixes
     ratio = p_hyper[sparse] / p_perm[sparse]
     assert ((ratio > 0.4) & (ratio < 2.5)).all(), (p_hyper, p_perm)
