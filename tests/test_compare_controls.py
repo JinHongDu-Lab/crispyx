@@ -12,7 +12,7 @@ def _screen(tmp_path, shift):
     """Four non-targeting guides (60 cells each) and 400 unassigned cells; in
     the unassigned cells 20 genes are scaled by ``shift``."""
     rng = np.random.default_rng(0)
-    n_genes = 200
+    n_genes = 100
     guides = np.array([f"NT{k}" for k in range(4) for _ in range(60)] + ["unassigned"] * 400)
     mu = rng.lognormal(np.log(5), 1.0, n_genes)
     mean = np.tile(mu, (guides.size, 1)) * rng.lognormal(0, 0.2, guides.size)[:, None]

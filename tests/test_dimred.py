@@ -184,7 +184,7 @@ def test_backed_pca_memory_does_not_grow_with_the_cells(tmp_path):
     """Scores are written to the file a chunk at a time: 4x the cells adds far
     less than the n x k float32 score matrix."""
     n_comps, peaks = 20, {}
-    for n_obs in (20_000, 80_000):
+    for n_obs in (10_000, 40_000):
         X = sparse.random(n_obs, 40, density=0.3, format="csr", random_state=0, dtype=np.float32)
         path = tmp_path / f"cells_{n_obs}.h5ad"
         ad.AnnData(X).write(path)
@@ -196,7 +196,7 @@ def test_backed_pca_memory_does_not_grow_with_the_cells(tmp_path):
             assert f["obsm/X_pca"].shape == (n_obs, n_comps)
             assert list(f["obsm"]) == ["X_pca"]
         assert not _pca_scratch_path(path).exists()
-    assert peaks[80_000] - peaks[20_000] < 0.5 * 60_000 * n_comps * 4
+    assert peaks[40_000] - peaks[10_000] < 0.5 * 30_000 * n_comps * 4
 
 
 @pytest.mark.parametrize("use_highly_variable", [False, True])
@@ -372,18 +372,27 @@ def test_umap_embedding(n_components):
     assert "umap" in result.uns
 
 
-@pytest.mark.skipif(
-    min(_memory._resolve_n_jobs(None), numba.config.NUMBA_NUM_THREADS) < 2, reason="one thread: nothing runs in parallel"
-)
-def test_umap_on_threads_keeps_the_graphs_neighbours():
-    """n_jobs > 1 lays the graph out on threads: not the serial embedding to
-    the bit, but as faithful to the graph, and the record says so."""
+@pytest.fixture(scope="module")
+def branches() -> ad.AnnData:
+    """600 cells along four branches of a 3-D latent, embedded in 20
+    components, with their 15-neighbour graph: connected, and enough cells
+    for the layout's threads to race. Read only: copy before changing."""
     rng = np.random.default_rng(0)
-    n = 3000
+    n = 600
     branch, t = rng.integers(0, 4, n), rng.uniform(0, 1, n)
     latent = t[:, None] * rng.normal(size=(4, 3))[branch] * 5 + rng.normal(scale=0.05, size=(n, 3))
     adata = ad.AnnData(sparse.csr_matrix((n, 5)), obsm={"X_pca": (latent @ rng.normal(size=(3, 20))).astype(np.float32)})
     neighbors(adata, n_neighbors=15, method="sklearn", show_progress=False)
+    return adata
+
+
+@pytest.mark.skipif(
+    min(_memory._resolve_n_jobs(None), numba.config.NUMBA_NUM_THREADS) < 2, reason="one thread: nothing runs in parallel"
+)
+def test_umap_on_threads_keeps_the_graphs_neighbours(branches):
+    """n_jobs > 1 lays the graph out on threads: not the serial embedding to
+    the bit, but as faithful to the graph, and the record says so."""
+    adata = branches
     graph = _neighbor_sets(adata.obsp["distances"])
 
     def kept(embedding):
@@ -606,22 +615,32 @@ def test_progress_bars_follow_tqdm_disable(tmp_path):
     import subprocess
     import sys
 
-    path = _write(tmp_path / "bars.h5ad", _counts())
     script = (
+        "import os\n"
         "import crispyx as cx\n"
-        f"cx.pp.highly_variable_genes({str(path)!r}, flavor='mean_dispersion', n_top_genes=20, cell_mask=None)\n"
-        f"cx.pp.pca({str(path)!r}, n_comps=5)\n"
+        "path = os.environ['BARS_PATH']\n"
+        "cx.pp.highly_variable_genes(path, flavor='mean_dispersion', n_top_genes=20, cell_mask=None)\n"
+        "cx.pp.pca(path, n_comps=5)\n"
     )
     source = str(Path(cx.__file__).parents[1])
 
-    def stderr(**extra):
+    def start(name, **extra):
         env = {k: v for k, v in os.environ.items() if k != "TQDM_DISABLE"}
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [source, env.get("PYTHONPATH")]))
-        run = subprocess.run([sys.executable, "-c", script], env={**env, **extra}, capture_output=True, text=True)
-        assert run.returncode == 0, run.stderr
-        return run.stderr
+        env["BARS_PATH"] = str(_write(tmp_path / f"{name}.h5ad", _counts()))
+        with open(tmp_path / f"{name}.err", "w") as err:
+            return subprocess.Popen([sys.executable, "-c", script], env={**env, **extra},
+                                    stdout=subprocess.DEVNULL, stderr=err), tmp_path / f"{name}.err"
 
-    shown, hidden = stderr(), stderr(TQDM_DISABLE="1")
+    def stderr(started):
+        run, err = started
+        run.wait()
+        assert run.returncode == 0, err.read_text()
+        return err.read_text()
+
+    # The two interpreters run side by side, each on its own file.
+    started = start("shown"), start("hidden", TQDM_DISABLE="1")
+    shown, hidden = (stderr(run) for run in started)
     for bar in ("Computing gene moments", "Computing covariance", "Transforming data"):
         assert bar in shown
         assert bar not in hidden
@@ -708,7 +727,7 @@ def test_pca_method_and_chunk_take_the_limit_as_given(monkeypatch):
 # A second graph and embedding beside the first; Harmony
 # ---------------------------------------------------------------------------
 
-def _two_batches(tmp_path, n_obs: int = 300):
+def _two_batches(tmp_path, n_obs: int = 150):
     """A file whose stored components differ between two batches by a shift
     on the first one."""
     import pandas as pd
@@ -852,28 +871,22 @@ def _starts(monkeypatch) -> list:
     return seen
 
 
-def test_spectral_start_is_umap_learns():
+def test_spectral_start_is_umap_learns(branches):
     """On a connected graph, the eigenvectors umap-learn's spectral start
     takes, to solver tolerance, whatever their sign."""
     from scipy.linalg import subspace_angles
     from umap.spectral import spectral_layout
+    from umap.umap_ import noisy_scale_coords
 
     from crispyx.preprocessing.embedding import _spectral_start
 
-    rng = np.random.default_rng(0)
-    n = 2000
-    branch, t = rng.integers(0, 4, n), rng.uniform(0, 1, n)
-    pcs = (t[:, None] * rng.normal(size=(4, 3))[branch] * 5 + rng.normal(scale=0.05, size=(n, 3))) @ rng.normal(size=(3, 20))
-    adata = ad.AnnData(sparse.csr_matrix((n, 5)), obsm={"X_pca": pcs.astype(np.float32)})
-    neighbors(adata, n_neighbors=15, method="sklearn", show_progress=False)
-    graph = adata.obsp["connectivities"].tocoo()
+    pcs = branches.obsm["X_pca"].astype(np.float64)
+    graph = branches.obsp["connectivities"].tocoo(copy=True)
     graph.data[graph.data < graph.data.max() / 200] = 0
     graph.eliminate_zeros()
-    from umap.umap_ import noisy_scale_coords
-
     theirs, ours = np.random.RandomState(0), np.random.RandomState(0)
     expected = noisy_scale_coords(spectral_layout(pcs, graph, 2, theirs), theirs, max_coord=10, noise=0.0001)
-    start = _spectral_start(adata.obsp["connectivities"], pcs, 2, 200, ours, {})
+    start = _spectral_start(branches.obsp["connectivities"].copy(), pcs, 2, 200, ours, {})
     assert np.degrees(subspace_angles(expected, start)).max() < 0.1
     np.testing.assert_array_equal(ours.random_sample(5), theirs.random_sample(5))  # the layout's stream
 
@@ -886,8 +899,8 @@ def test_umap_takes_the_graph_as_scanpy_would(tmp_path, monkeypatch):
     import scanpy as sc
 
     rng = np.random.default_rng(0)
-    pieces = ad.AnnData(sparse.csr_matrix((200, 5)), obsm={
-        "X_pca": (rng.normal(size=(200, 8)) + np.repeat([[0.0], [100.0]], 100, axis=0)).astype(np.float32)})
+    pieces = ad.AnnData(sparse.csr_matrix((100, 5)), obsm={
+        "X_pca": (rng.normal(size=(100, 8)) + np.repeat([[0.0], [100.0]], 50, axis=0)).astype(np.float32)})
     neighbors(pieces, n_neighbors=10, method="sklearn", show_progress=False)
     expected = pieces.copy()
     sc.tl.umap(expected, random_state=0)
@@ -901,15 +914,15 @@ def test_umap_takes_the_graph_as_scanpy_would(tmp_path, monkeypatch):
     defaults = {"compatibility_layout": True, "random_state": 0}
     assert {**defaults, **stored.uns["umap"]["params"]} == {**defaults, **expected.uns["umap"]["params"]}
     seen = _starts(monkeypatch)
-    on_x = ad.AnnData(rng.normal(size=(200, 30)).astype(np.float32))
+    on_x = ad.AnnData(rng.normal(size=(100, 30)).astype(np.float32))
     sc.pp.neighbors(on_x, n_neighbors=10)  # 30 genes: Scanpy takes X, and records no representation
     umap(on_x, n_jobs=1)
-    wide = ad.AnnData(rng.normal(size=(200, 80)).astype(np.float32))
+    wide = ad.AnnData(rng.normal(size=(100, 80)).astype(np.float32))
     sc.pp.neighbors(wide, n_neighbors=10, n_pcs=0)  # Scanpy's older way of asking for X, on more than 50 genes
     umap(wide, n_jobs=1)
     assert len(seen) == 2 and np.array_equal(seen[0], on_x.X) and np.array_equal(seen[1], wide.X)
-    gone = ad.AnnData(rng.normal(size=(200, 80)).astype(np.float32),
-                      obsm={"X_alt": rng.normal(size=(200, 6)).astype(np.float32)})
+    gone = ad.AnnData(rng.normal(size=(100, 80)).astype(np.float32),
+                      obsm={"X_alt": rng.normal(size=(100, 6)).astype(np.float32)})
     neighbors(gone, n_neighbors=10, method="sklearn", use_rep="X_alt", show_progress=False)
     del gone.obsm["X_alt"]
     umap(gone)

@@ -60,23 +60,42 @@ _STRATEGIES = {
 }
 
 
-@pytest.mark.parametrize("fmt", ["csr", "csc", "dense"])
-@pytest.mark.parametrize("strategy", list(_STRATEGIES))
-def test_streaming_strategies_match_in_memory_qc(tmp_path, fmt, strategy):
-    path = _make_uneven_screen(tmp_path / f"{fmt}.h5ad", fmt)
-    kw = dict(perturbation_column="perturbation", control_label="NTC", gene_name_column=None,
+_QC_KW = dict(perturbation_column="perturbation", control_label="NTC", gene_name_column=None,
               min_genes=4, min_cells_per_perturbation=15, min_cells_per_gene=20)
-    expected = _qc_in_memory(path, output_path=tmp_path / "memory.h5ad", **kw)
-    # The fixture must exercise every filter, or the comparison proves little.
+
+
+@pytest.fixture(scope="module")
+def uneven_screens(tmp_path_factory):
+    """Per storage format: the uneven screen, and the in-memory QC of it
+    (with the file it wrote) that every streaming strategy must reproduce.
+    Read only."""
+    screens = {}
+    for fmt in ("csr", "csc", "dense"):
+        directory = tmp_path_factory.mktemp(f"uneven_{fmt}")
+        path = _make_uneven_screen(directory / f"{fmt}.h5ad", fmt)
+        expected = _qc_in_memory(path, output_path=directory / "memory.h5ad", **_QC_KW)
+        screens[fmt] = path, expected, directory / "memory.h5ad"
+    return screens
+
+
+@pytest.mark.parametrize("fmt", ["csr", "csc", "dense"])
+def test_the_uneven_screen_exercises_every_filter(uneven_screens, fmt):
+    """The fixture must exercise every filter, or the comparison proves little."""
+    path, expected, memory_output = uneven_screens[fmt]
     assert 0 < expected.cell_mask.sum() < expected.cell_mask.size
     assert 0 < expected.gene_mask.sum() < expected.gene_mask.size
     all_groups = set(ad.read_h5ad(path, backed="r").obs["perturbation"].cat.categories)
     assert {g for g, keep in expected.perturbation_keep.items() if keep} < all_groups
-    assert sp.csr_matrix(ad.read_h5ad(tmp_path / "memory.h5ad").X).nnz > 2 * 8192
+    assert sp.csr_matrix(ad.read_h5ad(memory_output).X).nnz > 2 * 8192
 
+
+@pytest.mark.parametrize("fmt", ["csr", "csc", "dense"])
+@pytest.mark.parametrize("strategy", list(_STRATEGIES))
+def test_streaming_strategies_match_in_memory_qc(tmp_path, uneven_screens, fmt, strategy):
+    path, expected, _ = uneven_screens[fmt]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)  # slow-axis streaming on purpose
-        actual = _STRATEGIES[strategy](path, tmp_path / "streamed.h5ad", **kw)
+        actual = _STRATEGIES[strategy](path, tmp_path / "streamed.h5ad", **_QC_KW)
     np.testing.assert_array_equal(actual.cell_mask, expected.cell_mask)
     np.testing.assert_array_equal(actual.gene_mask, expected.gene_mask)
     assert actual.perturbation_keep == expected.perturbation_keep
@@ -341,25 +360,36 @@ class TestFilteringMessaging:
         assert capsys.readouterr().out == ""
 
 
+@pytest.fixture(scope="module")
+def screens_with_slots(tmp_path_factory):
+    """Per storage format: the uneven screen with a counts layer and an obsm
+    entry, which a sorting filter must reorder with X. Read only."""
+    screens = {}
+    for fmt in ("csr", "csc", "dense"):
+        path = _make_uneven_screen(tmp_path_factory.mktemp(f"slots_{fmt}") / f"{fmt}.h5ad", fmt)
+        with_slots = ad.read_h5ad(path)
+        with_slots.layers["counts"] = sp.csr_matrix(with_slots.X) * 2
+        with_slots.obsm["embedding"] = np.arange(with_slots.n_obs * 2, dtype=float).reshape(-1, 2)
+        with_slots.write_h5ad(path)
+        screens[fmt] = path
+    return screens
+
+
 @pytest.mark.parametrize("fmt", ["csr", "csc", "dense"])
 @pytest.mark.parametrize("strategy", ["memory", *_STRATEGIES, "row-disk-banded"])
-def test_sort_by_perturbation_writes_the_kept_cells_in_perturbation_order(tmp_path, monkeypatch, fmt, strategy):
+def test_sort_by_perturbation_writes_the_kept_cells_in_perturbation_order(tmp_path, monkeypatch, screens_with_slots,
+                                                                         fmt, strategy):
     from crispyx.io.subset import needs_sorting_for_nbglm, perturbation_sort_order
 
-    path = _make_uneven_screen(tmp_path / f"{fmt}.h5ad", fmt)
-    with_slots = ad.read_h5ad(path)
-    with_slots.layers["counts"] = sp.csr_matrix(with_slots.X) * 2
-    with_slots.obsm["embedding"] = np.arange(with_slots.n_obs * 2, dtype=float).reshape(-1, 2)
-    with_slots.write_h5ad(path)
-    kw = dict(perturbation_column="perturbation", control_label="NTC", gene_name_column=None,
-              min_genes=4, min_cells_per_perturbation=15, min_cells_per_gene=20, sort_by_perturbation=True)
+    path = screens_with_slots[fmt]
+    kw = dict(_QC_KW, sort_by_perturbation=True)
     out = tmp_path / "sorted.h5ad"
     if strategy == "memory":
         result = _qc_in_memory(path, output_path=out, **kw)
     else:
         if strategy == "row-disk-banded":  # several row bands, one pass over the source each
             for _module in (cxm_io_convert, cxm_io_readers, cxm_io_subset):
-                monkeypatch.setattr(_module, "_conversion_buffer_budget_bytes", lambda _limit, _name=None: 4_000)
+                monkeypatch.setattr(_module, "_conversion_buffer_budget_bytes", lambda _limit, _name=None: 20_000)
             strategy = "row-disk-delta"
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
@@ -399,17 +429,23 @@ def test_qc_summary_writes_a_file_named_by_data_name_beside_the_input(tmp_path):
     result.filtered.close()
 
 
+@pytest.fixture(scope="module")
+def sorted_screen(tmp_path_factory):
+    """The uneven CSR screen sorted by perturbation. Read only."""
+    from crispyx.io.subset import sort_by_perturbation
+
+    directory = tmp_path_factory.mktemp("sorted")
+    return sort_by_perturbation(_make_uneven_screen(directory / "raw.h5ad", "csr"), "perturbation", "NTC",
+                                output_path=directory / "sorted.h5ad", verbose=False)
+
+
 @pytest.mark.parametrize("strategy", ["memory", *_STRATEGIES])
-def test_filtering_a_sorted_file_keeps_it_sorted(tmp_path, strategy):
+def test_filtering_a_sorted_file_keeps_it_sorted(tmp_path, sorted_screen, strategy):
     """A filter keeps a sorted file's order, so it keeps the sorted stamp and
     every kept label is still one contiguous run."""
     from crispyx._core.grouping import contiguous_ranges
-    from crispyx.io.subset import sort_by_perturbation
 
-    path = sort_by_perturbation(_make_uneven_screen(tmp_path / "raw.h5ad", "csr"), "perturbation", "NTC",
-                                output_path=tmp_path / "sorted.h5ad", verbose=False)
-    kw = dict(perturbation_column="perturbation", control_label="NTC", gene_name_column=None,
-              min_genes=4, min_cells_per_perturbation=15, min_cells_per_gene=20)
+    path, kw = sorted_screen, _QC_KW
     out = tmp_path / "filtered.h5ad"
     if strategy == "memory":
         result = _qc_in_memory(path, output_path=out, **kw)

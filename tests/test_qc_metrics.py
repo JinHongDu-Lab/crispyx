@@ -175,19 +175,30 @@ def _doublet_data(tmp_path, fmt: str = "csr"):
     return path, adata
 
 
-@pytest.mark.parametrize("fmt", ["csr", "csc", "dense"])
-def test_scrublet_matches_scanpy_per_batch(tmp_path, fmt):
-    path, adata = _doublet_data(tmp_path, fmt)
-    # Scanpy's Scrublet is not reproducible to the neighbour: run twice on the
-    # same input with the same seed, it moved a cell by one neighbour (0.005)
-    # once memory freed in between had changed the arrays' layout. The
-    # automatic threshold then moves with the simulated scores and calls
-    # several cells differently, so the calls are compared at a fixed one
-    # that no score lies near (none between 0.112 and 0.149).
-    kwargs = dict(EXACT, threshold=0.13)
+# Scanpy's Scrublet is not reproducible to the neighbour: run twice on the
+# same input with the same seed, it moved a cell by one neighbour (0.005)
+# once memory freed in between had changed the arrays' layout. The
+# automatic threshold then moves with the simulated scores and calls
+# several cells differently, so the calls are compared at a fixed one
+# that no score lies near (none between 0.112 and 0.149).
+PER_BATCH = dict(EXACT, threshold=0.13)
+
+
+@pytest.fixture(scope="module")
+def scanpy_scrublet_per_batch(tmp_path_factory):
+    """Scanpy's Scrublet per sample on the doublet data, which every storage
+    format of the file must reproduce."""
+    _, adata = _doublet_data(tmp_path_factory.mktemp("doublets"))
     expected = adata.copy()
-    sc.pp.scrublet(expected, batch_key="sample", random_state=0, verbose=False, **kwargs)
-    cx.pp.scrublet(path, batch_key="sample", verbose=False, **kwargs)
+    sc.pp.scrublet(expected, batch_key="sample", random_state=0, verbose=False, **PER_BATCH)
+    return expected
+
+
+@pytest.mark.parametrize("fmt", ["csr", "csc", "dense"])
+def test_scrublet_matches_scanpy_per_batch(tmp_path, scanpy_scrublet_per_batch, fmt):
+    path, _ = _doublet_data(tmp_path, fmt)
+    expected = scanpy_scrublet_per_batch
+    cx.pp.scrublet(path, batch_key="sample", verbose=False, **PER_BATCH)
     got = cx.load_obs(path)
     differ = ~np.isclose(got["doublet_score"], expected.obs["doublet_score"], rtol=1e-6)
     assert differ.sum() <= 2
