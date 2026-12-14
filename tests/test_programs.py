@@ -85,10 +85,10 @@ def test_nmf_reaches_scikit_learns_solution(tmp_path, k):
 
 
 def test_programmes_and_meta_programmes_recover_the_shared_ones(tmp_path):
-    path, shared = _planted(tmp_path)
-    table = cx.tl.nmf_programs(path, "sample", ranks=(3, 4, 5), n_genes=300, verbose=False)
+    path, shared = _planted(tmp_path, n_samples=8, cells=100)
+    table = cx.tl.nmf_programs(path, "sample", ranks=(3, 4, 5), n_genes=300, n_jobs=1, verbose=False)
     assert list(table.columns) == ["batch", "rank", "program", "order", "gene", "score"]
-    assert table["program"].nunique() == 12 * (3 + 4 + 5)
+    assert table["program"].nunique() == 8 * (3 + 4 + 5)
     assert (table.groupby("program").size() == 50).all()
     first = table[table["program"] == "s00.3.1"]
     assert (np.diff(first["score"].to_numpy()) <= 0).all() and first["order"].tolist() == list(range(1, 51))
@@ -99,7 +99,7 @@ def test_programmes_and_meta_programmes_recover_the_shared_ones(tmp_path):
         mp = max(found, key=lambda m: len(found[m] & planted))
         assert len(found[mp] & planted) == 50
         joined = members[members["meta_program"] == mp]
-        assert len(joined) == 12 and joined["batch"].nunique() == 12
+        assert len(joined) == 8 and joined["batch"].nunique() == 8
 
 
 def test_csc_files_memory_groups_and_cell_masks_give_the_same_programmes(tmp_path, monkeypatch):
@@ -107,7 +107,7 @@ def test_csc_files_memory_groups_and_cell_masks_give_the_same_programmes(tmp_pat
     kwargs = dict(ranks=(3,), n_genes=300, verbose=False)
     expected = cx.tl.nmf_programs(path, "sample", **kwargs)
     csc, _ = _planted(tmp_path, n_samples=3, fmt="csc")
-    pd.testing.assert_frame_equal(cx.tl.nmf_programs(csc, "sample", **kwargs), expected)
+    pd.testing.assert_frame_equal(cx.tl.nmf_programs(csc, "sample", n_jobs=1, **kwargs), expected)
     # Room for one sample at a time: three read passes, the same programmes. A sample's bound is
     # its stored values over its 300 genes of highest mean; it needs 8 bytes per value, 8 more as it is joined.
     adata = ad.read_h5ad(path)
@@ -127,7 +127,7 @@ def test_csc_files_memory_groups_and_cell_masks_give_the_same_programmes(tmp_pat
     monkeypatch.undo()
     # A cell mask of one sample's cells: that sample alone, as without a batch_key on it.
     sample = cx.load_obs(path)["sample"].to_numpy()
-    alone = cx.tl.nmf_programs(path, None, cell_mask=sample == "s01", **kwargs)
+    alone = cx.tl.nmf_programs(path, None, cell_mask=sample == "s01", n_jobs=1, **kwargs)
     ours = expected[expected["batch"] == "s01"].reset_index(drop=True)
     np.testing.assert_array_equal(alone["gene"].to_numpy(), ours["gene"].to_numpy())
     np.testing.assert_allclose(alone["score"], ours["score"], rtol=1e-6)

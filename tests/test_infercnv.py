@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import re
+import shutil
 from pathlib import Path
 
 import anndata as ad
@@ -72,7 +73,7 @@ def _reference_infercnv(adata, *, reference_key=None, reference_cat=None, lfc_cl
     return chr_pos, res
 
 
-def _tumour(tmp_path):
+def _make_tumour(tmp_path):
     """Cells with genes on chr1, chr2, chr3 (fewer genes than a window),
     chr10, chrX, chrM, an unplaced contig and none; a chr2 gain in 100."""
     rng = np.random.default_rng(0)
@@ -92,13 +93,28 @@ def _tumour(tmp_path):
     return path, adata
 
 
+@pytest.fixture(scope="module")
+def tumour(tmp_path_factory):
+    """:func:`_make_tumour`, written once and read-only."""
+    path, adata = _make_tumour(tmp_path_factory.mktemp("tumour"))
+    path.chmod(0o444)
+    return path, adata
+
+
+def _tumour(tumour, tmp_path):
+    """A copy of the tumour file in ``tmp_path``, and of its AnnData, for a test to run on and change."""
+    path = tmp_path / "tumour.h5ad"
+    shutil.copyfile(tumour[0], path)
+    return path, tumour[1].copy()
+
+
 @pytest.mark.parametrize("kwargs", [
     {},
     {"reference_key": "type", "reference_cat": ["T", "B"]},
     {"reference_key": "type", "reference_cat": "T", "dynamic_threshold": None, "window_size": 50, "step": 1},
 ])
-def test_profiles_match_infercnvpy(tmp_path, kwargs):
-    path, adata = _tumour(tmp_path)
+def test_profiles_match_infercnvpy(tumour, tmp_path, kwargs):
+    path, adata = _tumour(tumour, tmp_path)
     chr_pos, expected = _reference_infercnv(adata, **kwargs)
     uns, got = cx.tl.infercnv(path, inplace=False, chunk_size=73, verbose=False, **kwargs)
     assert uns["chr_pos"] == chr_pos and list(chr_pos) == ["chr1", "chr2", "chr3", "chr10"]
@@ -109,8 +125,8 @@ def test_profiles_match_infercnvpy(tmp_path, kwargs):
     assert got.nnz == np.count_nonzero(expected)
 
 
-def test_profiles_are_written_to_the_file(tmp_path):
-    path, adata = _tumour(tmp_path)
+def test_profiles_are_written_to_the_file(tumour, tmp_path):
+    path, adata = _tumour(tumour, tmp_path)
     cx.tl.infercnv(path, reference_key="type", reference_cat=["T", "B"], chunk_size=50, verbose=False)
     stored = ad.read_h5ad(path)
     chr_pos, expected = _reference_infercnv(adata, reference_key="type", reference_cat=["T", "B"])
@@ -126,11 +142,11 @@ def test_profiles_are_written_to_the_file(tmp_path):
                                                  verbose=False)[0]["windows"])
 
 
-def test_only_the_matrix_is_read(tmp_path, monkeypatch):
+def test_only_the_matrix_is_read(tumour, tmp_path, monkeypatch):
     """A rerun streams X alone: the profiles of the last run in obsm, and
     any graphs in obsp, are not loaded."""
 
-    path, _ = _tumour(tmp_path)
+    path, _ = _tumour(tumour, tmp_path)
     cx.tl.infercnv(path, reference_key="type", reference_cat=["T", "B"], verbose=False)
 
     def whole_file(*args, **kwargs):
@@ -143,26 +159,26 @@ def test_only_the_matrix_is_read(tmp_path, monkeypatch):
         cx.tl.infercnv(path, layer="counts", inplace=False, verbose=False)
 
 
-def test_a_memory_limit_too_small_for_a_block_is_an_error(tmp_path, monkeypatch):
+def test_a_memory_limit_too_small_for_a_block_is_an_error(tumour, tmp_path, monkeypatch):
     """The sums need 256 cells at once: a budget that cannot hold them is an
     error rather than silently exceeded; chunk_size runs anyway."""
     from crispyx.singlecell import cnv
 
-    path, _ = _tumour(tmp_path)
+    path, _ = _tumour(tumour, tmp_path)
     monkeypatch.setattr(cnv, "_resolve_memory_limit_bytes", lambda limit, name=None: 1e6)
     with pytest.raises(MemoryError, match=r"256 cells over [\d,]+ genes need about 0.01 GB, more than the 0.00 GB"):
         cx.tl.infercnv(path, memory_limit_gb=1, inplace=False, verbose=False)
     cx.tl.infercnv(path, chunk_size=256, inplace=False, verbose=False)
 
 
-def test_the_file_is_checked_before_the_passes_and_scratch_is_removed(tmp_path, monkeypatch):
+def test_the_file_is_checked_before_the_passes_and_scratch_is_removed(tumour, tmp_path, monkeypatch):
     """A file open elsewhere is an error before any pass; the profiles kept
     for the threshold go to the scratch root and are removed after the run."""
     import h5py
 
     from crispyx.singlecell import cnv
 
-    path, _ = _tumour(tmp_path)
+    path, _ = _tumour(tumour, tmp_path)
     monkeypatch.setattr(cnv, "_open_matrix", lambda *a: pytest.fail("a pass ran"))
     with h5py.File(path, "r"):
         with pytest.raises(OSError, match="open elsewhere.*inplace=False"):
@@ -179,9 +195,9 @@ def test_the_file_is_checked_before_the_passes_and_scratch_is_removed(tmp_path, 
     assert not list(tmp_path.glob(".*partial"))
 
 
-def test_windows_table(tmp_path):
+def test_windows_table(tumour, tmp_path):
     """Each window's chromosome, first and last gene, and its genes' span."""
-    path, adata = _tumour(tmp_path)
+    path, adata = _tumour(tumour, tmp_path)
     uns, got = cx.tl.infercnv(path, inplace=False, verbose=False)
     windows, var = uns["windows"], adata.var
     assert len(windows) == got.shape[1]
@@ -196,13 +212,13 @@ def test_windows_table(tmp_path):
     assert (row["first_gene"], row["last_gene"], row["end"]) == (chr3.index[0], chr3.index[-1], chr3["end"].max())
 
 
-def test_profiles_do_not_change_with_the_chunk_size(tmp_path, monkeypatch):
+def test_profiles_do_not_change_with_the_chunk_size(tumour, tmp_path, monkeypatch):
     """The sums run over fixed blocks of cells, so any chunk size gives the
     same profiles to the bit."""
     from crispyx.singlecell import cnv
 
     monkeypatch.setattr(cnv, "_SUM_ROWS", 25)
-    path, _ = _tumour(tmp_path)
+    path, _ = _tumour(tumour, tmp_path)
     runs = [cx.tl.infercnv(path, reference_key="type", reference_cat=["T", "B"], chunk_size=size, inplace=False,
                            verbose=False)[1] for size in (25, 60, 150, None)]
     for other in runs[1:]:
@@ -225,12 +241,12 @@ def _held_out(adata, cluster, **kwargs):
     return rows, _reference_infercnv(rest, dynamic_threshold=None, **kwargs)[1][rows]
 
 
-def test_reference_groups_held_out_of_their_own_reference(tmp_path, monkeypatch):
+def test_reference_groups_held_out_of_their_own_reference(tumour, tmp_path, monkeypatch):
     """holdout_key: a reference cell is compared with the reference cells of
     the other groups; the other cells with all of them, as without it."""
     from crispyx.singlecell import cnv
 
-    path, adata = _tumour(tmp_path)
+    path, adata = _tumour(tumour, tmp_path)
     rng = np.random.default_rng(2)
     # T1 and T2 split the T cells, B1 is every B cell; the tumour's label is not used.
     adata.obs["cluster"] = np.where(adata.obs["type"] == "T", rng.choice(["T1", "T2"], adata.n_obs),
@@ -272,8 +288,8 @@ def test_reference_groups_held_out_of_their_own_reference(tmp_path, monkeypatch)
     assert (runs[0] != runs[1]).nnz == 0 and (runs[0] != runs[2]).nnz == 0
 
 
-def test_groups_are_held_out_within_their_batch(tmp_path):
-    path, adata = _tumour(tmp_path)
+def test_groups_are_held_out_within_their_batch(tumour, tmp_path):
+    path, adata = _tumour(tumour, tmp_path)
     batch = _batches(adata)
     adata.obs["cluster"] = np.where(np.arange(adata.n_obs) % 2, "odd", "even")
     adata.write_h5ad(path)
@@ -291,10 +307,10 @@ def test_groups_are_held_out_within_their_batch(tmp_path):
         cx.tl.infercnv(path, batch_key="sample", min_reference_cells=60, **kwargs)  # s2 has 74
 
 
-def test_holdout_errors(tmp_path, monkeypatch):
+def test_holdout_errors(tumour, tmp_path, monkeypatch):
     from crispyx.singlecell import cnv
 
-    path, adata = _tumour(tmp_path)
+    path, adata = _tumour(tumour, tmp_path)
     kwargs = {"reference_key": "type", "reference_cat": "T", "inplace": False, "verbose": False}
     with pytest.raises(KeyError, match="obs has no column 'cluster'"):
         cx.tl.infercnv(path, holdout_key="cluster", **kwargs)
@@ -324,10 +340,10 @@ def _batches(adata):
     return batch
 
 
-def test_each_batch_against_its_own_reference(tmp_path):
+def test_each_batch_against_its_own_reference(tumour, tmp_path):
     """batch_key: a batch is profiled as if alone; a reference group it
     lacks (B in s2) is left out of its range."""
-    path, adata = _tumour(tmp_path)
+    path, adata = _tumour(tumour, tmp_path)
     batch = _batches(adata)
     adata.write_h5ad(path)
     uns, got = cx.tl.infercnv(path, reference_key="type", reference_cat=["T", "B"], batch_key="sample",
@@ -352,10 +368,10 @@ def test_each_batch_against_its_own_reference(tmp_path):
                        min_reference_cells=150, inplace=False, verbose=False)
 
 
-def test_a_group_summary_per_chromosome(tmp_path):
+def test_a_group_summary_per_chromosome(tumour, tmp_path):
     """tl.cnv_summary: cells, mean |profile| and each chromosome's mean,
     per group and per batch and group; in memory or from the file."""
-    path, adata = _tumour(tmp_path)
+    path, adata = _tumour(tumour, tmp_path)
     _batches(adata)
     adata.write_h5ad(path)
     cx.tl.infercnv(path, reference_key="type", reference_cat=["T", "B"], verbose=False)
@@ -387,13 +403,13 @@ def test_a_group_summary_per_chromosome(tmp_path):
         cx.tl.cnv_summary(stored, "score")
 
 
-def test_chromosome_heatmap(tmp_path):
+def test_chromosome_heatmap(tumour, tmp_path):
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    path, adata = _tumour(tmp_path)
+    path, adata = _tumour(tumour, tmp_path)
     _batches(adata)
     adata.uns["type_colors"] = ["#ff0000", "#00ff00", "#0000ff"]  # B, T, tumour
     adata.write_h5ad(path)
@@ -417,12 +433,13 @@ def test_chromosome_heatmap(tmp_path):
     stored = ad.read_h5ad(path)
     stored.obs["type"] = stored.obs["type"].astype(object).where(stored.obs["type"] != "B")
     for max_cells in (None, 1000):
-        axes = cx.pl.chromosome_heatmap(stored, "type", max_cells=max_cells, save=tmp_path / "cnv.png")
+        save = tmp_path / "cnv.png" if max_cells is None else None  # drawn alike; saving once checks the file
+        axes = cx.pl.chromosome_heatmap(stored, "type", max_cells=max_cells, save=save)
         assert axes["heatmap_ax"].images[0].get_array().shape[0] == 250
         lines = [sorted(seg[0][0] for seg in c.get_segments()) for c in axes["heatmap_ax"].collections]
         assert sorted(stored.uns["cnv"]["chr_pos"].values())[1:] in lines  # the chromosome boundaries
-        assert (tmp_path / "cnv.png").stat().st_size > 0
         plt.close("all")
+    assert (tmp_path / "cnv.png").stat().st_size > 0
     # A range on one side of 0 (gains only) is drawn as it is.
     axes = cx.pl.chromosome_heatmap(path, "type", vmin=0, vmax=0.3)
     assert (axes["heatmap_ax"].images[0].norm.vmin, axes["heatmap_ax"].images[0].norm.vmax) == (0, 0.3)
@@ -449,13 +466,13 @@ def test_chromosome_heatmap(tmp_path):
         cx.pl.chromosome_heatmap(path, "type", batch="s2", batch_key="sampel")
 
 
-def test_missing_profiles_name_both_functions(tmp_path):
-    path, _ = _tumour(tmp_path)
+def test_missing_profiles_name_both_functions(tumour, tmp_path):
+    path, _ = _tumour(tumour, tmp_path)
     with pytest.raises(KeyError, match=r"no obsm\['X_copykat'\] / uns\['copykat'\]: run tl.infercnv or tl.copykat first"):
         cx.tl.cnv_summary(path, "type", use_rep="copykat")
 
 
-def test_a_heatmap_first_returns_what_closed_figures_freed(tmp_path, monkeypatch):
+def test_a_heatmap_first_returns_what_closed_figures_freed(tumour, tmp_path, monkeypatch):
     import matplotlib
 
     matplotlib.use("Agg")
@@ -463,7 +480,7 @@ def test_a_heatmap_first_returns_what_closed_figures_freed(tmp_path, monkeypatch
 
     from crispyx._core import budget as _memory
 
-    path, _ = _tumour(tmp_path)
+    path, _ = _tumour(tumour, tmp_path)
     cx.tl.infercnv(path, verbose=False)
     calls = []
     monkeypatch.setattr(_memory, "release_freed_memory", lambda: calls.append(None))
@@ -472,12 +489,12 @@ def test_a_heatmap_first_returns_what_closed_figures_freed(tmp_path, monkeypatch
     assert len(calls) == 1
 
 
-def test_a_reference_array_and_a_layer(tmp_path):
+def test_a_reference_array_and_a_layer(tumour, tmp_path):
     """reference= gives the groups' means directly; layer= reads another matrix."""
     import h5py
     from anndata.io import write_elem
 
-    path, adata = _tumour(tmp_path)
+    path, adata = _tumour(tumour, tmp_path)
     with h5py.File(path, "a") as h5:
         write_elem(h5.require_group("layers"), "lognorm", adata.X)
     X = adata.X.toarray()
@@ -489,8 +506,8 @@ def test_a_reference_array_and_a_layer(tmp_path):
         cx.tl.infercnv(path, reference=np.zeros(10), inplace=False, verbose=False)
 
 
-def test_missing_positions_and_reference_are_errors(tmp_path):
-    path, adata = _tumour(tmp_path)
+def test_missing_positions_and_reference_are_errors(tumour, tmp_path):
+    path, adata = _tumour(tumour, tmp_path)
     with pytest.raises(ValueError, match=r"obs\['type'\] has no \['NK'\]"):
         cx.tl.infercnv(path, reference_key="type", reference_cat=["T", "NK"], verbose=False)
     few = tmp_path / "few.h5ad"
