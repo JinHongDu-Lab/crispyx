@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import anndata as ad
 import h5py
@@ -21,7 +23,7 @@ from crispyx.io.convert import compress_h5ad
 # ---------------------------------------------------------------------------
 
 
-def _single_cell(n_obs: int = 3000, n_vars: int = 400, *, seed: int = 0) -> ad.AnnData:
+def _single_cell(n_obs: int = 1500, n_vars: int = 400, *, seed: int = 0) -> ad.AnnData:
     rng = np.random.default_rng(seed)
     counts = rng.poisson(rng.gamma(0.3, 1.0, (n_obs, n_vars))).astype(np.float32)
     x = sp.csr_matrix(np.log1p(counts * 1e4 / np.maximum(counts.sum(1, keepdims=True), 1)))
@@ -95,6 +97,23 @@ def _datasets(path: Path) -> dict[str, h5py.Dataset]:
     return out
 
 
+@pytest.fixture(scope="module")
+def sc_pair(tmp_path_factory):
+    """One single-cell file and its verified compressed copy, written once;
+    a test that changes either works on a copy."""
+    folder = tmp_path_factory.mktemp("sc_pair")
+    adata = _single_cell()
+    src, dst = folder / "sc.h5ad", folder / "sc.gz.h5ad"
+    adata.write(src)
+    result = compress_h5ad(src, dst)
+    return SimpleNamespace(adata=adata, src=src, dst=dst, result=result)
+
+
+def _copy(path: Path, folder: Path) -> Path:
+    shutil.copyfile(path, folder / path.name)
+    return folder / path.name
+
+
 # ---------------------------------------------------------------------------
 # Codec
 # ---------------------------------------------------------------------------
@@ -131,11 +150,8 @@ def test_chunk_shape_targets_one_mib():
 # ---------------------------------------------------------------------------
 
 
-def test_anndata_round_trip_is_exact(tmp_path):
-    adata = _single_cell()
-    src, dst = tmp_path / "sc.h5ad", tmp_path / "sc.gz.h5ad"
-    adata.write(src)
-    result = compress_h5ad(src, dst)
+def test_anndata_round_trip_is_exact(sc_pair):
+    src, dst, result = sc_pair.src, sc_pair.dst, sc_pair.result
 
     assert result["verified"] and result["dst_bytes"] < result["src_bytes"]
     a, b = ad.read_h5ad(src), ad.read_h5ad(dst)
@@ -181,28 +197,23 @@ def test_every_hdf5_feature_survives(tmp_path):
         assert fd["things/tiny"].compression is None
 
 
-def test_crispyx_streaming_matches_on_compressed_input(tmp_path):
-    src, dst = tmp_path / "sc.h5ad", tmp_path / "sc.gz.h5ad"
-    _single_cell().write(src)
-    compress_h5ad(src, dst)
+def test_crispyx_streaming_matches_on_compressed_input(tmp_path, sc_pair):
+    src, dst = sc_pair.src, sc_pair.dst
     raw = cx.aggregate_pseudobulk(src, groupby="perturbation", method="mean_log1p", output_path=tmp_path / "raw.h5ad", verbose=False)
     gz = cx.aggregate_pseudobulk(dst, groupby="perturbation", method="mean_log1p", output_path=tmp_path / "gz.h5ad", verbose=False)
     assert np.array_equal(np.asarray(raw.to_memory().X), np.asarray(gz.to_memory().X))
     pd.testing.assert_frame_equal(cx.load_obs(src), cx.load_obs(dst))
 
 
-def test_output_is_independent_of_thread_count(tmp_path):
-    src = tmp_path / "sc.h5ad"
-    _single_cell(n_obs=1500).write(src)
+def test_output_is_independent_of_thread_count(tmp_path, sc_pair):
+    src = sc_pair.src
     compress_h5ad(src, tmp_path / "one.h5ad", n_jobs=1)
     compress_h5ad(src, tmp_path / "four.h5ad", n_jobs=4)
     assert (tmp_path / "one.h5ad").read_bytes() == (tmp_path / "four.h5ad").read_bytes()
 
 
-def test_in_place_replacement(tmp_path):
-    path = tmp_path / "sc.h5ad"
-    adata = _single_cell(n_obs=1500)
-    adata.write(path)
+def test_in_place_replacement(tmp_path, sc_pair):
+    path, adata = _copy(sc_pair.src, tmp_path), sc_pair.adata
     before = path.stat().st_size
     with pytest.raises(FileExistsError):
         compress_h5ad(path, path)
@@ -212,9 +223,8 @@ def test_in_place_replacement(tmp_path):
     assert not list(tmp_path.glob("*.partial"))
 
 
-def test_failure_leaves_no_partial_and_keeps_source(tmp_path, monkeypatch):
-    src, dst = tmp_path / "sc.h5ad", tmp_path / "out.h5ad"
-    _single_cell(n_obs=1500).write(src)
+def test_failure_leaves_no_partial_and_keeps_source(tmp_path, monkeypatch, sc_pair):
+    src, dst = _copy(sc_pair.src, tmp_path), tmp_path / "out.h5ad"
     original = src.read_bytes()
 
     def boom(*args, **kwargs):
@@ -228,9 +238,8 @@ def test_failure_leaves_no_partial_and_keeps_source(tmp_path, monkeypatch):
     assert src.read_bytes() == original
 
 
-def test_reclaims_space_left_by_in_place_rewrites(tmp_path):
-    path = tmp_path / "sc.h5ad"
-    _single_cell(n_obs=1500).write(path)
+def test_reclaims_space_left_by_in_place_rewrites(tmp_path, sc_pair):
+    path = _copy(sc_pair.src, tmp_path)
     rng = np.random.default_rng(0)
     for _ in range(5):  # e.g. rerunning pp.pca on the same file
         cxm_io_h5.write_obsm_to_h5ad(path, "X_pca", rng.standard_normal((1500, 50)).astype(np.float32))
@@ -244,13 +253,6 @@ def test_reclaims_space_left_by_in_place_rewrites(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _copy_then(tmp_path, mutate) -> tuple[Path, Path]:
-    src, dst = tmp_path / "sc.h5ad", tmp_path / "sc.gz.h5ad"
-    _single_cell(n_obs=1500).write(src)
-    compress_h5ad(src, dst, verify=False)
-    with h5py.File(dst, "r+") as f:
-        mutate(f)
-    return src, dst
 
 
 @pytest.mark.parametrize(
@@ -265,8 +267,10 @@ def _copy_then(tmp_path, mutate) -> tuple[Path, Path]:
         pytest.param(lambda f: f["uns/nested/b"].create_dataset("new", data=1), id="extra-member"),
     ],
 )
-def test_verifier_detects_differences(tmp_path, mutate):
-    src, dst = _copy_then(tmp_path, mutate)
+def test_verifier_detects_differences(tmp_path, sc_pair, mutate):
+    src, dst = sc_pair.src, _copy(sc_pair.dst, tmp_path)
+    with h5py.File(dst, "r+") as f:
+        mutate(f)
     with h5py.File(src, "r") as fs, h5py.File(dst, "r") as fd, pytest.raises(ValueError):
         _h5codec.verify_tree(fs, fd)
 
@@ -321,8 +325,11 @@ def _assert_same_blocks(expected, actual):
     "fmt, axis",
     [("csr", 0), ("csc", 1), ("dense", 0)],
 )
-def test_streaming_a_compressed_file_yields_identical_blocks(tmp_path, fmt, axis):
-    adata = _single_cell(n_obs=2500, n_vars=300)
+def test_streaming_a_compressed_file_yields_identical_blocks(tmp_path, monkeypatch, fmt, axis):
+    # 4 KiB codec chunks: the 400 x 120 matrix spans several of them, so blocks
+    # of 97 straddle chunk boundaries and a block of 4096 covers them all.
+    monkeypatch.setattr(_h5codec, "CHUNK_BYTES", 4096)
+    adata = _single_cell(n_obs=400, n_vars=120)
     if fmt == "csc":
         adata.X = sp.csc_matrix(adata.X)
     elif fmt == "dense":
@@ -330,6 +337,9 @@ def test_streaming_a_compressed_file_yields_identical_blocks(tmp_path, fmt, axis
     src, dst = tmp_path / "raw.h5ad", tmp_path / "gz.h5ad"
     adata.write(src)
     compress_h5ad(src, dst)
+    with h5py.File(dst, "r") as f:
+        stored = f["X"] if fmt == "dense" else f["X/data"]
+        assert stored.shape[0] > 2 * stored.chunks[0]  # several codec chunks
     for chunk_size in (1, 97, 4096):
         _assert_same_blocks(
             _blocks(src, axis=axis, chunk_size=chunk_size),
@@ -337,13 +347,11 @@ def test_streaming_a_compressed_file_yields_identical_blocks(tmp_path, fmt, axis
         )
 
 
-def test_streaming_a_compressed_layer_and_deflate_only_file(tmp_path):
+def test_streaming_a_compressed_layer_and_deflate_only_file(tmp_path, sc_pair):
     """Public .h5ad files are often written by anndata with gzip but no
     shuffle; that pipeline is decoded in parallel too."""
-    adata = _single_cell(n_obs=2000, n_vars=200)
-    src, gz = tmp_path / "raw.h5ad", tmp_path / "anndata_gzip.h5ad"
-    adata.write(src)
-    adata.write(gz, compression="gzip")
+    src, gz = sc_pair.src, tmp_path / "anndata_gzip.h5ad"
+    sc_pair.adata.write(gz, compression="gzip")
     with h5py.File(gz, "r") as f:
         assert f["X/data"].compression == "gzip" and not f["X/data"].shuffle
         assert _h5codec.deflate_shuffle(f["X/data"]) is False
