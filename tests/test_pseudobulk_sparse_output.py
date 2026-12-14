@@ -78,7 +78,7 @@ def _effects_reference(bulk_path, aggregate_batches):
 def test_effects_run_on_the_sparse_pseudobulk(tmp_path, aggregate_batches):
     """pb.effects takes gene blocks (column slices) of the profiles; from a
     CSR file that read failed, and would have read the file whole per block."""
-    _cells(tmp_path / "cells.h5ad")
+    _cells(tmp_path / "cells.h5ad", n_cells=240, n_genes=100, n_units=40)
     common = dict(perturbation_column="perturbation", batch_column="unit", aggregate_batches=aggregate_batches,
                   verbose=False, force=True)
     from_cells = cx.pb.effects(tmp_path / "cells.h5ad", method="sum", min_cells=1, bulk_output_path=tmp_path / "pb.h5ad",

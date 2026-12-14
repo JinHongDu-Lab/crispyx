@@ -27,6 +27,22 @@ def _screen(tmp_path, n=400, n_genes=30, seed=0):
     return path, obs
 
 
+@pytest.fixture(scope="module")
+def screen(tmp_path_factory):
+    """:func:`_screen`, written once and read-only: each test writes its outputs to its own tmp_path."""
+    path, obs = _screen(tmp_path_factory.mktemp("screen"))
+    path.chmod(0o444)
+    return path, obs
+
+
+@pytest.fixture(scope="module")
+def thinned(screen, tmp_path_factory):
+    """The screen thinned to 300 counts per cell by pp.downsample_counts."""
+    path = tmp_path_factory.mktemp("thinned") / "thin.h5ad"
+    cx.pp.downsample_counts(screen[0], path, counts_per_cell=300, random_state=5, verbose=False)
+    return path
+
+
 def _x(result):
     x = result.backed.X[:]
     out = (x.toarray() if sp.issparse(x) else np.asarray(x)), result.backed.obs.copy(), list(result.backed.var_names)
@@ -38,8 +54,8 @@ AGG = dict(groupby=["donor", "day"], min_cells=5, verbose=False)
 
 
 @pytest.mark.parametrize("method", ["sum", "mean_log1p"])
-def test_masks_give_the_result_of_the_subset_file(tmp_path, method):
-    path, obs = _screen(tmp_path)
+def test_masks_give_the_result_of_the_subset_file(screen, tmp_path, method):
+    path, obs = screen
     cells = np.random.default_rng(1).random(len(obs)) < 0.6
     genes = np.arange(30) % 4 != 0
     sub = tmp_path / "sub.h5ad"
@@ -56,8 +72,8 @@ def test_masks_give_the_result_of_the_subset_file(tmp_path, method):
     np.testing.assert_array_equal(names[0], got[0])
 
 
-def test_a_different_mask_is_not_the_reused_result(tmp_path):
-    path, obs = _screen(tmp_path)
+def test_a_different_mask_is_not_the_reused_result(screen, tmp_path):
+    path, obs = screen
     cells = np.arange(len(obs)) % 2 == 0
     out = tmp_path / "o.h5ad"
     first = _x(cx.pb.aggregate(path, method="sum", cell_mask=cells, output_path=out, **AGG))[0]
@@ -67,13 +83,11 @@ def test_a_different_mask_is_not_the_reused_result(tmp_path):
 
 @pytest.mark.parametrize("method", ["sum", "mean_log1p"])
 @pytest.mark.parametrize("bootstrap_size", [None, 30])
-def test_thinning_equals_downsample_counts_then_aggregate(tmp_path, method, bootstrap_size):
-    path, _ = _screen(tmp_path)
-    thinned = tmp_path / "thin.h5ad"
-    cx.pp.downsample_counts(path, thinned, counts_per_cell=300, random_state=5, verbose=False)
+def test_thinning_equals_downsample_counts_then_aggregate(screen, thinned, tmp_path, method, bootstrap_size):
+    path = screen[0]
     args = dict(method=method, bootstrap_size=bootstrap_size, random_state=5, **AGG)
     want = _x(cx.pb.aggregate(thinned, output_path=tmp_path / "want.h5ad", **args))[0]
-    for chunk_size in (7, 1000):
+    for chunk_size in (37, 1000):  # eleven chunks, the last one short; one chunk
         got = _x(cx.pb.aggregate(path, counts_per_cell=300, chunk_size=chunk_size,
                                  output_path=tmp_path / f"got{chunk_size}.h5ad", **args))[0]
         np.testing.assert_allclose(got, want)
@@ -81,10 +95,10 @@ def test_thinning_equals_downsample_counts_then_aggregate(tmp_path, method, boot
     assert not np.allclose(plain, want)
 
 
-def test_masked_thinning_equals_the_subset_file_route(tmp_path):
+def test_masked_thinning_equals_the_subset_file_route(screen, tmp_path):
     """With masks, thinning draws as downsample_counts does on the file
     write_filtered_subset writes, whose rows are numbered afresh."""
-    path, obs = _screen(tmp_path)
+    path, obs = screen
     cells = np.arange(len(obs)) % 3 > 0
     genes = np.arange(30) % 5 > 0
     sub, thinned = tmp_path / "sub.h5ad", tmp_path / "thin.h5ad"
@@ -92,13 +106,13 @@ def test_masked_thinning_equals_the_subset_file_route(tmp_path):
     cx.pp.downsample_counts(sub, thinned, counts_per_cell=200, random_state=5, verbose=False)
     args = dict(method="sum", random_state=5, **AGG)
     want = _x(cx.pb.aggregate(thinned, output_path=tmp_path / "want.h5ad", **args))[0]
-    got = _x(cx.pb.aggregate(path, cell_mask=cells, gene_mask=genes, counts_per_cell=200, chunk_size=7,
+    got = _x(cx.pb.aggregate(path, cell_mask=cells, gene_mask=genes, counts_per_cell=200, chunk_size=37,
                              output_path=tmp_path / "got.h5ad", **args))[0]
     np.testing.assert_array_equal(got, want)
 
 
-def test_thinning_is_recorded_and_refused_on_continuous_values(tmp_path):
-    path, _ = _screen(tmp_path)
+def test_thinning_is_recorded_and_refused_on_continuous_values(screen, tmp_path):
+    path = screen[0]
     result = cx.pb.aggregate(path, method="sum", counts_per_cell=100, output_path=tmp_path / "t.h5ad", **AGG)
     assert result.backed.uns["crispyx_pseudobulk"]["counts_per_cell"] == 100
     result.close()
