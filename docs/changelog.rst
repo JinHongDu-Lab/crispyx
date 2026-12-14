@@ -21,7 +21,7 @@ Version 0.3.0
 
 **Changed**
 
-* ``nb_offset_test``'s standard error includes the control baseline's own variance, ``sqrt(1/I + V_base)`` by the delta method (with ``strata`` through each stratum's control total and the pooled mean, with ``covariates`` through the controls' coefficient covariance); with ``cluster``, ``tau^2`` no longer takes the baseline's error for a cluster effect. With few controls the z-scores were inflated by about ``1 + N_pert/N_ctrl`` (variance up to 5 with 50 controls against 200 cells); they now match ``nb_glm_test``'s to a few percent, and with tens of thousands of controls change by under 0.5%.
+* ``nb_offset_test``'s standard error includes the control baseline's own variance, ``sqrt(1/I + V_base)`` by the delta method (with ``strata`` through each stratum's control total and the pooled mean, with ``covariates`` through the controls' coefficient covariance); with ``cluster``, ``tau^2`` no longer takes the baseline's error for a cluster effect. With few controls the z-scores were inflated by about ``1 + N_pert/N_ctrl`` (variance up to 5 with 50 controls against 200 cells); they now match ``nb_glm_test``'s to a few percent, and with tens of thousands of controls change by under 0.5%. With ``covariates`` the controls' coefficient information (genes x columns², float64) is held for the run and counted in the memory budget; a ``MemoryError`` names it when it alone would take over 90%.
 
 **Fixed**
 

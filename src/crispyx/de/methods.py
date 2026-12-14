@@ -2666,13 +2666,16 @@ class _OffsetBaseline:
     S1_b mu_b`` (the observed ones with one stratum): at the observed totals
     a sparse stratum whose controls saw fewer counts than expected would
     weigh far more than its expectation does. ``Var Y_b = v[b] = S1_b mu_b +
-    alpha S2_b mu_b^2``. Held as the products :class:`_StrataVariance` uses."""
+    alpha S2_b mu_b^2``. All of them follow from ``mean``, the strata's
+    ``S1`` and ``S2``, the dispersion and two per-gene sums, so these are
+    what is held (no further strata x genes array); :class:`_StrataVariance`
+    forms the rest for the genes it needs."""
 
     mean: np.ndarray            # (strata, genes)
     has_controls: np.ndarray    # (strata,)
-    var_own: np.ndarray         # (strata, genes): inv_y^2 v
-    var_cross: np.ndarray       # (strata, genes): inv_y v
-    shrink: np.ndarray          # (strata, genes)
+    s1: np.ndarray              # (strata,): sum s over the stratum's controls
+    s2: np.ndarray              # (strata,): sum s^2
+    pooled_fit: np.ndarray      # (genes,): m from the fitted totals, sum_b S1_b mu_b / S
     var_sum: np.ndarray         # (genes,): v summed over strata
     pooled_mean: np.ndarray     # (genes,): sum y / sum s over every control
     dispersion: np.ndarray      # (genes,)
@@ -2789,24 +2792,14 @@ def _offset_baseline(
             final[genewise], prior_var = map_moment_dispersion(
                 estimate[genewise], mean_count, trend[genewise], n_used, df,
             )
-    # The delta method's pieces of the baseline's variance, its derivative
-    # taken at the strata's fitted control totals and the variance at the
-    # dispersion tested at; a stratum without controls, and a gene without
-    # control counts (pooled mean 0, never fitted), take none.
-    held = has_controls[:, None]
-    mu = np.where(held, mean, 0.0)
-    fitted = s1[:, None] * mu
-    var_total = fitted + final * s2[:, None] * mu ** 2
-    inv_y = np.where(held, 1.0 / (fitted + 1.0), 0.0)
-    var_cross = inv_y * var_total
-    pooled_fit = fitted.sum(axis=0) / s1.sum()
-    with np.errstate(divide="ignore", invalid="ignore"):
-        shrink_term = 1.0 / ((pooled_fit * s1[:, None] + 1.0) * (s1.sum() * pooled_fit))
-    shrink_term = np.where(held & (pooled_fit > 0), shrink_term, 0.0)
+    # The two per-gene sums behind the delta method (see _StrataVariance):
+    # over the strata with controls, at the dispersion tested at.
+    held_mean = mean[has_controls]
+    s1_held, s2_held = s1[has_controls], s2[has_controls]
     return _OffsetBaseline(
-        mean=mean, has_controls=has_controls, var_own=inv_y * var_cross, var_cross=var_cross, shrink=shrink_term,
-        var_sum=var_total.sum(axis=0), pooled_mean=pooled, dispersion=final, dispersion_raw=raw, dispersion_trend=trend,
-        prior_var=prior_var, nnz=nnz, total=total, n_cells=n_cells,
+        mean=mean, has_controls=has_controls, s1=s1, s2=s2, pooled_fit=s1_held @ held_mean / s1.sum(),
+        var_sum=s1_held @ held_mean + final * (s2_held @ held_mean ** 2), pooled_mean=pooled, dispersion=final,
+        dispersion_raw=raw, dispersion_trend=trend, prior_var=prior_var, nnz=nnz, total=total, n_cells=n_cells,
     )
 
 
@@ -2881,23 +2874,38 @@ class _StrataVariance:
         self._baseline = baseline
         self._strata, self._units = np.unique(codes, return_inverse=True)
         self.n_units = self._strata.size
+        # the perturbation's strata's means, gathered once (rows first, the
+        # fast way): no larger than the stratum table base_of gathers
+        self._mean = baseline.mean[self._strata]
         self._cols = None
 
     def floats_per_gene(self, n_pairs: int, n_groups: int) -> int:
-        """The dense floats the final pass holds per gene: the pair sums and
-        their products, the unit sums and this form's pieces, the clusters'."""
-        return 3 * n_pairs + 6 * self.n_units + 6 * n_groups
+        """The dense floats the final pass holds at its peak per gene: the
+        pair sums with their block's product and the forms' four products of
+        them, the unit sums, B and the pieces with their temporaries, and the
+        clusters' scores, information and the forms' sums by cluster."""
+        return 6 * n_pairs + 10 * self.n_units + 8 * n_groups
 
     def unit_rows(self, cells: "slice | np.ndarray") -> sp.csr_matrix:
         units = self._units[cells]
         return sp.csr_matrix((np.ones(units.size), units, np.arange(units.size + 1)), shape=(units.size, self.n_units))
 
     def _pieces(self, cols: np.ndarray) -> tuple[np.ndarray, ...]:
+        """``inv_y^2 v``, ``inv_y v`` and ``shrink`` for the perturbation's
+        strata and the genes ``cols`` (every stratum here has controls), and
+        ``v`` summed over all strata."""
         if self._cols is not cols:
-            base, strata = self._baseline, self._strata  # rows first, then columns: three times np.ix_'s speed
+            base = self._baseline
+            s1, s2 = base.s1[self._strata, None], base.s2[self._strata, None]
+            mu = self._mean[:, cols]
+            fitted = s1 * mu
+            inv_y = 1.0 / (fitted + 1.0)
+            var_cross = inv_y * (fitted + base.dispersion[cols] * s2 * mu * mu)
+            pooled = base.pooled_fit[cols]
+            with np.errstate(divide="ignore"):
+                shrink = np.where(pooled > 0, 1.0 / ((pooled * s1 + 1.0) * (base.s1.sum() * pooled)), 0.0)
             self._cols = cols
-            self._cache = (base.var_own[strata][:, cols], base.var_cross[strata][:, cols], base.shrink[strata][:, cols],
-                           base.var_sum[cols])
+            self._cache = (inv_y * var_cross, var_cross, shrink, base.var_sum[cols])
         return self._cache
 
     def form(self, a: np.ndarray, b: np.ndarray, cols: np.ndarray) -> np.ndarray:
@@ -2934,11 +2942,13 @@ class _DesignVariance:
         self._cols = None
 
     def floats_per_gene(self, n_pairs: int, n_groups: int) -> int:
-        """The dense floats the final pass holds per gene: the pair sums, the
-        unit sums, the information gathered for the genes, the clusters'
-        sums by column and their solve."""
+        """The dense floats the final pass holds at its peak per gene: the
+        pair sums with their block's product and B's, the unit sums, the
+        information gathered for the genes and the solve's LU copy of it,
+        the clusters' sums by column and their solve, and the clusters'
+        scores and information."""
         k = self.n_units
-        return 2 * n_pairs + 4 * k + k * k + 2 * k * n_groups + 6 * n_groups
+        return 3 * n_pairs + 4 * k + 2 * k * k + 2 * k * n_groups + 8 * n_groups
 
     def unit_rows(self, cells: "slice | np.ndarray") -> sp.csr_matrix:
         return sp.csr_matrix(self._design[cells])
@@ -3587,6 +3597,14 @@ def nb_offset_test(
         # The controls' counts sparse in memory (as nb_glm_test's covariate
         # path holds them), fitted a block of genes at a time within half
         # the budget: _DENSE_ARRAYS_PER_FIT dense arrays of controls x genes.
+        information_bytes = 8 * n_genes * design_all.shape[1] ** 2  # held for the run (_design_baseline)
+        if information_bytes > 0.9 * budget:
+            raise MemoryError(
+                f"{name}: the controls' coefficient information, held for the run, would take "
+                f"{information_bytes / 1e9:.2f} GB ({n_genes} genes x {design_all.shape[1]}^2 design columns), "
+                f"more than the memory budget leaves; raise memory_limit_gb, use fewer design columns, or, with "
+                f"one categorical covariate, strata= (it needs none)."
+            )
         control_counts = read_rows_csc(path, control_rows)
         if gene_columns is not None:
             control_counts = control_counts[:, gene_columns]
@@ -3598,12 +3616,6 @@ def nb_offset_test(
             shrink=shrink_dispersion, min_mu=min_mu, block_genes=block_genes,
         )
         del control_counts
-        if baseline.information.nbytes > budget / 2:
-            _messages.warn(
-                name, f"the controls' coefficient information, held for the run, takes "
-                f"{baseline.information.nbytes / 1e9:.1f} GB ({n_genes} genes x {design_all.shape[1]}^2 design "
-                f"columns), over half the memory budget; with one categorical covariate, strata= needs none.",
-            )
         has_baseline_cell = ~unsupported_cell
         no_baseline = "some covariate levels have no control cell"
     drop_file_cache(path)
@@ -3624,7 +3636,7 @@ def nb_offset_test(
     # block at a time within block_bytes.
     n_threads = max(1, _resolve_n_jobs(n_jobs))
     held = 0 if design_all is None else baseline.information.nbytes
-    free = max(budget - held, 0.1 * budget)
+    free = budget - held
     block_cells = int(max(16, min(65536, free * 0.1 / (n_threads * n_genes * 8 * 5))))
     block_bytes = free * 0.1 / n_threads
 
