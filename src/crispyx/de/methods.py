@@ -2824,7 +2824,7 @@ class _DesignBaseline:
 
 def _design_baseline(
     control_counts: sp.csc_matrix, size_factors: np.ndarray, design: np.ndarray,
-    *, dispersion: "float | np.ndarray | None", shrink: bool, min_mu: float, block_genes: int,
+    *, dispersion: "float | np.ndarray | None", shrink: bool, min_mu: float, block_genes: int, threads: int,
 ) -> _DesignBaseline:
     """The controls' GLM on ``design`` (intercept first), with DESeq2's
     dispersion steps on the controls alone unless ``dispersion`` is given
@@ -2834,7 +2834,8 @@ def _design_baseline(
     coefficients' information ``X0' W0 X0`` takes the weights
     ``mu / (1 + alpha mu)`` from the fitted means alone (held at ``min_mu``
     as the baseline holds them), so it needs no pass over the counts; it is
-    formed ``block_genes`` genes at a time."""
+    formed on ``threads`` threads, each ``block_genes / threads`` genes at a
+    time, so together they hold one block's arrays."""
     fit = fit_glm_deseq2(
         design, [control_counts], size_factors, 0, dispersion=dispersion, shrink=shrink, min_mu=min_mu,
         block_genes=block_genes,
@@ -2842,11 +2843,15 @@ def _design_baseline(
     coef = np.where(fit.coef_converged[:, None], fit.coef, np.nan)
     n_genes, k = coef.shape
     information = np.empty((n_genes, k, k))
-    for start in range(0, n_genes, block_genes):
-        cols = slice(start, min(start + block_genes, n_genes))
+
+    def form(start: int) -> None:
+        cols = slice(start, min(start + step, n_genes))
         with np.errstate(over="ignore", invalid="ignore"):
             mu = size_factors[:, None] * np.maximum(np.exp(np.clip(design @ coef[cols].T, ETA_MIN, ETA_MAX)), min_mu)
         information[cols] = gram_batched(design, mu / (1.0 + fit.dispersion[cols] * mu))
+
+    step = max(1, -(-block_genes // threads))
+    Parallel(n_jobs=threads, backend="threading")(delayed(form)(start) for start in range(0, n_genes, step))
     return _DesignBaseline(
         coef=coef, information=information, dispersion=fit.dispersion, dispersion_raw=fit.genewise_dispersion,
         dispersion_trend=fit.trend,
@@ -3613,7 +3618,7 @@ def nb_offset_test(
                                         f"{block_genes} genes at a time")
         baseline = _design_baseline(
             control_counts, size_factors[control_rows], design_all[control_rows], dispersion=dispersion,
-            shrink=shrink_dispersion, min_mu=min_mu, block_genes=block_genes,
+            shrink=shrink_dispersion, min_mu=min_mu, block_genes=block_genes, threads=max(1, _resolve_n_jobs(n_jobs)),
         )
         del control_counts
         has_baseline_cell = ~unsupported_cell
