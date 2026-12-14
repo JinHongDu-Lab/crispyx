@@ -11,6 +11,7 @@ import statsmodels.api as sm
 
 try:  # Optional benchmark dependency for validation comparisons
     from pydeseq2.dds import DeseqDataSet
+    from pydeseq2.default_inference import DefaultInference
     from pydeseq2.ds import DeseqStats
 except ModuleNotFoundError:  # pragma: no cover - executed when benchmarks unavailable
     DeseqDataSet = None
@@ -125,7 +126,9 @@ def test_nb_glm_null_is_calibrated_on_a_replicated_design_with_many_batches(tmp_
     """A bulk-like design (two control and two knockdown replicates per batch,
     30 batches as a covariate) leaves ~half the samples as residual degrees
     of freedom. Without the Cox-Reid adjustment in the MAP step, dispersions
-    came out at 0.5x the truth and null z-scores had a robust sd of 1.3."""
+    came out at 0.5x the truth and null z-scores had a robust sd of 1.3.
+    Each comparison has every control and batch, so testing the knockdowns
+    of the first five batches tells what testing all 60 does."""
     rng = np.random.default_rng(0)
     n_batches, n_genes = 30, 150
     base = rng.lognormal(np.log(200), 1.5, n_genes)
@@ -143,6 +146,7 @@ def test_nb_glm_null_is_calibrated_on_a_replicated_design_with_many_batches(tmp_
         path, perturbation_column="perturbation", control_label="control", covariates=["batch"],
         size_factor_method="deseq2", min_pct_ctrl=0, min_pct_pert=0,
         min_mean_ctrl=0, min_mean_pert=0, output_path=tmp_path / "de.h5ad", n_jobs=1, verbose=False,
+        perturbations=[f"KD{b}_{k}" for b in range(5) for k in range(2)],
     )
     ratio = ad.read_h5ad(result.result_path).layers["dispersion"] / alpha
     assert 0.85 < np.nanmedian(ratio) < 1.2
@@ -252,6 +256,7 @@ def test_shrink_lfc_matches_pydeseq2_lfcshrink(tmp_path):
         perturbation_column="perturbation",
         control_label="control",
         min_cells_expressed=0,
+        n_jobs=1,
     )
     
     # Apply shrinkage with full method
@@ -259,6 +264,7 @@ def test_shrink_lfc_matches_pydeseq2_lfcshrink(tmp_path):
     shrink_lfc(
         result.result_path,
         method="full",
+        n_jobs=1,
     )
     
     # Load shrunk results
@@ -271,6 +277,8 @@ def test_shrink_lfc_matches_pydeseq2_lfcshrink(tmp_path):
     
     correlations = []
     max_diffs = []
+    # One process: worker start-up would cost more than this whole fit.
+    inference = DefaultInference(n_cpus=1)
     
     for pert_idx, pert_label in enumerate(["pert_A", "pert_B"]):
         # Create binary condition for this perturbation vs control
@@ -299,6 +307,7 @@ def test_shrink_lfc_matches_pydeseq2_lfcshrink(tmp_path):
             metadata=clinical,
             design="~condition",
             refit_cooks=False,
+            inference=inference,
         )
         dds.deseq2()
         stats = DeseqStats(
@@ -306,6 +315,7 @@ def test_shrink_lfc_matches_pydeseq2_lfcshrink(tmp_path):
             contrast=("condition", "treated", "control"),
             cooks_filter=False,
             alpha=0.05,
+            inference=inference,
         )
         stats.summary()
         
@@ -1099,14 +1109,16 @@ def test_shrink_lfc_full_caps_workers_by_memory_limit(tmp_path, monkeypatch):
     ad.AnnData(counts, obs=pd.DataFrame({"perturbation": labels}),
                var=pd.DataFrame(index=[f"gene{i}" for i in range(5)])).write(path)
     result = nb_glm_test(path, perturbation_column="perturbation", control_label="control",
-                         output_path=tmp_path / "mle.h5ad", verbose=False)
+                         output_path=tmp_path / "mle.h5ad", n_jobs=1, verbose=False)
 
     seen = []
     real = cxm_de_glm.shrink_lfc_apeglm
 
     def spy(*args, **kwargs):
+        # The workers the cap allows, on threads: the same per-gene refits
+        # without the start-up of worker processes.
         seen.append(kwargs["n_jobs"])
-        return real(*args, **kwargs)
+        return real(*args, **kwargs, backend="threading")
 
     monkeypatch.setattr(cxm_de_methods, "shrink_lfc_apeglm", spy)
     shrunk = {}
@@ -1175,11 +1187,12 @@ def test_a_confounded_perturbation_does_not_stop_a_parallel_run(tmp_path, caplog
 
 @pytest.mark.skipif(joblib.cpu_count() < 4, reason="the worker limit only shows with 4 cores to limit")
 def test_the_worker_limit_log_names_the_cap_that_binds(tmp_path, caplog, monkeypatch):
-    """Six perturbations in fits of two on four cores: the three fits cap the
+    """Four perturbations in fits of two on four cores: the two fits cap the
     workers, and a resumed run with nothing left to fit says so too rather
-    than blaming memory."""
+    than blaming memory. (Two workers, as the other parallel tests here use,
+    so that joblib's worker processes are started once.)"""
 
-    path, _ = _dense_screen(tmp_path / "counts.h5ad", ["ctrl"] * 40 + [f"KO{k}" for k in range(6) for _ in range(12)])
+    path, _ = _dense_screen(tmp_path / "counts.h5ad", ["ctrl"] * 40 + [f"KO{k}" for k in range(4) for _ in range(12)])
     kw = {**_NB_KW, "n_jobs": 4, "targets_per_fit": 2, "output_path": tmp_path / "de.h5ad"}
     caplog.set_level(logging.INFO, logger="crispyx.de")
 
@@ -1190,7 +1203,7 @@ def test_the_worker_limit_log_names_the_cap_that_binds(tmp_path, caplog, monkeyp
         m.setattr(cxm_de_methods, "write_stamp", failing_stamp)
         with pytest.raises(RuntimeError):
             nb_glm_test(path, **kw)
-    assert "4 -> 3 workers (reason: perturbation_count" in caplog.text
+    assert "4 -> 2 workers (reason: perturbation_count" in caplog.text
     caplog.clear()
     nb_glm_test(path, resume=True, **kw)
     assert "4 -> 1 workers (reason: perturbation_count" in caplog.text

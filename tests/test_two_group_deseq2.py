@@ -40,6 +40,14 @@ def _screen(seed=0, n_ctrl=400, n_pert=150, n_genes=300, batch_sd=0.0):
     return counts, labels, sf
 
 
+def _one_process():
+    """PyDESeq2's inference on this process: these fits take less time than
+    starting its default one worker process per core."""
+    from pydeseq2.default_inference import DefaultInference
+
+    return DefaultInference(n_cpus=1)
+
+
 def _pydeseq2(counts, labels, sf, batch=None):
     """PyDESeq2's steps on control + KO1 with the given size factors (no
     Cook's refit or filtering, which crispyx does not do), on ``~ condition``
@@ -52,7 +60,7 @@ def _pydeseq2(counts, labels, sf, batch=None):
     if batch is not None:
         meta["batch"] = batch
     dds = DeseqDataSet(counts=df, metadata=meta, design="~condition" if batch is None else "~batch + condition",
-                       refit_cooks=False, quiet=True)
+                       refit_cooks=False, quiet=True, inference=_one_process())
     dds.obs["size_factors"] = sf
     dds.layers["normed_counts"] = dds.X / sf[:, None]
     dds.var["_normed_means"] = dds.layers["normed_counts"].mean(0)
@@ -60,7 +68,7 @@ def _pydeseq2(counts, labels, sf, batch=None):
                  "fit_MAP_dispersions", "fit_LFC", "calculate_cooks"):
         getattr(dds, step)()
     stats = DeseqStats(dds, contrast=["condition", "KO1", "ctrl"], cooks_filter=False,
-                       independent_filter=False, quiet=True)
+                       independent_filter=False, quiet=True, inference=_one_process())
     stats.summary()
     return dds, stats.results_df
 
@@ -314,7 +322,7 @@ def test_perturbations_fitted_together_match_pydeseq2_with_one_factor(tmp_path, 
     df = pd.DataFrame(counts.astype(int), columns=[f"g{i}" for i in range(counts.shape[1])])
     meta = pd.DataFrame({"condition": labels, "batch": batch}, index=df.index)
     dds = DeseqDataSet(counts=df, metadata=meta, design="~batch + condition" if covariates else "~condition",
-                       refit_cooks=False, quiet=True)
+                       refit_cooks=False, quiet=True, inference=_one_process())
     dds.obs["size_factors"] = sf
     dds.layers["normed_counts"] = dds.X / sf[:, None]
     dds.var["_normed_means"] = dds.layers["normed_counts"].mean(0)
@@ -325,7 +333,7 @@ def test_perturbations_fitted_together_match_pydeseq2_with_one_factor(tmp_path, 
     median_tol, max_tol = _z_tolerances(covariates)
     for name in ("KO1", "KO2", "KO3"):
         stats = DeseqStats(dds, contrast=["condition", name, "ctrl"], cooks_filter=False,
-                           independent_filter=False, quiet=True)
+                           independent_filter=False, quiet=True, inference=_one_process())
         stats.summary()
         dz = np.abs(result[name].statistic - stats.results_df["stat"].to_numpy())[free]
         assert np.median(dz) < median_tol and np.nanmax(dz) < max_tol, (name, np.median(dz), np.nanmax(dz))
@@ -339,9 +347,10 @@ def test_perturbations_are_fitted_in_groups_of_targets_per_fit(tmp_path):
 
     path, *_ = _three_targets(tmp_path, covariates=True)
     kw = dict(perturbation_column="perturbation", control_label="ctrl", covariates=["batch"], n_jobs=1,
-              perturbations=["KO1", "KO2", "KO3"], verbose=False, **_NO_FILTERS)
-    paired = nb_glm_test(path, targets_per_fit=2, output_path=tmp_path / "paired.h5ad", **kw)
-    alone = nb_glm_test(path, output_path=tmp_path / "alone.h5ad", **kw)
+              verbose=False, **_NO_FILTERS)
+    paired = nb_glm_test(path, targets_per_fit=2, perturbations=["KO1", "KO2", "KO3"],
+                         output_path=tmp_path / "paired.h5ad", **kw)
+    alone = nb_glm_test(path, perturbations=["KO1", "KO3"], output_path=tmp_path / "alone.h5ad", **kw)
     np.testing.assert_allclose(paired["KO3"].statistic, alone["KO3"].statistic, rtol=1e-10, equal_nan=True)
     assert not np.allclose(paired["KO1"].statistic, alone["KO1"].statistic, equal_nan=True)
 
@@ -424,7 +433,8 @@ def test_the_sorting_step_is_printed_and_the_copy_reused(tmp_path, monkeypatch, 
 
     path, *_ = _three_targets(tmp_path, covariates=False)
     monkeypatch.setattr(cxm_de_methods, "needs_sorting_for_nbglm", lambda *a, **k: True)
-    kw = dict(perturbation_column="perturbation", control_label="ctrl", n_jobs=1)
+    # The whole file is sorted whatever is tested; one perturbation is fitted.
+    kw = dict(perturbation_column="perturbation", control_label="ctrl", n_jobs=1, perturbations=["KO1"])
     cxm_de_methods.nb_glm_test(path, output_path=tmp_path / "a.h5ad", **kw)
     out = capsys.readouterr().out
     assert "[cx] nb_glm_test: the cells of each perturbation are scattered through screen.h5ad" in out

@@ -62,7 +62,7 @@ def test_agrees_with_the_joint_cell_glm_with_a_stratum_covariate(tmp_path):
     offset = _run(tmp_path / "s.h5ad", tmp_path / "off.h5ad", strata="stratum", lfc_base="ln", **NO_FILTERS)
     joint = ad.read_h5ad(cx.nb_glm_test(
         tmp_path / "s.h5ad", perturbation_column="perturbation", control_label="control", covariates=["stratum"],
-        dispersion=0.3, lfc_base="ln", output_path=tmp_path / "glm.h5ad", verbose=False, **NO_FILTERS,
+        dispersion=0.3, lfc_base="ln", output_path=tmp_path / "glm.h5ad", n_jobs=1, verbose=False, **NO_FILTERS,
     ).result_path)
     well = (base >= 0.5)[None, :] & np.isfinite(offset.X) & np.isfinite(joint.X)
     assert np.median(np.abs(offset.X - joint.X)[well]) < 0.05
@@ -249,7 +249,7 @@ def test_covariates_fit_the_controls_once_and_agree_with_the_joint_glm(tmp_path)
     joint = ad.read_h5ad(cx.nb_glm_test(
         tmp_path / "u.h5ad", perturbation_column="perturbation", control_label="control",
         covariates=["stratum", "logn"], dispersion=0.2, lfc_base="ln", min_mu=0.5,
-        output_path=tmp_path / "glm.h5ad", verbose=False, **NO_FILTERS,
+        output_path=tmp_path / "glm.h5ad", n_jobs=1, verbose=False, **NO_FILTERS,
     ).result_path)
     ok = np.isfinite(offset.X) & np.isfinite(joint.X)
     assert ok.mean() > 0.95
@@ -659,7 +659,7 @@ def test_with_few_controls_the_standard_error_carries_the_baseline_variance(tmp_
                   **({"strata": "stratum"} if design == "strata" else {"covariates": covariates} if covariates else {}))
     joint = ad.read_h5ad(cx.nb_glm_test(
         tmp_path / "s.h5ad", perturbation_column="perturbation", control_label="control", covariates=covariates,
-        dispersion=0.3, lfc_base="ln", output_path=tmp_path / "glm.h5ad", verbose=False, **NO_FILTERS,
+        dispersion=0.3, lfc_base="ln", output_path=tmp_path / "glm.h5ad", n_jobs=1, verbose=False, **NO_FILTERS,
     ).result_path)
     ok = np.isfinite(offset.X) & np.isfinite(joint.X) & (base >= 0.5)
     ratio = (offset.layers["standard_error"] / joint.layers["standard_error"])[ok]
