@@ -162,6 +162,17 @@ def test_lanczos_finds_the_eigenpairs_eigh_does(monkeypatch):
     assert calls == [10]
 
 
+def test_a_zero_covariance_falls_back_to_eigh():
+    """Every gene constant: the covariance is zero, ARPACK loses its start
+    vector (ArpackError, not ArpackNoConvergence), and eigh gives zero
+    eigenpairs."""
+    from crispyx.preprocessing import embedding
+
+    values, vectors = embedding._leading_eigenpairs(np.zeros((150, 150), order="F"), 20)
+    assert values.shape == (20,) and not values.any()
+    assert vectors.shape == (150, 20) and np.isfinite(vectors).all()
+
+
 def test_covariance_pca_does_not_depend_on_the_chunk():
     matrix = sparse.csr_matrix(_counts())
     a, b = (_fit_pca(matrix, "covariance", 10, chunk, None, show_progress=False) for chunk in (64, 400))
