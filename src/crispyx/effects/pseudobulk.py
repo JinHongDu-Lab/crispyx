@@ -485,6 +485,14 @@ def compute_normalized_effects(
     crispyx.pb.effects : contrast on the input's own scale; also accepts what
         :func:`~crispyx.pb.aggregate` saves.
     crispyx.pb.aggregate : absolute profiles rather than a contrast.
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> effects = cx.pb.normalized_effects(
+    ...     "screen.h5ad", perturbation_column="perturbation", output_path="effects.h5ad",
+    ... )
+    >>> effects.backed.to_df().loc["AARS"].sort_values().head()  # AARS's most decreased genes
     """
     log_name = "pb.normalized_effects"
     perturbation_column, control_label = resolve_group_reference_aliases(
@@ -1222,6 +1230,16 @@ def compute_pseudobulk_effects(
         ``layers["reference_profile"]``, and the cells behind each in
         ``obs``. A target profile without a control in its batch is dropped,
         with a warning.
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> cx.pp.normalize_total_log1p("screen.h5ad", output_path="normalized.h5ad")
+    >>> effects = cx.pb.effects(
+    ...     "normalized.h5ad", perturbation_column="perturbation", batch_column="dataset",
+    ...     output_path="effects.h5ad",
+    ... )
+    >>> effects.obs[["perturbation", "dataset", "n_cells_target"]]  # one row per perturbation and batch
     """
     call_args = dict(locals())  # for the result fingerprint, before any other local
     _check_method(method, PseudobulkMethod, "compute_pseudobulk_effects")

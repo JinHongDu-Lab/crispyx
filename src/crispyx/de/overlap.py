@@ -53,6 +53,7 @@ def compute_overlap(
 
     Examples
     --------
+    >>> import crispyx as cx
     >>> result = cx.tl.compute_overlap({
     ...     "dataset_A": {"BRCA1", "TP53", "EGFR"},
     ...     "dataset_B": {"TP53", "KRAS"},

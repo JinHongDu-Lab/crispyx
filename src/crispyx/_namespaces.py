@@ -132,11 +132,8 @@ def estimate_disk_usage(
     Examples
     --------
     >>> import crispyx as cx
-    >>> cx.estimate_disk_usage(
-    ...     "compute_normalized_effects", "screen.h5ad",
-    ...     perturbation_column="guide_target", batch_column="gem_group",
-    ... )
-    {'tempdir': ..., 'output': ...}
+    >>> cx.estimate_disk_usage(cx.pb.normalized_effects, "screen.h5ad", perturbation_column="perturbation")
+    {'tempdir': DiskEstimate(...), 'output': DiskEstimate(...)}
     """
     name = getattr(func, "__name__", func)
     try:

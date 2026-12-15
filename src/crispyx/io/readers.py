@@ -372,7 +372,12 @@ def read_csv(
     force: bool = False,
 ) -> "AnnData":
     """:func:`read_text` with the delimiter ``","``, as :func:`anndata.io.read_csv`
-    is to :func:`anndata.io.read_text`."""
+    is to :func:`anndata.io.read_text`; the parameters are :func:`read_text`'s.
+
+    Returns
+    -------
+    The output, backed.
+    """
     return _read_table(
         "read_csv", filename, output_path=output_path, delimiter=delimiter, first_column_names=first_column_names,
         dtype=dtype, transpose=transpose, memory_limit_gb=memory_limit_gb, verbose=verbose, force=force,

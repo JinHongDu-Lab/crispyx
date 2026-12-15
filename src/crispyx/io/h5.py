@@ -452,6 +452,12 @@ def load_obs(path: str | Path) -> pd.DataFrame:
     -------
     pd.DataFrame
         Full obs DataFrame in memory.
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> obs = cx.load_obs("screen.h5ad")  # obs alone; X is not read
+    >>> obs["perturbation"].value_counts()
     """
     _finish_interrupted_swaps(path)
     with h5py.File(Path(path), "r") as f:
@@ -501,6 +507,13 @@ def write_obs(path: str | Path, df: pd.DataFrame) -> None:
         If the DataFrame length does not match the existing n_obs.
     OSError
         If an h5py file or a backed anndata object holds the file open.
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> obs = cx.load_obs("screen.h5ad")
+    >>> obs["is_control"] = obs["perturbation"] == "control"
+    >>> cx.write_obs("screen.h5ad", obs)
     """
     _replace_dataframe(Path(path), "obs", df, unit="cells")
 

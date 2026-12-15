@@ -155,23 +155,13 @@ def normalize_total_log1p(
     -------
     AnnData
         Read-only AnnData wrapper pointing to the output file.
-    
+
     Examples
     --------
-    >>> # Full normalization + log1p (default)
-    >>> adata_norm = cx.pp.normalize_total_log1p(adata_ro, output_path=OUTPUT_DIR / "normalized.h5ad")
-    
-    >>> # Only log1p (no normalization)
-    >>> adata_log = cx.pp.normalize_total_log1p(adata_ro, normalize=False, output_path=OUTPUT_DIR / "log1p.h5ad")
-    
-    >>> # Only normalization (no log1p)
-    >>> adata_norm = cx.pp.normalize_total_log1p(adata_ro, log1p=False, output_path=OUTPUT_DIR / "total.h5ad")
-    
-    >>> # Use explicit output path
-    >>> adata_norm = cx.pp.normalize_total_log1p(adata_ro, "results/normalized.h5ad")
-
-    >>> # Auto-convert a CSC source to CSR for fast cell-streaming
-    >>> adata_norm = cx.pp.normalize_total_log1p(csc_path, format_mismatch_policy="convert")
+    >>> import crispyx as cx
+    >>> cx.pp.normalize_total_log1p("screen.h5ad", output_path="normalized.h5ad")  # per 10,000, then log1p
+    >>> cx.pp.normalize_total_log1p("screen.h5ad", normalize=False, output_path="log1p.h5ad")  # log1p only
+    >>> cx.pp.normalize_total_log1p("screen.h5ad", log1p=False, output_path="total.h5ad")  # normalised only
     """
     if not normalize and not log1p:
         raise ValueError("At least one of normalize or log1p must be True")

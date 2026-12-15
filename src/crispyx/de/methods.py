@@ -351,6 +351,11 @@ class RankGenesGroupsResult(Mapping[str, DifferentialExpressionResult]):
     (``wilcoxon_test``: the Mann-Whitney U) and ``mean_difference``
     (``t_test``: the difference of means on the input's own scale); each is
     ``None`` for the other methods.
+
+    Parameters
+    ----------
+    path
+        A result file a test wrote; the tests return this object for it.
     """
 
     def __init__(self, path: Path) -> None:
@@ -1150,6 +1155,14 @@ def t_test(
     real effect. ``pts`` / ``pts_rest`` tell them apart: a complete knockdown
     has ``pts = 0`` beside a high ``pts_rest``, an undetectable gene has both
     near zero.
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> cx.pp.normalize_total_log1p("screen.h5ad", output_path="normalized.h5ad")
+    >>> result = cx.t_test("normalized.h5ad", perturbation_column="perturbation", output_path="t_test.h5ad")
+    >>> aars = result["AARS"]  # one perturbation's results, gene by gene
+    >>> aars.genes[aars.pvalue_adj < 0.05]
     """
     # A one-shot iterable would be fingerprinted by its repr and then used up.
     if perturbations is not None:
@@ -1843,6 +1856,13 @@ def nb_glm_test(
     trends then differ, but the tests hardly do (Tian CRISPRa pseudo-bulk:
     median z difference 0.001-0.015; hits within a few genes, e.g. crispyx
     found 13 for SPAST, PyDESeq2 16).
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> result = cx.nb_glm_test("screen.h5ad", perturbation_column="perturbation", output_path="nb_glm.h5ad")
+    >>> aars = result["AARS"]  # on the raw counts; fold changes are log2
+    >>> aars.genes[aars.pvalue_adj < 0.05]
     """
     # A one-shot iterable would be fingerprinted by its repr and then used up.
     if perturbations is not None:
@@ -4726,6 +4746,16 @@ def wilcoxon_test(
     real effect. ``pts`` / ``pts_rest`` tell them apart: a complete knockdown
     has ``pts = 0`` beside a high ``pts_rest``, an undetectable gene has both
     near zero.
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> cx.pp.normalize_total_log1p("screen.h5ad", output_path="normalized.h5ad")
+    >>> result = cx.wilcoxon_test(
+    ...     "normalized.h5ad", perturbation_column="perturbation", output_path="wilcoxon.h5ad",
+    ... )
+    >>> aars = result["AARS"]
+    >>> aars.genes[(aars.pvalue_adj < 0.05) & (aars.auc > 0.5)]  # higher in AARS's cells
     """
     # A one-shot iterable would be fingerprinted by its repr and then used up.
     if perturbations is not None:
@@ -5490,27 +5520,16 @@ def shrink_lfc(
         - `logfoldchange_raw`: original MLE LFC values (preserved)
         - `standard_error`: posterior SE reflecting shrinkage uncertainty
         - `X`: updated to the shrunken LFC
-    
+
     Examples
     --------
-    >>> # Fast default (recommended for production)
-    >>> shrunk = crispyx.de.methods.shrink_lfc("nb_glm_result.h5ad")
-    
-    >>> # Benchmark-accurate (matches PyDESeq2 exactly)
-    >>> shrunk = crispyx.de.methods.shrink_lfc(
-    ...     "nb_glm_result.h5ad",
-    ...     method="full",
-    ...     prior_scale_mode="per_comparison",
+    >>> import crispyx as cx
+    >>> result = cx.nb_glm_test("screen.h5ad", perturbation_column="perturbation", output_path="nb_glm.h5ad")
+    >>> shrunk = cx.tl.shrink_lfc(result.result_path, output_path="shrunk.h5ad")  # the fast default
+    >>> exact = cx.tl.shrink_lfc(  # PyDESeq2's values
+    ...     result.result_path, method="full", prior_scale_mode="per_comparison",
+    ...     output_path="shrunk_full.h5ad",
     ... )
-    
-    >>> # First run NB-GLM without shrinkage
-    >>> result = crispyx.de.methods.nb_glm_test(
-    ...     "data.h5ad",
-    ...     perturbation_column="perturbation",
-    ...     lfc_shrinkage_type="none",  # No shrinkage during fitting
-    ... )
-    >>> # Then apply shrinkage as a separate step
-    >>> shrunk_result = crispyx.de.methods.shrink_lfc(result.result_path)
     """
     path = resolve_data_path(data)
     
@@ -5898,10 +5917,21 @@ def _shrink_entries(lfc, se, valid, excluded, prior_scale: float, mu: np.ndarray
 
 @dataclass(frozen=True)
 class ShrunkLFC:
-    """:func:`~crispyx.tl.shrink_lfc_arrays`'s result: the shrunk fold changes, their
-    posterior standard errors (the MLE's where an entry was excluded), the
-    Cauchy prior scale used and, with ``centre="pooled"``, each gene's centre
-    (None when shrinking toward zero)."""
+    """:func:`~crispyx.tl.shrink_lfc_arrays`'s result.
+
+    Attributes
+    ----------
+    lfc
+        The shrunk fold changes.
+    se
+        Their posterior standard errors (the MLE's where an entry was
+        excluded).
+    prior_scale
+        The Cauchy prior's scale.
+    centre
+        With ``centre="pooled"``, each gene's centre; ``None`` when shrinking
+        toward zero.
+    """
 
     lfc: np.ndarray
     se: np.ndarray
@@ -6335,6 +6365,16 @@ def rank_genes_groups(
     AnnData
         The result file, backed (:class:`crispyx.AnnData`). The method's
         function returns the same file as a :class:`~crispyx.RankGenesGroupsResult`.
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> cx.pp.normalize_total_log1p("screen.h5ad", output_path="normalized.h5ad")
+    >>> cx.tl.rank_genes_groups(
+    ...     "normalized.h5ad", groupby="perturbation", reference="control", method="wilcoxon",
+    ...     output_path="wilcoxon.h5ad",
+    ... )
+    >>> cx.pl.rank_genes_groups_df("wilcoxon.h5ad", group="AARS").head()
     """
     perturbation_column, control_label = resolve_group_reference_aliases(
         perturbation_column=perturbation_column,

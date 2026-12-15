@@ -169,18 +169,23 @@ class _LazyUnsMapping(Mapping[str, _LazyUnsEntry]):
 
 
 class AnnData:
-    """Thin wrapper around a backed :class:`anndata.AnnData` handle."""
+    """An ``.h5ad`` file, opened when first read: what crispyx's functions
+    return, and take as well as a path.
+
+    ``obs``, ``var`` and ``uns`` read only their own element, never ``X``;
+    ``backed`` is the file as a backed :class:`anndata.AnnData`, ``X`` and
+    the layers left on disk; ``to_memory()`` reads it all. ``close()``
+    releases the file, which a later read opens again.
+
+    Parameters
+    ----------
+    path
+        The ``.h5ad`` file.
+    mode
+        ``"r"`` to read, ``"r+"`` to write through ``backed`` as well.
+    """
 
     def __init__(self, path: str | Path, *, mode: str = "r") -> None:
-        """Open a backed AnnData wrapper.
-
-        Parameters
-        ----------
-        path : str or Path
-            Path to an ``.h5ad`` file.
-        mode : str, optional
-            HDF5 file access mode (default ``'r'``).
-        """
         self.path = Path(path)
         self._mode = mode
         self._backed: ad.AnnData | None = None
@@ -449,13 +454,12 @@ def resolve_data_path(
         If data is an in-memory (non-backed) AnnData or unsupported type.
     FileNotFoundError
         If require_exists is True and the path does not exist.
-        
+
     Examples
     --------
-    >>> from crispyx import resolve_data_path
-    >>> path = resolve_data_path("data/counts.h5ad")
-    >>> path = resolve_data_path(adata_wrapper)
-    >>> path = resolve_data_path(backed_adata)
+    >>> import crispyx as cx
+    >>> cx.resolve_data_path("screen.h5ad")
+    >>> cx.resolve_data_path(cx.AnnData("screen.h5ad"))  # the file it holds
     """
     if isinstance(data, (str, Path)):
         result = Path(data)

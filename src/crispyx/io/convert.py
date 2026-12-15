@@ -993,7 +993,8 @@ def convert_to_csc(
 
     Examples
     --------
-    >>> adata_csc = cx.pp.convert_to_csc(preprocessed_path, output_path=OUTPUT_DIR / "screen_csc.h5ad")
+    >>> import crispyx as cx
+    >>> csc = cx.pp.convert_to_csc("screen.h5ad", output_path="screen_csc.h5ad")
     """
     return _convert_file(
         data, "csc", output_path=output_path, chunk_size=chunk_size, memory_limit_gb=memory_limit_gb,
@@ -1137,8 +1138,9 @@ def compress_h5ad(
 
     Examples
     --------
-    >>> cx.compress_h5ad(OUTPUT_DIR / "screen.h5ad", OUTPUT_DIR / "screen.gz.h5ad")
-    >>> cx.compress_h5ad(path, path, overwrite=True)  # in place, after verification
+    >>> import crispyx as cx
+    >>> cx.compress_h5ad("screen.h5ad", "screen.gz.h5ad")
+    >>> cx.compress_h5ad("screen.h5ad", "screen.h5ad", overwrite=True)  # in place, after verification
     """
     from . import codec as _h5codec
 

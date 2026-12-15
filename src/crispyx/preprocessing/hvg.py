@@ -613,6 +613,13 @@ def highly_variable_genes(
         ``perturbation_column``, if the resolved/explicit cell mask selects
         zero cells, if a ``seurat_v3`` flavor is used without
         ``n_top_genes``, or if a batch has fewer than two cells.
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> cx.pp.highly_variable_genes("screen.h5ad", perturbation_column="perturbation", n_top_genes=2000)
+    >>> var = cx.load_var("screen.h5ad")  # the flags are written to the file
+    >>> var.index[var["highly_variable"]]
     """
     if flavor not in ("seurat_v3", "seurat_v3_paper", "mean_dispersion"):
         raise ValueError(

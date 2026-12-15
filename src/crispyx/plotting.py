@@ -496,6 +496,13 @@ def rank_genes_groups_df(
         ``logfoldchanges``, ``pvals``, ``pvals_adj``, ``pts``, ``pts_rest``,
         ``auc`` and ``u_stat`` the result holds; each group's genes in rank
         order.
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> cx.pp.normalize_total_log1p("screen.h5ad", output_path="normalized.h5ad")
+    >>> cx.t_test("normalized.h5ad", perturbation_column="perturbation", output_path="t_test.h5ad")
+    >>> cx.pl.rank_genes_groups_df("t_test.h5ad", group="AARS", n_genes=10)
     """
     path = _resolve_path(data)
     genes = _read_gene_names(path)
@@ -1480,16 +1487,19 @@ def plot_umap(
     -------
     matplotlib.axes.Axes or list of Axes, or None if show=True.
     
-    Examples
-    --------
-    >>> import crispyx as cx
-    >>> adata = cx.read_backed("data.h5ad")
-    >>> cx.pl.umap(adata, color="perturbation")
-    
     See Also
     --------
     crispyx.tl.umap : Compute UMAP embedding.
     crispyx.pp.neighbors : Compute neighbor graph (required for UMAP).
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> cx.pp.normalize_total_log1p("screen.h5ad", output_path="normalized.h5ad")
+    >>> cx.pp.pca("normalized.h5ad")
+    >>> cx.pp.neighbors("normalized.h5ad")
+    >>> cx.tl.umap("normalized.h5ad")
+    >>> cx.pl.umap("normalized.h5ad", color="perturbation")
     """
     try:
         import scanpy as sc

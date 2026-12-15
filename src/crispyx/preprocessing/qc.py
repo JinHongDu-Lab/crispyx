@@ -2185,6 +2185,14 @@ def quality_control_summary(
     QualityControlResult
         Dataclass containing masks, the filtered AnnData (None when no file
         was written), and QC statistics.
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> result = cx.quality_control_summary(
+    ...     "screen.h5ad", perturbation_column="perturbation", output_path="filtered.h5ad",
+    ... )
+    >>> int(result.cell_mask.sum()), int(result.gene_mask.sum())  # the cells and genes kept
     """
     path = resolve_data_path(data)
     if cache_mode not in ("memory", "disk", "none"):
@@ -2361,6 +2369,17 @@ def qc_summary(data, **kwargs):
     :func:`~crispyx.quality_control_summary`'s (see it for each one), which returns
     the masks and the per-cell and per-gene counts as well, the ones the QC
     plots take; without a path it writes nothing and returns only those.
+
+    Returns
+    -------
+    crispyx.AnnData
+        The filtered file, backed.
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> filtered = cx.pp.qc_summary("screen.h5ad", perturbation_column="perturbation", min_genes=200)
+    >>> filtered.path  # screen_cx_filtered.h5ad, beside the input
     """
     if kwargs.get("output_path") is None and kwargs.get("data_name") is None:
         if isinstance(data, ad.AnnData) and not getattr(data, "filename", None):
@@ -2764,9 +2783,16 @@ def assign_guides(
 
 @dataclass(frozen=True)
 class Issue:
-    """One finding of :func:`~crispyx.pp.check_data`: ``level`` is
-    ``"error"`` (the file will mislead an analysis) or ``"warning"`` (worth a
-    look)."""
+    """One finding of :func:`~crispyx.pp.check_data`.
+
+    Attributes
+    ----------
+    level
+        ``"error"`` (the file will mislead an analysis) or ``"warning"``
+        (worth a look).
+    message
+        What was found, and what to do about it.
+    """
 
     level: Literal["error", "warning"]
     message: str
@@ -2870,6 +2896,12 @@ def check_perturbation_data(
     list[Issue]
         Every finding, errors first. Empty when the file passes. Pass the
         list to :func:`~crispyx.raise_on_errors` to stop a pipeline on an error.
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> issues = cx.pp.check_data("screen.h5ad", perturbation_column="perturbation")
+    >>> cx.raise_on_errors(issues)  # a ValueError listing the errors, if there are any
     """
     from ..io.backed import resolve_control_label
     from ..io.h5 import load_obs, load_var

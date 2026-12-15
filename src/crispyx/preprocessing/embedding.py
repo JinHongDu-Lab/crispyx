@@ -531,8 +531,8 @@ def pca(
     Examples
     --------
     >>> import crispyx as cx
-    >>> adata = cx.read_h5ad_ondisk("data.h5ad")
-    >>> cx.pp.pca(adata, n_comps=50)
+    >>> cx.pp.normalize_total_log1p("screen.h5ad", output_path="normalized.h5ad")
+    >>> cx.pp.pca("normalized.h5ad", n_comps=50)  # writes obsm["X_pca"] and varm["PCs"] to the file
     """
     stream = isinstance(adata, CrispyxAnnData) and not copy
     if copy:
@@ -720,15 +720,13 @@ def neighbors(
         Scanpy builds it: the same connectivities for the same neighbours.
     uns['neighbors']
         Dict with parameters: n_neighbors, method, metric, use_rep.
-    
+
     Examples
     --------
     >>> import crispyx as cx
-    >>> adata = cx.read_h5ad_ondisk("data.h5ad")
-    >>> cx.pp.pca(adata, n_comps=50)
-    >>> cx.pp.neighbors(adata, n_neighbors=15)
-    >>> adata.obsp['connectivities']
-    <sparse matrix (n_obs, n_obs)>
+    >>> cx.pp.normalize_total_log1p("screen.h5ad", output_path="normalized.h5ad")
+    >>> cx.pp.pca("normalized.h5ad")
+    >>> cx.pp.neighbors("normalized.h5ad", n_neighbors=15)  # writes obsp["connectivities"], obsp["distances"]
     """
     # Detect if this is a crispyx.AnnData wrapper (backed, with .path)
     is_crispyx_wrapper = isinstance(adata, CrispyxAnnData)
@@ -931,16 +929,6 @@ def umap(
     uns['umap']
         Dict with UMAP parameters.
     
-    Examples
-    --------
-    >>> import crispyx as cx
-    >>> adata = cx.read_h5ad_ondisk("data.h5ad")
-    >>> cx.pp.pca(adata, n_comps=50)
-    >>> cx.pp.neighbors(adata, n_neighbors=15)
-    >>> cx.tl.umap(adata)
-    >>> adata.obsm['X_umap'].shape
-    (n_obs, 2)
-    
     Notes
     -----
     The layout is umap-learn's, called as :func:`scanpy.tl.umap` calls it
@@ -962,6 +950,14 @@ def umap(
     --------
     crispyx.pp.neighbors : Compute k-nearest neighbors graph.
     crispyx.pl.umap : Plot UMAP embedding.
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> cx.pp.normalize_total_log1p("screen.h5ad", output_path="normalized.h5ad")
+    >>> cx.pp.pca("normalized.h5ad")
+    >>> cx.pp.neighbors("normalized.h5ad")
+    >>> cx.tl.umap("normalized.h5ad")  # writes obsm["X_umap"]
     """
     # Detect if this is a crispyx.AnnData wrapper (backed, with .path)
     is_crispyx_wrapper = isinstance(adata, CrispyxAnnData)

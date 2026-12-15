@@ -32,6 +32,8 @@ autosummary_generate = True
 # (_templates/autosummary).
 templates_path = ["_templates"]
 autodoc_typehints = "description"
+# Shown by name: unfolded, ArrayLike is a screenful of NumPy internals.
+autodoc_type_aliases = {"ArrayLike": "numpy.typing.ArrayLike"}
 autodoc_member_order = "bysource"
 napoleon_google_docstring = False
 napoleon_numpy_docstring = True

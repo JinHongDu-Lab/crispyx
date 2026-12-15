@@ -82,18 +82,24 @@ class BatchStatistic:
 class BatchReducer:
     """Callbacks defining a mergeable streaming statistic.
 
-    A reducer must supply three callbacks, plus a fourth required only for
-    ``mode="comparison"``:
-
-    * ``initialize(width)`` → a fresh state object.
-    * ``update(state, block)`` → ``None``, or a replacement state.
-    * ``finalize(state)`` → :class:`BatchStatistic`, or a plain array.
-    * ``compare(group_state, reference_state)`` → :class:`BatchStatistic`, or a
-      plain array. Optional; omit it for ``mode="group"``.
-
     crispyx streams the matrix one gene chunk at a time and, inside a gene
     chunk, one cell chunk at a time. The callbacks therefore only ever see a
     slice of the data and must carry whatever running state the statistic needs.
+
+    Parameters
+    ----------
+    initialize
+        ``initialize(width)`` → a fresh state object.
+    update
+        ``update(state, block)`` → ``None``, or a replacement state.
+    finalize
+        ``finalize(state)`` → :class:`BatchStatistic`, or a plain array.
+    compare
+        ``compare(group_state, reference_state)`` → :class:`BatchStatistic`,
+        or a plain array. Needed only for ``mode="comparison"``.
+    channels
+        The names of several values ``finalize`` and ``compare`` return
+        from one pass (below); one value when ``None``.
 
     Shapes and types
     ----------------

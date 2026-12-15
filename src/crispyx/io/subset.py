@@ -356,6 +356,15 @@ def write_filtered_subset(
         With ``row_order``, bounds the reordered rows held before they are
         written (half of it; ``None``: of the memory available), as in
         ``sort_by_perturbation``.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> import crispyx as cx
+    >>> adata = cx.AnnData("screen.h5ad")
+    >>> cells = (adata.obs["perturbation"] != "AMIGO3").to_numpy()  # every cell but AMIGO3's
+    >>> genes = np.ones(len(adata.var), dtype=bool)
+    >>> cx.write_filtered_subset("screen.h5ad", cell_mask=cells, gene_mask=genes, output_path="subset.h5ad")
     """
 
     source_path = Path(source_path)

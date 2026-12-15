@@ -204,6 +204,14 @@ def residual_effects(
         ``n_genes_tested`` and ``leverage``; ``var`` holds ``control_mean``,
         ``residual_sd``, ``robust_center``, ``robust_sd`` and ``tested``; ``uns`` records the null, the covariates
         and the design's column names.
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> effects = cx.tl.residual_effects(
+    ...     "screen.h5ad", "perturbation", covariates=["log_total_counts"], output_path="residual.h5ad",
+    ... )
+    >>> effects.obs  # each perturbation's cells, genes tested and leverage
     """
     # A one-shot iterable would be fingerprinted by its repr and then used up.
     if perturbations is not None:
