@@ -16,7 +16,7 @@ import scipy.sparse as sp
 from scipy.stats import norm
 
 from .._core import messages as _messages
-from .._core.budget import estimate_bytes, release_freed_memory, warn_if_disk_space_low
+from .._core.budget import Budget, estimate_bytes, release_freed_memory, warn_if_disk_space_low
 from .._core.checkpoint import (
     ResumableRun,
     _column_block_chunks,
@@ -40,7 +40,7 @@ from ..io.backed import (
     resolve_control_label,
 )
 from ..io.convert import scratch_copy_bytes, stream_on_fast_axis, validate_format_mismatch_policy
-from ..io.stream import calculate_wilcoxon_chunk_size, iter_matrix_chunks
+from ..io.stream import calculate_wilcoxon_chunk_size, iter_matrix_chunks, wilcoxon_gene_bytes
 from .kernels import (
     _ZERO_PARTITION_THRESHOLD,
     _compute_ctrl_tie_sums,
@@ -788,11 +788,9 @@ def wilcoxon_test(
         in addition to the layer-based storage. Adds ~2-6 seconds of I/O overhead
         for large datasets. Default False for performance.
     memory_limit_gb
-        Maximum memory budget in GB. Controls whether the streaming path is
-        used for very large datasets. When ``None`` (default), detects
-        available system memory via ``psutil``. For HPC environments with
-        fixed allocations, set this to your SLURM ``--mem`` value
-        (e.g., ``memory_limit_gb=128``).
+        The memory the whole process may use, in GB, as a job's ``--mem``
+        (:ref:`choose-memory-limit`); a gene chunk takes at most 15% of what
+        it leaves. ``None`` (default): the memory available, less a reserve.
     force
         If True, rerun the analysis even when the output h5ad file already
         exists. If False (default), an existing result is loaded instead of
@@ -942,13 +940,19 @@ def wilcoxon_test(
                 f"{'...' if len(_missing_perts) > 3 else ''} contain no cells"
             )
         
-        # Calculate adaptive gene chunk_size if not provided.
+        budget = Budget(memory_limit_gb, "wilcoxon_test")
         if chunk_size is None:
             chunk_size = calculate_wilcoxon_chunk_size(
                 backed.n_obs, backed.n_vars, n_groups=len(candidates),
-                available_memory_gb=memory_limit_gb,
+                available_memory_gb=budget.total / 1e9,
             )
             _messages.vprint(verbose, "wilcoxon_test", f"chunk_size={chunk_size} (auto)")
+        chunk_genes = min(chunk_size, backed.n_vars)
+        budget.take(
+            chunk_genes * wilcoxon_gene_bytes(backed.n_obs, len(candidates)),
+            f"a chunk of {chunk_genes} genes, its cells dense and every group's results",
+        )
+        budget.report(verbose)
     finally:
         backed.file.close()
 
@@ -1496,7 +1500,7 @@ def _estimate_shape_for_wilcoxon_test(
             # below sees the chunk count the run will actually stream.
             chunk_size = calculate_wilcoxon_chunk_size(
                 backed.n_obs, backed.n_vars, n_groups=len(candidates),
-                available_memory_gb=memory_limit_gb,
+                available_memory_gb=Budget(memory_limit_gb, "estimate_disk_usage").total / 1e9,
             )
     finally:
         backed.file.close()

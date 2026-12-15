@@ -779,6 +779,14 @@ def calculate_optimal_gene_chunk_size(
     return chunk_size
 
 
+def wilcoxon_gene_bytes(n_obs: int, n_groups: int) -> int:
+    """What one gene of a Wilcoxon chunk holds: its cells dense (float32),
+    the control's presorted (float64) and the perturbations' stacked
+    (float32), and every group's results and work arrays for it (about
+    sixteen float64)."""
+    return n_obs * 12 + n_groups * 128
+
+
 def calculate_wilcoxon_chunk_size(
     n_obs: int,
     n_vars: int,
@@ -842,8 +850,7 @@ def calculate_wilcoxon_chunk_size(
 
     _PER_CHUNK_BUDGET_FRACTION = 0.15
     per_chunk_budget = available_memory_gb * _PER_CHUNK_BUDGET_FRACTION * 1e9
-    per_chunk_bytes_per_gene = n_obs * 12 + n_groups * 128
-    cell_cap = max(min_chunk, int(per_chunk_budget / per_chunk_bytes_per_gene))
+    cell_cap = max(min_chunk, int(per_chunk_budget / wilcoxon_gene_bytes(n_obs, n_groups)))
 
     chunk_size = max(min_chunk, min(cell_cap, max_chunk))
 

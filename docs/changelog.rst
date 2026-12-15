@@ -38,6 +38,7 @@ Version 0.3.0
 
 **Fixed**
 
+* ``wilcoxon_test`` sizes its gene chunks from the budget every other function resolves: ``memory_limit_gb`` is the whole process's, less what it held once crispyx was imported and within the job's allocation; before, a chunk took 15% of ``memory_limit_gb`` itself.
 * A partial output (``.<name>.<pid>-<host>.partial``) that a killed run left beside its file is removed by the next crispyx call that writes to that folder, once it is a day old and its process is gone, as its scratch files are; ``pp.pca``'s and ``infercnv``'s in-place partials carry the host as well.
 * Messages name no host and no temporary path, so a notebook's saved output names no machine: the sweep of files that killed runs left reports their number and size, and a scratch file in the temporary directory is said to be there.
 * The README's and the quick start's first run and the QC guide's example run as written, on the small screen in ``data/``; a test runs every example marked to run.
