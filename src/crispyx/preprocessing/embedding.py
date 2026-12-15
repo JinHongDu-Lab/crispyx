@@ -9,6 +9,7 @@ memory model (docs/large_data.rst, ``memory-model``).
 
 from __future__ import annotations
 
+import functools
 import logging
 import warnings
 from collections.abc import Iterator
@@ -23,8 +24,6 @@ from scipy import sparse
 from scipy.linalg import eigh
 from scipy.linalg.blas import dsymv, dsyrk
 from scipy.sparse.linalg import ArpackNoConvergence, LinearOperator, eigsh
-from sklearn.decomposition import IncrementalPCA
-from sklearn.utils.extmath import svd_flip
 
 from .._core import budget as _memory
 from .._core import messages as _messages
@@ -323,6 +322,8 @@ def _fit_covariance(blocks, n_obs: int, n_vars: int, n_comps: int) -> dict:
 
 def _fit_incremental(blocks, n_comps: int) -> dict:
     """Approximate PCA with scikit-learn's IncrementalPCA, a chunk at a time."""
+    from sklearn.decomposition import IncrementalPCA
+
     ipca = IncrementalPCA(n_components=n_comps, copy=False)  # each block is a fresh copy
     for _, block in blocks:
         ipca.partial_fit(block)
@@ -353,6 +354,8 @@ def _fit_pca(
     # scikit-learn's sign convention: each component's largest loading is
     # positive, whatever sign LAPACK returned. An empty u, as u=None needs
     # scikit-learn 1.5 and crispyx supports 1.0.
+    from sklearn.utils.extmath import svd_flip
+
     components = np.array(fit["components"], dtype=np.float64)
     _, fit["components"] = svd_flip(np.empty((0, components.shape[0])), components, u_based_decision=False)
     return fit
@@ -428,8 +431,28 @@ def _input_row_bytes(matrix) -> float:
     return float(n_cols * np.dtype(matrix.dtype).itemsize)
 
 
+def _opens_a_path(func):
+    """Let ``func`` take a path as well as an AnnData: the file is opened as a
+    crispyx AnnData, which ``func`` writes its results through, and closed
+    when the call ends, so a call that fails does not leave it held open,
+    refusing the next write to it."""
+
+    @functools.wraps(func)
+    def call(adata, *args, **kwargs):
+        if not isinstance(adata, (str, Path)):
+            return func(adata, *args, **kwargs)
+        opened = CrispyxAnnData(adata)
+        try:
+            return func(opened, *args, **kwargs)
+        finally:
+            opened.close()
+
+    return call
+
+
+@_opens_a_path
 def pca(
-    adata: "AnnData",
+    adata: "str | Path | AnnData",
     n_comps: int = 50,
     method: str = "auto",
     use_highly_variable: bool = True,
@@ -441,8 +464,8 @@ def pca(
 ) -> "AnnData" | None:
     """Compute Principal Component Analysis (PCA), streaming the cells from disk.
 
-    On a crispyx backed file (:class:`crispyx.AnnData`, from
-    ``cx.read_h5ad_ondisk`` or a path through ``cx.pp.pca``) the scores are
+    On a file (a path, or a :class:`crispyx.AnnData` from
+    ``cx.read_h5ad_ondisk``) the scores are
     written to ``obsm['X_pca']`` a chunk at a time, so memory grows with the
     number of cells only by the 8-byte row index of a CSR file. Each method's
     peak is in the docs' memory model (Working with large data).
@@ -450,7 +473,8 @@ def pca(
     Parameters
     ----------
     adata
-        The annotated data matrix.
+        A path to an h5ad file or a crispyx :class:`~crispyx.AnnData`, whose
+        file the results are written to, or an in-memory AnnData.
     n_comps
         Number of principal components to compute. Default 50.
     method
@@ -630,8 +654,9 @@ def _compute_distances_sparse(
     return distances.tocsr()
 
 
+@_opens_a_path
 def neighbors(
-    adata: "AnnData",
+    adata: "str | Path | AnnData",
     n_neighbors: int = 15,
     n_pcs: int | None = None,
     use_rep: str = "X_pca",
@@ -653,7 +678,8 @@ def neighbors(
     Parameters
     ----------
     adata
-        The annotated data matrix with embeddings in .obsm.
+        A path, a crispyx :class:`~crispyx.AnnData` or an in-memory AnnData,
+        with the embedding in ``obsm``.
     n_neighbors
         Number of neighbors in the KNN graph. Default 15.
     n_pcs
@@ -838,8 +864,9 @@ def neighbors(
     return None
 
 
+@_opens_a_path
 def umap(
-    adata: "AnnData",
+    adata: "str | Path | AnnData",
     min_dist: float = 0.5,
     spread: float = 1.0,
     n_components: int = 2,
@@ -862,7 +889,8 @@ def umap(
     Parameters
     ----------
     adata
-        The annotated data matrix with a neighbor graph computed.
+        A path, a crispyx :class:`~crispyx.AnnData` or an in-memory AnnData,
+        with a neighbour graph from :func:`neighbors`.
     min_dist
         The effective minimum distance between embedded points. Smaller values
         result in a more clustered embedding. Default 0.5.

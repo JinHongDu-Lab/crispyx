@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import inspect
 import logging
 from collections import Counter
 from contextlib import ExitStack
@@ -2346,6 +2347,29 @@ def quality_control_summary(
     _warn_if_heavily_filtered("pp.qc_summary", n_vars_in, n_vars, kind="genes")
     _warn_if_heavily_filtered("pp.qc_summary", n_perts_in, n_perts_total, kind="perturbations")
     return result
+
+
+def qc_summary(data, **kwargs):
+    """Filter cells, perturbations and genes, and write the filtered file
+    (``cx.pp.qc_summary``).
+
+    The file is ``output_path``, else ``{data_name}_cx_filtered.h5ad`` beside
+    the input, else named from the input there, as every writer's output is.
+    Returns it as a backed :class:`crispyx.AnnData`. The arguments are
+    :func:`quality_control_summary`'s (see it for each one), which returns
+    the masks and the per-cell and per-gene counts as well, the ones the QC
+    plots take; without a path it writes nothing and returns only those.
+    """
+    if kwargs.get("output_path") is None and kwargs.get("data_name") is None:
+        if isinstance(data, ad.AnnData) and not getattr(data, "filename", None):
+            raise ValueError(
+                "pp.qc_summary: an in-memory AnnData has no file to name the output after; pass output_path."
+            )
+        kwargs["output_path"] = resolve_output_path(resolve_data_path(data), suffix="filtered")
+    return quality_control_summary(data, **kwargs).filtered
+
+
+qc_summary.__signature__ = inspect.signature(quality_control_summary).replace(return_annotation="AnnData")
 
 
 def compare_controls(
