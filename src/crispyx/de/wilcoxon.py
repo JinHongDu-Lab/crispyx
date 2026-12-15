@@ -39,14 +39,8 @@ from ..io.backed import (
     read_backed,
     resolve_control_label,
 )
-from ..io.convert import scratch_copy_bytes, stream_on_fast_axis, validate_format_mismatch_policy
-from ..io.stream import (
-    _SLOW_AXIS_BLOCK_BYTES,
-    _detect_backed_sparse_format,
-    calculate_wilcoxon_chunk_size,
-    iter_matrix_chunks,
-    wilcoxon_gene_bytes,
-)
+from ..io.convert import read_on_fast_axis, scratch_copy_bytes, validate_format_mismatch_policy
+from ..io.stream import calculate_wilcoxon_chunk_size, iter_matrix_chunks, wilcoxon_gene_bytes
 from .driver import (
     _check_rest_labels,
     _checkpoint_fingerprint,
@@ -230,6 +224,7 @@ def _wilcoxon_test_stratified(
     verbose: int | bool,
     resume: bool,
     fingerprint: dict,
+    matrix=None,
 ) -> RankGenesGroupsResult:
     """Batch-stratified (van Elteren) Wilcoxon rank-sum test.
 
@@ -383,7 +378,7 @@ def _wilcoxon_test_stratified(
         ) as pbar:
             timer = _PhaseTimer()
             for slc, block in iter_matrix_chunks(
-                backed, axis=1, chunk_size=chunk_size, convert_to_dense=False,
+                backed, axis=1, chunk_size=chunk_size, convert_to_dense=False, matrix=matrix,
                 start_chunk=current_chunk, warn_slow_axis=False,
             ):
                 timer.lap("read")
@@ -639,6 +634,29 @@ def _wilcoxon_test_stratified(
     )
 
 
+
+def _wilcoxon_budget(
+    n_obs: int, n_vars: int, n_groups: int, *, chunk_size: int | None, memory_limit_gb: float | None, name: str,
+    verbose: int | bool = False,
+) -> tuple[Budget, int]:
+    """The call's memory budget, holding its gene chunk, and the chunk:
+    ``chunk_size``, or the widest whose cells (dense) and every group's
+    results fit its share (:func:`calculate_wilcoxon_chunk_size`). What X's
+    layout adds is booked as it is read (:func:`read_on_fast_axis`)."""
+    budget = Budget(memory_limit_gb, name)
+    if chunk_size is None:
+        chunk_size = calculate_wilcoxon_chunk_size(
+            n_obs, n_vars, n_groups=n_groups, available_memory_gb=budget.left / 1e9,
+        )
+        _messages.vprint(verbose, name, f"chunk_size={chunk_size} (auto)")
+    chunk_genes = min(chunk_size, n_vars)
+    budget.take(
+        chunk_genes * wilcoxon_gene_bytes(n_obs, n_groups),
+        f"a chunk of {chunk_genes} genes, its cells dense and every group's results",
+    )
+    return budget, chunk_size
+
+
 @accepts_in_memory
 def wilcoxon_test(
     data: str | Path | AnnData | ad.AnnData,
@@ -815,12 +833,14 @@ def wilcoxon_test(
           filesystem streamed in many chunks. A file that re-reads in
           milliseconds is streamed as-is, silently. See
           ``crispyx.io.convert.resolve_auto_format_mismatch_policy``.
-        * ``"convert"``: always convert the source to CSC in a temporary file
-          beside ``output_path`` (bounded-memory streaming via
-          :func:`crispyx.pp.convert_to_csc`, honouring ``memory_limit_gb``)
-          and stream from that; the temporary file is removed before
-          returning. Needs ~2x the source file's size in free disk space
-          there; when that is not available the call falls back to ``"warn"``
+        * ``"convert"``: always read the source by gene once: into memory as
+          CSC when that copy fits half of what the budget leaves after a gene
+          chunk (one read, no disk; the ledger lists it), else into a
+          temporary CSC file beside ``output_path`` (bounded-memory streaming
+          via :func:`crispyx.pp.convert_to_csc`, honouring
+          ``memory_limit_gb``), streamed and removed before returning. The
+          file needs ~2x the source file's size in free disk space there;
+          when that is not available the call falls back to ``"warn"``
           behaviour with a warning naming the shortfall. Run
           ``cx.pp.convert_to_csc`` once instead if several steps will reuse
           the file.
@@ -947,23 +967,10 @@ def wilcoxon_test(
                 f"{'...' if len(_missing_perts) > 3 else ''} contain no cells"
             )
         
-        budget = Budget(memory_limit_gb, "wilcoxon_test")
-        if chunk_size is None:
-            chunk_size = calculate_wilcoxon_chunk_size(
-                backed.n_obs, backed.n_vars, n_groups=len(candidates),
-                available_memory_gb=budget.left / 1e9,
-            )
-            _messages.vprint(verbose, "wilcoxon_test", f"chunk_size={chunk_size} (auto)")
-        chunk_genes = min(chunk_size, backed.n_vars)
-        budget.take(
-            chunk_genes * wilcoxon_gene_bytes(backed.n_obs, len(candidates)),
-            f"a chunk of {chunk_genes} genes, its cells dense and every group's results",
+        budget, chunk_size = _wilcoxon_budget(
+            backed.n_obs, backed.n_vars, len(candidates), chunk_size=chunk_size, memory_limit_gb=memory_limit_gb,
+            name="wilcoxon_test", verbose=verbose,
         )
-        if _detect_backed_sparse_format(backed.X) == "csr" and format_mismatch_policy != "convert":
-            # Unless converted, each gene chunk of a CSR file is read from all
-            # of it, a block of cells at a time (iter_matrix_chunks).
-            budget.take(_SLOW_AXIS_BLOCK_BYTES, "a block of cells, to read the CSR file by gene")
-        budget.report(verbose)
     finally:
         backed.file.close()
 
@@ -991,15 +998,17 @@ def wilcoxon_test(
 
     # =========================================================================
     # Dispatch. Every path streams gene chunks (axis=1), which on a CSR source
-    # re-reads the whole matrix once per chunk; stream_on_fast_axis resolves
-    # that per format_mismatch_policy (temporary CSC copy beside the output
-    # by default) before any X access.
+    # re-reads the whole matrix once per chunk; read_on_fast_axis resolves
+    # that per format_mismatch_policy (by default a CSC copy, in memory when
+    # it fits the budget, else a temporary file beside the output) before any
+    # X access, and books what it holds.
     # =========================================================================
-    with stream_on_fast_axis(
+    with read_on_fast_axis(
         path, axis=1, policy=format_mismatch_policy, fn_name="wilcoxon_test",
-        scratch_dir=output_path.parent, chunk_size=chunk_size,
+        scratch_dir=output_path.parent, chunk_size=chunk_size, budget=budget,
         memory_limit_gb=memory_limit_gb, verbose=verbose, resumable=resume and checkpoint_path.exists(),
-    ) as stream_path:
+    ) as (stream_path, by_gene):
+        budget.report(verbose)
         common = dict(
             gene_symbols=gene_symbols, perturbation_column=perturbation_column, labels=labels,
             candidates=candidates, n_genes=n_genes, chunk_size=chunk_size,
@@ -1007,7 +1016,7 @@ def wilcoxon_test(
             min_mean_ctrl=min_mean_ctrl, min_mean_pert=min_mean_pert, tie_correct=tie_correct,
             corr_method=corr_method, output_path=output_path, checkpoint_path=checkpoint_path,
             checkpoint_interval=checkpoint_interval, scanpy_format=scanpy_format, verbose=verbose,
-            resume=resume, fingerprint=fingerprint,
+            resume=resume, fingerprint=fingerprint, matrix=by_gene,
         )
         if control_label == REST:
             return _wilcoxon_test_rest(stream_path, **common)
@@ -1046,6 +1055,7 @@ def _wilcoxon_test_rest(
     verbose: int | bool,
     resume: bool,
     fingerprint: dict,
+    matrix=None,
 ) -> RankGenesGroupsResult:
     """Each group against every other labelled cell (``reference="rest"``).
 
@@ -1087,7 +1097,7 @@ def _wilcoxon_test_rest(
         with _create_progress_context(n_gene_chunks, "Wilcoxon DE vs rest (gene chunks)", verbose,
                                       initial=current) as bar:
             for slc, block in iter_matrix_chunks(
-                backed, axis=1, chunk_size=chunk_size, convert_to_dense=False,
+                backed, axis=1, chunk_size=chunk_size, convert_to_dense=False, matrix=matrix,
                 start_chunk=current, warn_slow_axis=False,
             ):
                 if not dtype_checked:
@@ -1174,6 +1184,7 @@ def _wilcoxon_test_standard(
     verbose: int | bool,
     resume: bool,
     fingerprint: dict,
+    matrix=None,
 ) -> RankGenesGroupsResult:
     """Single-pass pooled Wilcoxon test over gene chunks.
 
@@ -1241,7 +1252,7 @@ def _wilcoxon_test_standard(
         ) as pbar:
             timer = _PhaseTimer()
             for slc, block in iter_matrix_chunks(
-                backed, axis=1, chunk_size=chunk_size, convert_to_dense=False,
+                backed, axis=1, chunk_size=chunk_size, convert_to_dense=False, matrix=matrix,
                 start_chunk=current_chunk, warn_slow_axis=False,
             ):
                 timer.lap("read")
@@ -1505,21 +1516,20 @@ def _estimate_shape_for_wilcoxon_test(
             control_label = resolve_control_label(labels, control_label)
         candidates = perturbation_candidates(labels, control_label, perturbations)
         n_genes = backed.n_vars
-        if chunk_size is None:
-            # Same resolution the real call makes, so the scratch decision
-            # below sees the chunk count the run will actually stream.
-            chunk_size = calculate_wilcoxon_chunk_size(
-                backed.n_obs, backed.n_vars, n_groups=len(candidates),
-                available_memory_gb=Budget(memory_limit_gb, "estimate_disk_usage").total / 1e9,
-            )
+        # The budget and chunk the real call sizes, so the scratch decision
+        # below sees the chunk count it streams and the memory it has left.
+        budget, chunk_size = _wilcoxon_budget(
+            backed.n_obs, backed.n_vars, len(candidates), chunk_size=chunk_size, memory_limit_gb=memory_limit_gb,
+            name="estimate_disk_usage",
+        )
     finally:
         backed.file.close()
     n_groups = len(candidates)
     estimate = {"output": _wilcoxon_disk_bytes(n_groups, n_genes, rest=control_label == REST)}
-    # A CSR source may first be converted to a temporary CSC copy beside the
-    # output; scratch_copy_bytes makes that call the same way the run does.
+    # A CSR source may first be converted to a CSC copy, beside the output
+    # unless it fits the budget; scratch_copy_bytes decides as the run does.
     scratch = scratch_copy_bytes(
-        path, axis=1, policy=format_mismatch_policy, chunk_size=chunk_size
+        path, axis=1, policy=format_mismatch_policy, chunk_size=chunk_size, budget=budget
     )
     if scratch is not None:
         estimate["scratch"] = scratch

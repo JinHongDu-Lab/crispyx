@@ -169,6 +169,26 @@ def _x_copy_bytes(path: Path) -> float:
     return 2.0 * float(_matrix_shape_and_nbytes(path)[1])
 
 
+def _index_dtype(nnz: int, shape: tuple[int, int]) -> type:
+    """The index dtype of an in-memory sparse matrix of ``nnz`` entries and
+    ``shape``: int32 when it holds every index and offset, as scipy chooses
+    (it would copy wider indices down to it)."""
+    return np.int32 if max(nnz, *shape) <= np.iinfo(np.int32).max else np.int64
+
+
+def other_layout_bytes(path: str | Path, key: str = "X") -> int:
+    """Memory :func:`read_in_other_layout` takes for the sparse matrix at
+    ``key`` of ``path``: each entry's value and index, and an offset per
+    vector of the copy."""
+    with h5py.File(path, "r") as f:
+        x = f[key]
+        shape = tuple(int(v) for v in x.attrs["shape"])
+        nnz = int(x["data"].shape[0])
+        index = np.dtype(_index_dtype(nnz, shape)).itemsize
+        vectors = shape[1] if _element_format(x) == "csr" else shape[0]
+        return nnz * (x["data"].dtype.itemsize + index) + (vectors + 1) * index
+
+
 def iter_matrix_chunks(
     adata: ad.AnnData | ad._core.anndata.AnnDataMixin,
     *,
@@ -454,6 +474,54 @@ def _slow_axis_block_reader(matrix, fmt: str | None, axis: int, evict: Callable[
         return gather(*gather.position(slice(start, end)))
 
     return read_block
+
+
+def read_in_other_layout(matrix):
+    """A backed CSR matrix read into memory as CSC, or a CSC one as CSR: the
+    same matrix, stored so that slices across the file's slow axis are cheap.
+
+    Two passes along the file's fast axis, :data:`_SLOW_AXIS_BLOCK_BYTES` of
+    ``data`` and ``indices`` at a time -- each vector's entries counted, then
+    every entry scattered into place (:func:`_scatter_band`, a stable counting
+    sort) -- so memory holds the copy (:func:`other_layout_bytes`) and a
+    block. Entries are copied as stored, explicit zeros included, in order
+    within each vector; the class is the other layout's of what anndata's
+    slicing returns (a scipy matrix or array).
+    """
+    group = matrix.group
+    fmt = _detect_backed_sparse_format(matrix)
+    n_minor = matrix.shape[1] if fmt == "csr" else matrix.shape[0]
+    data_ds, indices_ds = group["data"], group["indices"]
+    indptr = group["indptr"][:]
+    nnz = int(indptr[-1])
+    index = _index_dtype(nnz, matrix.shape)
+    bands = _contiguous_bands(
+        np.diff(indptr), per_item_bytes=data_ds.dtype.itemsize + indices_ds.dtype.itemsize,
+        budget_bytes=_SLOW_AXIS_BLOCK_BYTES,
+    )
+    evict = _EvictEvery(group.file.filename)
+    counts = np.zeros(n_minor, dtype=np.int64)
+    for b0, b1 in bands:
+        indices = _read_range(indices_ds, int(indptr[b0]), int(indptr[b1]))
+        evict(indices.nbytes)
+        counts += np.bincount(indices, minlength=n_minor)
+    out_indptr = np.zeros(n_minor + 1, dtype=index)
+    np.cumsum(counts, out=out_indptr[1:])
+    del counts
+    out_data, out_indices = np.empty(nnz, dtype=data_ds.dtype), np.empty(nnz, dtype=index)
+    offset = out_indptr[:-1].astype(np.int64)
+    for b0, b1 in bands:
+        lo, hi = int(indptr[b0]), int(indptr[b1])
+        indices, data = _read_range(indices_ds, lo, hi), _read_range(data_ds, lo, hi)
+        evict(indices.nbytes + data.nbytes)
+        _scatter_band(indptr[b0 : b1 + 1] - lo, indices, data, b0, 0, n_minor, offset, out_data, out_indices)
+        del indices, data
+    probe = matrix[0:1] if fmt == "csr" else matrix[:, 0:1]
+    if isinstance(probe, sp.sparray):
+        cls = sp.csc_array if fmt == "csr" else sp.csr_array
+    else:
+        cls = sp.csc_matrix if fmt == "csr" else sp.csr_matrix
+    return cls((out_data, out_indices, out_indptr), shape=matrix.shape)
 
 
 def read_matrix_rows(matrix, rows: "slice | np.ndarray"):

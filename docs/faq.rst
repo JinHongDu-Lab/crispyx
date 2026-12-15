@@ -117,10 +117,13 @@ crispyx mitigates this for you:
   chunks (below that, one conversion cannot repay its own write however slow
   the filesystem). Runs with ``verbose>=1`` print the decision and the numbers
   behind it.
-* When ``"auto"`` -- or an explicit ``"convert"`` -- does convert, the source
-  is converted once to a temporary copy **beside the output file** (bounded
-  memory, honouring ``memory_limit_gb``), streamed from there, and the copy is
-  removed before returning. This temporarily needs ~2x the source file's size
+* When ``"auto"`` -- or an explicit ``"convert"`` -- does convert,
+  :func:`crispyx.wilcoxon_test` first tries memory: the source is read once
+  into memory as CSC when that copy fits in half of what its budget leaves,
+  with nothing written. Otherwise, and always for ``batch_process`` and
+  normalisation, the source is converted once to a temporary copy **beside
+  the output file** (bounded memory, honouring ``memory_limit_gb``), streamed
+  from there, and the copy is removed before returning. This temporarily needs ~2x the source file's size
   in free disk space at the output location; if that is not available the call
   warns and streams from the source instead (the ``"warn"`` behaviour) rather
   than failing midway, and :func:`crispyx.tl.estimate_disk_usage` reports the need

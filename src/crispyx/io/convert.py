@@ -19,6 +19,7 @@ from numba import njit
 
 from .._core import messages as _messages
 from .._core.budget import (
+    Budget,
     _EvictEvery,
     _page_cache_is_charged,
     _resolve_memory_limit_bytes,
@@ -29,10 +30,11 @@ from .._core.budget import (
 from .._core.checkpoint import KEY as _PROVENANCE_KEY
 from .._core.checkpoint import _create_progress_context
 from .._core.messages import format_bytes
-from .backed import AnnData, _refuse_overwriting_input, resolve_data_path, resolve_output_path
+from .backed import AnnData, _refuse_overwriting_input, read_backed, resolve_data_path, resolve_output_path
 from .files import _reserve_open_files, _spill_dir, _sweep_stale_scratch_copies, partial_name, scratch
 from .h5 import _copy_h5_object, _element_format, _finish_interrupted_swaps, _table_name, get_matrix_storage_format
 from .stream import (
+    _SLOW_AXIS_BLOCK_BYTES,
     _contiguous_bands,
     _ensure_csr,
     _matrix_shape_and_nbytes,
@@ -42,6 +44,8 @@ from .stream import (
     _x_copy_bytes,
     calculate_optimal_chunk_size,
     iter_matrix_chunks,
+    other_layout_bytes,
+    read_in_other_layout,
 )
 
 
@@ -179,7 +183,7 @@ def resolve_auto_format_mismatch_policy(
 
 
 def scratch_copy_bytes(
-    path: str | Path, *, axis: int, policy: str, chunk_size: int
+    path: str | Path, *, axis: int, policy: str, chunk_size: int, budget: Budget | None = None
 ) -> float | None:
     """Disk the temporary fast-axis copy will need, or ``None`` for no copy.
 
@@ -188,22 +192,49 @@ def scratch_copy_bytes(
     run then does -- including under ``"auto"``, where the answer depends on
     measured throughput rather than on the policy alone, and so requires the
     same bounded probe read of the source that the run makes (cached, so the
-    two see one measurement and the estimate is not charged twice).
+    two see one measurement and the estimate is not charged twice). With
+    ``budget`` (as the call's own stands before it reads, for a caller that
+    reads through :func:`read_on_fast_axis`), a copy that fits half of what
+    it leaves is held in memory instead: no disk.
     """
     validate_format_mismatch_policy(policy)
     path = Path(path)
     fmt = get_matrix_storage_format(path)
     if not ((fmt == "csr" and axis == 1) or (fmt == "csc" and axis == 0)):
         return None
-    if policy in ("warn", "off"):
+    if _resolved_policy(path, axis=axis, policy=policy, chunk_size=chunk_size) != "convert":
         return None
-    if policy == "auto":
-        resolved = resolve_auto_format_mismatch_policy(
-            path, axis=axis, chunk_size=chunk_size
-        )
-        if resolved.policy != "convert":
-            return None
+    if budget is not None and other_layout_bytes(path) <= 0.5 * budget.left:
+        return None
     return _x_copy_bytes(path)
+
+
+def _warn_rebuilt_on_resume(fn_name: str, copy: str, target: str) -> None:
+    """Warn a resumed run that the fast-axis ``copy`` of its source is made
+    again for every restart."""
+    _messages.warn(
+        fn_name,
+        f"this run is resumable, but the {copy} it streams from lives only for this call and is "
+        f"rebuilt from scratch on every resume -- a cost paid once per restart, before any new work "
+        f"starts. Convert the source once instead and pass the converted file: "
+        f"cx.pp.convert_to_{target}(path, output_path=...). format_mismatch_policy='off' streams the "
+        f"source as-is if you would rather pay the re-read.",
+    )
+
+
+def _resolved_policy(
+    path: Path, *, axis: int, policy: str, chunk_size: int, fn_name: str | None = None,
+    verbose: int | bool = False,
+) -> str:
+    """``policy``, ``"auto"`` resolved for streaming ``axis`` chunks of a
+    mismatched ``path`` (:func:`resolve_auto_format_mismatch_policy`), the
+    reason printed for ``fn_name``."""
+    if policy != "auto":
+        return policy
+    resolved = resolve_auto_format_mismatch_policy(path, axis=axis, chunk_size=chunk_size)
+    if fn_name is not None:
+        _messages.vprint(verbose, fn_name, f"format_mismatch_policy='auto': {resolved.reason}")
+    return resolved.policy
 
 
 def _slow_axis_cost_message(path: Path, *, fmt: str, axis: int, chunk_size: int) -> str:
@@ -285,15 +316,7 @@ def stream_on_fast_axis(
     # converted once (and was killed, leaving a copy) may stream on every
     # later run and never come back to reclaim it.
     _sweep_stale_scratch_copies(scratch_dir, fn_name=fn_name, verbose=verbose)
-
-    if policy == "auto":
-        resolved = resolve_auto_format_mismatch_policy(
-            path, axis=axis, chunk_size=chunk_size
-        )
-        _messages.vprint(
-            verbose, fn_name, f"format_mismatch_policy='auto': {resolved.reason}"
-        )
-        policy = resolved.policy
+    policy = _resolved_policy(path, axis=axis, policy=policy, chunk_size=chunk_size, fn_name=fn_name, verbose=verbose)
 
     if policy == "off":
         yield path
@@ -333,21 +356,76 @@ def stream_on_fast_axis(
             f"{access} streaming, in {_messages.shown_path(tmp_path.parent)}",
         )
         if resumable:
-            _messages.warn(
-                fn_name,
-                f"this run is resumable, but the temporary {target.upper()} copy it "
-                f"streams from lives only for this call and is rebuilt from scratch on "
-                f"every resume -- a cost paid once per restart, before any new work "
-                f"starts. Convert the source once instead and pass the converted file: "
-                f"cx.pp.convert_to_{target}(path, output_path=...). "
-                f"format_mismatch_policy='off' streams the source as-is if you would "
-                f"rather pay the re-read.",
-            )
+            _warn_rebuilt_on_resume(fn_name, f"temporary {target.upper()} copy", target)
         _convert_layout(
             Path(path), tmp_path, target, keys=("X",), carry=False, chunk_size=None,
             memory_limit_gb=memory_limit_gb, verbose=verbose, fn_name=f"pp.convert_to_{target}",
         )
         yield tmp_path
+
+
+@contextmanager
+def read_on_fast_axis(
+    path: Path,
+    *,
+    axis: int,
+    policy: str,
+    fn_name: str,
+    scratch_dir: Path,
+    chunk_size: int,
+    budget: Budget,
+    memory_limit_gb: float | None = None,
+    verbose: int | bool = False,
+    resumable: bool = False,
+) -> Iterator[tuple[Path, Any]]:
+    """:func:`stream_on_fast_axis` for a caller keeping a memory ``budget``:
+    yields ``(path, matrix)``, the file to stream ``axis`` chunks of ``X``
+    from and, unless ``None``, ``X`` itself, held in memory on that axis.
+
+    Where ``policy`` would copy a mismatched source to a temporary file
+    (``"convert"``, or ``"auto"`` resolved to it), ``X`` is read into memory
+    in the other layout instead when that copy takes at most half of what
+    ``budget`` leaves (:func:`~crispyx.io.stream.read_in_other_layout`): the
+    one read the file copy costs, and no disk. A source streamed across its
+    slow axis holds a block beyond its chunks
+    (:data:`~crispyx.io.stream._SLOW_AXIS_BLOCK_BYTES`). Either is booked in
+    ``budget``.
+    """
+    validate_format_mismatch_policy(policy)
+    path = Path(path)
+    fmt = get_matrix_storage_format(path)
+    if not ((fmt == "csr" and axis == 1) or (fmt == "csc" and axis == 0)):
+        yield path, None
+        return
+    policy = _resolved_policy(path, axis=axis, policy=policy, chunk_size=chunk_size, fn_name=fn_name, verbose=verbose)
+    by = "gene" if axis == 1 else "cell"
+    if policy == "convert" and other_layout_bytes(path) <= 0.5 * budget.left:
+        _sweep_stale_scratch_copies(Path(scratch_dir), fn_name=fn_name, verbose=verbose)
+        nbytes = budget.take(other_layout_bytes(path), f"X, read once and held by {by}")
+        _messages.vprint(
+            verbose, fn_name,
+            f"X is {fmt.upper()}; reading it into memory by {by} ({format_bytes(nbytes)}) "
+            "instead of a temporary copy",
+        )
+        target = "csc" if axis == 1 else "csr"
+        if resumable:
+            _warn_rebuilt_on_resume(fn_name, f"{target.upper()} copy in memory", target)
+        backed = read_backed(path)
+        try:
+            matrix = read_in_other_layout(backed.X)
+        finally:
+            backed.file.close()
+        yield path, matrix
+        return
+    if policy != "convert":
+        budget.take(
+            _SLOW_AXIS_BLOCK_BYTES, f"a block of {'cells' if axis == 1 else 'genes'}, to read the {fmt.upper()} file by {by}",
+        )
+    with stream_on_fast_axis(
+        path, axis=axis, policy=policy, fn_name=fn_name, scratch_dir=scratch_dir, chunk_size=chunk_size,
+        memory_limit_gb=memory_limit_gb, verbose=verbose, resumable=resumable,
+    ) as stream_path:
+        yield stream_path, None
 
 
 def _conversion_buffer_budget_bytes(memory_limit_gb: float | None, name: str | None = None) -> float:

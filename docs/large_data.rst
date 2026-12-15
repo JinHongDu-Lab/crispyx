@@ -24,6 +24,18 @@ speedup on large screens (Feng-gwsf: 3.35 h → ~11 min):
    # adata_csc is returned immediately and unchanged if input is already CSC.
    # Use adata_csc as input to rank_genes_groups() for fast Wilcoxon.
 
+Given a CSR file, ``wilcoxon_test`` decides for itself
+(``format_mismatch_policy``). Under ``"auto"`` it converts only when reading
+the file once per gene chunk would cost more than a conversion. A conversion
+reads the file once into memory as CSC when that copy fits in half of what
+the memory budget leaves after a gene chunk (8 bytes per non-zero of float32
+data, 12 above 2.1 billion non-zeros), and into a temporary CSC file beside
+the output otherwise. Read by gene instead, the CSR file is read a 64 MB block
+at a time for each chunk. ``memory_limit_gb`` bounds the call whatever the
+layout: the layout decides only how often the file is read and whether a copy
+goes to disk, and ``verbose=2`` prints the budget's ledger with what was
+chosen.
+
 When ``X`` and every layer are already CSC, the function returns the source
 unchanged with no I/O. Every layer is converted along with ``X``, and
 ``obsm``, ``varm``, ``obsp``, ``varp``, ``uns`` and ``.raw`` are copied, so
@@ -314,8 +326,10 @@ B batches or strata, k principal components.
      - Cell chunk size
    * - ``wilcoxon_test``
      - A dense n × c block of genes and two copies; c is at least 32, so at
-       least 32 × n × 12 bytes whatever the budget.
-     - Gene chunk width
+       least 32 × n × 12 bytes whatever the budget. On a CSR file, also a
+       64 MB block when it is read by gene, or a CSC copy of ``X`` when that
+       fits half of what the chunk leaves and the call converts.
+     - Gene chunk width, CSC copy in memory or on disk
    * - ``nb_glm_test``
      - Without covariates: a summary of the controls plus the largest
        perturbation's cells. With covariates, apeGLM or
@@ -599,10 +613,10 @@ the default is too small. A scratch file is named
 and the next crispyx call that writes to the same folder removes those a
 killed run left once they are a day old. Whole-file conversions (:func:`crispyx.pp.convert_to_csc`,
 :func:`crispyx.pp.convert_to_csr`, and a converting ``format_mismatch_policy`` in
-``wilcoxon_test`` or ``batch_process`` on a CSR source) temporarily need
-roughly 2× the source file's size, since the source and destination coexist
-until the caller deletes the source -- see :ref:`the CSC conversion note below
-<csc-disk-note>`.
+``batch_process``, or in ``wilcoxon_test`` when the copy does not fit in
+memory, on a CSR source) temporarily need roughly 2× the source file's size,
+since the source and destination coexist until the caller deletes the source
+-- see :ref:`the CSC conversion note below <csc-disk-note>`.
 
 Combining files that share cells
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
