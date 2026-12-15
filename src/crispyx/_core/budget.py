@@ -345,6 +345,37 @@ def release_freed_memory() -> None:
 _RELEASE_SECONDS = 5.0
 
 
+#: Growth of the swap in use during one pass past which crispyx warns.
+_SWAP_GROWTH_BYTES = 1e9
+_warned_swap = False
+
+
+def _swap_used() -> float | None:
+    """Bytes of swap in use on the system, or ``None`` when unknown."""
+    try:
+        return float(psutil.swap_memory().used)
+    except (OSError, RuntimeError, AttributeError):
+        return None
+
+
+def _warn_if_swapping(start: float | None) -> None:
+    """Warn, once per process, when the swap in use has grown by more than
+    ``_SWAP_GROWTH_BYTES`` since ``start``: the system is writing memory
+    to disk -- on macOS to files on the boot SSD -- which slows the run many
+    times over and wears the drive."""
+    global _warned_swap
+    if _warned_swap or start is None:
+        return
+    now = _swap_used()
+    if now is not None and now - start > _SWAP_GROWTH_BYTES:
+        _warned_swap = True
+        _messages.emit(
+            f"crispyx: the system moved {format_bytes(now - start)} of memory to swap during this pass. "
+            "Memory is short for this call or for another program; pass a lower memory_limit_gb, or close "
+            "other programs, so the run does not page to disk."
+        )
+
+
 class _ReleaseEvery:
     """Return the memory a streaming pass has freed to the system, at most
     every ``_RELEASE_SECONDS``: the arrays of each chunk are freed before the
@@ -352,11 +383,13 @@ class _ReleaseEvery:
     all) and the resident size grows chunk after chunk, past the pass's own
     need. Only the allocator is asked (no garbage collection), so a call
     costs little, and the interval bounds it for a pass of many small
-    chunks."""
+    chunks. At the same moments it checks that the pass is not pushing the
+    system into swap (:func:`_warn_if_swapping`)."""
 
     def __init__(self) -> None:
         self._release = _allocator_release()
         self._last = -float("inf")
+        self._swap_start = _swap_used()
 
     def __call__(self) -> None:
         if time.monotonic() - self._last >= _RELEASE_SECONDS:
@@ -365,6 +398,7 @@ class _ReleaseEvery:
     def now(self) -> None:
         if self._release is not None:
             self._release()
+        _warn_if_swapping(self._swap_start)
         self._last = time.monotonic()
 
 
@@ -692,6 +726,24 @@ def _detected_available_bytes() -> float:
     return available
 
 
+#: The default budget leaves this share of the detected memory, at least
+#: ``_RESERVE_FLOOR_BYTES`` (but never more than half), to everything else.
+_RESERVE_FRACTION = 0.10
+_RESERVE_FLOOR_BYTES = 1e9
+
+
+def _default_budget_bytes() -> float:
+    """The budget when ``memory_limit_gb`` is not given: the memory the
+    process may use (:func:`_detected_available_bytes`) less a reserve of a
+    tenth of it, at least 1 GB. On a personal computer other programs grow
+    while a call runs, and memory a budget took from them goes to swap
+    (files on the boot SSD, on macOS); in a job, whatever a call does not
+    count would cross the job's limit."""
+    available = _detected_available_bytes()
+    reserve = min(max(_RESERVE_FLOOR_BYTES, _RESERVE_FRACTION * available), 0.5 * available)
+    return available - reserve
+
+
 def _resident_bytes() -> int:
     """The resident memory of this process, in bytes."""
     return psutil.Process().memory_info().rss
@@ -752,7 +804,7 @@ def _given_limit_bytes(memory_limit_gb: float | None) -> float:
     a result (PCA's method and chunk), which must not move with crispyx's
     footprint or with what the session holds."""
     if memory_limit_gb is None:
-        return _detected_available_bytes()
+        return _default_budget_bytes()
     ceiling = _cgroup_limit_bytes()
     if ceiling is None:
         ceiling = _slurm_allocation_bytes()
@@ -766,8 +818,10 @@ def _resolve_memory_limit_bytes(memory_limit_gb: float | None, name: str | None 
     ``--mem`` is: capped by the job's whole allocation
     (:func:`_given_limit_bytes`), what the process held once crispyx was
     imported (:func:`_baseline_bytes`) is taken off it, as the detected memory
-    (``None``) already leaves out what the process holds. Data the caller
-    loads afterwards is not counted. Either way the result
+    already leaves out what the process holds. ``None`` is the detected
+    memory less a reserve for the rest of the system
+    (:func:`_default_budget_bytes`). Data the caller loads afterwards is not
+    counted. Either way the result
     is capped by what the job will grant when that is known, so a budget can
     never exceed what the job may actually allocate -- see
     :func:`_granted_bytes`.
@@ -793,7 +847,7 @@ def _resolve_memory_limit_bytes(memory_limit_gb: float | None, name: str | None 
         per row or gene.
     """
     if memory_limit_gb is None:
-        return _detected_available_bytes()
+        return _default_budget_bytes()
     # The limit, capped by the job's whole allocation, less the footprint;
     # then capped by the job's headroom, which leaves out all it holds.
     limit, baseline = _given_limit_bytes(memory_limit_gb), _baseline_bytes()
@@ -806,3 +860,4 @@ def _resolve_memory_limit_bytes(memory_limit_gb: float | None, name: str | None 
         )
     granted = _granted_bytes()
     return limit - baseline if granted is None else min(limit - baseline, granted)
+

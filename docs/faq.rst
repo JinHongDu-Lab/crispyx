@@ -9,7 +9,10 @@ Common issues
 
 Set ``memory_limit_gb`` to match your available RAM. It is the whole
 process's limit, as ``--mem`` is, so crispyx takes off what the process held
-once crispyx was imported (:ref:`memory-model`):
+once crispyx was imported (:ref:`memory-model`). Without it, a call budgets
+the memory available less a tenth (at least 1 GB); on a computer you are
+also using, a lower limit leaves room for the programs that grow meanwhile,
+and a warning that the system moved memory to swap says to pass one:
 
 .. code-block:: python
 

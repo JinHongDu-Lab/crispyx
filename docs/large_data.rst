@@ -144,8 +144,12 @@ Memory model
 
 crispyx aims for memory you can predict before a run: each step holds a chunk
 of cells or genes rather than the matrix, and where it takes
-``memory_limit_gb`` (detected from the machine or the job when not given; on
-a Slurm job set it to ``--mem``) it sizes that chunk from it. The limit is the
+``memory_limit_gb`` it sizes that chunk from it. When it is not given, a call
+budgets the memory available to the process (on a job, what the job still
+grants) less a reserve for the rest of the system, a tenth of it and at least
+1 GB, so a laptop's other programs do not push the system into swap; on a
+Slurm job set it to ``--mem``. A pass that sees the system move more than
+1 GB of memory to swap warns, once a session. The limit is the
 whole process's, and one above the job's allocation counts as the
 allocation: what the process held once crispyx was imported (crispyx
 and the libraries it imports, Scanpy among them, 0.4 GB, and anything loaded

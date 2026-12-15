@@ -18,7 +18,7 @@ from anndata.io import read_elem, sparse_dataset
 from numba import njit, prange
 
 from .._core.budget import (
-    _detected_available_bytes,
+    _default_budget_bytes,
     _EvictEvery,
     _releasing,
 )
@@ -622,7 +622,7 @@ def calculate_optimal_chunk_size(
     2000
     """
     if available_memory_gb is None:
-        available_memory_gb = _detected_available_bytes() / 1e9
+        available_memory_gb = _default_budget_bytes() / 1e9
     
     # Calculate chunk size based on memory
     # Each chunk uses approximately: chunk_size * n_vars * 8 bytes (float64)
@@ -695,7 +695,7 @@ def calculate_optimal_gene_chunk_size(
     64
     """
     if available_memory_gb is None:
-        available_memory_gb = _detected_available_bytes() / 1e9
+        available_memory_gb = _default_budget_bytes() / 1e9
     
     # Usable memory = fraction of available (default 50%)
     usable_memory_bytes = available_memory_gb * memory_fraction * 1e9
@@ -821,7 +821,7 @@ def calculate_wilcoxon_chunk_size(
     1378
     """
     if available_memory_gb is None:
-        available_memory_gb = _detected_available_bytes() / 1e9
+        available_memory_gb = _default_budget_bytes() / 1e9
 
     _PER_CHUNK_BUDGET_FRACTION = 0.15
     per_chunk_budget = available_memory_gb * _PER_CHUNK_BUDGET_FRACTION * 1e9
