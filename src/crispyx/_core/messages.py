@@ -4,11 +4,31 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import warnings
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .budget import DiskEstimate
+
+#: Prefix of every scratch file and folder (:func:`crispyx.io.files.scratch`).
+#: Dot-prefixed so it stays out of the way in an output directory, and
+#: distinctive enough that the sweep of stale ones can only ever match
+#: crispyx's own.
+SCRATCH_PREFIX = ".cx_"
+
+
+def shown_path(path: str | Path) -> str:
+    """A path as a message shows it: a scratch file or folder as one in the
+    folder that holds it (its name carries the run's host), the temporary
+    directory by that name (its path is particular to the machine and user),
+    any other as the caller gave it."""
+    path = Path(path)
+    for depth, part in enumerate(path.parts):
+        if part.startswith(SCRATCH_PREFIX):
+            return f"a scratch file in {shown_path(Path(*path.parts[:depth]))}"
+    return "the temporary directory" if path == Path(tempfile.gettempdir()) else str(path)
 
 
 def format_bytes(n_bytes: float | None) -> str:
@@ -37,12 +57,12 @@ def vprint(verbose: int | bool, name: str, message: str, *, level: int = 1) -> N
 
 def print_reading(verbose: int | bool, name: str, path) -> None:
     """``vprint`` for the standard "about to read this file" announcement."""
-    vprint(verbose, name, f"Reading {path}")
+    vprint(verbose, name, f"Reading {shown_path(path)}")
 
 
 def print_saving(verbose: int | bool, name: str, path) -> None:
     """``vprint`` for the standard "about to write this file" announcement."""
-    vprint(verbose, name, f"Saving → {path}")
+    vprint(verbose, name, f"Saving → {shown_path(path)}")
 
 
 def print_done(verbose: int | bool, name: str, message: str) -> None:

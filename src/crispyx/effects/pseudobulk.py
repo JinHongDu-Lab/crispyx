@@ -1094,7 +1094,7 @@ def aggregate_pseudobulk(
         print(
             f"[cx] pb.aggregate: {len(keys)} profiles × {len(gene_symbols)} genes"
         )
-        print(f"[cx] pb.aggregate: Saving → {resolved_output}")
+        print(f"[cx] pb.aggregate: Saving → {_messages.shown_path(resolved_output)}")
     return AnnData(resolved_output)
 
 

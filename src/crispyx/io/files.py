@@ -19,10 +19,6 @@ from .._core.budget import (
     _is_ram_backed,
 )
 
-#: Prefix of every scratch file and folder (:func:`scratch`). Dot-prefixed so
-#: it stays out of the way in an output directory, and distinctive enough
-#: that the sweep below can only ever match our own.
-_SCRATCH_PREFIX = ".cx_"
 #: A temporary copy is only removed once it has gone this long untouched. A
 #: conversion in progress rewrites its copy continuously, so an untouched day
 #: means no live run owns it -- which is what makes the sweep safe even for a
@@ -58,7 +54,7 @@ def _process_is_alive(pid: int) -> bool:
 #: (:func:`scratch`), and a partial output, ".{output}.{pid}-{host}.partial"
 #: or ".{input}.{slot}.{pid}-{host}.partial" (:func:`partial_name`).
 _OWNED_NAME = _re.compile(
-    rf"^(?:{_re.escape(_SCRATCH_PREFIX)}.+?_(\d+)-([0-9a-z]+)_|\..+\.(\d+)-([0-9a-z]+)\.partial$)"
+    rf"^(?:{_re.escape(_messages.SCRATCH_PREFIX)}.+?_(\d+)-([0-9a-z]+)_|\..+\.(\d+)-([0-9a-z]+)\.partial$)"
 )
 
 
@@ -140,13 +136,6 @@ def _sweep_stale_scratch_copies(
         )
 
 
-def _shown(folder: Path) -> str:
-    """A scratch folder as a message shows it: the temporary directory by
-    that name (its path is particular to the machine and user), any other
-    as the caller gave it."""
-    return "the temporary directory" if Path(folder) == Path(tempfile.gettempdir()) else str(folder)
-
-
 def _file_identity(path: Path) -> dict:
     stat = path.stat()
     return {"path": str(path.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
@@ -187,7 +176,7 @@ def scratch(
     where.mkdir(parents=True, exist_ok=True)
     _sweep_stale_scratch_copies(where, fn_name=name, verbose=verbose)
     tag = _re.sub(r"[^\w.-]+", "_", name)  # a matrix's name, "fn (layers/counts)", has "/" and spaces
-    prefix = f"{_SCRATCH_PREFIX}{tag}_{_os.getpid()}-{_HOST_TAG}_"
+    prefix = f"{_messages.SCRATCH_PREFIX}{tag}_{_os.getpid()}-{_HOST_TAG}_"
     if directory:
         path = Path(tempfile.mkdtemp(prefix=prefix, suffix=suffix, dir=where))
     else:

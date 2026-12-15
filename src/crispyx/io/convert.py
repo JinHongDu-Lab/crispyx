@@ -30,7 +30,7 @@ from .._core.checkpoint import KEY as _PROVENANCE_KEY
 from .._core.checkpoint import _create_progress_context
 from .._core.messages import format_bytes
 from .backed import AnnData, _refuse_overwriting_input, resolve_data_path, resolve_output_path
-from .files import _reserve_open_files, _shown, _spill_dir, _sweep_stale_scratch_copies, partial_name, scratch
+from .files import _reserve_open_files, _spill_dir, _sweep_stale_scratch_copies, partial_name, scratch
 from .h5 import _copy_h5_object, _element_format, _finish_interrupted_swaps, _table_name, get_matrix_storage_format
 from .stream import (
     _contiguous_bands,
@@ -330,7 +330,7 @@ def stream_on_fast_axis(
         _messages.vprint(
             verbose, fn_name,
             f"X is {fmt.upper()}; converting to a temporary {target.upper()} copy for "
-            f"{access} streaming, in {_shown(tmp_path.parent)}",
+            f"{access} streaming, in {_messages.shown_path(tmp_path.parent)}",
         )
         if resumable:
             _messages.warn(
@@ -654,7 +654,7 @@ def _transpose_in_bands(
         spill_dir = _spill_dir(spill_bytes, output_path, output_bytes, source_path, reread_bytes)
     if n_bands > 1:
         if spill_dir is not None:
-            how = f"one pass over the source, spilling {format_bytes(spill_bytes)} to {_shown(spill_dir)}"
+            how = f"one pass over the source, spilling {format_bytes(spill_bytes)} to {_messages.shown_path(spill_dir)}"
         elif spill:
             how = f"{n_bands} passes over the source (spilling {format_bytes(spill_bytes)} does not pay here)"
         else:

@@ -28,7 +28,7 @@ from .._core.checkpoint import SCHEMAS, _create_progress_context
 from .._core.grouping import _group_moments_csr
 from .._version import __version__
 from ..io.backed import resolve_data_path
-from ..io.files import _shown, scratch
+from ..io.files import scratch
 from ..io.h5 import load_obs
 from ..io.stream import (
     _detect_backed_sparse_format,
@@ -706,7 +706,7 @@ def _train_once(
                 _messages.vprint(
                     verbose, name,
                     f"fitting {n_classes} classes ({multi_class}) on {n_train:,} cells x {n_genes:,} genes, "
-                    f"{nnz:,} values {'in a scratch file in ' + _shown(rows.where) if on_disk else 'in memory'}, "
+                    f"{nnz:,} values {'in a scratch file in ' + _messages.shown_path(rows.where) if on_disk else 'in memory'}, "
                     f"{threads} threads",
                 )
                 warm = {}

@@ -180,7 +180,7 @@ def warn_if_disk_space_low(
     if estimate.free_bytes is not None and not estimate.sufficient:
         _messages.emit(
             f"{label}estimated disk usage ({format_bytes(estimate.required_bytes)}) "
-            f"leaves less than {min_free_fraction:.0%} free space at {estimate.path} "
+            f"leaves less than {min_free_fraction:.0%} free space at {_messages.shown_path(estimate.path)} "
             f"({format_bytes(estimate.free_bytes)} currently free). The operation may fail "
             "with 'No space left on device'. Free up space or point output_path/TMPDIR at a "
             "volume with more room before rerunning.",
