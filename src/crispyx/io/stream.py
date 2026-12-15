@@ -530,7 +530,8 @@ def read_matrix_rows(matrix, rows: "slice | np.ndarray"):
 
     The rows of a backed CSC matrix are gathered from blocks of its columns
     (:class:`_SlowAxisGather`), where indexing it would read it whole into
-    memory: one pass over the file, holding the rows and a block. Any other
+    memory: one pass over the file, holding the rows and a block, its pages
+    evicted as a stream's are (:class:`~crispyx._core.budget._EvictEvery`). Any other
     matrix is indexed, consecutive indices as one slice (one read of a
     backed CSR matrix instead of one per row).
     """
@@ -543,7 +544,7 @@ def read_matrix_rows(matrix, rows: "slice | np.ndarray"):
         # Gathered rows come in the file's order: read each once, then order them.
         unique, inverse = np.unique(rows, return_inverse=True)
         return read_matrix_rows(matrix, unique)[inverse]
-    gather = _SlowAxisGather(matrix)
+    gather = _SlowAxisGather(matrix, evict=_EvictEvery(matrix.group.file.filename))
     return gather(*gather.position(rows))
 
 
