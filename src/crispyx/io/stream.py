@@ -517,10 +517,7 @@ def read_in_other_layout(matrix):
         _scatter_band(indptr[b0 : b1 + 1] - lo, indices, data, b0, 0, n_minor, offset, out_data, out_indices)
         del indices, data
     probe = matrix[0:1] if fmt == "csr" else matrix[:, 0:1]
-    if isinstance(probe, sp.sparray):
-        cls = sp.csc_array if fmt == "csr" else sp.csr_array
-    else:
-        cls = sp.csc_matrix if fmt == "csr" else sp.csr_matrix
+    cls = type(probe.asformat("csc" if fmt == "csr" else "csr"))  # a scipy array or matrix, as anndata gives
     return cls((out_data, out_indices, out_indptr), shape=matrix.shape)
 
 
