@@ -15,6 +15,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx.io.convert as cxm_io_convert
+from crispyx._core.messages import shown_path
 from crispyx.io import files
 from crispyx.io.files import _HOST_TAG, scratch
 from crispyx.io.subset import sort_by_perturbation
@@ -127,8 +128,9 @@ def test_a_write_sweeps_the_partial_outputs_dead_runs_left_beside_it(tmp_path):
 
 def test_messages_name_no_host_and_no_temporary_path(tmp_path, capsys):
     """Notebooks commit what crispyx prints: the sweep counts what it
-    removed rather than naming it (a name carries its run's host), and a
-    scratch folder in the temporary directory is shown by that name."""
+    removed rather than naming it (a name carries its run's host), the
+    temporary directory is shown by that name, and a scratch file as one in
+    the folder that holds it."""
     stale = 2 * files._STALE_SCRATCH_SECONDS
     dead = 999_999
     while files._process_is_alive(dead):  # pragma: no cover - practically never loops
@@ -143,8 +145,32 @@ def test_messages_name_no_host_and_no_temporary_path(tmp_path, capsys):
     out = capsys.readouterr().out
     assert out == "[cx] qc: removed 2 temporary files that interrupted runs left behind (2.0 KB)\n"
     assert not list(tmp_path.iterdir())
-    assert files._shown(Path(tempfile.gettempdir())) == "the temporary directory"
-    assert files._shown(Path("outputs")) == "outputs"
+    temporary = Path(tempfile.gettempdir())
+    assert shown_path(temporary) == "the temporary directory"
+    assert shown_path(temporary / f".cx_pb.effects_1-{_HOST_TAG}_x" / "bulk.h5ad") == (
+        "a scratch file in the temporary directory"
+    )
+    assert shown_path(f"outputs/.cx_qc_1-{_HOST_TAG}_x.dat") == "a scratch file in outputs"
+    assert shown_path("outputs/effects.h5ad") == "outputs/effects.h5ad"
+
+
+def test_a_scratch_output_is_not_announced_by_its_path(tmp_path, monkeypatch, capsys):
+    """pb.effects on cells aggregates into a scratch file; pb.aggregate's
+    announcement of it names neither the temporary directory nor the host."""
+    import crispyx as cx
+
+    monkeypatch.chdir(tmp_path)
+    counts = _write_counts(Path("cells.h5ad"))
+    obs = cx.load_obs(counts)
+    obs["batch"] = "b1"
+    cx.write_obs(counts, obs)
+    cx.pb.effects(
+        counts, perturbation_column="perturbation", batch_column="batch", control_label="ctrl",
+        output_path="effects.h5ad",
+    )
+    out = capsys.readouterr().out
+    assert "pb.aggregate: Saving → a scratch file in the temporary directory" in out
+    assert tempfile.gettempdir() not in out and f"-{_HOST_TAG}_" not in out
 
 
 def test_scratch_files_come_from_the_one_helper():
