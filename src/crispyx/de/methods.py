@@ -283,7 +283,7 @@ class _RankOrder(_ResultLayer):
 
 @dataclass
 class DifferentialExpressionResult:
-    """One perturbation's per-gene results; see :class:`RankGenesGroupsResult`
+    """One perturbation's per-gene results; see :class:`~crispyx.RankGenesGroupsResult`
     for what each field holds."""
 
     genes: pd.Index
@@ -334,7 +334,7 @@ class RankGenesGroupsResult(Mapping[str, DifferentialExpressionResult]):
     """Per-perturbation x per-gene DE results, backed by the result file.
 
     Rows follow ``groups``. The matrices are read from the file on access
-    (see :class:`_ResultLayer`): ``result.pvalues[i]`` and ``result[label]``
+    (see ``_ResultLayer``): ``result.pvalues[i]`` and ``result[label]``
     read one perturbation's row, and ``np.asarray(result.pvalues)`` reads
     the whole matrix. ``order`` ranks each row's genes by ``|statistics|``,
     or by ``statistics`` (up-regulated first, as Scanpy's markers) when the
@@ -1054,7 +1054,7 @@ def t_test(
     perturbations
         Specific perturbations to test. If None, tests all non-control groups.
         Stretches of rows holding none of these or the controls are not
-        read: on a file sorted by perturbation (:func:`sort_by_perturbation`)
+        read: on a file sorted by perturbation (``sort_by_perturbation``)
         only their own row ranges are.
     min_cells_expressed
         Minimum total cells (control + perturbation) expressing a gene for
@@ -1670,7 +1670,7 @@ def nb_glm_test(
         perturbations as levels of one factor runs (Zhu *et al.* 2026
         fitted 50 at a time), and it costs about ``1/k`` of the dispersion
         estimation. Always fitted on the cells (as with covariates); not with
-        ``lfc_shrinkage_type="apeglm"`` (use :func:`shrink_lfc` afterwards).
+        ``lfc_shrinkage_type="apeglm"`` (use :func:`~crispyx.tl.shrink_lfc` afterwards).
     max_iter, tol
         IRLS iterations and convergence tolerance for designs with covariates
         (PyDESeq2: 250 and 1e-8). Without covariates the two-group fit
@@ -1722,7 +1722,7 @@ def nb_glm_test(
         finite effect to estimate, so it is reported as untested (``NaN``
         effect, statistic and p-value) and excluded from the multiple-testing
         correction rather than given a bound-determined estimate. See
-        :func:`crispyx.de.statistics._nonestimable_glm_mask` for why, and for
+        ``crispyx.de.statistics._nonestimable_glm_mask`` for why, and for
         why the two sides are set separately (CRISPRi and CRISPRa want
         opposite asymmetries). Set either to ``0`` to disable that side.
 
@@ -1817,7 +1817,7 @@ def nb_glm_test(
         estimates (``dispersion_raw``) and trend (``dispersion_trend``);
         ``logfoldchange_raw`` holds the MLE fold change only when ``X`` is
         shrunk, and with a log2 base ``logfoldchange_raw_ln`` /
-        ``standard_error_ln`` keep the ln-scale values :func:`shrink_lfc`
+        ``standard_error_ln`` keep the ln-scale values :func:`~crispyx.tl.shrink_lfc`
         needs. ``var["pts_rest"]`` is the controls' fraction of expressing
         cells. ``obs["n_genes_tested"]`` counts the genes each perturbation
         was tested on, after the filters.
@@ -3235,7 +3235,7 @@ def nb_offset_test(
     mean in the stratum (counts per unit size factor), fixed from one pass
     over the controls, and ``beta`` is the one parameter fitted per
     perturbation and gene, on the perturbation's cells only. This is the
-    cell-level :func:`nb_glm_test` with ``covariates=[strata]`` whose
+    cell-level :func:`~crispyx.nb_glm_test` with ``covariates=[strata]`` whose
     stratum effects are taken from the controls rather than estimated
     jointly, which they dominate anyway when every stratum holds thousands
     of control cells against a perturbation's handful: on such screens the
@@ -3302,12 +3302,12 @@ def nb_offset_test(
     large as the Wald variance when the controls are as few as a
     perturbation's cells.
 
-    The result has the layout of :func:`nb_glm_test`'s (``X`` the fold
+    The result has the layout of :func:`~crispyx.nb_glm_test`'s (``X`` the fold
     change in ``lfc_base``, ``standard_error``, ``z_score``, ``pvalue``,
     ``pvalue_adj``, ``intercept``, ``dispersion``, ``pts``, ``converged``),
-    so :func:`shrink_lfc` and every reader of an NB-GLM result accept it;
+    so :func:`~crispyx.tl.shrink_lfc` and every reader of an NB-GLM result accept it;
     ``uns["method"]`` is ``"nb_offset"``. The expression filters are
-    :func:`nb_glm_test`'s, with the same defaults; with
+    :func:`~crispyx.nb_glm_test`'s, with the same defaults; with
     ``min_cells_pert=0`` a pair with no count among the perturbed cells is
     fitted to the fitted-mean floor, and ``pts == 0`` marks it (a gene with
     no control count has no baseline and stays NaN). An existing output is
@@ -3372,14 +3372,14 @@ def nb_offset_test(
     cell_mask, gene_mask
         The cells and genes to analyse: a boolean array over the file's
         cells (genes), or a sequence of obs (var) names. The result is the
-        one this function gives on the file :func:`~crispyx.io.subset.write_filtered_subset`
+        one this function gives on the file :func:`~crispyx.write_filtered_subset`
         would write with these masks, without writing it: the controls, the
         size factors (``"libsize"``: totals over the kept genes) and the
         dispersions come from the kept cells and genes only, and the result
         holds the kept genes. The fits read the kept cells only; the
         size-factor pass skips stretches of cells outside ``cell_mask``.
     size_factors, size_factor_method
-        As in :func:`nb_glm_test`: per-cell factors as given (one per cell
+        As in :func:`~crispyx.nb_glm_test`: per-cell factors as given (one per cell
         of the file; with ``cell_mask``, those of the kept cells are used),
         or computed once for all (kept) cells by the method.
     dispersion
@@ -3397,7 +3397,7 @@ def nb_offset_test(
         from 0.5 counts up), and ``uns["dispersion_prior_var"]``
         the prior variance (NaN when not shrunk). Ignored with ``dispersion``.
     min_mu
-        Floor on fitted means, as in :func:`nb_glm_test`; None chooses 1e-6
+        Floor on fitted means, as in :func:`~crispyx.nb_glm_test`; None chooses 1e-6
         for single cells and 0.5 for pseudo-bulk from the share of zeros.
     max_iter, tol
         Fisher-scoring iterations and the step below which a gene counts as
@@ -3405,7 +3405,7 @@ def nb_offset_test(
     chunk_size
         Cells read per block when computing size factors.
     min_cells_expressed, min_pct_ctrl, min_pct_pert, min_cells_ctrl, min_cells_pert, min_mean_ctrl, min_mean_pert, min_total_count
-        :func:`nb_glm_test`'s expression filters, with its defaults.
+        :func:`~crispyx.nb_glm_test`'s expression filters, with its defaults.
     lfc_base
         ``"log2"`` (default) or ``"ln"`` for ``X`` and ``standard_error``.
     corr_method
@@ -3444,7 +3444,7 @@ def nb_offset_test(
     Returns
     -------
     RankGenesGroupsResult
-        One row per perturbation; see :func:`nb_glm_test`.
+        One row per perturbation; see :func:`~crispyx.nb_glm_test`.
     """
     name = "nb_offset_test"
     if perturbations is not None:
@@ -4670,10 +4670,10 @@ def wilcoxon_test(
           conversion does -- roughly, a large file on a slow (networked)
           filesystem streamed in many chunks. A file that re-reads in
           milliseconds is streamed as-is, silently. See
-          :func:`crispyx.io.convert.resolve_auto_format_mismatch_policy`.
+          ``crispyx.io.convert.resolve_auto_format_mismatch_policy``.
         * ``"convert"``: always convert the source to CSC in a temporary file
           beside ``output_path`` (bounded-memory streaming via
-          :func:`crispyx.io.convert.convert_to_csc`, honouring ``memory_limit_gb``)
+          :func:`crispyx.pp.convert_to_csc`, honouring ``memory_limit_gb``)
           and stream from that; the temporary file is removed before
           returning. Needs ~2x the source file's size in free disk space
           there; when that is not available the call falls back to ``"warn"``
@@ -5425,7 +5425,7 @@ def shrink_lfc(
         
         - ``"stats"`` (default): Fast vectorized shrinkage using pre-computed
           MLE statistics: each entry's posterior mode in closed form, as
-          :func:`shrink_lfc_arrays`. ~35× faster than "full" and maintains
+          :func:`~crispyx.tl.shrink_lfc_arrays`. ~35× faster than "full" and maintains
           consistency with stored MLE coefficients.
         - ``"full"``: Full model re-fitting with L-BFGS-B per gene. Re-loads
           original count data. Note: May produce different results for lowly
@@ -5469,7 +5469,7 @@ def shrink_lfc(
         that the file's fold changes are read once, rather than a block at a
         time per pass, when they fit a quarter of it.
     exclude, floor, centre, n_cells
-        As in :func:`shrink_lfc_arrays`, over the file's perturbations x
+        As in :func:`~crispyx.tl.shrink_lfc_arrays`, over the file's perturbations x
         genes (``method="stats"`` only; with ``"per_comparison"`` each
         perturbation's prior scale comes from its own deviations).
         ``exclude`` is a boolean array or scipy sparse matrix of that shape,
@@ -5898,7 +5898,7 @@ def _shrink_entries(lfc, se, valid, excluded, prior_scale: float, mu: np.ndarray
 
 @dataclass(frozen=True)
 class ShrunkLFC:
-    """:func:`shrink_lfc_arrays`'s result: the shrunk fold changes, their
+    """:func:`~crispyx.tl.shrink_lfc_arrays`'s result: the shrunk fold changes, their
     posterior standard errors (the MLE's where an entry was excluded), the
     Cauchy prior scale used and, with ``centre="pooled"``, each gene's centre
     (None when shrinking toward zero)."""
@@ -5921,11 +5921,11 @@ def shrink_lfc_arrays(
 ) -> ShrunkLFC:
     """apeGLM shrinkage of fold changes given as arrays, exactly.
 
-    The array-level form of :func:`shrink_lfc`, for effects that did not
+    The array-level form of :func:`~crispyx.tl.shrink_lfc`, for effects that did not
     come from one ``nb_glm_test`` file: several results combined, a subset,
     or another estimator's output with a standard error. Each entry's
     posterior mode under a Cauchy prior of scale ``prior_scale`` on the
-    natural-log fold change is :func:`~crispyx.de.glm.cauchy_map`, in closed
+    natural-log fold change is ``crispyx.de.glm.cauchy_map``, in closed
     form; the prior scale, when not given, is PyDESeq2's estimate from every
     finite entry that is not excluded (``apeglm_prior_scale`` in a
     ``shrink_lfc`` result). The posterior standard error is one over the
@@ -5954,7 +5954,7 @@ def shrink_lfc_arrays(
         zero counts can show, is a sensible floor for an excluded target.
     centre
         What each fold change is shrunk toward. ``"zero"`` is apeGLM's
-        prior, as in :func:`shrink_lfc`. ``"pooled"`` takes ``lfc`` as
+        prior, as in :func:`~crispyx.tl.shrink_lfc`. ``"pooled"`` takes ``lfc`` as
         perturbations x genes and shrinks each entry toward its gene's pooled
         fold change across the perturbations,
         ``ln(sum_p n_p exp(lfc_p) / sum_p n_p)``: noise goes to the response
@@ -6178,8 +6178,8 @@ def logreg_test(
     another; a control label adds the control as one more class, and the
     groups are scored against it. There are no p-values (``pvalues`` and
     ``pvalues_adj`` are NaN, as Scanpy gives none); ``logfoldchanges`` and
-    ``pts`` are those of :func:`t_test`, from one more pass of the groups'
-    sums. The other arguments are as for :func:`t_test`.
+    ``pts`` are those of :func:`~crispyx.t_test`, from one more pass of the groups'
+    sums. The other arguments are as for :func:`~crispyx.t_test`.
 
     Returns
     -------
@@ -6312,9 +6312,9 @@ def rank_genes_groups(
         The ``obs`` column of perturbation labels; ``groupby`` is Scanpy's
         name for it. Give one.
     method
-        ``"wilcoxon"`` (:func:`wilcoxon_test`), ``"t-test"`` (:func:`t_test`),
-        ``"nb_glm"`` (:func:`nb_glm_test`) or ``"logreg"``
-        (:func:`logreg_test`). Case, ``_`` and ``-`` do not matter; ``wilcox``
+        ``"wilcoxon"`` (:func:`~crispyx.wilcoxon_test`), ``"t-test"`` (:func:`~crispyx.t_test`),
+        ``"nb_glm"`` (:func:`~crispyx.nb_glm_test`) or ``"logreg"``
+        (``logreg_test``). Case, ``_`` and ``-`` do not matter; ``wilcox``
         and ``ttest`` are accepted too.
     control_label, reference
         The control's label; ``reference`` is Scanpy's name for it. Inferred
@@ -6334,7 +6334,7 @@ def rank_genes_groups(
     -------
     AnnData
         The result file, backed (:class:`crispyx.AnnData`). The method's
-        function returns the same file as a :class:`RankGenesGroupsResult`.
+        function returns the same file as a :class:`~crispyx.RankGenesGroupsResult`.
     """
     perturbation_column, control_label = resolve_group_reference_aliases(
         perturbation_column=perturbation_column,

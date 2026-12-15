@@ -2310,7 +2310,7 @@ class StructuredGLMBatchFitter:
         threaded
             With ``dispersion`` given and neither ``return_mu`` nor
             ``return_dev_resid``, fit in one numba kernel, a gene per numba
-            thread (:meth:`_fit_numba`), rather than in NumPy batches.
+            thread (``_fit_numba``), rather than in NumPy batches.
         """
         counts = np.asarray(
             counts.toarray() if sp.issparse(counts) else counts, dtype=np.float64
@@ -2805,7 +2805,7 @@ def fit_two_group_deseq2(
     Parameters
     ----------
     controls
-        The controls' :class:`ControlSummary`.
+        The controls' ``ControlSummary``.
     counts
         The perturbed cells' counts (cells, genes), sparse or dense.
     size_factors
@@ -3084,7 +3084,7 @@ def fit_glm_deseq2(
     block_genes: int | None = None,
 ) -> DESeq2Result:
     """DESeq2's Wald test of one coefficient of a GLM, as PyDESeq2 runs it on
-    ``design`` with the given size factors: :func:`fit_two_group_deseq2` for a
+    ``design`` with the given size factors: :func:`~crispyx.de.glm.fit_two_group_deseq2` for a
     design with covariates, on the comparison's cells.
 
     The steps are PyDESeq2's: starting dispersions (the smaller of the rough

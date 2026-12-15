@@ -351,7 +351,7 @@ def nmf_programs(
         Memory limit of the process in GB; ``None`` uses the memory
         detected as available.
     format_mismatch_policy
-        What to do with a CSC file (see :func:`crispyx.io.convert.stream_on_fast_axis`).
+        What to do with a CSC file (see ``crispyx.io.convert.stream_on_fast_axis``).
     verbose
         Print progress.
 
@@ -600,7 +600,7 @@ def meta_programs(
         ``"MP1"``, ...; ``order``; ``gene``). ``members``: a row per programme
         kept by steps 1-3 (``batch``, ``program``, ``meta_program``, missing
         for one left out of every cluster). Score cells on a meta-programme's
-        genes with :func:`crispyx.singlecell.score.score_genes`.
+        genes with :func:`crispyx.tl.score_genes`.
     """
     name = "tl.meta_programs"
     missing = {"batch", "program", "gene", "score"} - set(programs.columns)

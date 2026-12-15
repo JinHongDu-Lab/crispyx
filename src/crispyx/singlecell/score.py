@@ -291,7 +291,7 @@ def score_genes_cell_cycle(
         AnnData / backed anndata.AnnData (``inplace=False`` only).
     s_genes, g2m_genes
         Genes of the S and G2/M phases; ``None`` takes that phase's human
-        genes of :func:`cell_cycle_genes` (Tirosh et al.'s, as Seurat's
+        genes of :func:`~crispyx.cell_cycle_genes` (Tirosh et al.'s, as Seurat's
         ``cc.genes.updated.2019``). Genes not in ``var_names`` are left out
         with a warning; for another organism, pass its own lists.
     ctrl_as_ref, gene_pool, n_bins, random_state, use_raw, layer, chunk_size, verbose

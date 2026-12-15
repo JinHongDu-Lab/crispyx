@@ -9,7 +9,7 @@ Quality control
 
 Call :func:`crispyx.pp.qc_summary` to filter cells, perturbations,
 and genes. The function writes a filtered AnnData file to disk and returns a
-new :class:`cx.AnnData` view pointing at the result so the next step can reuse
+new :class:`crispyx.AnnData` view pointing at the result so the next step can reuse
 the same handle without reopening the path.
 :func:`crispyx.quality_control_summary` takes the same arguments and returns
 the masks and the per-cell and per-gene counts as well, which the QC plots
@@ -525,7 +525,7 @@ Placing new cells on an existing embedding
 When new cells should not move the axes (a query mapped onto an atlas or a
 published embedding, generated cells beside measured ones, a new screen beside
 an earlier one), place them on the reference's embedding instead of
-recomputing it on the union. Call :func:`crispyx.preprocessing.embedding.ingest` on a
+recomputing it on the union. Call :func:`crispyx.tl.ingest` on a
 reference with PCA, neighbors and UMAP, and a query normalised the same way:
 
 .. code-block:: python

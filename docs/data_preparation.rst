@@ -10,7 +10,7 @@ Loading data
 Use :func:`crispyx.read_h5ad_ondisk` to open a dataset without
 materialising the expression matrix and print the first few rows of metadata.
 The examples below assume a dataset at ``data/demo_benchmark.h5ad``; substitute
-the path to your own ``.h5ad`` file. The returned :class:`cx.AnnData` object keeps a
+the path to your own ``.h5ad`` file. The returned :class:`crispyx.AnnData` object keeps a
 backed AnnData handle alive lazily and automatically closes it when the wrapper
 is garbage collected. Explicitly call ``adata.close()`` to release the file as
 soon as you finish the preview.

@@ -28,6 +28,9 @@ extensions = [
 ]
 
 autosummary_generate = True
+# A function's page documents it under its public name, cx.pp.pca included
+# (_templates/autosummary).
+templates_path = ["_templates"]
 autodoc_typehints = "description"
 autodoc_member_order = "bysource"
 napoleon_google_docstring = False
@@ -43,11 +46,13 @@ intersphinx_mapping = {
     "pandas": ("https://pandas.pydata.org/docs/", None),
     "anndata": ("https://anndata.readthedocs.io/en/latest/", None),
     "scanpy": ("https://scanpy.readthedocs.io/en/stable/", None),
+    "infercnvpy": ("https://infercnvpy.readthedocs.io/en/latest/", None),
 }
 intersphinx_timeout = 10
 
 # -- nbsphinx settings -------------------------------------------------------
 nbsphinx_execute = "never"  # use pre-existing cell outputs
+nbsphinx_widgets_path = ""  # no output is a widget
 
 exclude_patterns = ["_build", "tutorial_outputs"]
 

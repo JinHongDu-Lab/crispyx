@@ -354,7 +354,7 @@ def infercnv(
     data
         Path to an h5ad file of log-normalised expression whose ``var`` has
         ``chromosome``, ``start`` and ``end``
-        (:func:`genomic_position_from_gtf`), or a crispyx AnnData /
+        (:func:`~crispyx.pp.genomic_position_from_gtf`), or a crispyx AnnData /
         backed anndata.AnnData (``inplace=False`` only).
     reference_key, reference_cat
         ``obs`` column and its value(s) of the normal cells, given together;
@@ -1084,7 +1084,7 @@ def copykat(
     data
         Path to an h5ad file of raw counts (anything else is an error)
         whose ``var`` has ``chromosome``, ``start`` and ``end``
-        (:func:`genomic_position_from_gtf`), or a crispyx AnnData on it.
+        (:func:`~crispyx.pp.genomic_position_from_gtf`), or a crispyx AnnData on it.
     reference_key, reference_cat
         ``obs`` column and its value(s) of the normal cells.
     batch_key

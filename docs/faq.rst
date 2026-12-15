@@ -41,13 +41,13 @@ format. The choice that actually matters is **which format the file is
 stored in**:
 
 * **CSC** (Compressed Sparse Column) -- fast for gene-(column-)major
-  functions: :func:`crispyx.wilcoxon_test` and :func:`crispyx.batch_process`
+  functions: :func:`crispyx.wilcoxon_test` and :func:`crispyx.tl.batch_process`
   (including custom ``BatchReducer`` callbacks). Convert with
-  :func:`crispyx.convert_to_csc`.
+  :func:`crispyx.pp.convert_to_csc`.
 * **CSR** (Compressed Sparse Row) -- fast for cell-(row-)major functions:
   :func:`crispyx.t_test`, :func:`crispyx.nb_glm_test`, size factors, quality
-  control, and :func:`crispyx.normalize_total_log1p`. Convert with
-  :func:`crispyx.convert_to_csr`. :func:`crispyx.nb_glm_test` with
+  control, and :func:`crispyx.pp.normalize_total_log1p`. Convert with
+  :func:`crispyx.pp.convert_to_csr`. :func:`crispyx.nb_glm_test` with
   covariates (or apeGLM, or ``targets_per_fit > 1``) also needs the control
   cells by gene: it builds a CSC copy of them in memory, from the CSR file,
   so keep the file CSR.
@@ -77,7 +77,7 @@ just far slower (see below). Two ways to fix that:
    steps that want the same format.
 2. **Let ``format_mismatch_policy`` handle it** for a one-off call, on the
    functions that support it (:func:`crispyx.wilcoxon_test`,
-   :func:`crispyx.batch_process` and :func:`crispyx.normalize_total_log1p`).
+   :func:`crispyx.tl.batch_process` and :func:`crispyx.pp.normalize_total_log1p`).
    Its default, ``"auto"``, measures the source and converts only when that
    is cheaper than streaming off the fast axis -- see the next section.
 
@@ -85,11 +85,11 @@ QC, normalisation, DE, or batch_process is extremely slow on a mismatched file
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Cell-(row-)streaming operations — quality control and
-:func:`crispyx.normalize_total_log1p` — read the matrix one block of cells at a
+:func:`crispyx.pp.normalize_total_log1p` — read the matrix one block of cells at a
 time. On a **CSC** file a row slice must scan the column pointers across every
 gene, making each chunk ``O(total_nnz)`` and the whole pass up to ~100x slower
 than the equivalent CSR streaming. Gene-(column-)streaming operations —
-:func:`crispyx.wilcoxon_test` and :func:`crispyx.batch_process` — are
+:func:`crispyx.wilcoxon_test` and :func:`crispyx.tl.batch_process` — are
 naturally fast on CSC and just as slow on a **CSR** file, and CSR is what
 every crispyx writer produces. The mechanism there is worse than a scan:
 anndata serves a column slice of a backed CSR matrix by reading the *entire*
@@ -103,8 +103,8 @@ crispyx mitigates this for you:
 * **Quality control** automatically dispatches CSC inputs to a
   column-oriented path (including the masks-only call without an output), so
   no action is needed.
-* :func:`crispyx.wilcoxon_test`, :func:`crispyx.batch_process` and
-  :func:`crispyx.normalize_total_log1p` all default to
+* :func:`crispyx.wilcoxon_test`, :func:`crispyx.tl.batch_process` and
+  :func:`crispyx.pp.normalize_total_log1p` all default to
   ``format_mismatch_policy="auto"``, which **measures** the source before
   deciding. Converting costs one full read plus one full write; streaming off
   the fast axis costs one full read *per chunk*. Which is cheaper is a
@@ -123,7 +123,7 @@ crispyx mitigates this for you:
   removed before returning. This temporarily needs ~2x the source file's size
   in free disk space at the output location; if that is not available the call
   warns and streams from the source instead (the ``"warn"`` behaviour) rather
-  than failing midway, and :func:`crispyx.estimate_disk_usage` reports the need
+  than failing midway, and :func:`crispyx.tl.estimate_disk_usage` reports the need
   under ``"scratch"`` (pass the same ``output_path``, and the
   same ``chunk_size``/``memory_limit_gb``, you will pass to the real call --
   under ``"auto"`` the ``"scratch"`` entry appears when the real call would
@@ -305,7 +305,7 @@ What is left behind if a run is killed?
 Nothing that passes for a result. Every output is written beside its final
 name as a hidden partial file, ``.<name>.<pid>-<host>.partial``, and renamed
 into place only once the write is complete and the sparse ``X`` pointers are
-consistent (:func:`crispyx.io.convert.check_sparse_layout`). A run that fails or is
+consistent (``crispyx.io.convert.check_sparse_layout``). A run that fails or is
 interrupted removes its partial file; a run killed outright (``SIGKILL``, an
 out-of-memory kill, a scheduler timeout) cannot. The next crispyx call that
 writes to the same folder removes it once it is a day old and its process is

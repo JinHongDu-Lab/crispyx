@@ -625,7 +625,7 @@ def plot_top_genes_bar(
     savepath: str | Path | None = None,
 ):
     """Horizontal bar plot of a group's first ``topn`` genes in ``de_df``'s
-    order: ``de_df`` must already be ranked, as :func:`rank_genes_groups_df`
+    order: ``de_df`` must already be ranked, as :func:`~crispyx.pl.rank_genes_groups_df`
     ranks it."""
     plt = _require_matplotlib()
     if plt is None:
@@ -1293,8 +1293,8 @@ def plot_umap(
     
     See Also
     --------
-    cx.tl.umap : Compute UMAP embedding.
-    cx.pp.neighbors : Compute neighbor graph (required for UMAP).
+    crispyx.tl.umap : Compute UMAP embedding.
+    crispyx.pp.neighbors : Compute neighbor graph (required for UMAP).
     """
     try:
         import scanpy as sc
@@ -1710,7 +1710,7 @@ def plot_overlap_heatmap(
     ----------
     result
         :class:`~crispyx.de.overlap.OverlapResult` from
-        :func:`~crispyx.de.overlap.compute_overlap`.
+        :func:`~crispyx.tl.compute_overlap`.
     metric
         ``"jaccard"`` (default) or ``"count"``.
     ax
@@ -1791,7 +1791,7 @@ def plot_control_guide_correlation(
     cmap: str = "RdBu_r",
     title: str | None = "Control guides: correlation of expression deviations",
 ):
-    """Heatmap of :func:`crispyx.preprocessing.qc.control_guide_correlation`.
+    """Heatmap of :func:`crispyx.pp.control_guide_correlation`.
 
     Guides are ordered by hierarchical clustering (average linkage on
     1 - correlation) when ``cluster``, so guides that share variation sit

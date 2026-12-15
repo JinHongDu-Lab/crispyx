@@ -386,7 +386,7 @@ def compute_normalized_effects(
     normalises each cell's counts to 10,000, aggregates per perturbation, and
     subtracts the reference, in a single streaming pass over the matrix.
 
-    Unlike :func:`compute_pseudobulk_effects`, which works on whatever scale its
+    Unlike :func:`~crispyx.pb.effects`, which works on whatever scale its
     input already carries, this function **normalises library size itself**. Do not
     pre-normalise the input as well.
 
@@ -416,7 +416,7 @@ def compute_normalized_effects(
         These are different estimators, not different spellings: averaging before
         or after the log gives different answers whenever expression varies within
         a group. ``"sum"`` is not accepted here; it belongs to
-        :func:`aggregate_pseudobulk`.
+        :func:`~crispyx.pb.aggregate`.
     baseline_count
         Scaling applied inside the log for ``method="log_mean"``. Ignored by
         ``"mean_log1p"``. Must be positive.
@@ -482,9 +482,9 @@ def compute_normalized_effects(
 
     See Also
     --------
-    compute_pseudobulk_effects : contrast on the input's own scale; also accepts a
-        saved :func:`aggregate_pseudobulk` artifact.
-    aggregate_pseudobulk : absolute profiles rather than a contrast.
+    crispyx.pb.effects : contrast on the input's own scale; also accepts what
+        :func:`~crispyx.pb.aggregate` saves.
+    crispyx.pb.aggregate : absolute profiles rather than a contrast.
     """
     log_name = "pb.normalized_effects"
     perturbation_column, control_label = resolve_group_reference_aliases(
@@ -769,7 +769,7 @@ def aggregate_pseudobulk(
     method
         Required; there is no default because each choice is wrong for the
         other use. ``"sum"`` sums raw counts -- what count models need
-        (DESeq2, edgeR, :func:`nb_glm_test`, causarray) -- and therefore
+        (DESeq2, edgeR, :func:`~crispyx.nb_glm_test`, causarray) -- and therefore
         requires finite, non-negative, integer-valued input. ``"mean_log1p"``
         computes the mean of per-cell log1p expression, for contrasts on the
         log scale. Integer count input is transformed with ``log1p`` first;
@@ -791,7 +791,7 @@ def aggregate_pseudobulk(
         The cells and genes to aggregate: a boolean array over the file's
         cells (genes), or a sequence of obs (var) names. The result is the
         one this function gives on the file
-        :func:`~crispyx.io.subset.write_filtered_subset` would write with these
+        :func:`~crispyx.write_filtered_subset` would write with these
         masks, without writing it; stretches of cells outside ``cell_mask``
         are not read.
     min_cells
@@ -1112,7 +1112,7 @@ def _profiles_by_column(bulk: ad.AnnData, path: Path, memory_limit_gb: float | N
     """``bulk``'s profiles as a matrix whose column slices are cheap.
 
     The backed matrix itself when the file is dense or CSC. A CSR file
-    (:func:`aggregate_pseudobulk` writes mostly-zero profiles as CSR, and a
+    (:func:`~crispyx.pb.aggregate` writes mostly-zero profiles as CSR, and a
     column slice of a backed CSR matrix reads the whole file) is read into
     memory as CSC when its non-zeros fit half the budget, else converted
     to a scratch CSC file (:func:`~crispyx.io.files.scratch`) for the
@@ -1169,7 +1169,7 @@ def compute_pseudobulk_effects(
 ) -> AnnData:
     """Compute target-minus-control effects from batch-level pseudo-bulk profiles.
 
-    ``data`` may be a file created by :func:`aggregate_pseudobulk` or a
+    ``data`` may be a file created by :func:`~crispyx.pb.aggregate` or a
     cell-level h5ad file. Cell-level input is aggregated first using
     ``[perturbation_column, batch_column]``. By default, one effect is retained
     per perturbation and batch. Set ``aggregate_batches=True`` to combine

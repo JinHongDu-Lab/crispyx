@@ -11,7 +11,7 @@ no CellTypist code is copied. It differs in how the fit is computed: the
 matrix is never centred or densified, every L-BFGS evaluation is one pass of
 a numba kernel over it on all cores, and the model is saved without pickle.
 Cell types at several levels are annotated by a tree of multinomial models
-(:class:`HierarchicalClassifier`), which CellTypist does not have: it trains
+(:class:`~crispyx.HierarchicalClassifier`), which CellTypist does not have: it trains
 one flat model per level. crispyx is independent of the CellTypist authors
 and bundles none of their models; it reads their published ``.pkl`` files
 without running the pickle (:meth:`LogisticClassifier.from_celltypist`).
@@ -54,7 +54,7 @@ _MULTI_CLASS = ("ovr", "multinomial")
 @dataclass(frozen=True, eq=False)
 class HierarchicalClassifier:
     """Cell types at several levels: a tree of multinomial classifiers, as
-    :func:`celltypist` returns it for several label columns.
+    :func:`~crispyx.tl.celltypist` returns it for several label columns.
 
     ``root`` gives ``P(class | x)`` over the coarsest classes, and
     ``children[c]`` gives ``P(subtype | c, x)`` over the classes that refine
@@ -65,7 +65,7 @@ class HierarchicalClassifier:
     subtypes sum to the class's own probability: a cell that is probably not
     ``c`` cannot be confidently one of its subtypes. A class without a child
     model is a leaf. Each model reads the query's genes by name, with
-    :class:`LogisticClassifier`'s rule for genes the query lacks.
+    :class:`~crispyx.LogisticClassifier`'s rule for genes the query lacks.
 
     The models may be trained separately, each on its own reference
     (``cx.tl.celltypist(None, reference=..., labels=..., multi_class=
@@ -328,7 +328,7 @@ def _annotate(
     clusters: pd.Series | None, min_prop: float, prefix: str, use_raw: bool, layer: str | None, chunk_size: int | None,
     n_jobs: int | None, verbose, name: str, users_column: str | None = None, extra_scores: bool = False,
 ) -> None:
-    """The annotation half of :func:`celltypist`: decision values streamed in
+    """The annotation half of :func:`~crispyx.tl.celltypist`: decision values streamed in
     row chunks, labels, majority voting, and the results written to ``data``.
     :func:`_check_query` has passed (``clusters``: what it returned)."""
     hierarchical = isinstance(model, HierarchicalClassifier)
@@ -625,7 +625,7 @@ def celltypist(
 
     **Hierarchy** (a crispyx addition; CellTypist trains one flat model per
     level and applies each on its own): ``labels`` as a list of ``obs``
-    columns, coarse to fine, trains a :class:`HierarchicalClassifier`::
+    columns, coarse to fine, trains a :class:`~crispyx.HierarchicalClassifier`::
 
         tree = cx.tl.celltypist(None, reference="atlas.h5ad", labels=["level1", "level2", "level3"])
 
@@ -643,7 +643,7 @@ def celltypist(
     at that level is called by its own name), ``obsm["celltypist_probability"]`` holds
     the leaves (``model.classes``) and ``uns["celltypist"]`` the tree
     (``nodes``, ``parents``, ``levels``). Models trained separately, each on
-    its own reference, are put together with :class:`HierarchicalClassifier`.
+    its own reference, are put together with :class:`~crispyx.HierarchicalClassifier`.
 
     crispyx additions: ``multi_class="multinomial"``, the hierarchy,
     ``sample_weight``, ``mask_var``, ``scale_cells``, reference cells without
@@ -902,10 +902,10 @@ def refit(
     Parameters
     ----------
     model
-        A :class:`LogisticClassifier` or its ``.npz``. A hierarchy is
+        A :class:`~crispyx.LogisticClassifier` or its ``.npz``. A hierarchy is
         refitted node by node: refit its models.
     reference, labels
-        The cells and their labels, as for :func:`celltypist` (one column).
+        The cells and their labels, as for :func:`~crispyx.tl.celltypist` (one column).
         With ``anchor``, a class of the model with no cell here is fitted
         too, as a class these cells are not: held near the model, it gives
         way only where they would be taken for it. Without, it keeps the
@@ -922,7 +922,7 @@ def refit(
         The penalty; ``None`` keeps the model's. With ``anchor``, smaller
         ``C`` keeps the refit closer to the model.
     max_iter, tol, sample_weight, check_expression, use_raw, layer, chunk_size, n_jobs, memory_limit_gb, verbose
-        As for :func:`celltypist`.
+        As for :func:`~crispyx.tl.celltypist`.
 
     Returns
     -------

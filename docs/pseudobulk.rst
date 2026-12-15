@@ -56,7 +56,7 @@ one profile per batch for ``KO_A``.
 ``cell_mask`` and ``gene_mask`` (a boolean array, or obs or var names)
 aggregate part of the file as if it were a file of its own, without writing
 it: the result equals aggregating the output of
-:func:`~crispyx.io.subset.write_filtered_subset`. ``counts_per_cell=N`` thins each
+:func:`~crispyx.write_filtered_subset`. ``counts_per_cell=N`` thins each
 cell to at most ``N`` counts before summing, with the draws
 :func:`crispyx.pp.downsample_counts` makes for the same ``random_state``, so
 depth-matched profiles need no full-size thinned copy:

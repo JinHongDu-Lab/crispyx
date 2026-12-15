@@ -3,7 +3,7 @@
 NB-GLM: DESeq2 per comparison
 =============================
 
-``method="nb_glm"`` (or :func:`crispyx.tl.nb_glm_test`) fits DESeq2's negative
+``method="nb_glm"`` (or :func:`crispyx.nb_glm_test`) fits DESeq2's negative
 binomial GLM. Give it raw counts: it raises on normalised or log-transformed
 values.
 
@@ -199,7 +199,7 @@ A subset of cells or genes
 
 ``cell_mask`` and ``gene_mask`` (a boolean array, or obs or var names) run
 the test on part of the file without writing the subset: the result is the
-one the file :func:`~crispyx.io.subset.write_filtered_subset` would write gives,
+one the file :func:`~crispyx.write_filtered_subset` would write gives,
 size factors and dispersions included (``"libsize"`` totals over the kept
 genes, a panel-restricted normalisation; pass ``size_factors`` for factors
 from all genes). The fits read the kept cells only, and the size-factor pass
@@ -474,7 +474,7 @@ You can also use ``cx.tl.shrink_lfc()`` for API consistency with other tools:
    )
 
 The default ``method="stats"`` takes each entry's posterior mode from its
-MLE and standard error in closed form (:func:`crispyx.de.glm.cauchy_map`: the
+MLE and standard error in closed form (``crispyx.de.glm.cauchy_map``: the
 real roots of a cubic, the one with the lowest objective), so a result of a
 hundred million entries shrinks in under a minute and every entry is at the
 exact optimum.

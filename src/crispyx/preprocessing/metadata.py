@@ -343,7 +343,7 @@ def normalise_perturbation_labels(
     ``HLA-B`` into one ``HLA``. Write the pattern for the library's grammar,
     e.g. ``r"^(.+?)_[+-]_\\d+"`` for hCRISPRi-v2 names or
     ``r"^(.+)_[ACGT]{18,25}$"`` for ``GENE_spacer`` names, and check the
-    result with :func:`crispyx.preprocessing.qc.check_perturbation_data`.
+    result with :func:`crispyx.pp.check_data`.
 
     Parameters
     ----------
@@ -548,7 +548,7 @@ def detect_gene_symbol_column(
     Scoring of the candidates:
 
     * +3 if column name matches known aliases (``gene_symbols``, ``symbol``, …).
-    * +2 if values pass :func:`_validate_gene_symbols` without error.
+    * +2 if values pass ``_validate_gene_symbols`` without error.
     * +1 if values do **not** start with Ensembl prefixes.
 
     Returns ``None`` when no column qualifies, which signals that

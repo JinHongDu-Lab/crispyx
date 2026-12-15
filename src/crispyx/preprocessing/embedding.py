@@ -103,7 +103,7 @@ def _pca_chunk_size(
     min_chunk: int = 256,
     max_chunk: int = 4096,
 ) -> tuple[int, str]:
-    """Chunk size and method for :func:`pca` within ``memory_limit_gb``.
+    """Chunk size and method for :func:`~crispyx.pp.pca` within ``memory_limit_gb``.
 
     ``auto`` takes the exact covariance method whenever its peak at
     ``min_chunk`` fits in half the budget, and IncrementalPCA (approximate
@@ -521,7 +521,7 @@ def pca(
         Principal components (n_vars × n_comps); zero outside the genes used.
     var['pca_mean']
         Each gene's mean, zero outside the genes used: with ``varm['PCs']``,
-        what :func:`ingest` projects other cells with.
+        what :func:`~crispyx.tl.ingest` projects other cells with.
     uns['pca']
         Dict with 'variance' (sample variance of each component),
         'variance_ratio', 'use_highly_variable', 'method', 'n_comps' and
@@ -890,7 +890,7 @@ def umap(
     ----------
     adata
         A path, a crispyx :class:`~crispyx.AnnData` or an in-memory AnnData,
-        with a neighbour graph from :func:`neighbors`.
+        with a neighbour graph from :func:`~crispyx.pp.neighbors`.
     min_dist
         The effective minimum distance between embedded points. Smaller values
         result in a more clustered embedding. Default 0.5.
@@ -960,8 +960,8 @@ def umap(
     
     See Also
     --------
-    cx.pp.neighbors : Compute k-nearest neighbors graph.
-    cx.pl.umap : Plot UMAP embedding.
+    crispyx.pp.neighbors : Compute k-nearest neighbors graph.
+    crispyx.pl.umap : Plot UMAP embedding.
     """
     # Detect if this is a crispyx.AnnData wrapper (backed, with .path)
     is_crispyx_wrapper = isinstance(adata, CrispyxAnnData)
@@ -1240,9 +1240,9 @@ def ingest(
 
     For a query that should not move the reference's axes: cells mapped onto
     an atlas or a published embedding, generated cells beside measured ones,
-    a new screen beside an earlier one. The reference needs :func:`pca`
+    a new screen beside an earlier one. The reference needs :func:`~crispyx.pp.pca`
     (which stores each gene's mean); for
-    ``"umap"`` or ``obs`` also :func:`neighbors` on ``X_pca``, and for
+    ``"umap"`` or ``obs`` also :func:`~crispyx.pp.neighbors` on ``X_pca``, and for
     ``"umap"`` :func:`umap`. It is not changed. ``adata`` must be normalised as the reference was.
 
     1. ``X_pca``: ``(x - mean) @ PCs`` over the reference's PCA genes, a
@@ -1283,7 +1283,7 @@ def ingest(
     -----
     Memory: one chunk of the query, the query's components, and the
     reference's components, ``X_umap``, graph and neighbour index (built
-    from its components, as in :func:`neighbors`); never either ``X``.
+    from its components, as in :func:`~crispyx.pp.neighbors`); never either ``X``.
     """
     import anndata
 
@@ -1433,7 +1433,7 @@ def harmony_integrate(
     Parameters
     ----------
     data
-        Path to an h5ad file with the components (:func:`pca`), or a
+        Path to an h5ad file with the components (:func:`~crispyx.pp.pca`), or a
         crispyx AnnData on it.
     key
         ``obs`` column(s) of the batches to remove (e.g. ``"sample_id"``).

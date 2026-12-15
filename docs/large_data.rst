@@ -565,8 +565,8 @@ the default is too small. A scratch file is named
 ``.cx_<function>_<pid>-<host>_*`` and a partial output
 ``.<name>.<pid>-<host>.partial``: a run removes its own when it ends or fails,
 and the next crispyx call that writes to the same folder removes those a
-killed run left once they are a day old. Whole-file conversions (:func:`crispyx.convert_to_csc`,
-:func:`crispyx.convert_to_csr`, and a converting ``format_mismatch_policy`` in
+killed run left once they are a day old. Whole-file conversions (:func:`crispyx.pp.convert_to_csc`,
+:func:`crispyx.pp.convert_to_csr`, and a converting ``format_mismatch_policy`` in
 ``wilcoxon_test`` or ``batch_process`` on a CSR source) temporarily need
 roughly 2× the source file's size, since the source and destination coexist
 until the caller deletes the source -- see :ref:`the CSC conversion note below

@@ -122,16 +122,6 @@ class H5adWriter:
         Written to ``uns`` as the writer opens.
     verbose
         Print the cells and genes written on close.
-
-    Methods
-    -------
-    append(X, *, obs=None, layers=None)
-        Add a block of cells. ``obs`` has one row per cell (its index the
-        cell names, which must not repeat over the file); without it the
-        cells are numbered on from the last block.
-    close()
-        Write ``obs`` and put the file in place;
-        returns it as a backed :class:`AnnData`.
     """
 
     def __init__(
@@ -212,7 +202,9 @@ class H5adWriter:
         return block
 
     def append(self, X, *, obs: pd.DataFrame | None = None, layers: dict | None = None) -> None:
-        """Add a block of cells (see the class)."""
+        """Add a block of cells. ``obs`` has one row per cell (its index the
+        cell names, which must not repeat over the file); without it the
+        cells are numbered on from the last block."""
         if self._h5 is None:
             raise ValueError("H5adWriter: append after close")
         block = self._block(X, "X")
@@ -261,7 +253,8 @@ class H5adWriter:
         self._n_obs += n
 
     def close(self) -> "AnnData":
-        """Write ``obs`` and put the file at ``path``."""
+        """Write ``obs`` and put the file at ``path``; returns it as a backed
+        :class:`~crispyx.AnnData`."""
         if self._h5 is None:
             raise ValueError("H5adWriter: already closed")
         try:
@@ -325,7 +318,7 @@ def read_text(
     The file's rows are cells unless ``transpose`` is True, which takes them
     as genes, the layout of many published count tables (``.T`` after
     ``sc.read_text``). The genes are then written as columns of a scratch
-    CSC file beside the output and turned into CSR as :func:`convert_to_csr`
+    CSC file beside the output and turned into CSR as :func:`~crispyx.pp.convert_to_csr`
     does, which needs about twice the matrix's size on disk while it runs.
 
     The output carries crispyx's provenance: an existing output written by
@@ -923,7 +916,7 @@ def read_10x_mtx(
         Make the names unique by appending ``-1``, ``-2``, ... to repeats
         (:func:`anndata.utils.make_index_unique`), over every feature before
         ``gex_only`` drops any. Sum the repeats instead with
-        :func:`collapse_genes` when they are one gene.
+        :func:`~crispyx.pp.collapse_genes` when they are one gene.
     gex_only
         Keep only the rows whose feature type (the table's third column,
         stored as ``var["feature_types"]``) is ``Gene Expression``. With

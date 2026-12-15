@@ -224,7 +224,7 @@ def _place_rows_in_order(
     indptr: np.ndarray, memory_limit_gb: float | None,
 ) -> None:
     """Fill :func:`_stream_write_matrix_subset`'s pre-sized ``dest_group``
-    with the selected rows in ``row_order``, as :func:`sort_by_perturbation`
+    with the selected rows in ``row_order``, as ``sort_by_perturbation``
     places a source's rows."""
     n_obs = row_order.shape[0]
     dest = np.empty(n_obs, dtype=np.int64)
@@ -345,17 +345,17 @@ def write_filtered_subset(
         ``X``'s CSR data from cache instead of re-reading the source matrix.
     format_mismatch_policy
         What to do when ``X`` is CSC, which streaming by rows re-reads in
-        full for every chunk; see :func:`stream_on_fast_axis`. A temporary
+        full for every chunk; see ``stream_on_fast_axis``. A temporary
         CSR copy goes beside ``output_path``. Layers are streamed as stored.
     row_order
         The kept cells' order in the output, as positions among them (e.g.
-        :func:`perturbation_sort_order` of their labels); None keeps the
+        ``perturbation_sort_order`` of their labels); None keeps the
         source's order. ``X``, the layers, ``obs``, ``obsm`` and ``obsp``
         follow it, placed from passes over the source in its own order.
     memory_limit_gb
         With ``row_order``, bounds the reordered rows held before they are
         written (half of it; ``None``: of the memory available), as in
-        :func:`sort_by_perturbation`.
+        ``sort_by_perturbation``.
     """
 
     source_path = Path(source_path)
@@ -726,7 +726,7 @@ def concat_h5ad(
         run's allowance on a shared machine.
     format_mismatch_policy
         What to do with a file whose ``X`` is CSC, which streaming by rows
-        re-reads in full for every chunk; see :func:`stream_on_fast_axis`.
+        re-reads in full for every chunk; see ``stream_on_fast_axis``.
         Temporary CSR copies go beside ``output_path``. Layers are streamed
         as stored.
     verbose
@@ -1103,7 +1103,7 @@ def needs_sorting_for_nbglm(
 
 
 def perturbation_sort_order(labels: np.ndarray, control_label: str) -> np.ndarray:
-    """The row order of :func:`sort_by_perturbation`: the controls first, then
+    """The row order of ``sort_by_perturbation``: the controls first, then
     each label in alphabetical order, cells of a label in their original order."""
     labels = np.asarray(labels).astype(str)
     order = [control_label] + sorted(set(labels.tolist()) - {control_label})

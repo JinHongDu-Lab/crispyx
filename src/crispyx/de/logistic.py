@@ -195,7 +195,7 @@ def _check_format(z, path: str | Path) -> None:
 
 @dataclass(frozen=True, eq=False)
 class LogisticClassifier:
-    """A cell-type classifier, as :func:`celltypist` returns it.
+    """A cell-type classifier, as :func:`~crispyx.tl.celltypist` returns it.
 
     ``coef_`` and ``intercept_`` are scikit-learn's: one row per class, on
     the genes' z-scores ``(x - mean) / sd`` capped at 10, as CellTypist's
@@ -265,7 +265,7 @@ class LogisticClassifier:
     def from_celltypist(cls, path: str | Path) -> "LogisticClassifier":
         """A model of CellTypist's (its ``.pkl``, as ``models.download_models``
         fetches them, or one ``celltypist.train`` wrote): its classes, genes,
-        coefficients, intercepts and scaling, so :func:`celltypist` annotates as
+        coefficients, intercepts and scaling, so :func:`~crispyx.tl.celltypist` annotates as
         CellTypist with it. Read without running the pickle: scikit-learn's
         objects are taken as their attributes, NumPy's arrays rebuilt, and
         anything else refused, so a ``.pkl`` from anywhere is safe to read.
@@ -574,7 +574,7 @@ def _scale(sums: np.ndarray, squares: np.ndarray, n: int) -> tuple[np.ndarray, n
 
 
 def _train(data, labels, *, feature_selection: bool = False, top_genes: int = 300, **train) -> LogisticClassifier:
-    """The training half of :func:`celltypist`; with ``feature_selection``,
+    """The training half of :func:`~crispyx.tl.celltypist`; with ``feature_selection``,
     CellTypist's two rounds: a fit, then a fit on the union of each class's
     ``top_genes`` genes of largest absolute coefficient."""
     model = _train_once(data, labels, **train)

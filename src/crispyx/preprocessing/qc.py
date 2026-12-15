@@ -78,7 +78,7 @@ def _kept_order(labels: np.ndarray, cell_mask: np.ndarray, control_label: str, s
 
 def _stamp_sorted(output_path: Path, *, perturbation_column: str, control_label: str, source_path: Path) -> None:
     """Record in a filtered file written in perturbation order that its
-    cells are, as :func:`~crispyx.io.subset.sort_by_perturbation` does."""
+    cells are, as ``crispyx.io.subset.sort_by_perturbation`` does."""
     with h5py.File(output_path, "r+") as handle:
         write_elem(handle["uns"], "sorting_metadata", sorting_metadata(
             perturbation_column=perturbation_column, control_label=control_label, original_path=source_path,
@@ -2172,7 +2172,7 @@ def quality_control_summary(
         Useful for testing or memory-constrained environments.
     sort_by_perturbation
         Write the filtered file with its cells in perturbation order, the
-        controls first, as :func:`~crispyx.io.subset.sort_by_perturbation` would
+        controls first, as ``crispyx.io.subset.sort_by_perturbation`` would
         (``uns["sorting_metadata"]`` included), so ``nb_glm_test`` and
         ``nb_offset_test`` read each perturbation as one block without a
         separate sort. The kept cells are placed from the same passes over
@@ -2356,7 +2356,7 @@ def qc_summary(data, **kwargs):
     The file is ``output_path``, else ``{data_name}_cx_filtered.h5ad`` beside
     the input, else named from the input there, as every writer's output is.
     Returns it as a backed :class:`crispyx.AnnData`. The arguments are
-    :func:`quality_control_summary`'s (see it for each one), which returns
+    :func:`~crispyx.quality_control_summary`'s (see it for each one), which returns
     the masks and the per-cell and per-gene counts as well, the ones the QC
     plots take; without a path it writes nothing and returns only those.
     """
@@ -2391,7 +2391,7 @@ def compare_controls(
     Screens with a low assignment rate often pool unassigned cells into the
     controls (Feng *et al.* 2026, *Cell Genomics*, used every unassigned cell).
     That is sound only if unassigned cells are expressed like non-targeting
-    ones. Each control guide is tested with :func:`crispyx.de.methods.nb_glm_test`
+    ones. Each control guide is tested with :func:`crispyx.nb_glm_test`
     twice: against the ``reference`` cells (the unassigned ones), and against
     the other control guides. The second comparison is the yardstick: two
     pools of genuine controls also differ, through guide-to-guide
@@ -2427,7 +2427,7 @@ def compare_controls(
     verbose
         Print progress.
     **nb_glm_kwargs
-        Passed to every :func:`~crispyx.de.methods.nb_glm_test` call (e.g. ``n_jobs``,
+        Passed to every :func:`~crispyx.nb_glm_test` call (e.g. ``n_jobs``,
         ``memory_limit_gb``, ``covariates``).
 
     Returns
@@ -2556,7 +2556,7 @@ def control_guide_correlation(
     pandas.DataFrame
         The correlation matrix (guides x guides); ``attrs["n_cells"]`` holds
         each profile's number of cells. Plot it with
-        :func:`crispyx.plotting.plot_control_guide_correlation`.
+        :func:`crispyx.pl.control_guide_correlation`.
     """
     path = resolve_data_path(data)
     guides = load_obs(path)[guide_column].astype(str).to_numpy()
@@ -2762,7 +2762,7 @@ def assign_guides(
 
 @dataclass(frozen=True)
 class Issue:
-    """One finding of :func:`check_perturbation_data`: ``level`` is
+    """One finding of :func:`~crispyx.pp.check_data`: ``level`` is
     ``"error"`` (the file will mislead an analysis) or ``"warning"`` (worth a
     look)."""
 
@@ -2837,7 +2837,7 @@ def check_perturbation_data(
       checked when the names are Ensembl IDs without a symbol column);
     * ``X`` not holding integer counts, or cells whose row sum exceeds their
       recorded total (``n_counts_column``);
-    * inconsistent compressed-sparse pointers (:func:`crispyx.io.convert.check_sparse_layout`).
+    * inconsistent compressed-sparse pointers (``crispyx.io.convert.check_sparse_layout``).
 
     Parameters
     ----------
@@ -2847,12 +2847,12 @@ def check_perturbation_data(
         ``obs`` column with the perturbation labels; ``None`` (a dataset that
         is not a screen) skips the label checks.
     control_label
-        The control label; inferred as in :func:`crispyx.io.backed.resolve_control_label`
+        The control label; inferred as in ``crispyx.io.backed.resolve_control_label``
         when omitted (an ambiguous inference is itself an error). Given
         without ``perturbation_column``, a ``ValueError``.
     gene_name_column
         ``var`` column with gene symbols, if ``var_names`` are not symbols;
-        detected (:func:`crispyx.preprocessing.metadata.detect_gene_symbol_column`) for the
+        detected (:func:`crispyx.detect_gene_symbol_column`) for the
         repeated-symbol and mitochondrial checks when omitted.
     n_counts_column
         ``obs`` column with each cell's total count, if any; ``n_counts`` or
@@ -2867,7 +2867,7 @@ def check_perturbation_data(
     -------
     list[Issue]
         Every finding, errors first. Empty when the file passes. Pass the
-        list to :func:`raise_on_errors` to stop a pipeline on an error.
+        list to :func:`~crispyx.raise_on_errors` to stop a pipeline on an error.
     """
     from ..io.backed import resolve_control_label
     from ..io.h5 import load_obs, load_var

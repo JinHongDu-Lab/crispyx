@@ -177,7 +177,7 @@ def residual_effects(
 
         * ``"auto"`` (default): measure the source's read throughput and
           convert only when the re-reads would cost more than one conversion.
-          See :func:`crispyx.io.convert.resolve_auto_format_mismatch_policy`.
+          See ``crispyx.io.convert.resolve_auto_format_mismatch_policy``.
         * ``"warn"``: proceed but log a single actionable warning.
         * ``"convert"``: stream from a temporary CSR copy written beside the
           output (about the source's size in free disk), removed before

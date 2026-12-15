@@ -8,15 +8,15 @@ default) for a Mann-Whitney U test, ``method="wald"`` for the streaming Wald
 test, or ``method="nb_glm"`` to fit DESeq2's negative binomial GLM
 (:doc:`nb_glm`). The helper reuses the automatic control inference so a missing
 ``control_label`` triggers the same adaptive search used earlier, and the
-returned :class:`cx.AnnData` wrapper stores previews of the results in
+returned :class:`crispyx.AnnData` wrapper stores previews of the results in
 ``.uns`` so printing ``adata.uns["rank_genes_groups"]`` shows the top genes
 per perturbation while ``.load()`` retrieves the full tables on demand.
 
 Scanpy-compatible parameter aliases
 -----------------------------------
 
-All three DE functions (:func:`crispyx.tl.t_test`, :func:`crispyx.tl.wilcoxon_test`,
-:func:`crispyx.tl.nb_glm_test`) and :func:`crispyx.tl.rank_genes_groups` accept
+All three DE functions (:func:`crispyx.t_test`, :func:`crispyx.wilcoxon_test`,
+:func:`crispyx.nb_glm_test`) and :func:`crispyx.tl.rank_genes_groups` accept
 the Scanpy-style aliases ``groupby`` (for ``perturbation_column``) and
 ``reference`` (for ``control_label``), making it easier to port code from
 Scanpy workflows:
@@ -178,7 +178,7 @@ The Series is aligned to ``obs_names`` by its index and needs a label for
 every cell; its ``name`` names the column in the result. Each shuffle is a
 different call, so a result at a fixed ``output_path`` is recomputed for a new
 Series and reused for the same one. Convert a CSR file to CSC once beforehand
-(:func:`crispyx.convert_to_csc`): otherwise every call makes its own temporary
+(:func:`crispyx.pp.convert_to_csc`): otherwise every call makes its own temporary
 CSC copy.
 
 Differential expression visualization

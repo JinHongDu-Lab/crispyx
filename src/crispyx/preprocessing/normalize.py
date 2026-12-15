@@ -110,7 +110,7 @@ def normalize_total_log1p(
 
     Only ``X`` is transformed. ``layers``/``obsm``/``varm``/``obsp``/``varp``/
     ``uns`` are carried through unchanged (cell/gene identity, order, and
-    count never change here), same as :func:`write_filtered_subset` and
+    count never change here), same as :func:`~crispyx.write_filtered_subset` and
     :func:`downsample_counts`; a source ``.raw`` is dropped with a warning.
 
     Parameters
@@ -140,7 +140,7 @@ def normalize_total_log1p(
           convert only when the re-reads would actually cost more than one
           conversion does -- roughly, a large file on a slow (networked)
           filesystem streamed in many chunks. See
-          :func:`resolve_auto_format_mismatch_policy`.
+          ``resolve_auto_format_mismatch_policy``.
         * ``"warn"``: proceed but log a single actionable warning.
         * ``"convert"``: always convert the source to CSR in a temporary
           file (bounded-memory two-pass streaming) and stream from that; the
@@ -467,7 +467,7 @@ def downsample_counts(
     ``scanpy.pp.downsample_counts(adata, counts_per_cell=..., replace=False)``:
     a cell already at or below the target is left unchanged; a cell above it
     has its counts thinned via exact sampling without replacement (see
-    :func:`_thin_csr_chunk`), never loading the full matrix into memory.
+    ``_thin_csr_chunk``), never loading the full matrix into memory.
 
     Unlike :func:`crispyx.pp.subsample`, this never changes *which* cells or
     genes are present -- it thins the values within every surviving cell. Use
@@ -478,7 +478,7 @@ def downsample_counts(
     ``layers``/``obsm``/``varm``/``obsp``/``varp``/``uns`` are carried
     through unchanged (cell/gene identity, order, and count never change
     here, only the values in ``X``); a source ``.raw`` is dropped with a
-    warning, same as :func:`write_filtered_subset`. ``X`` must hold
+    warning, same as :func:`~crispyx.write_filtered_subset`. ``X`` must hold
     non-negative integer counts.
 
     Parameters
@@ -708,7 +708,7 @@ def recover_counts(
     matrix, streamed.
 
     Screens are often published only after total-count normalisation and
-    ``log1p``, while :func:`crispyx.tl.nb_glm_test`, pseudo-bulk count sums and
+    ``log1p``, while :func:`crispyx.nb_glm_test`, pseudo-bulk count sums and
     :func:`downsample_counts` need the counts. ``expm1`` undoes the log and
     leaves each cell's counts multiplied by one factor, the normalisation
     target over the cell's total. That factor is recovered per cell:
@@ -746,7 +746,7 @@ def recover_counts(
         Custom name for the output file.
     format_mismatch_policy
         What to do with a CSC source, which streaming by rows re-reads in
-        full for every chunk; see :func:`stream_on_fast_axis`.
+        full for every chunk; see ``stream_on_fast_axis``.
     verbose
         Print progress information.
 
@@ -985,7 +985,7 @@ def collapse_genes(
         Custom name for the output file.
     format_mismatch_policy
         What to do with a CSC source, which streaming by rows re-reads in
-        full for every chunk; see :func:`stream_on_fast_axis`.
+        full for every chunk; see ``stream_on_fast_axis``.
     verbose
         Print progress information.
 
