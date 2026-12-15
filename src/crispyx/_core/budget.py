@@ -196,16 +196,6 @@ def warn_if_disk_space_low(
     return estimate
 
 
-__all__ = [
-    "DiskEstimate",
-    "assess_bytes",
-    "estimate_bytes",
-    "format_bytes",
-    "estimate_sparse_output_bytes",
-    "warn_if_disk_space_low",
-]
-
-
 def _resolve_n_jobs(n_jobs: int | None) -> int:
     """Worker count for a joblib-style ``n_jobs``, capped at the CPUs this
     process may use (affinity mask and cgroup quota, via joblib).
@@ -861,3 +851,12 @@ def _resolve_memory_limit_bytes(memory_limit_gb: float | None, name: str | None 
     granted = _granted_bytes()
     return limit - baseline if granted is None else min(limit - baseline, granted)
 
+
+__all__ = [
+    "DiskEstimate",
+    "assess_bytes",
+    "estimate_bytes",
+    "format_bytes",
+    "estimate_sparse_output_bytes",
+    "warn_if_disk_space_low",
+]

@@ -82,11 +82,11 @@ def emit(message: str, category: type[Warning] = UserWarning) -> None:
 
 
 def warn(context: str, message: str, *, category: type[Warning] = UserWarning) -> None:
-    """:func:`emit` with the ``"{context}: "`` prefix ``_disk.py`` already uses.
+    """:func:`emit` with a ``"{context}: "`` prefix, the function's name.
 
-    Warnings are never gated on ``verbose`` -- they signal something the
-    caller should know about regardless of verbosity, the same way
-    ``_disk.py``'s disk-space warnings already work.
+    Warnings are never gated on ``verbose``: they signal something the
+    caller should know about whatever the verbosity, as the disk-space
+    warnings (:func:`~crispyx._core.budget.warn_if_disk_space_low`) do.
     """
     emit(f"{context}: {message}", category)
 
