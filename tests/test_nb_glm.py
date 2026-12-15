@@ -19,9 +19,11 @@ except ModuleNotFoundError:  # pragma: no cover - executed when benchmarks unava
 
 
 import crispyx.de.glm as cxm_de_glm
-import crispyx.de.methods as cxm_de_methods
+import crispyx.de.driver as cxm_de_driver
+import crispyx.de.shrink as cxm_de_shrink
 from crispyx.de.glm import NBGLMBatchFitter, build_design_matrix
-from crispyx.de.methods import nb_glm_test, shrink_lfc
+from crispyx.de.nb_glm import nb_glm_test
+from crispyx.de.shrink import shrink_lfc
 
 
 def _generate_nb_counts(rng, mu, alpha):
@@ -212,7 +214,7 @@ def test_shrink_lfc_matches_pydeseq2_lfcshrink(tmp_path):
     if DeseqDataSet is None or DeseqStats is None:
         pytest.skip("pydeseq2 is not installed")
     
-    from crispyx.de.methods import shrink_lfc
+    from crispyx.de.shrink import shrink_lfc
     
     rng = np.random.default_rng(20260102)
     n_cells = 200
@@ -415,7 +417,7 @@ def test_nb_glm_n_jobs_parallelization(tmp_path):
 
 def test_shrink_lfc_prior_scale_mode(tmp_path):
     """Test that prior_scale_mode options work."""
-    from crispyx.de.methods import shrink_lfc
+    from crispyx.de.shrink import shrink_lfc
     
     rng = np.random.default_rng(444)
     n_cells = 80
@@ -1084,7 +1086,7 @@ def test_nb_glm_finds_the_planted_effects(tmp_path):
 def test_apeglm_worker_count_fits_the_memory_budget(monkeypatch):
     import crispyx._core.budget as memory
     from crispyx._core.budget import _resolve_n_jobs
-    from crispyx.de.methods import _apeglm_worker_count
+    from crispyx.de.shrink import _apeglm_worker_count
 
     monkeypatch.setattr(memory, "_detected_available_bytes", lambda: 1e15)  # the budget decides
 
@@ -1120,12 +1122,12 @@ def test_shrink_lfc_full_caps_workers_by_memory_limit(tmp_path, monkeypatch):
         seen.append(kwargs["n_jobs"])
         return real(*args, **kwargs, backend="threading")
 
-    monkeypatch.setattr(cxm_de_methods, "shrink_lfc_apeglm", spy)
+    monkeypatch.setattr(cxm_de_shrink, "shrink_lfc_apeglm", spy)
     shrunk = {}
     for name, limit in [("tight", 1e-6), ("auto", None)]:
         copy = tmp_path / f"{name}.h5ad"
         shutil.copy(result.result_path, copy)
-        cxm_de_methods.shrink_lfc(copy, method="full", n_jobs=2, memory_limit_gb=limit, verbose=False)
+        cxm_de_shrink.shrink_lfc(copy, method="full", n_jobs=2, memory_limit_gb=limit, verbose=False)
         shrunk[name] = ad.read_h5ad(copy).X
     assert seen[:2] == [1, 1]  # one call per perturbation under the tight budget
     assert all(n >= 1 for n in seen[2:])
@@ -1200,7 +1202,7 @@ def test_the_worker_limit_log_names_the_cap_that_binds(tmp_path, caplog, monkeyp
         raise RuntimeError("killed while finishing")
 
     with monkeypatch.context() as m:
-        m.setattr(cxm_de_methods, "write_stamp", failing_stamp)
+        m.setattr(cxm_de_driver, "write_stamp", failing_stamp)
         with pytest.raises(RuntimeError):
             nb_glm_test(path, **kw)
     assert "4 -> 2 workers (reason: perturbation_count" in caplog.text

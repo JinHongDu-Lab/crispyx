@@ -21,7 +21,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
-import crispyx.de.methods as cxm_de_methods
+import crispyx.de.wilcoxon as cxm_de_wilcoxon
 from crispyx._core.checkpoint import SCHEMAS, read_stamp, write_stamp
 from crispyx.io.subset import sort_by_perturbation
 
@@ -31,7 +31,7 @@ def _no_garbage_collection(monkeypatch):
     """The Wilcoxon test collects garbage after each gene chunk, which is
     most of a run's time at this size and changes no value
     (``test_release_freed_memory.py`` covers the call itself)."""
-    monkeypatch.setattr(cxm_de_methods, "release_freed_memory", lambda: None)
+    monkeypatch.setattr(cxm_de_wilcoxon, "release_freed_memory", lambda: None)
 
 
 def _write_counts(path: Path, labels: np.ndarray, *, log_normalise: bool, seed: int = 0) -> Path:
@@ -182,7 +182,7 @@ def test_any_spelling_of_the_input_path_reuses_the_result(tmp_path, monkeypatch,
 
 
 def test_scanpy_format_counts_for_the_result_not_the_checkpoint(tmp_path, capsys):
-    from crispyx.de.methods import _checkpoint_fingerprint
+    from crispyx.de.driver import _checkpoint_fingerprint
 
     path = _write_counts(tmp_path / "data.h5ad", _labels(), log_normalise=True)
     output = tmp_path / "result.h5ad"
@@ -200,7 +200,7 @@ def test_checkpoint_from_an_older_result_layout_is_not_resumed(monkeypatch):
     """Saved progress is in the layout of the version that wrote it: a run
     interrupted before a schema bump restarts rather than mixing layouts."""
     from crispyx._core import checkpoint as _provenance
-    from crispyx.de.methods import _checkpoint_fingerprint
+    from crispyx.de.driver import _checkpoint_fingerprint
 
     fingerprint = {"source": "data.h5ad", "params": {"method": "wilcoxon"}}
     before = _checkpoint_fingerprint(fingerprint)

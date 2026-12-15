@@ -558,7 +558,7 @@ def test_nb_glm_test_with_many_batches_routes_structured_and_agrees(tmp_path, mo
     spread.
     """
     import crispyx.de.glm as glm_module
-    from crispyx.de.methods import nb_glm_test
+    from crispyx.de.nb_glm import nb_glm_test
 
     path = _screen_anndata(tmp_path, n_batches=20)
 

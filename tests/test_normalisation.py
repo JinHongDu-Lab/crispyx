@@ -17,7 +17,8 @@ from scipy.stats import t as t_dist
 
 import crispyx.io.h5 as cxm_io_h5
 import crispyx.io.stream as cxm_io_stream
-from crispyx.de.methods import t_test, wilcoxon_test
+from crispyx.de.t_test import t_test
+from crispyx.de.wilcoxon import wilcoxon_test
 from crispyx.de.statistics import _tie_correction
 from crispyx.effects.pseudobulk import compute_normalized_effects
 from crispyx.io.backed import ensure_gene_symbol_column

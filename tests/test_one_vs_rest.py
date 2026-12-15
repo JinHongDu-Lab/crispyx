@@ -12,7 +12,7 @@ import scanpy as sc
 import scipy.sparse as sp
 
 import crispyx as cx
-from crispyx.de.methods import RankGenesGroupsResult
+from crispyx.de.result import RankGenesGroupsResult
 
 NO_FILTERS = dict(min_pct_ctrl=0, min_pct_pert=0, min_mean_ctrl=0, min_mean_pert=0)
 
@@ -178,7 +178,8 @@ def test_rest_with_one_group_raises(tmp_path, test):
 
 @pytest.mark.parametrize("name", ["wilcoxon_test", "t_test"])
 def test_rest_disk_estimate_counts_the_pts_rest_layer(tmp_path, name):
-    from crispyx.de.methods import _t_test_disk_bytes, _wilcoxon_disk_bytes
+    from crispyx.de.t_test import _t_test_disk_bytes
+    from crispyx.de.wilcoxon import _wilcoxon_disk_bytes
 
     adata = _clusters()
     path = tmp_path / "clusters.h5ad"

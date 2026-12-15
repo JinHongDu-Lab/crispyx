@@ -12,7 +12,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 import crispyx as cx  # noqa: E402
-from crispyx.de.methods import t_test
+from crispyx.de.t_test import t_test
 from crispyx.plotting import (
     materialize_rank_genes_groups,
     plot_ma,

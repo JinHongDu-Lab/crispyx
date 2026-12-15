@@ -2988,7 +2988,7 @@ def map_moment_dispersion(
     around ``alpha`` with the delta-method variance of a moment estimate
     (in the sample variance and the sample mean, with the NB kurtosis); the prior
     is DESeq2's, log-normal around ``trend`` (from
-    :func:`median_scaled_trend` in :func:`~crispyx.de.methods.nb_offset_test`), with variance the robust
+    :func:`median_scaled_trend` in :func:`~crispyx.tl.nb_offset_test`), with variance the robust
     variance of the log residuals of genes above 1e-6 less
     their median sampling variance on the log scale at the trend (the
     analogue of DESeq2's ``trigamma((n - p) / 2)``), at least 0.25. A gene

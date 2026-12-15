@@ -10,7 +10,9 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
-import crispyx.de.methods as cxm_de_methods
+import crispyx.de.nb_glm as cxm_de_nb_glm
+import crispyx.de.t_test as cxm_de_t_test
+import crispyx.de.wilcoxon as cxm_de_wilcoxon
 
 
 @pytest.fixture(autouse=True)
@@ -18,7 +20,7 @@ def _no_garbage_collection(monkeypatch):
     """The Wilcoxon test collects garbage after each gene chunk, which is
     most of a run's time at this size and changes no value
     (``test_release_freed_memory.py`` covers the call itself)."""
-    monkeypatch.setattr(cxm_de_methods, "release_freed_memory", lambda: None)
+    monkeypatch.setattr(cxm_de_wilcoxon, "release_freed_memory", lambda: None)
 
 
 @pytest.fixture(scope="module")
@@ -41,9 +43,9 @@ def screen(tmp_path_factory):
 
 
 METHODS = {
-    "t-test": (cxm_de_methods.t_test, "norm.h5ad"),
-    "wilcoxon": (cxm_de_methods.wilcoxon_test, "norm.h5ad"),
-    "nb_glm": (cxm_de_methods.nb_glm_test, "counts.h5ad"),
+    "t-test": (cxm_de_t_test.t_test, "norm.h5ad"),
+    "wilcoxon": (cxm_de_wilcoxon.wilcoxon_test, "norm.h5ad"),
+    "nb_glm": (cxm_de_nb_glm.nb_glm_test, "counts.h5ad"),
 }
 
 

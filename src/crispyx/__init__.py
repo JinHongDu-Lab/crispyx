@@ -27,16 +27,12 @@ from ._namespaces import (
     estimate_disk_usage,
 )
 from ._version import __version__
-from .de.methods import (
-    RankGenesGroupsResult,
-    ShrunkLFC,
-    nb_glm_test,
-    nb_offset_test,
-    shrink_lfc,
-    shrink_lfc_arrays,
-    t_test,
-    wilcoxon_test,
-)
+from .de.nb_glm import nb_glm_test
+from .de.nb_offset import nb_offset_test
+from .de.result import RankGenesGroupsResult
+from .de.shrink import ShrunkLFC, shrink_lfc, shrink_lfc_arrays
+from .de.t_test import t_test
+from .de.wilcoxon import wilcoxon_test
 from .de.logistic import LogisticClassifier
 from .de.overlap import OverlapResult, compute_overlap
 

@@ -12,7 +12,7 @@ import scipy.sparse as sp
 from scipy.stats import rankdata
 
 import crispyx as cx
-from crispyx.de.methods import wilcoxon_test
+from crispyx.de.wilcoxon import wilcoxon_test
 
 NO_FILTER = dict(min_cells_expressed=0, min_pct_ctrl=0.0, min_pct_pert=0.0, min_mean_ctrl=0.0, min_mean_pert=0.0)
 N_CTRL, N_PERT = 3000, 60

@@ -12,10 +12,11 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
-import crispyx.de.methods as cxm_de_methods
+import crispyx.de.nb_glm as cxm_de_nb_glm
+import crispyx.de.nb_offset as cxm_de_nb_offset
 import crispyx.io.backed as cxm_io_backed
 import crispyx.io.subset as cxm_io_subset
-from crispyx.de.methods import _design_baseline, _DesignVariance, _offset_baseline, _StrataVariance
+from crispyx.de.nb_offset import _DesignVariance, _StrataVariance, _design_baseline, _offset_baseline
 
 NO_FILTERS = dict(min_pct_ctrl=0, min_pct_pert=0, min_mean_ctrl=0, min_mean_pert=0, min_total_count=0)
 
@@ -137,7 +138,7 @@ def test_a_csc_file_is_warned_about(tmp_path):
 def test_the_sorting_step_is_printed(tmp_path, monkeypatch, capsys):
 
     _screen(tmp_path / "s.h5ad", n_ctrl=300, n_pert=3)
-    monkeypatch.setattr(cxm_de_methods, "needs_sorting_for_nbglm", lambda *a, **k: True)
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *a, **k: True)
     cx.tl.nb_offset_test(tmp_path / "s.h5ad", perturbation_column="perturbation", control_label="control",
                          strata="stratum", output_path=tmp_path / "off.h5ad", **NO_FILTERS)
     out = capsys.readouterr().out
@@ -356,10 +357,10 @@ def test_a_sorted_input_is_read_one_slice_per_group(tmp_path, monkeypatch):
     an index array is reads per row, minutes over a million cells."""
 
     _screen(tmp_path / "s.h5ad", n_ctrl=300, n_pert=3)
-    monkeypatch.setattr(cxm_de_methods, "needs_sorting_for_nbglm", lambda *a, **k: True)
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *a, **k: True)
     keys: list = []
     real_read_backed = cxm_io_backed.read_backed
-    monkeypatch.setattr(cxm_de_methods, "read_backed", lambda path, *a, **k: _RecordingBacked(real_read_backed(path, *a, **k), keys))
+    monkeypatch.setattr(cxm_de_nb_offset, "read_backed", lambda path, *a, **k: _RecordingBacked(real_read_backed(path, *a, **k), keys))
     result = _run(tmp_path / "s.h5ad", tmp_path / "off.h5ad", strata="stratum", **NO_FILTERS)
     assert (tmp_path / "s_sorted.h5ad").exists() and np.isfinite(result.X).any()
     rows = [key[0] if isinstance(key, tuple) else key for key in keys]
@@ -374,13 +375,13 @@ def test_the_cell_block_is_shared_between_the_threads(tmp_path, monkeypatch):
     of the tenth of the budget, not the whole tenth n_threads times over."""
     _screen(tmp_path / "s.h5ad", n_ctrl=200, n_pert=2, n_genes=60)
     seen: list[int] = []
-    real = cxm_de_methods._fit_offset_group
+    real = cxm_de_nb_offset._fit_offset_group
 
     def recording(*args, block_cells, **kwargs):
         seen.append(block_cells)
         return real(*args, block_cells=block_cells, **kwargs)
 
-    monkeypatch.setattr(cxm_de_methods, "_fit_offset_group", recording)
+    monkeypatch.setattr(cxm_de_nb_offset, "_fit_offset_group", recording)
     budget_gb = 60 * 8 * 5 * 4096 * 10 / 1e9  # a tenth of it holds 4096 cells of 60 genes in five arrays
     _run(tmp_path / "s.h5ad", tmp_path / "one.h5ad", memory_limit_gb=budget_gb, n_jobs=1, **NO_FILTERS)
     _run(tmp_path / "s.h5ad", tmp_path / "four.h5ad", memory_limit_gb=budget_gb, n_jobs=4, **NO_FILTERS)
@@ -767,8 +768,6 @@ def test_the_covariate_baseline_information_fits_what_the_budget_leaves(monkeypa
     """With little beside the information, the waves, their sums and
     gram_batched's buffer each take at most a quarter of it, for the same
     information."""
-    import crispyx.de.methods as methods
-
     rng = np.random.default_rng(8)
     n, k, n_genes, spare = 300, 6, 200, 2e5
     design = np.column_stack([np.ones(n), rng.normal(0, 0.5, (n, k - 1))])
@@ -778,8 +777,8 @@ def test_the_covariate_baseline_information_fits_what_the_budget_leaves(monkeypa
     kw = dict(dispersion=0.2, shrink=False, min_mu=0.5, block_genes=n_genes, threads=4)
     roomy = _design_baseline(counts, s, design, spare_bytes=1e9, **kw)
     calls = []
-    gram = methods.gram_batched
-    monkeypatch.setattr(methods, "gram_batched", lambda x, w, target_mb: calls.append((w.shape, target_mb))
+    gram = cxm_de_nb_offset.gram_batched
+    monkeypatch.setattr(cxm_de_nb_offset, "gram_batched", lambda x, w, target_mb: calls.append((w.shape, target_mb))
                         or gram(x, w, target_mb=target_mb))
     tight = _design_baseline(counts, s, design, spare_bytes=spare, **kw)
     assert len(calls) > 1
@@ -795,7 +794,7 @@ def test_nb_offset_test_leaves_the_covariate_information_what_it_does_not_hold(t
     and a twentieth of the budget where that leaves less."""
     _units(tmp_path / "s.h5ad", n_ctrl=300, n_pert=4, n_genes=30)
     budget, seen = 1e6, {}
-    baseline = cxm_de_methods._design_baseline
+    baseline = cxm_de_nb_offset._design_baseline
 
     def spy(counts, s, design, **kw):
         seen.update(spare=kw["spare_bytes"], design=design.nbytes,
@@ -804,8 +803,8 @@ def test_nb_offset_test_leaves_the_covariate_information_what_it_does_not_hold(t
         seen["information"] = out.information.nbytes
         return out
 
-    monkeypatch.setattr(cxm_de_methods, "_design_baseline", spy)
-    monkeypatch.setattr(cxm_de_methods, "_resolve_memory_limit_bytes", lambda *args, **kw: budget)
+    monkeypatch.setattr(cxm_de_nb_offset, "_design_baseline", spy)
+    monkeypatch.setattr(cxm_de_nb_offset, "_resolve_memory_limit_bytes", lambda *args, **kw: budget)
     _run(tmp_path / "s.h5ad", tmp_path / "out.h5ad", n_jobs=1, covariates=["stratum", "logn"], dispersion=0.2,
          min_mu=0.5, **NO_FILTERS)
     held = seen["information"] + seen["counts"] + 2 * seen["design"]
@@ -824,20 +823,20 @@ def test_nb_offset_test_fits_the_covariate_controls_within_what_their_inputs_lea
     100 genes where the budget is those inputs and 100 genes' arrays twice."""
     _units(tmp_path / "s.h5ad", n_ctrl=300, n_pert=4, n_genes=400)
     seen = {}
-    baseline = cxm_de_methods._design_baseline
+    baseline = cxm_de_nb_offset._design_baseline
 
     def spy(counts, s, design, **kw):
         seen.update(block_genes=kw["block_genes"], n_ctrl=design.shape[0], design=design.nbytes,
                     counts=counts.data.nbytes + counts.indices.nbytes + counts.indptr.nbytes)
         return baseline(counts, s, design, **kw)
 
-    monkeypatch.setattr(cxm_de_methods, "_design_baseline", spy)
+    monkeypatch.setattr(cxm_de_nb_offset, "_design_baseline", spy)
     kwargs = dict(covariates=["stratum", "logn"], dispersion=0.2, min_mu=0.5, n_jobs=1, **NO_FILTERS)
     _run(tmp_path / "s.h5ad", tmp_path / "out.h5ad", **kwargs)
     one_gene = seen["n_ctrl"] * 8 * 8
     budget = seen["counts"] + 2 * seen["design"] + 2 * 100 * one_gene
     assert budget * 0.5 / one_gene > 110  # the whole budget would give the fit more genes
-    monkeypatch.setattr(cxm_de_methods, "_resolve_memory_limit_bytes", lambda *args, **kw: budget)
+    monkeypatch.setattr(cxm_de_nb_offset, "_resolve_memory_limit_bytes", lambda *args, **kw: budget)
     _run(tmp_path / "s.h5ad", tmp_path / "out.h5ad", **kwargs)
     assert 64 <= seen["block_genes"] <= 100
 
@@ -852,7 +851,7 @@ def test_the_final_pass_by_gene_blocks_gives_the_one_block_result(tmp_path, monk
         _units(tmp_path / "s.h5ad", n_ctrl=300, n_pert=4, n_genes=30)
         kwargs = dict(covariates=["stratum", "logn"], cluster="stratum", dispersion=0.2, min_mu=0.5)
     whole = _run(tmp_path / "s.h5ad", tmp_path / "whole.h5ad", n_jobs=1, **kwargs, **NO_FILTERS)
-    monkeypatch.setattr(cxm_de_methods, "_resolve_memory_limit_bytes", lambda *args, **kw: 3e4)
+    monkeypatch.setattr(cxm_de_nb_offset, "_resolve_memory_limit_bytes", lambda *args, **kw: 3e4)
     blocked = _run(tmp_path / "s.h5ad", tmp_path / "blocked.h5ad", n_jobs=1, **kwargs, **NO_FILTERS)
     # the cell blocks shrink with the budget too, so sums may differ in their last bits
     np.testing.assert_allclose(blocked.X, whole.X, rtol=1e-10, equal_nan=True)
@@ -860,6 +859,6 @@ def test_the_final_pass_by_gene_blocks_gives_the_one_block_result(tmp_path, monk
         np.testing.assert_allclose(blocked.layers[layer], whole.layers[layer], rtol=1e-10, equal_nan=True)
     np.testing.assert_allclose(blocked.var["cluster_variance"], whole.var["cluster_variance"], rtol=1e-10)
     if design == "covariates":
-        monkeypatch.setattr(cxm_de_methods, "_resolve_memory_limit_bytes", lambda *args, **kw: 2e4)
+        monkeypatch.setattr(cxm_de_nb_offset, "_resolve_memory_limit_bytes", lambda *args, **kw: 2e4)
         with pytest.raises(MemoryError, match="coefficient information"):
             _run(tmp_path / "s.h5ad", tmp_path / "refused.h5ad", n_jobs=1, **kwargs, **NO_FILTERS)

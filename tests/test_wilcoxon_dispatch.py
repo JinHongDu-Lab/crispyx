@@ -22,8 +22,8 @@ import scanpy as sc
 import scipy.sparse as sp
 
 from crispyx.de.kernels import _compute_ctrl_tie_sums, _presort_control_nonzeros, _wilcoxon_batch_perts_presorted_numba
-import crispyx.de.methods as cxm_de_methods
-from crispyx.de.methods import wilcoxon_test
+import crispyx.de.wilcoxon as cxm_de_wilcoxon
+from crispyx.de.wilcoxon import wilcoxon_test
 
 ADAMSON_PATH = Path(__file__).resolve().parents[1] / "data" / "Adamson_subset.h5ad"
 
@@ -32,7 +32,7 @@ def _no_garbage_collection(monkeypatch):
     """The Wilcoxon test collects garbage after each gene chunk, which is
     most of a run's time at this size and changes no value
     (``test_release_freed_memory.py`` covers the call itself)."""
-    monkeypatch.setattr(cxm_de_methods, "release_freed_memory", lambda: None)
+    monkeypatch.setattr(cxm_de_wilcoxon, "release_freed_memory", lambda: None)
 
 
 _RESULT_FIELDS = ("statistics", "pvalues", "pvalues_adj", "logfoldchanges", "auc", "pts", "pts_rest")

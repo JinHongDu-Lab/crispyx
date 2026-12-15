@@ -12,7 +12,9 @@ import scipy.sparse as sp
 from scipy.stats import mannwhitneyu
 
 import crispyx as cx
-from crispyx.de.methods import nb_glm_test, t_test, wilcoxon_test
+from crispyx.de.nb_glm import nb_glm_test
+from crispyx.de.t_test import t_test
+from crispyx.de.wilcoxon import wilcoxon_test
 from crispyx.effects.pseudobulk import compute_normalized_effects
 from crispyx.preprocessing.qc import quality_control_summary
 

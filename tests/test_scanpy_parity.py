@@ -10,7 +10,8 @@ import scipy.sparse as sp
 from scipy.stats import norm, rankdata
 from scipy.stats import t as t_dist
 
-from crispyx.de.methods import t_test, wilcoxon_test
+from crispyx.de.t_test import t_test
+from crispyx.de.wilcoxon import wilcoxon_test
 from crispyx.de.statistics import _tie_correction
 from crispyx.effects.pseudobulk import compute_normalized_effects
 from crispyx.io.stream import iter_matrix_chunks

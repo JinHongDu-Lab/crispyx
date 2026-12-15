@@ -348,22 +348,22 @@ def test_the_import_footprint_does_not_depend_on_the_import_order(import_footpri
 def test_a_single_worker_does_not_probe_the_worker_size(monkeypatch):
     """The probe is a process of its own, inside the job's memory: none
     when no worker runs."""
-    from crispyx.de.methods import _apeglm_worker_count
+    from crispyx.de.shrink import _apeglm_worker_count
 
     def probe():
         raise AssertionError("probed")
 
-    monkeypatch.setattr("crispyx.de.methods._worker_base_mb", probe)
+    monkeypatch.setattr("crispyx.de.shrink._worker_base_mb", probe)
     assert _apeglm_worker_count(1, 10_000, 64, None) == 1
 
 
 def test_apeglm_workers_leave_room_for_the_controls_loaded_after(monkeypatch):
     """Counted before the dense controls load, so their size is reserved."""
-    from crispyx.de.methods import _apeglm_worker_count
+    from crispyx.de.shrink import _apeglm_worker_count
 
-    monkeypatch.setattr("crispyx.de.methods._worker_base_mb", lambda: 100.0)
+    monkeypatch.setattr("crispyx.de.shrink._worker_base_mb", lambda: 100.0)
     monkeypatch.setattr(_memory, "_resolve_n_jobs", lambda n_jobs: 64)
-    monkeypatch.setattr("crispyx.de.methods._resolve_n_jobs", lambda n_jobs: 64)
+    monkeypatch.setattr("crispyx.de.shrink._resolve_n_jobs", lambda n_jobs: 64)
     monkeypatch.setattr(_memory, "_cgroup_available_bytes", lambda: None)
     # 10 GB, 80% usable: 79 workers of just over 100 MB, capped at 64; 6 GB
     # of controls leave 2 GB, 19 workers.

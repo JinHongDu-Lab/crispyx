@@ -2460,7 +2460,7 @@ def compare_controls(
         percentage of tested genes with \\|z\\| > 3 (0.27 % for a calibrated
         null). The table is also written to ``work_dir/compare_controls.csv``.
     """
-    from ..de.methods import nb_glm_test
+    from ..de.nb_glm import nb_glm_test
 
     owned = {"perturbation_column", "groupby", "control_label", "perturbations", "output_path", "force"}
     if clash := sorted(owned & nb_glm_kwargs.keys()):

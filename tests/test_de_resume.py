@@ -13,7 +13,12 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx._core.checkpoint as cxm__core_checkpoint
-import crispyx.de.methods as cxm_de_methods
+import crispyx.de.driver as cxm_de_driver
+import crispyx.de.nb_glm as cxm_de_nb_glm
+import crispyx.de.nb_offset as cxm_de_nb_offset
+import crispyx.de.result as cxm_de_result
+import crispyx.de.t_test as cxm_de_t_test
+import crispyx.de.wilcoxon as cxm_de_wilcoxon
 from crispyx._core.checkpoint import ResumableRun
 
 
@@ -65,7 +70,7 @@ def _no_garbage_collection(monkeypatch):
     """The Wilcoxon test collects garbage after each gene chunk, which is
     most of a run's time at this size and changes no value
     (``test_release_freed_memory.py`` covers the call itself)."""
-    monkeypatch.setattr(cxm_de_methods, "release_freed_memory", lambda: None)
+    monkeypatch.setattr(cxm_de_wilcoxon, "release_freed_memory", lambda: None)
 
 
 def _run(method, screen, out: Path, **kw):
@@ -73,16 +78,16 @@ def _run(method, screen, out: Path, **kw):
     method = method.removesuffix("_rest")
     common = dict(perturbation_column="perturbation", control_label=reference, verbose=False, output_path=out)
     if method == "t_test":
-        return cxm_de_methods.t_test(screen / "norm.h5ad", n_jobs=1, checkpoint_interval=1, **common, **kw)
+        return cxm_de_t_test.t_test(screen / "norm.h5ad", n_jobs=1, checkpoint_interval=1, **common, **kw)
     if method == "nb_glm":
-        return cxm_de_methods.nb_glm_test(screen / "counts.h5ad", n_jobs=1, checkpoint_interval=1, **common, **kw)
+        return cxm_de_nb_glm.nb_glm_test(screen / "counts.h5ad", n_jobs=1, checkpoint_interval=1, **common, **kw)
     if method in ("nb_offset", "nb_offset_cluster"):
         cluster = {"cluster": "guide"} if method == "nb_offset_cluster" else {}
-        return cxm_de_methods.nb_offset_test(
+        return cxm_de_nb_offset.nb_offset_test(
             screen / "counts.h5ad", strata="batch", n_jobs=1, checkpoint_interval=1, **cluster, **common, **kw,
         )
     extra = {"batch_column": "batch"} if method == "wilcoxon_stratified" else {}
-    return cxm_de_methods.wilcoxon_test(
+    return cxm_de_wilcoxon.wilcoxon_test(
         screen / "norm.h5ad", chunk_size=25, checkpoint_interval=1, **common, **extra, **kw,
     )
 
@@ -185,7 +190,7 @@ def test_killed_while_finishing_leaves_no_output_and_resumes(screen, reference_o
         raise Interrupted
 
     with monkeypatch.context() as m:
-        m.setattr(cxm_de_methods, "write_stamp", failing_stamp)
+        m.setattr(cxm_de_driver, "write_stamp", failing_stamp)
         with pytest.raises(Interrupted):
             _run(method, screen, out)
     # A file with matching uns but missing values would be loaded as done.
@@ -292,7 +297,8 @@ def test_killed_after_writing_is_reused(screen, tmp_path, monkeypatch, method):
         raise Interrupted
 
     with monkeypatch.context() as m:
-        m.setattr(cxm_de_methods, "RankGenesGroupsResult", killed)
+        for module in (cxm_de_driver, cxm_de_t_test, cxm_de_wilcoxon, cxm_de_nb_glm, cxm_de_nb_offset):
+            m.setattr(module, "RankGenesGroupsResult", killed)
         with pytest.raises(Interrupted):
             _run(method, screen, out, scanpy_format=True)
     assert not out.with_suffix(".progress.json").exists()
@@ -358,8 +364,8 @@ def test_t_test_checkpoints_once_a_batch_crosses_the_interval(screen, tmp_path, 
         real_save(self, **progress)
 
     monkeypatch.setattr(ResumableRun, "save", save)
-    monkeypatch.setattr(cxm_de_methods, "_resolve_n_jobs", lambda n_jobs: 4)
-    cxm_de_methods.t_test(
+    monkeypatch.setattr(cxm_de_t_test, "_resolve_n_jobs", lambda n_jobs: 4)
+    cxm_de_t_test.t_test(
         screen / "norm.h5ad", perturbation_column="perturbation", control_label="control",
         verbose=False, output_path=tmp_path / "result.h5ad", checkpoint_interval=3,
     )
@@ -392,7 +398,7 @@ def test_t_test_rejects_a_bad_corr_method_before_reading(screen, tmp_path, monke
     def read_backed(*args, **kwargs):
         raise AssertionError("read the data before validating corr_method")
 
-    monkeypatch.setattr(cxm_de_methods, "read_backed", read_backed)
+    monkeypatch.setattr(cxm_de_t_test, "read_backed", read_backed)
     with pytest.raises(ValueError, match="corr_method"):
         _run("t_test", screen, tmp_path / "result.h5ad", corr_method="bh")
 
@@ -424,12 +430,12 @@ def test_checkpoint_interval(n_perturbations, requested, expected):
 def test_result_reads_a_replaced_output_afresh(screen, tmp_path, monkeypatch, in_memory):
     """Whether a result keeps its matrices in memory (small) or reads the
     file per access (large), it reports the file now at its path."""
-    monkeypatch.setattr(cxm_de_methods, "_IN_MEMORY_LAYER_FRACTION", 1.0 if in_memory else 0.0)
+    monkeypatch.setattr(cxm_de_result, "_IN_MEMORY_LAYER_FRACTION", 1.0 if in_memory else 0.0)
     out = tmp_path / "result.h5ad"
     first = _run("t_test", screen, out)
     before = first.pvalues[0]
     _run("t_test", screen, out, perturbations=["P3", "P4"])  # rewrites out, another row 0
-    second = cxm_de_methods.RankGenesGroupsResult(out)
+    second = cxm_de_result.RankGenesGroupsResult(out)
     with h5py.File(out, "r") as f:
         np.testing.assert_array_equal(second.pvalues[0], f["layers/pvalue"][0])
         np.testing.assert_array_equal(first.pvalues[0], f["layers/pvalue"][0])
@@ -440,7 +446,7 @@ def test_result_reads_a_replaced_output_afresh(screen, tmp_path, monkeypatch, in
 def test_a_used_result_leaves_its_file_writable(screen, tmp_path, monkeypatch, in_memory):
     """A result holds no handle on its file between reads, so the file can
     be opened for writing (HDF5 refuses while the process holds it open)."""
-    monkeypatch.setattr(cxm_de_methods, "_IN_MEMORY_LAYER_FRACTION", 1.0 if in_memory else 0.0)
+    monkeypatch.setattr(cxm_de_result, "_IN_MEMORY_LAYER_FRACTION", 1.0 if in_memory else 0.0)
     out = tmp_path / "result.h5ad"
     result = _run("t_test", screen, out)
     _ = result.pvalues[0], result[result.groups[1]].statistic, np.asarray(result.order)

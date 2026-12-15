@@ -13,7 +13,12 @@ from typing import Callable
 from . import plotting as _plotting
 from ._core.budget import DiskEstimate, assess_bytes
 from .de import methods as _de
+from .de import nb_glm as _nb_glm
+from .de import nb_offset as _nb_offset
 from .de import overlap as _overlap
+from .de import shrink as _shrink
+from .de import t_test as _t_test
+from .de import wilcoxon as _wilcoxon
 from .effects import batch as _batch
 from .effects import pseudobulk as _pseudobulk
 from .effects import residual as _residual
@@ -38,15 +43,15 @@ _RESOLVERS: dict[str, Callable[..., dict[str, float]]] = {
     "aggregate_pseudobulk": _pseudobulk._estimate_shape_for_aggregate_pseudobulk,
     "compute_pseudobulk_effects": _pseudobulk._estimate_shape_for_pseudobulk_effects,
     "residual_effects": _residual._estimate_shape_for_residual_effects,
-    "t_test": _de._estimate_shape_for_t_test,
-    "wilcoxon_test": _de._estimate_shape_for_wilcoxon_test,
-    "nb_glm_test": _de._estimate_shape_for_nb_glm_test,
-    "shrink_lfc": _de._estimate_shape_for_shrink_lfc,
+    "t_test": _t_test._estimate_shape_for_t_test,
+    "wilcoxon_test": _wilcoxon._estimate_shape_for_wilcoxon_test,
+    "nb_glm_test": _nb_glm._estimate_shape_for_nb_glm_test,
+    "shrink_lfc": _shrink._estimate_shape_for_shrink_lfc,
     "batch_process": _batch._estimate_shape_for_batch_process,
     "convert_to_csc": _convert._estimate_shape_for_conversion,
     "convert_to_csr": _convert._estimate_shape_for_conversion,
     "normalize_total_log1p": _convert._estimate_shape_for_normalize_total_log1p,
-    "nb_offset_test": _de._estimate_shape_for_nb_glm_test,
+    "nb_offset_test": _nb_glm._estimate_shape_for_nb_glm_test,
     "quality_control_summary": _qc._estimate_shape_for_quality_control_summary,
     "qc_summary": _qc._estimate_shape_for_quality_control_summary,
     "write_filtered_subset": _stream._estimate_shape_for_a_subset_of_the_input,
@@ -204,9 +209,9 @@ class _ToolsNamespace:
     """Differential expression and analysis tools (``cx.tl``)."""
 
     rank_genes_groups = staticmethod(_de.rank_genes_groups)
-    nb_offset_test = staticmethod(_de.nb_offset_test)
-    shrink_lfc = staticmethod(_de.shrink_lfc)
-    shrink_lfc_arrays = staticmethod(_de.shrink_lfc_arrays)
+    nb_offset_test = staticmethod(_nb_offset.nb_offset_test)
+    shrink_lfc = staticmethod(_shrink.shrink_lfc)
+    shrink_lfc_arrays = staticmethod(_shrink.shrink_lfc_arrays)
     residual_effects = staticmethod(_residual.residual_effects)
     batch_process = staticmethod(_batch.batch_process)
     compute_overlap = staticmethod(_overlap.compute_overlap)
