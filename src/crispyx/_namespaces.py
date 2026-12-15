@@ -205,7 +205,23 @@ class _PreprocessingNamespace:
         memory_limit_gb: float | None = None,
         sort_by_perturbation: bool = False,
         verbose: int | bool = True,
-    ):
+    ) -> AnnData:
+        """Filter cells, perturbations and genes, and write the filtered file.
+
+        The file is ``output_path``, else ``{data_name}_cx_filtered.h5ad``
+        beside the input, else named from the input there, as every
+        writer's output is. Returns it as a backed :class:`crispyx.AnnData`.
+        :func:`crispyx.quality_control_summary` takes the same arguments
+        (see it for each one) and returns the masks and the per-cell and
+        per-gene counts as well, which the QC plots take; without a path
+        it writes nothing and returns only those.
+        """
+        if output_path is None and data_name is None:
+            if isinstance(data, ad.AnnData) and not getattr(data, "filename", None):
+                raise ValueError(
+                    "pp.qc_summary: an in-memory AnnData has no file to name the output after; pass output_path."
+                )
+            output_path = resolve_output_path(resolve_data_path(data), suffix="filtered")
         result = quality_control_summary(
             data,
             min_genes=min_genes,

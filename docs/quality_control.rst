@@ -10,7 +10,10 @@ Quality control
 Call :func:`crispyx.pp.qc_summary` to filter cells, perturbations,
 and genes. The function writes a filtered AnnData file to disk and returns a
 new :class:`cx.AnnData` view pointing at the result so the next step can reuse
-the same handle without reopening the path. When ``control_label`` is omitted,
+the same handle without reopening the path.
+:func:`crispyx.quality_control_summary` takes the same arguments and returns
+the masks and the per-cell and per-gene counts as well, which the QC plots
+take. When ``control_label`` is omitted,
 perturbations containing strings such as ``ctrl`` or ``nontarget`` are chosen
 automatically and logged for reproducibility. Likewise, omitting
 ``gene_name_column`` falls back to ``adata.var_names`` with a helpful message.
@@ -19,21 +22,24 @@ available for customised pipelines.
 
 Plot the QC summary:
 
+.. test: run
+
 .. code-block:: python
 
-   qc = cx.pp.qc_summary(
-       adata_ro,
+   qc = cx.quality_control_summary(
+       "data/Adamson_subset.h5ad",
        perturbation_column="perturbation",
-       min_genes=100,
-       min_cells_per_perturbation=15,
-       min_cells_per_gene=10,
+       min_genes=1000,
+       min_cells_per_perturbation=50,
+       min_cells_per_gene=100,
+       output_path="results/counts.h5ad",
    )
    cx.pl.qc_perturbation_counts(
-       data=adata_ro,
+       data="data/Adamson_subset.h5ad",
        perturbation_column="perturbation",
        cell_mask=qc.cell_mask,
    )
-   cx.pl.qc_summary(qc, min_genes=100, min_cells_per_gene=10)
+   cx.pl.qc_summary(qc, min_genes=1000, min_cells_per_gene=100)
 
 Per-cell metrics, outliers and doublets
 ---------------------------------------

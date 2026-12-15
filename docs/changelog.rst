@@ -26,12 +26,14 @@ Version 0.3.0
 * ``estimate_disk_usage`` assesses a ``"tempdir"`` entry where the call would put its scratch file.
 * ``cx.pp.pca``'s covariance method finds its leading components by Lanczos (ARPACK's ``eigsh`` on the upper triangle) instead of LAPACK's full ``eigh``: on Adamson's 65,282 cells and 19,568 genes the eigen step takes 1.6 s instead of 95 s, and the PCA 57 s instead of 150 s, with the same components to rounding; small matrices, and a Lanczos run that does not converge, use ``eigh``.
 * Without ``memory_limit_gb``, a call budgets the memory available less a reserve of a tenth of it (at least 1 GB) for the rest of the system, and a streaming pass that sees the system move more than 1 GB of memory to swap warns once a session.
+* ``cx.pp.qc_summary`` without ``output_path`` or ``data_name`` writes the filtered file beside the input, named from it as every writer's output is, and returns it, instead of returning ``None``; ``cx.quality_control_summary`` still returns only the masks then.
 * ``nb_offset_test``'s standard error includes the control baseline's own variance, ``sqrt(1/I + V_base)`` by the delta method (with ``strata`` through each stratum's control total and the pooled mean, with ``covariates`` through the controls' coefficient covariance); with ``cluster``, ``tau^2`` no longer takes the baseline's error for a cluster effect. With few controls the z-scores were inflated by about ``1 + N_pert/N_ctrl`` (variance up to 5 with 50 controls against 200 cells); they now match ``nb_glm_test``'s to a few percent, and with tens of thousands of controls change by under 0.5%. With ``covariates`` the controls' coefficient information (genes x columns², float64) is held for the run and counted in the memory budget; a ``MemoryError`` names it when it alone would take over 90%.
 
 **Fixed**
 
 * A partial output (``.<name>.<pid>-<host>.partial``) that a killed run left beside its file is removed by the next crispyx call that writes to that folder, once it is a day old and its process is gone, as its scratch files are; ``pp.pca``'s and ``infercnv``'s in-place partials carry the host as well.
 * Messages name no host and no temporary path, so a notebook's saved output names no machine: the sweep of files that killed runs left reports their number and size, and a scratch file in the temporary directory is said to be there.
+* The README's and the quick start's first run and the QC guide's example run as written, on the small screen in ``data/``; a test runs every example marked to run.
 * ``cx.tl.ingest`` on Scanpy 1.13, whose ``Ingest`` passes its neighbour index an ``rng``.
 
 Version 0.2.18

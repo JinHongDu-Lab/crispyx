@@ -35,31 +35,37 @@ metadata is stored on disk using the nullable-string encoding).
 
 ## Quick start
 
+From a clone of the repository, on the small screen in `data/`:
+
+<!-- test: run -->
 ```python
 import crispyx as cx
 
-# Open dataset without loading into memory
-adata = cx.read_h5ad_ondisk("data/demo_benchmark.h5ad")
-
-# Quality control with adaptive thresholds
-adata = cx.pp.qc_summary(
-    adata,
+# Filter cells, perturbations and genes; the filtered counts are written to disk
+counts = cx.pp.qc_summary(
+    "data/Adamson_subset.h5ad",
     perturbation_column="perturbation",
-    min_genes=5,
-    min_cells_per_perturbation=5,
+    min_genes=1000,
+    min_cells_per_perturbation=50,
+    min_cells_per_gene=100,
+    output_path="results/counts.h5ad",
 )
 
-# Differential expression
-adata = cx.tl.rank_genes_groups(
-    adata,
-    perturbation_column="perturbation",
-    method="wilcoxon",  # or "t-test", "nb_glm"
-)
+# Normalise and log-transform, streaming from the file
+log1p = cx.pp.normalize_total_log1p(counts, "results/log1p.h5ad")
 
-# Access results
-print(adata.uns["rank_genes_groups"])
-de_results = adata.uns["rank_genes_groups"].load()
+# Test each perturbation against the control cells
+result = cx.tl.rank_genes_groups(
+    log1p,
+    groupby="perturbation",
+    reference="control",
+    method="wilcoxon",  # or "t-test"; method="nb_glm" takes the counts
+    output_path="results/wilcoxon.h5ad",
+)
+print(cx.pl.rank_genes_groups_df(result, group="AARS", n_genes=5))
 ```
+
+Each step reads its input from disk a chunk at a time and writes its output to the path given (without one, beside the input, named from it); scratch files go to the temporary directory (`$TMPDIR`) when it is on disk with room, else beside the output, and are removed when the call ends.
 
 If the counts are not an `.h5ad` file yet, convert them first; neither reader holds the matrix in memory, and both reuse their output when called again:
 

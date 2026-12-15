@@ -27,28 +27,46 @@ a small dataset and name every function: :doc:`notebooks/basics_1_data`,
 A first run
 -----------
 
+From a clone of the repository, on the small screen in ``data/`` (1,716
+cells, two perturbations and their controls):
+
+.. test: run
+
 .. code-block:: python
 
    import crispyx as cx
 
-   adata_ro = cx.read_h5ad_ondisk("data/demo_benchmark.h5ad")
-   adata_ro = cx.pp.qc_summary(
-       adata_ro,
+   # Filter cells, perturbations and genes; the filtered counts are written to disk
+   counts = cx.pp.qc_summary(
+       "data/Adamson_subset.h5ad",
        perturbation_column="perturbation",
-       min_genes=100,
-       min_cells_per_perturbation=15,
-       min_cells_per_gene=10,
+       min_genes=1000,
+       min_cells_per_perturbation=50,
+       min_cells_per_gene=100,
+       output_path="results/counts.h5ad",
    )
-   adata_pb = cx.pb.normalized_effects(
-       adata_ro,
+
+   # Each perturbation's mean change in expression from the control cells
+   effects = cx.pb.normalized_effects(
+       counts, groupby="perturbation", reference="control", output_path="results/effects.h5ad",
+   )
+
+   # Normalise and log-transform, streaming, then test each perturbation
+   log1p = cx.pp.normalize_total_log1p(counts, "results/log1p.h5ad")
+   result = cx.tl.rank_genes_groups(
+       log1p,
        groupby="perturbation",
+       reference="control",
+       method="wilcoxon",  # or "t-test"; method="nb_glm" takes the counts
+       output_path="results/wilcoxon.h5ad",
    )
-   adata_ro = cx.tl.rank_genes_groups(
-       adata_ro,
-       perturbation_column="perturbation",
-       method="wilcoxon",
-   )
-   print(adata_ro.uns["rank_genes_groups"])  # preview without loading everything
-   de_results = adata_ro.uns["rank_genes_groups"].load()
-   de_full = de_results["full"]
-   var_table = adata_ro.var.load()
+   table = cx.pl.rank_genes_groups_df(result, group="AARS", n_genes=20)
+
+   # For Scanpy's plotting functions: the top genes in uns["rank_genes_groups"]
+   for_scanpy = cx.pl.materialize_rank_genes_groups(result, n_genes=20)
+
+Each step reads its input from disk a chunk at a time and writes its output
+to the path given; without one, the output goes beside the input, named from
+it. Scratch files go to the temporary directory (``$TMPDIR``) when it is on
+disk with room, else beside the output, and are removed when the call ends
+(:doc:`large_data`).
