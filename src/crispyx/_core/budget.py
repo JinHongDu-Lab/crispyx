@@ -852,6 +852,56 @@ def _resolve_memory_limit_bytes(memory_limit_gb: float | None, name: str | None 
     return limit - baseline if granted is None else min(limit - baseline, granted)
 
 
+
+class Budget:
+    """The memory one call may use, handed out by name.
+
+    Resolved once from ``memory_limit_gb``, as
+    :func:`_resolve_memory_limit_bytes` resolves it. :meth:`take` books what
+    the call holds, until :meth:`release`; :meth:`share` gives a step a part
+    of what is left, which the step frees before the next. Each is
+    written in a ledger that :meth:`report` prints with ``verbose >= 2``, so
+    the user sees where the memory went and a reader of the code that the
+    shares of one call fit in it.
+    """
+
+    def __init__(self, memory_limit_gb: float | None, name: str) -> None:
+        self.name = name
+        self.total = _resolve_memory_limit_bytes(memory_limit_gb, name)
+        self._held: dict[str, float] = {}
+        self._ledger: list[str] = []
+
+    @property
+    def left(self) -> float:
+        """The bytes the budget holds for no item."""
+        return self.total - sum(self._held.values())
+
+    def take(self, nbytes: float, item: str) -> float:
+        """Book ``nbytes`` as held by ``item`` until :meth:`release`, and
+        return them. Nothing is refused: what the call shares out after
+        shrinks to its floor, and the ledger shows it."""
+        self._held[item] = self._held.get(item, 0.0) + nbytes
+        self._ledger.append(f"{item}, {format_bytes(nbytes)} held")
+        return nbytes
+
+    def release(self, item: str) -> None:
+        """Book as freed what ``item`` held."""
+        self._ledger.append(f"{item}, {format_bytes(self._held.pop(item))} freed")
+
+    def share(self, fraction: float, item: str, *, floor: float = 0.0) -> float:
+        """The bytes a step may use and free before the next: ``fraction``
+        of what is left, and no less than ``floor`` of the budget."""
+        nbytes = max(fraction * self.left, floor * self.total)
+        self._ledger.append(f"{item}, {format_bytes(nbytes)}")
+        return nbytes
+
+    def report(self, verbose: int | bool) -> None:
+        """Print the ledger, one line, with ``verbose >= 2``."""
+        if self._ledger:
+            _messages.vprint(
+                verbose, self.name, f"memory budget {format_bytes(self.total)}: " + "; ".join(self._ledger), level=2,
+            )
+
 __all__ = [
     "DiskEstimate",
     "assess_bytes",

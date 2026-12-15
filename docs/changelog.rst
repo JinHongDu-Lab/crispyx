@@ -18,6 +18,7 @@ Version 0.3.0
 **Added**
 
 * ``cx.LogisticClassifier`` and ``cx.HierarchicalClassifier`` at the top level.
+* With ``verbose=2``, ``nb_offset_test``, ``nb_glm_test`` (fitting on the cells) and ``wilcoxon_test`` print their memory budget's ledger: what each step held, was given and freed.
 
 **Changed**
 

@@ -19,8 +19,8 @@ from scipy.stats import norm
 
 from .._core import messages as _messages
 from .._core.budget import (
+    Budget,
     _releasing,
-    _resolve_memory_limit_bytes,
     _resolve_n_jobs,
     _worker_base_mb,
     drop_file_cache,
@@ -900,7 +900,7 @@ def nb_glm_test(
     # The memory this call may use: memory_limit_gb, capped by what the
     # process's cgroup will still grant (detected when None). Every size
     # chosen below is a share of it.
-    budget_gb = _resolve_memory_limit_bytes(memory_limit_gb, "nb_glm_test") / 1e9
+    budget = Budget(memory_limit_gb, "nb_glm_test")
     control_summary = None
     control_matrix = None
     if two_group:
@@ -1056,13 +1056,17 @@ def nb_glm_test(
         # -- a 165k-cell non-targeting group fitted as a perturbation is
         # ~20 GB of them.
         largest_group_mb = max_group_size * nnz_per_cell * 12 * 2 / 1e6
+        budget.take(control_matrix.nnz * 12, "the controls' counts")
+        budget.take(largest_group_mb * 1e6, "the largest perturbation's counts")
         # IRLS runs its gene batches (~100 MB of work arrays each) on the
         # workers' threads, which number the cores asked for in all.
-        irls_threads_mb = requested_n_jobs * 200
+        budget.take(requested_n_jobs * 200e6, f"IRLS work arrays on {requested_n_jobs} threads")
         # 1 GB for the parent's own growth while the workers fit (its result
-        # arrays, memory the allocator keeps).
-        base_memory_mb = control_matrix.nnz * 12 / 1e6 + largest_group_mb + irls_threads_mb + 1000
-        usable_mb = budget_gb * 1000 * 0.8 - base_memory_mb  # 20% headroom
+        # arrays, memory the allocator keeps), and a fifth of the budget kept free.
+        budget.take(1e9, "the parent's growth while the workers fit")
+        base_memory_mb = (budget.total - budget.left) / 1e6
+        budget.take(0.2 * budget.total, "headroom")
+        usable_mb = budget.share(1.0, "the workers' fits") / 1e6
         # Dataset-size-aware caps
         full_matrix_gb = (control_n + avg_group_size * n_groups) * n_genes * 8 / 1e9
         if full_matrix_gb < 1.0:
@@ -1109,6 +1113,7 @@ def nb_glm_test(
     if not two_group:
         # A sequential run fits in the parent, with the whole budget.
         block_genes = block_genes_for(effective_n_jobs if use_parallel else 1)
+        budget.report(verbose)
 
     def _fit_two_group_worker(group_idx: int, label: str, backed_x, rows) -> dict:
         """One perturbation against the control summary; same result as the

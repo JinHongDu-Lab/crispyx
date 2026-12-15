@@ -21,8 +21,8 @@ from scipy.stats import norm
 
 from .._core import messages as _messages
 from .._core.budget import (
+    Budget,
     _releasing,
-    _resolve_memory_limit_bytes,
     _resolve_n_jobs,
     drop_file_cache,
     warn_if_disk_space_low,
@@ -1024,7 +1024,7 @@ def nb_offset_test(
         )
     size_factors = np.asarray(size_factors, dtype=np.float64)
 
-    budget = _resolve_memory_limit_bytes(memory_limit_gb, name)
+    budget = Budget(memory_limit_gb, name)
     # One pass over the controls: the baseline, the dispersion, the filters' counts.
     if design_all is None:
         backed = read_backed(path)
@@ -1049,7 +1049,7 @@ def nb_offset_test(
         # what they and the designs leave: _DENSE_ARRAYS_PER_FIT dense arrays
         # of controls x genes.
         information_bytes = 8 * n_genes * design_all.shape[1] ** 2  # held for the run (_design_baseline)
-        if information_bytes > 0.9 * budget:
+        if information_bytes > 0.9 * budget.total:
             raise MemoryError(
                 f"{name}: the controls' coefficient information, held for the run, would take "
                 f"{information_bytes / 1e9:.2f} GB ({n_genes} genes x {design_all.shape[1]}^2 design columns), "
@@ -1060,12 +1060,14 @@ def nb_offset_test(
         if gene_columns is not None:
             control_counts = control_counts[:, gene_columns]
         control_design = design_all[control_rows]
-        inputs_bytes = (
+        inputs = "the controls' counts and the designs"
+        budget.take(
             sum(a.nbytes for a in (control_counts.data, control_counts.indices, control_counts.indptr))
-            + design_all.nbytes + control_design.nbytes
+            + design_all.nbytes + control_design.nbytes, inputs,
         )
+        fit_bytes = budget.share(0.5, "the controls' fit, a block of genes at a time")
         block_genes = int(min(n_genes, max(
-            _MIN_BLOCK_GENES, (budget - inputs_bytes) * 0.5 / (control_rows.size * 8 * _DENSE_ARRAYS_PER_FIT),
+            _MIN_BLOCK_GENES, fit_bytes / (control_rows.size * 8 * _DENSE_ARRAYS_PER_FIT),
         )))
         _messages.vprint(verbose, name, f"fitting the {control_rows.size} controls on {design_all.shape[1]} columns, "
                                         f"{block_genes} genes at a time")
@@ -1073,14 +1075,19 @@ def nb_offset_test(
         # designs, and the fit's per-gene arrays (coefficients, their errors
         # and converged copy, dispersions and the like); the step's waves take
         # what is left, and never less than a twentieth of the budget
-        held = information_bytes + inputs_bytes + 8 * n_genes * (3 * design_all.shape[1] + 16)
+        information = "the controls' coefficient information"
+        budget.take(information_bytes, information)
+        per_gene = "the controls' fit's per-gene arrays"
+        budget.take(8 * n_genes * (3 * design_all.shape[1] + 16), per_gene)
         baseline = _design_baseline(
             control_counts, size_factors[control_rows], control_design, dispersion=dispersion,
             shrink=shrink_dispersion, min_mu=min_mu, block_genes=block_genes, threads=max(1, _resolve_n_jobs(n_jobs)),
-            spare_bytes=max(budget - held, 0.05 * budget),
+            spare_bytes=budget.share(1.0, "the information's waves", floor=0.05),
         )
         del control_design
         del control_counts
+        budget.release(inputs)
+        budget.release(per_gene)
         has_baseline_cell = ~unsupported_cell
         no_baseline = "some covariate levels have no control cell"
     drop_file_cache(path)
@@ -1100,10 +1107,10 @@ def nb_offset_test(
     # they fit beside the baseline; so do the final passes' arrays, a gene
     # block at a time within block_bytes.
     n_threads = max(1, _resolve_n_jobs(n_jobs))
-    held = 0 if design_all is None else baseline.information.nbytes
-    free = budget - held
-    block_cells = int(max(16, min(65536, free * 0.1 / (n_threads * n_genes * 8 * 5))))
-    block_bytes = free * 0.1 / n_threads
+    blocks_bytes = budget.share(0.1, "the fits' blocks of cells, one per thread")
+    block_cells = int(max(16, min(65536, blocks_bytes / (n_threads * n_genes * 8 * 5))))
+    block_bytes = blocks_bytes / n_threads
+    budget.report(verbose)
 
     n_groups = len(candidates)
     shape = (n_groups, n_genes)

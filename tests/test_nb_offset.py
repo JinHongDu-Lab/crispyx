@@ -12,6 +12,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
+import crispyx._core.budget as cxm__core_budget
 import crispyx.de.nb_glm as cxm_de_nb_glm
 import crispyx.de.nb_offset as cxm_de_nb_offset
 import crispyx.io.backed as cxm_io_backed
@@ -804,7 +805,7 @@ def test_nb_offset_test_leaves_the_covariate_information_what_it_does_not_hold(t
         return out
 
     monkeypatch.setattr(cxm_de_nb_offset, "_design_baseline", spy)
-    monkeypatch.setattr(cxm_de_nb_offset, "_resolve_memory_limit_bytes", lambda *args, **kw: budget)
+    monkeypatch.setattr(cxm__core_budget, "_resolve_memory_limit_bytes", lambda *args, **kw: budget)
     _run(tmp_path / "s.h5ad", tmp_path / "out.h5ad", n_jobs=1, covariates=["stratum", "logn"], dispersion=0.2,
          min_mu=0.5, **NO_FILTERS)
     held = seen["information"] + seen["counts"] + 2 * seen["design"]
@@ -836,7 +837,7 @@ def test_nb_offset_test_fits_the_covariate_controls_within_what_their_inputs_lea
     one_gene = seen["n_ctrl"] * 8 * 8
     budget = seen["counts"] + 2 * seen["design"] + 2 * 100 * one_gene
     assert budget * 0.5 / one_gene > 110  # the whole budget would give the fit more genes
-    monkeypatch.setattr(cxm_de_nb_offset, "_resolve_memory_limit_bytes", lambda *args, **kw: budget)
+    monkeypatch.setattr(cxm__core_budget, "_resolve_memory_limit_bytes", lambda *args, **kw: budget)
     _run(tmp_path / "s.h5ad", tmp_path / "out.h5ad", **kwargs)
     assert 64 <= seen["block_genes"] <= 100
 
@@ -851,7 +852,7 @@ def test_the_final_pass_by_gene_blocks_gives_the_one_block_result(tmp_path, monk
         _units(tmp_path / "s.h5ad", n_ctrl=300, n_pert=4, n_genes=30)
         kwargs = dict(covariates=["stratum", "logn"], cluster="stratum", dispersion=0.2, min_mu=0.5)
     whole = _run(tmp_path / "s.h5ad", tmp_path / "whole.h5ad", n_jobs=1, **kwargs, **NO_FILTERS)
-    monkeypatch.setattr(cxm_de_nb_offset, "_resolve_memory_limit_bytes", lambda *args, **kw: 3e4)
+    monkeypatch.setattr(cxm__core_budget, "_resolve_memory_limit_bytes", lambda *args, **kw: 3e4)
     blocked = _run(tmp_path / "s.h5ad", tmp_path / "blocked.h5ad", n_jobs=1, **kwargs, **NO_FILTERS)
     # the cell blocks shrink with the budget too, so sums may differ in their last bits
     np.testing.assert_allclose(blocked.X, whole.X, rtol=1e-10, equal_nan=True)
@@ -859,6 +860,6 @@ def test_the_final_pass_by_gene_blocks_gives_the_one_block_result(tmp_path, monk
         np.testing.assert_allclose(blocked.layers[layer], whole.layers[layer], rtol=1e-10, equal_nan=True)
     np.testing.assert_allclose(blocked.var["cluster_variance"], whole.var["cluster_variance"], rtol=1e-10)
     if design == "covariates":
-        monkeypatch.setattr(cxm_de_nb_offset, "_resolve_memory_limit_bytes", lambda *args, **kw: 2e4)
+        monkeypatch.setattr(cxm__core_budget, "_resolve_memory_limit_bytes", lambda *args, **kw: 2e4)
         with pytest.raises(MemoryError, match="coefficient information"):
             _run(tmp_path / "s.h5ad", tmp_path / "refused.h5ad", n_jobs=1, **kwargs, **NO_FILTERS)
