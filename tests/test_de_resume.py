@@ -332,6 +332,22 @@ def test_a_checkpoint_follows_the_work_files_sync(screen, tmp_path, monkeypatch)
     assert events and events == ["sync", "checkpoint"] * (len(events) // 2)
 
 
+@pytest.mark.parametrize("method", ["t_test", "wilcoxon"])
+def test_a_result_larger_than_the_free_space_fails_before_the_run(screen, tmp_path, monkeypatch, method):
+    """The result's datasets are created at their final size, so a run whose
+    result cannot fit raises ENOSPC before its first pass, leaving nothing."""
+    import errno
+
+    from crispyx._core import checkpoint
+
+    monkeypatch.setattr(checkpoint, "_free_bytes_at", lambda path: 1_000.0)
+    out = tmp_path / "result.h5ad"
+    with pytest.raises(OSError, match="the result needs .* on disk and 1.0 KB is free") as caught:
+        _run(method, screen, out, resume=True)
+    assert caught.value.errno == errno.ENOSPC
+    assert not out.exists() and not _resume_dir(out).exists()
+
+
 def test_t_test_checkpoints_once_a_batch_crosses_the_interval(screen, tmp_path, monkeypatch):
     # Batches of 4 never land on a multiple of 3 before the last one.
     saved: list[int] = []
