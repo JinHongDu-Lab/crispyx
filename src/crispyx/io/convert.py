@@ -216,7 +216,7 @@ def _slow_axis_cost_message(path: Path, *, fmt: str, axis: int, chunk_size: int)
         f"X is stored as {fmt.upper()} but is streamed by {access} chunks, so each "
         f"of the {n_chunks} chunks re-reads the whole matrix "
         f"({format_bytes(nbytes)} of data+indices, "
-        f"~{format_bytes(nbytes * n_chunks)} in total) and holds it in memory. "
+        f"~{format_bytes(nbytes * n_chunks)} in total). "
         f"Pass format_mismatch_policy='convert' to stream from a temporary "
         f"{target.upper()} copy instead, or run cx.pp.convert_to_{target}(path) "
         "once if several steps will reuse the file."
@@ -239,10 +239,10 @@ def stream_on_fast_axis(
     """Yield the path to stream ``axis`` chunks of ``X`` from.
 
     A CSR matrix streamed by columns (``axis=1``), or a CSC one streamed by
-    rows (``axis=0``), makes anndata read the *whole* ``data``/``indices``
-    arrays for every chunk -- one full read of the file per chunk instead of
-    one in total, plus the matrix's full size in transient memory. ``policy``
-    (the public ``format_mismatch_policy``) decides what to do about that:
+    rows (``axis=0``), is read whole for every chunk (a block at a time,
+    :func:`~crispyx.io.stream.iter_matrix_chunks`) -- one full read of the
+    file per chunk instead of one in total. ``policy`` (the public
+    ``format_mismatch_policy``) decides what to do about that:
 
     * ``"auto"``: measure what the re-reads would actually cost on this
       filesystem and convert only when that is worth an extra read and write

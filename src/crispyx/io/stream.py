@@ -24,6 +24,7 @@ from .._core.budget import (
     estimate_sparse_output_bytes,
 )
 from .backed import _rows_as_slice, read_backed
+from .codec import read_rows, supports_parallel_read
 from .h5 import _element_format, load_var
 
 logger = logging.getLogger(__name__)
@@ -192,6 +193,12 @@ def iter_matrix_chunks(
     caller works on the current one -- worth it when that work releases the
     GIL (a numba kernel), so reading and computing overlap.
 
+    A backed sparse matrix streamed across its slow axis (columns of a CSR
+    matrix, rows of a CSC one) is read whole for each chunk, as it must be,
+    but a block at a time (:class:`_SlowAxisGather`): the stream holds its
+    chunk and :data:`_SLOW_AXIS_BLOCK_BYTES`, not the whole matrix that
+    anndata's slicing reads into memory for every chunk.
+
     A backed file's pages are evicted from the page cache every GB read
     (:class:`~crispyx._core.budget._EvictEvery`), so a pass over a file larger
     than the job's memory does not fill its cgroup with cache. The memory
@@ -211,22 +218,26 @@ def iter_matrix_chunks(
         _warn_slow_axis(fmt, axis)
     n_obs, n_vars = matrix.shape
     length = n_obs if axis == 0 else n_vars
-    read_block = _decoded_block_reader(matrix, fmt, axis, n_obs, n_vars)
     # The file the matrix's bytes are in -- through an external link, the
     # source of a standardized file -- not the file the AnnData was opened as.
     node = getattr(matrix, "group", matrix)
     source = getattr(getattr(node, "file", None), "filename", None)
     evict = _EvictEvery(source) if source is not None else None
+    read_block = _decoded_block_reader(matrix, fmt, axis, n_obs, n_vars)
+    # Counts what it reads itself: the whole matrix, for each chunk.
+    gather_block = None if read_block is not None else _slow_axis_block_reader(matrix, fmt, axis, evict)
 
     def read(start: int) -> tuple[slice, np.ndarray | sp.spmatrix]:
         end = min(start + chunk_size, length)
         if read_block is not None:
             block = read_block(start, end)
+        elif gather_block is not None:
+            block = gather_block(start, end)
         elif axis == 0:
             block = matrix[start:end]
         else:
             block = matrix[:, start:end]
-        if evict is not None:
+        if evict is not None and gather_block is None:
             evict(block.data.nbytes + block.indices.nbytes if sp.issparse(block) else np.asarray(block).nbytes)
         if convert_to_dense:
             block = _to_dense(block)
@@ -289,8 +300,6 @@ def _decoded_block_reader(matrix, fmt: str | None, axis: int, n_obs: int, n_vars
     thread. A dense matrix gets a reader only when it is compressed; every
     other access pattern keeps the plain slicing path.
     """
-    from .codec import read_rows, supports_parallel_read
-
     if isinstance(matrix, h5py.Dataset):
         if axis != 0 or matrix.ndim != 2 or not supports_parallel_read(matrix):
             return None
@@ -301,10 +310,6 @@ def _decoded_block_reader(matrix, fmt: str | None, axis: int, n_obs: int, n_vars
     if not fast or not isinstance(group, h5py.Group):
         return None
     data_ds, indices_ds = group["data"], group["indices"]
-
-    def read(ds, lo, hi):
-        return read_rows(ds, lo, hi) if supports_parallel_read(ds) else ds[lo:hi]
-
     indptr = group["indptr"][:]
     # Build blocks with the same class anndata's own slicing returns.
     probe = matrix[0:1] if axis == 0 else matrix[:, 0:1]
@@ -314,9 +319,133 @@ def _decoded_block_reader(matrix, fmt: str | None, axis: int, n_obs: int, n_vars
         lo, hi = int(indptr[start]), int(indptr[end])
         shape = (end - start, n_vars) if axis == 0 else (n_obs, end - start)
         return cls(
-            (read(data_ds, lo, hi), read(indices_ds, lo, hi), indptr[start : end + 1] - lo),
+            (_read_range(data_ds, lo, hi), _read_range(indices_ds, lo, hi), indptr[start : end + 1] - lo),
             shape=shape,
         )
+
+    return read_block
+
+
+def _read_range(ds: h5py.Dataset, lo: int, hi: int) -> np.ndarray:
+    """``ds[lo:hi]``, its compressed chunks inflated on threads when the
+    codec can (:func:`~crispyx.io.codec.read_rows`)."""
+    return read_rows(ds, lo, hi) if supports_parallel_read(ds) else ds[lo:hi]
+
+
+#: Bytes of a sparse matrix's ``data`` and ``indices`` read at a time when
+#: its entries are gathered across its slow axis (:class:`_SlowAxisGather`):
+#: what such a read holds beyond its result.
+_SLOW_AXIS_BLOCK_BYTES = 64 << 20
+
+
+@njit(cache=True, nogil=True)
+def _count_kept(indptr, indices, position, counts) -> int:
+    """Into ``counts``, each major vector's entries (``indptr`` local to a
+    block) whose minor index ``i`` has ``position[i] >= 0``; their total."""
+    total = 0
+    for m in range(indptr.shape[0] - 1):
+        kept = 0
+        for j in range(indptr[m], indptr[m + 1]):
+            if position[indices[j]] >= 0:
+                kept += 1
+        counts[m] = kept
+        total += kept
+    return total
+
+
+@njit(cache=True, nogil=True)
+def _copy_kept(indptr, indices, data, position, out_minor, out_data) -> None:
+    """The entries :func:`_count_kept` counts, in order, each at minor index
+    ``position[i]``."""
+    k = 0
+    for m in range(indptr.shape[0] - 1):
+        for j in range(indptr[m], indptr[m + 1]):
+            new = position[indices[j]]
+            if new >= 0:
+                out_minor[k] = new
+                out_data[k] = data[j]
+                k += 1
+
+
+class _SlowAxisGather:
+    """Entries of a backed sparse matrix at chosen minor indices -- columns
+    of a CSR matrix, rows of a CSC one -- read along its major axis
+    :data:`_SLOW_AXIS_BLOCK_BYTES` of ``data`` and ``indices`` at a time.
+
+    Any read across the slow axis has to read the whole matrix. anndata's
+    slicing reads all of it into memory at once, for every read; this holds
+    one block and the result, and returns what that slicing returns: the
+    same sparse class, the entries in the same order. ``evict`` is told the
+    bytes of each block read (:class:`~crispyx._core.budget._EvictEvery`).
+    The kernels are single-threaded (a gather may run on a read-ahead thread
+    beside the caller's own numba kernels) and release the GIL.
+    """
+
+    def __init__(self, matrix, evict: Callable[[int], None] | None = None) -> None:
+        group = matrix.group
+        self.fmt = _detect_backed_sparse_format(matrix)
+        self.n_major, self.n_minor = matrix.shape if self.fmt == "csr" else matrix.shape[::-1]
+        self.data, self.indices = group["data"], group["indices"]
+        self.indptr = group["indptr"][:]
+        self.bands = _contiguous_bands(
+            np.diff(self.indptr), per_item_bytes=self.data.dtype.itemsize + self.indices.dtype.itemsize,
+            budget_bytes=_SLOW_AXIS_BLOCK_BYTES,
+        )
+        self.evict = evict
+        # The class anndata's own slicing returns (a scipy matrix or array).
+        self.cls = type(matrix[0:1] if self.fmt == "csr" else matrix[:, 0:1])
+
+    def position(self, kept: np.ndarray | slice) -> tuple[np.ndarray, int]:
+        """The ``position`` array that keeps minor indices ``kept`` (a slice,
+        or ascending indices) at ``0, 1, ...``, and their number."""
+        dtype = np.int32 if self.n_minor <= np.iinfo(np.int32).max else np.int64
+        position = np.full(self.n_minor, -1, dtype=dtype)
+        n_kept = position[kept].size
+        position[kept] = np.arange(n_kept, dtype=dtype)
+        return position, n_kept
+
+    def __call__(self, position: np.ndarray, n_kept: int):
+        """The entries whose minor index ``i`` has ``position[i] >= 0``, at
+        minor index ``position[i]``: rows x ``n_kept`` columns of a CSR
+        matrix, ``n_kept`` rows x columns of a CSC one."""
+        counts = np.empty(self.n_major, dtype=np.int64)
+        minors, values = [], []
+        for b0, b1 in (self.bands if n_kept else ()):
+            lo, hi = int(self.indptr[b0]), int(self.indptr[b1])
+            indices, data = _read_range(self.indices, lo, hi), _read_range(self.data, lo, hi)
+            if self.evict is not None:
+                self.evict(indices.nbytes + data.nbytes)
+            local = self.indptr[b0 : b1 + 1] - lo
+            n = _count_kept(local, indices, position, counts[b0:b1])
+            minor, value = np.empty(n, dtype=position.dtype), np.empty(n, dtype=data.dtype)
+            _copy_kept(local, indices, data, position, minor, value)
+            minors.append(minor)
+            values.append(value)
+            del indices, data
+        if not n_kept:
+            counts[:] = 0
+        nnz = int(counts.sum())
+        index = np.int32 if max(nnz, n_kept) <= np.iinfo(np.int32).max else np.int64
+        indptr = np.zeros(self.n_major + 1, dtype=index)
+        np.cumsum(counts, out=indptr[1:])
+        minor = np.concatenate(minors).astype(index, copy=False) if minors else np.empty(0, dtype=index)
+        value = np.concatenate(values) if values else np.empty(0, dtype=self.data.dtype)
+        shape = (self.n_major, n_kept) if self.fmt == "csr" else (n_kept, self.n_major)
+        return self.cls((value, minor, indptr), shape=shape)
+
+
+def _slow_axis_block_reader(matrix, fmt: str | None, axis: int, evict: Callable[[int], None] | None):
+    """``read_block(start, end)`` for a backed sparse matrix streamed across
+    its slow axis -- what ``matrix[:, start:end]`` of a CSR matrix or
+    ``matrix[start:end]`` of a CSC one returns, gathered by
+    :class:`_SlowAxisGather` -- else ``None``."""
+    slow = (fmt == "csr" and axis == 1) or (fmt == "csc" and axis == 0)
+    if not slow or not isinstance(getattr(matrix, "group", None), h5py.Group):
+        return None
+    gather = _SlowAxisGather(matrix, evict)
+
+    def read_block(start: int, end: int):
+        return gather(*gather.position(slice(start, end)))
 
     return read_block
 

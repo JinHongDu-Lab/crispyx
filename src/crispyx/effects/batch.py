@@ -476,8 +476,8 @@ def batch_process(
         of gene chunks when omitted.
     format_mismatch_policy
         How to handle a source stored as CSR, whose gene-(column-)streaming
-        here re-reads the *whole* matrix once per gene chunk and holds it in
-        memory -- typically ~100x more I/O than CSC:
+        here re-reads the *whole* matrix once per gene chunk (a block of cells
+        at a time) -- typically ~100x more I/O than CSC:
 
         * ``"auto"`` (default): measure the source's read throughput and
           convert only when the re-reads would actually cost more than one

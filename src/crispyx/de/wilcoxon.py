@@ -40,7 +40,13 @@ from ..io.backed import (
     resolve_control_label,
 )
 from ..io.convert import scratch_copy_bytes, stream_on_fast_axis, validate_format_mismatch_policy
-from ..io.stream import calculate_wilcoxon_chunk_size, iter_matrix_chunks, wilcoxon_gene_bytes
+from ..io.stream import (
+    _SLOW_AXIS_BLOCK_BYTES,
+    _detect_backed_sparse_format,
+    calculate_wilcoxon_chunk_size,
+    iter_matrix_chunks,
+    wilcoxon_gene_bytes,
+)
 from .driver import (
     _check_rest_labels,
     _checkpoint_fingerprint,
@@ -800,7 +806,8 @@ def wilcoxon_test(
     format_mismatch_policy
         How to handle a source stored as CSR. The test streams the matrix by
         gene (column) chunks, which on CSR re-reads the *whole* matrix once per
-        chunk and holds it in memory -- typically ~100x more I/O than CSC:
+        chunk (a block of cells at a time, so memory holds the chunk and one
+        block) -- typically ~100x more I/O than CSC:
 
         * ``"auto"`` (default): measure the source's read throughput and
           convert only when the re-reads would actually cost more than one
@@ -944,7 +951,7 @@ def wilcoxon_test(
         if chunk_size is None:
             chunk_size = calculate_wilcoxon_chunk_size(
                 backed.n_obs, backed.n_vars, n_groups=len(candidates),
-                available_memory_gb=budget.total / 1e9,
+                available_memory_gb=budget.left / 1e9,
             )
             _messages.vprint(verbose, "wilcoxon_test", f"chunk_size={chunk_size} (auto)")
         chunk_genes = min(chunk_size, backed.n_vars)
@@ -952,6 +959,10 @@ def wilcoxon_test(
             chunk_genes * wilcoxon_gene_bytes(backed.n_obs, len(candidates)),
             f"a chunk of {chunk_genes} genes, its cells dense and every group's results",
         )
+        if _detect_backed_sparse_format(backed.X) == "csr" and format_mismatch_policy != "convert":
+            # Unless converted, each gene chunk of a CSR file is read from all
+            # of it, a block of cells at a time (iter_matrix_chunks).
+            budget.take(_SLOW_AXIS_BLOCK_BYTES, "a block of cells, to read the CSR file by gene")
         budget.report(verbose)
     finally:
         backed.file.close()

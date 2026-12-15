@@ -91,12 +91,12 @@ gene, making each chunk ``O(total_nnz)`` and the whole pass up to ~100x slower
 than the equivalent CSR streaming. Gene-(column-)streaming operations —
 :func:`crispyx.wilcoxon_test` and :func:`crispyx.tl.batch_process` — are
 naturally fast on CSC and just as slow on a **CSR** file, and CSR is what
-every crispyx writer produces. The mechanism there is worse than a scan:
-anndata serves a column slice of a backed CSR matrix by reading the *entire*
-``data``/``indices`` arrays into memory and filtering them, so every gene
-chunk re-reads the whole file and transiently needs the matrix's full size in
-RAM. For a multi-million-cell screen on a network filesystem that is tens of
-minutes per gene chunk, times ~40 chunks.
+every crispyx writer produces: every gene chunk re-reads the whole file. For a
+multi-million-cell screen on a network filesystem that is tens of minutes per
+gene chunk, times ~40 chunks. The memory stays bounded whatever the layout:
+such a read goes through the file a 64 MB block at a time and keeps only the
+chunk's entries, where anndata's own slicing reads all of ``data`` and
+``indices`` into memory for every chunk.
 
 crispyx mitigates this for you:
 
