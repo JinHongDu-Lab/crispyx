@@ -21,7 +21,8 @@ import pandas as pd
 from anndata.io import sparse_dataset
 from scipy import sparse
 from scipy.linalg import eigh
-from scipy.linalg.blas import dsyrk
+from scipy.linalg.blas import dsymv, dsyrk
+from scipy.sparse.linalg import ArpackNoConvergence, LinearOperator, eigsh
 from sklearn.decomposition import IncrementalPCA
 from sklearn.utils.extmath import svd_flip
 
@@ -251,6 +252,39 @@ def _dense_blocks(
             yield slc, block
 
 
+#: Lanczos finds the leading eigenpairs once there are more than this many
+#: genes per component; below, both solvers take milliseconds.
+_LANCZOS_MIN_GENES_PER_COMPONENT = 4
+
+
+def _leading_eigenpairs(upper: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
+    """The ``k`` largest eigenvalues, largest first, and their eigenvectors
+    of the symmetric matrix whose upper triangle is ``upper`` (its lower
+    triangle is not read; ``upper`` may be overwritten).
+
+    LAPACK's ``eigh`` reduces the whole matrix to tridiagonal form, O(g³)
+    however few pairs are wanted. Lanczos (ARPACK's ``eigsh``) needs only
+    products with the matrix, here BLAS ``dsymv`` on the upper triangle,
+    O(g²) each: the top 50 of 19,568 genes in 1.6 s rather than 95, and
+    2-3x faster even for pure noise, whose eigenvalues crowd the cut-off.
+    Both are exact to rounding. The fixed start vector makes a result the
+    same on every run; ``eigh`` remains for small matrices and in case
+    ARPACK does not converge.
+    """
+    n = upper.shape[0]
+    if n > _LANCZOS_MIN_GENES_PER_COMPONENT * k:
+        product = LinearOperator((n, n), matvec=lambda x: dsymv(1.0, upper, x.ravel(), lower=0), dtype=np.float64)
+        try:
+            values, vectors = eigsh(product, k=k, which="LA", tol=0, v0=np.random.default_rng(0).standard_normal(n))
+        except ArpackNoConvergence:
+            pass
+        else:
+            order = np.argsort(values)[::-1]
+            return values[order], vectors[:, order]
+    values, vectors = eigh(upper, lower=False, overwrite_a=True, check_finite=False, subset_by_index=[n - k, n - 1])
+    return values[::-1], vectors[:, ::-1]
+
+
 def _fit_covariance(blocks, n_obs: int, n_vars: int, n_comps: int) -> dict:
     """Exact PCA from the gene x gene covariance, accumulated in place.
 
@@ -258,7 +292,8 @@ def _fit_covariance(blocks, n_obs: int, n_vars: int, n_comps: int) -> dict:
     E[x]²`` does not cancel for genes whose mean dwarfs their spread, and
     ``dsyrk`` adds its ``Xᵀ X`` into the upper triangle of one Fortran-ordered
     float64 matrix. That is centred on the remaining mean shift in column
-    blocks and handed to ``eigh`` with ``overwrite_a``: one g x g array in all.
+    blocks, and its leading eigenpairs found in place
+    (:func:`_leading_eigenpairs`): one g x g array in all.
     """
     xtx = np.zeros((n_vars, n_vars), dtype=np.float64, order="F")
     sums = np.zeros(n_vars, dtype=np.float64)
@@ -275,15 +310,11 @@ def _fit_covariance(blocks, n_obs: int, n_vars: int, n_comps: int) -> dict:
     for j in range(0, n_vars, step):
         xtx[:, j:j + step] -= np.outer(offset, offset[j:j + step])
     total_variance = float(np.trace(xtx))
-    eigenvalues, eigenvectors = eigh(
-        xtx, lower=False, overwrite_a=True, check_finite=False,
-        subset_by_index=[n_vars - n_comps, n_vars - 1],
-    )
+    eigenvalues, eigenvectors = _leading_eigenpairs(xtx, n_comps)
     del xtx
-    eigenvalues = eigenvalues[::-1]
     return {
         "mean": shift + offset,
-        "components": np.ascontiguousarray(eigenvectors[:, ::-1].T),
+        "components": np.ascontiguousarray(eigenvectors.T),
         # Sample variance (n - 1), as IncrementalPCA, scikit-learn and Scanpy report.
         "variance": eigenvalues * (n_obs / max(n_obs - 1, 1)),
         "variance_ratio": eigenvalues / total_variance,

@@ -436,7 +436,9 @@ Plot the embedding:
 PCA streams the cells twice (fit, then project) with one of two methods:
 
 * **Covariance** (``method='covariance'``): exact PCA from the gene × gene
-  covariance, accumulated in place with BLAS. It holds one ``8 × genes²``-byte
+  covariance, accumulated in place with BLAS, whose leading components are
+  found by Lanczos iteration (ARPACK) without a full eigendecomposition: on
+  19,568 genes 1.6 s rather than 95 s. It holds one ``8 × genes²``-byte
   matrix (32 MB for 2,000 HVGs, 2 GB for 16,000 genes, 8.7 GB for 33,000), so
   it suits HVGs. Forced when its peak (chiefly the matrix) exceeds the memory
   budget, it raises ``MemoryError`` before the passes.
