@@ -173,7 +173,10 @@ def test_a_memory_limit_too_small_for_a_block_is_an_error(tumour, tmp_path, monk
 
 def test_the_file_is_checked_before_the_passes_and_scratch_is_removed(tumour, tmp_path, monkeypatch):
     """A file open elsewhere is an error before any pass; the profiles kept
-    for the threshold go to the scratch root and are removed after the run."""
+    for the threshold go to the temporary directory and are removed after the run."""
+    import tempfile
+    from contextlib import contextmanager
+
     import h5py
 
     from crispyx.singlecell import cnv
@@ -186,12 +189,19 @@ def test_the_file_is_checked_before_the_passes_and_scratch_is_removed(tumour, tm
     monkeypatch.undo()
     scratch = tmp_path / "scratch"
     scratch.mkdir()
-    monkeypatch.setattr(cnv, "_scratch_root", lambda size, fallback: scratch)
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     created = []
-    real = cnv.tempfile.mkstemp
-    monkeypatch.setattr(cnv.tempfile, "mkstemp", lambda **kw: created.append(real(**kw)) or created[-1])
+    real = cnv.scratch
+
+    @contextmanager
+    def recording(*args, **kwargs):
+        with real(*args, **kwargs) as made:
+            created.append(made)
+            yield made
+
+    monkeypatch.setattr(cnv, "scratch", recording)
     cx.tl.infercnv(path, verbose=False)
-    assert len(created) == 1 and Path(created[0][1]).parent == scratch and not list(scratch.iterdir())
+    assert len(created) == 1 and created[0].parent == scratch and not list(scratch.iterdir())
     assert not list(tmp_path.glob(".*partial"))
 
 

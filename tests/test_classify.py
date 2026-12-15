@@ -122,7 +122,7 @@ def test_objective_gradient_matches_finite_differences(multinomial):
     X = adata.X.tocsr()
     sd = np.asarray(X.toarray().std(axis=0)) + 0.5
     mean = np.asarray(X.mean(axis=0)).ravel()
-    rows = cxm_de_logistic._Rows(X.indptr.astype(np.int64), False, None)
+    rows = cxm_de_logistic._Rows(X.indptr.astype(np.int64), None)
     rows.data[:], rows.indices[:] = X.data, X.indices
     y = adata.obs["cell_type"].cat.codes.to_numpy().astype(np.int64)
     evaluate = cxm_de_logistic._objective(rows, y, np.linspace(0.5, 1.5, 200), mean, sd, 1.0, multinomial, 2)

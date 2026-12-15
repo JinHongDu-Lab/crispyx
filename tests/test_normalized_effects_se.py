@@ -165,13 +165,13 @@ def test_accumulators_in_memory_or_on_disk_give_the_same_result(tmp_path, monkey
     import crispyx.effects.pseudobulk as pseudobulk
 
     placements = []
-    original = pseudobulk._pair_accumulator
+    original = pseudobulk._accumulator
 
     def recording(*args, on_disk, **kwargs):
         placements.append(on_disk)
         return original(*args, on_disk=on_disk, **kwargs)
 
-    monkeypatch.setattr(pseudobulk, "_pair_accumulator", recording)
+    monkeypatch.setattr(pseudobulk, "_accumulator", recording)
     path, _, _ = _screen(tmp_path, SIZES)
     (tmp_path / "ram").mkdir()
     (tmp_path / "disk").mkdir()

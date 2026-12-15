@@ -123,6 +123,33 @@ def test_memory_limit_with_batch_correction(tmp_path):
     np.testing.assert_allclose(ref.X, limited.X, rtol=1e-10, atol=1e-12)
 
 
+def test_aggregate_profiles_in_memory_or_on_disk_give_the_same_result(tmp_path, monkeypatch):
+    """``pb.aggregate`` holds its profiles in memory when they fit in half the
+    budget, else in a scratch file that is removed after the call; the two
+    give the same profiles."""
+    import tempfile
+
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    placements = []
+    original = pb_mod._accumulator
+
+    def recording(*args, on_disk, **kwargs):
+        placements.append(on_disk)
+        return original(*args, on_disk=on_disk, **kwargs)
+
+    monkeypatch.setattr(pb_mod, "_accumulator", recording)
+    path = _write(tmp_path)
+    common = dict(groupby="perturbation", method="mean_log1p", gene_name_column="gene_symbols", chunk_size=7)
+    in_memory = cx.aggregate_pseudobulk(path, output_path=tmp_path / "ram.h5ad", **common).to_memory()
+    on_disk = cx.aggregate_pseudobulk(path, output_path=tmp_path / "disk.h5ad", memory_limit_gb=1e-9,
+                                      **common).to_memory()
+    assert placements == [False, True]
+    np.testing.assert_array_equal(np.asarray(in_memory.X), np.asarray(on_disk.X))
+    assert not list(scratch.iterdir())
+
+
 def test_warns_when_disk_space_low_for_batch_corrected_accumulator(tmp_path, monkeypatch):
     """The batch-corrected accumulator, spilled to disk when it does not fit
     the memory budget, warns on a near-full disk but still completes."""
@@ -148,7 +175,7 @@ def test_warns_when_disk_space_low_for_batch_corrected_accumulator(tmp_path, mon
         shutil, "disk_usage",
         lambda p: types.SimpleNamespace(total=1000, used=999, free=1),
     )
-    with pytest.warns(UserWarning, match="pb batch-corrected accumulator"):
+    with pytest.warns(UserWarning, match="pb.normalized_effects accumulator"):
         result = compute_normalized_effects(
             path, perturbation_column="perturbation", control_label="ctrl",
             batch_column="batch", output_path=tmp_path / "out.h5ad", memory_limit_gb=1e-9,
