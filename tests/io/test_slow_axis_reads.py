@@ -4,6 +4,7 @@ file, rows of a CSC one -- in bounded memory (``crispyx.io.stream``)."""
 from __future__ import annotations
 
 import tracemalloc
+from pathlib import Path
 
 import anndata as ad
 import numpy as np
@@ -303,26 +304,68 @@ def test_a_heatmap_of_some_cells_reads_only_theirs(tmp_path, slicing_across_the_
 # ---------------------------------------------------------------------------
 
 
+def test_rows_of_a_csc_file_are_reported_for_eviction(tmp_path, monkeypatch):
+    """Every byte of the pass is reported for page-cache eviction, as a
+    stream's are, so a pass per group does not fill a job's page cache."""
+    reported = []
+
+    class Recorder:
+        def __init__(self, *paths, nbytes=0):
+            self.names = [Path(p).name for p in paths]
+
+        def __call__(self, moved):
+            reported.extend((name, moved) for name in self.names)
+
+    monkeypatch.setattr(stream, "_EvictEvery", Recorder)
+    monkeypatch.setattr(stream, "_SLOW_AXIS_BLOCK_BYTES", 512)
+    X = _counts()
+    path = _write(tmp_path / "x.h5ad", X, fmt="csc", compressed=False)
+    backed = read_backed(path)
+    try:
+        stream.read_matrix_rows(backed.X, np.arange(0, X.shape[0], 3))
+    finally:
+        backed.file.close()
+    assert len(reported) > 1 and {name for name, _ in reported} == {"x.h5ad"}
+    assert sum(moved for _, moved in reported) == X.nnz * (4 + 4)  # float32 values, int32 indices
+
+
+@pytest.mark.parametrize("arrays", [False, True], ids=["matrix", "array"])
 @pytest.mark.parametrize("compressed", [False, True], ids=["plain", "gzip"])
 @pytest.mark.parametrize("fmt", ["csr", "csc"])
-def test_a_matrix_read_in_the_other_layout_is_scipys_conversion(tmp_path, monkeypatch, fmt, compressed):
+def test_a_matrix_read_in_the_other_layout_is_scipys_conversion(tmp_path, monkeypatch, fmt, compressed, arrays):
     """Through blocks small enough that each pass spans many, with stored
-    zeros kept, and exactly the bytes other_layout_bytes gives."""
+    zeros kept, and exactly the bytes other_layout_bytes gives; a scipy
+    array when anndata reads arrays, else a matrix."""
     monkeypatch.setattr(stream, "_SLOW_AXIS_BLOCK_BYTES", 512)
     X = _counts()
     X.data[::7] = 0  # stored zeros
     path = _write(tmp_path / "x.h5ad", X, fmt=fmt, compressed=compressed)
-    backed = read_backed(path)
-    try:
-        got = stream.read_in_other_layout(backed.X)
-        expected = (X.tocsc() if fmt == "csr" else sp.csc_matrix(X).tocsr())
-        assert type(got) is (sp.csc_matrix if fmt == "csr" else sp.csr_matrix)
-    finally:
-        backed.file.close()
+    with ad.settings.override(use_sparse_array_on_read=arrays):
+        backed = read_backed(path)
+        try:
+            got = stream.read_in_other_layout(backed.X)
+        finally:
+            backed.file.close()
+    expected = (X.tocsc() if fmt == "csr" else sp.csc_matrix(X).tocsr())
+    other = "csc" if fmt == "csr" else "csr"
+    assert type(got) is getattr(sp, f"{other}_{'array' if arrays else 'matrix'}")
     assert got.has_canonical_format and got.dtype == X.dtype and got.nnz == X.nnz
     for attr in ("data", "indices", "indptr"):
         assert np.array_equal(getattr(got, attr), getattr(expected, attr)), attr
     assert stream.other_layout_bytes(path) == got.data.nbytes + got.indices.nbytes + got.indptr.nbytes
+
+
+def test_reading_in_the_other_layout_needs_no_scipy_sparray(tmp_path, monkeypatch):
+    """``scipy.sparse.sparray`` is public from SciPy 1.11, and crispyx takes 1.10."""
+    monkeypatch.delattr(sp, "sparray")
+    X = _counts()
+    path = _write(tmp_path / "x.h5ad", X, fmt="csr", compressed=False)
+    backed = read_backed(path)
+    try:
+        got = stream.read_in_other_layout(backed.X)
+    finally:
+        backed.file.close()
+    assert type(got) is sp.csc_matrix and np.array_equal(got.toarray(), X.toarray())
 
 
 def test_a_matrix_read_in_the_other_layout_holds_the_copy_and_a_block(tmp_path, monkeypatch):
