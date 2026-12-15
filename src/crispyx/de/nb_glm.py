@@ -600,26 +600,19 @@ def nb_glm_test(
         profiler.start("total")
         profiler.start("fit")  # Start fit timing (excludes shrinkage which is separate)
 
-    # Check if dataset needs sorting for efficient I/O
-    # Large datasets with many perturbations benefit from having cells sorted
-    # by perturbation label, enabling contiguous reads instead of random access
     path = resolve_data_path(data)
-
-    # Early-exit: if output already exists and force=False, reload without rerunning.
-    # Use the original (pre-sort) path for output_path resolution so the location
-    # is predictable for the caller regardless of internal sorting.
-    _candidate_output_path = resolve_output_path(
+    # Named and identified by the caller's file: a sorted copy made below is
+    # an implementation detail of this run.
+    output_path = resolve_output_path(
         path, suffix="nb_glm", data_name=data_name,
         output_path=output_path,
     )
-    # Identified by the caller's file: a sorted copy made below is an
-    # implementation detail of this run.
     fingerprint = _de_fingerprint(
         path, call_args, method="nb_glm",
         perturbation_column=perturbation_column, control_label=control_label,
     )
     if (r := _try_load_existing_de_result(
-        _candidate_output_path, force=force, verbose=verbose,
+        output_path, force=force, verbose=verbose,
         fingerprint=fingerprint,
     )):
         return r
@@ -897,14 +890,6 @@ def nb_glm_test(
         return failed + results
 
     n_groups = len(candidates)
-    
-    # Determine output path first (needed for checkpoint)
-    output_path = resolve_output_path(
-        path,
-        suffix="nb_glm",
-        data_name=data_name,
-        output_path=output_path,
-    )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     checkpoint_path = output_path.with_suffix(".progress.json")
     
