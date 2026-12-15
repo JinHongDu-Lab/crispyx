@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import types
 import warnings
 
 import anndata as ad
@@ -328,6 +329,28 @@ def test_disk_estimate_bounds_the_output_and_counts_a_conversion(tmp_path, polic
         assert str(estimate["scratch"].path) == str(out.parent)
     else:
         assert "scratch" not in estimate
+
+
+def test_disk_estimate_opens_one_file_at_a_time(tmp_path, monkeypatch):
+    """As the call reads its files, so that a few hundred of them stay within
+    the open-file limit (256 by default on macOS)."""
+    paths, _, _ = _pilot(tmp_path)
+    open_now, most = [0], [0]
+
+    class Counting(h5py.File):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            open_now[0] += 1
+            most[0] = max(most[0], open_now[0])
+
+        def close(self):
+            if self.id.valid:
+                open_now[0] -= 1
+            super().close()
+
+    monkeypatch.setattr(cxm_io_subset, "h5py", types.SimpleNamespace(File=Counting, Group=h5py.Group, Dataset=h5py.Dataset))
+    cx.estimate_disk_usage("concat_h5ad", paths, output_path=tmp_path / "x.h5ad")
+    assert most[0] == 1 and open_now[0] == 0
 
 
 def test_no_file_is_opened_as_a_backed_anndata(tmp_path, monkeypatch):
