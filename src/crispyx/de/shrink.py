@@ -600,8 +600,8 @@ def shrink_lfc_arrays(
     ----------
     lfc, se
         Natural-log fold changes and their standard errors, arrays of one
-        shape (``nb_glm_test`` with ``lfc_base="ln"``, or the ``*_ln``
-        layers of a log2 result). An entry with a non-finite value in
+        shape (``nb_glm_test`` with ``lfc_base="ln"``, or a log2 result's
+        ``X`` and ``standard_error`` times ln 2). An entry with a non-finite value in
         either is NaN in the result; ``se == 0`` is returned unshrunk.
     prior_scale
         The Cauchy prior's scale; None estimates it from the data.
