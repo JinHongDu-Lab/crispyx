@@ -131,6 +131,37 @@ def test_covariance_pca_is_exact_for_genes_with_large_means():
     _assert_same_up_to_sign(fit["components"].T, ref.components_.T, atol=1e-7)
 
 
+def test_lanczos_finds_the_eigenpairs_eigh_does(monkeypatch):
+    """The covariance fit's leading eigenpairs by Lanczos, from the upper
+    triangle alone, equal LAPACK's eigh to rounding; a small matrix, or a
+    Lanczos run that does not converge, goes to eigh."""
+    from scipy.linalg import eigh
+    from scipy.sparse.linalg import ArpackNoConvergence
+
+    from crispyx.preprocessing import embedding
+
+    X = np.random.default_rng(0).standard_normal((300, 120)) * np.linspace(3, 0.5, 120)
+    covariance = X.T @ X / 300
+    expected_values, expected_vectors = eigh(covariance, subset_by_index=[110, 119])
+    upper = np.asfortranarray(np.triu(covariance))  # dsyrk leaves the lower triangle zero
+    values, vectors = embedding._leading_eigenpairs(upper.copy(order="F"), 10)
+    np.testing.assert_allclose(values, expected_values[::-1], rtol=1e-12)
+    _assert_same_up_to_sign(vectors, expected_vectors[:, ::-1], atol=1e-10)
+
+    calls = []
+
+    def no_convergence(*args, **kwargs):
+        calls.append(kwargs["k"])
+        raise ArpackNoConvergence("no convergence", np.empty(0), np.empty((120, 0)))
+
+    monkeypatch.setattr(embedding, "eigsh", no_convergence)
+    values, vectors = embedding._leading_eigenpairs(upper.copy(order="F"), 10)
+    np.testing.assert_allclose(values, expected_values[::-1], rtol=1e-12)
+    _assert_same_up_to_sign(vectors, expected_vectors[:, ::-1], atol=1e-10)
+    embedding._leading_eigenpairs(np.asfortranarray(upper[:40, :40]), 10)  # 4 genes a component: eigh
+    assert calls == [10]
+
+
 def test_covariance_pca_does_not_depend_on_the_chunk():
     matrix = sparse.csr_matrix(_counts())
     a, b = (_fit_pca(matrix, "covariance", 10, chunk, None, show_progress=False) for chunk in (64, 400))
