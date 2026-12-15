@@ -211,6 +211,29 @@ def test_qc_summary_without_a_path_writes_beside_the_input(tmp_path):
     assert quality_control_summary(path, **kwargs).filtered is None
 
 
+@pytest.mark.parametrize("namespace", ["pp", "pb", "tl", "pl"])
+def test_namespace_entries_are_their_functions(namespace):
+    """Each cx.pp/pb/tl/pl entry is a function defined in its own module, so
+    its signature, defaults and docstring are written once: a method written
+    in the namespace would repeat them and could drift."""
+    for name, entry in vars(type(getattr(cx, namespace))).items():
+        if name.startswith("_"):
+            continue
+        assert isinstance(entry, staticmethod), f"cx.{namespace}.{name}"
+        assert entry.__func__.__module__ != "crispyx._namespaces" or name == "estimate_disk_usage", name
+
+
+def test_embeddings_take_a_path_and_release_it(tmp_path):
+    """pca, neighbors and umap open a path themselves and close it when the
+    call ends, so the next call can write to the file."""
+    path, _ = create_test_dataset(tmp_path)
+    cx.pp.pca(path, n_comps=3, show_progress=False)
+    cx.pp.neighbors(path, n_neighbors=3, show_progress=False)
+    cx.tl.umap(path)
+    with h5py.File(path, "r+") as f:
+        assert {"X_pca", "X_umap"} <= set(f["obsm"])
+
+
 def test_scanpy_style_namespaces_match_direct(tmp_path):
     path, _ = create_test_dataset(tmp_path)
     adata_ro = ad.read_h5ad(path, backed="r")
