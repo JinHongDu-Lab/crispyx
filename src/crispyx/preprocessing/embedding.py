@@ -39,6 +39,7 @@ from ..io.backed import (
 from ..io.files import _sweep_stale_scratch_copies, partial_name
 from ..io.h5 import (
     _close_wrappers_on,
+    _h5_index_length,
     _swap_dataframe,
     load_obs,
     load_var,
@@ -404,6 +405,26 @@ def _pca_uns(fit: dict, use_highly_variable: bool, method: str, chunk: int) -> d
 def _pca_scratch_path(path) -> Path:
     """Where the scores are written before they are copied into ``path``."""
     return partial_name(Path(path), "X_pca")
+
+
+def _estimate_shape_for_pca(
+    path: Path, *, n_comps: int = 50, use_highly_variable: bool = True, copy: bool = False, **_ignored,
+) -> dict[str, float]:
+    """What :func:`pca` adds to a file: its scores, cells x components in
+    float32 (gzip makes them smaller), written to a scratch file beside it
+    (``"scratch"``) and then copied in with the loadings, genes x components
+    in float32, and ``var['pca_mean']`` (``"output"``). Nothing with
+    ``copy``, which keeps them in memory."""
+    if copy:
+        return {}
+    var = load_var(path)
+    gene_indices = _pca_gene_indices(var, use_highly_variable)
+    with h5py.File(path, "r") as f:
+        n_obs = _h5_index_length(f["obs"])
+    n_genes = len(var)
+    k = min(n_comps, n_genes if gene_indices is None else gene_indices.size, n_obs)
+    scores = 4.0 * n_obs * k
+    return {"scratch": scores, "output": scores + n_genes * (4.0 * k + 8.0)}
 
 
 def _check_writable(path) -> None:

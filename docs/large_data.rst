@@ -595,13 +595,15 @@ the page cache. Pass ``chunk_size`` and ``memory_limit_gb`` here if you will
 pass them to the call: they set how many chunks it streams, which is what the
 convert-or-stream decision turns on.
 
-Every function that warns about disk space has an estimate. Where the size is
-known only once the call has read the data (the cells QC keeps, a subset,
-thinned or recovered counts, the genes ``copykat`` keeps), the estimate is an
-upper bound: the input's values. Two functions have none:
-``read_csv``/``read_text``, as a text table's non-zeros are known only once it
-is read (the call warns then), and ``concat_h5ad``, whose output is about the
-sum of its inputs.
+Every function that warns about disk space has an estimate, and so do
+``pca`` (its scores, written to a scratch file beside the input before they
+are copied in), ``read_mtx`` and ``read_10x_mtx`` (from the file's header: the
+entries spilled to scratch, then the matrix) and ``concat_h5ad``, which takes
+the list of its files. Where the size is known only once the call has read the
+data (the cells QC keeps, a subset, thinned or recovered counts, the genes
+``copykat`` keeps, the cells ``concat_h5ad`` finds shared), the estimate is an
+upper bound: the input's values. ``read_csv`` and ``read_text`` have none, as
+a text table's non-zeros are known only once it is read (the call warns then).
 
 Every scratch file goes to the temporary directory (``$TMPDIR``) when that is
 on disk and has room for it, else beside the output; a RAM-backed ``$TMPDIR``

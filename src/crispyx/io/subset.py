@@ -42,6 +42,7 @@ from .convert import (
     _replace_on_success,
     _source_chunks,
     _transpose_in_bands,
+    scratch_copy_bytes,
     stream_on_fast_axis,
 )
 from .files import _file_identity
@@ -277,7 +278,7 @@ def _resolve_axis_mask(mask, path: str | Path, axis: Literal["obs", "var"], *, n
                 raise ValueError(f"{name} has shape {values.shape}; the file has {n} {unit}.")
             selected = values
         elif values.ndim == 1 and values.dtype.kind in "OUS":
-            index = pd.Index(np.asarray(read_elem(group[_attr_str(group.attrs, "_index", "_index")])).astype(str))
+            index = _table_index(f, axis)
             names = pd.Index(values.astype(str))
             missing = names[~names.isin(index)]
             if len(missing):
@@ -884,10 +885,8 @@ def concat_h5ad(
 
     # ---- one pass over each X: the output's row sizes and the shared-cell check ----
     if chunk_size is None:
-        chunk_size = calculate_optimal_chunk_size(
-            # a band is read at the width of its source, which can exceed the output's
-            len(obs), max(len(genes), *(len(meta["var_names"]) for meta in metas)),
-            available_memory_gb=_resolve_memory_limit_bytes(memory_limit_gb, name) / 1e9,
+        chunk_size = _concat_chunk_size(
+            len(obs), len(genes), [len(meta["var_names"]) for meta in metas], memory_limit_gb,
         )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     # A CSC X is scanned as it is; for the write, each is streamed from a
@@ -903,6 +902,56 @@ def concat_h5ad(
         sources, x_rows_from, metas, keep, pairs, gene_indices, genes, obs, fingerprint,
         output_path=output_path, chunk_size=chunk_size, verbose=verbose, name=name,
     )
+
+
+def _table_index(f: h5py.File, axis: str) -> pd.Index:
+    """``obs_names`` or ``var_names`` (``axis``) of the open h5ad ``f``, as
+    text, read without the rest of the table."""
+    group = f[_table_name(f, axis)]
+    return pd.Index(np.asarray(read_elem(group[_attr_str(group.attrs, "_index", "_index")])).astype(str))
+
+
+def _concat_chunk_size(n_cells: int, n_genes: int, widths: Sequence[int], memory_limit_gb: float | None) -> int:
+    """Cells per streaming block of :func:`concat_h5ad`, for ``n_cells`` and
+    ``n_genes`` out of files ``widths`` genes wide: a band is read at the
+    width of its source, which can exceed the output's."""
+    return calculate_optimal_chunk_size(
+        n_cells, max(n_genes, *widths),
+        available_memory_gb=_resolve_memory_limit_bytes(memory_limit_gb, "pp.concat_h5ad") / 1e9,
+    )
+
+
+def _estimate_shape_for_concat_h5ad(
+    paths: Sequence[Path], *, join: str = "inner", chunk_size: int | None = None,
+    memory_limit_gb: float | None = None, format_mismatch_policy: str = "auto", **_ignored,
+) -> dict[str, float]:
+    """What :func:`concat_h5ad` writes: ``X`` and each layer every file has,
+    as CSR with int32 indices and its files' common value dtype, holding at
+    most their stored values (``"output"``; the shared cells and the genes
+    an inner join drops hold fewer); and the temporary CSR copy of a CSC
+    file it converts (``"scratch"``), the largest one as each is removed
+    before the next file is written."""
+    paths = [Path(path) for path in paths]
+    output = 0.0
+    with ExitStack() as stack:
+        files = [stack.enter_context(h5py.File(path, "r")) for path in paths]
+        var_names = [_table_index(f, "var") for f in files]
+        genes = functools.reduce(pd.Index.intersection if join == "inner" else pd.Index.union, var_names)
+        n_cells = len(functools.reduce(pd.Index.union, (_table_index(f, "obs") for f in files)))
+        layers = set.intersection(*(set(f["layers"]) if "layers" in f else set() for f in files))
+        for key in ("X", *(f"layers/{name}" for name in sorted(layers))):
+            elements = [f[key] for f in files]
+            output += estimate_sparse_output_bytes(
+                sum(int(e["data"].shape[0]) if isinstance(e, h5py.Group) else int(np.prod(e.shape)) for e in elements),
+                value_itemsize=np.result_type(*(e["data"].dtype if isinstance(e, h5py.Group) else e.dtype for e in elements)).itemsize,
+            )
+    if chunk_size is None:
+        chunk_size = _concat_chunk_size(n_cells, len(genes), [len(names) for names in var_names], memory_limit_gb)
+    copies = [
+        copy for path in paths
+        if (copy := scratch_copy_bytes(path, axis=0, policy=format_mismatch_policy, chunk_size=chunk_size)) is not None
+    ]
+    return {"output": output, **({"scratch": max(copies)} if copies else {})}
 
 
 def _concat_matrices(

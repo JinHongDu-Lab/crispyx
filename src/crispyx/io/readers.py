@@ -669,6 +669,63 @@ def _append_mtx_band(
         del block
 
 
+def _mtx_record_dtype(n_cells: int, n_genes: int, dtype: np.dtype) -> np.dtype:
+    """An entry as :func:`_read_mtx` spills it: its cell, gene and value,
+    the widest field first so that every field is aligned."""
+    cell_dtype, gene_dtype = (np.dtype(np.int32 if n <= np.iinfo(np.int32).max else np.int64) for n in (n_cells, n_genes))
+    fields = sorted([("cell", cell_dtype), ("gene", gene_dtype), ("value", dtype)], key=lambda field: -field[1].itemsize)
+    return np.dtype(fields, align=True)
+
+
+def _estimate_shape_for_mtx(path: Path, *, name: str, dtype, transpose: bool) -> dict[str, float]:
+    """What :func:`_read_mtx` writes for the coordinate file ``path``, from
+    its header: every entry spilled by band of cells (``"tempdir"``), then
+    the CSR output (``"output"``). The output holds at most the declared
+    entries: stored zeros, and features :func:`read_10x_mtx` drops, are not
+    written."""
+    with open(path, "rb") as raw, _text_stream(raw) as handle:
+        n_rows, n_cols, n_entries, _ = _mtx_header(handle, name, path)
+    n_cells, n_genes = (n_cols, n_rows) if transpose else (n_rows, n_cols)
+    dtype = np.dtype(dtype)
+    record = _mtx_record_dtype(n_cells, n_genes, dtype)
+    return {
+        "tempdir": float(n_entries * record.itemsize),
+        "output": estimate_sparse_output_bytes(
+            n_entries, value_itemsize=dtype.itemsize, index_itemsize=record.fields["gene"][0].itemsize,
+        ),
+    }
+
+
+def _estimate_shape_for_read_mtx(
+    path: Path, *, dtype: str = "float32", transpose: bool = False, **_ignored,
+) -> dict[str, float]:
+    """:func:`read_mtx`'s scratch and output (:func:`_estimate_shape_for_mtx`)."""
+    return _estimate_shape_for_mtx(path, name="read_mtx", dtype=dtype, transpose=transpose)
+
+
+def _estimate_shape_for_read_10x_mtx(path: Path, *, prefix: str | None = None, **_ignored) -> dict[str, float]:
+    """:func:`read_10x_mtx`'s scratch and output: its folder's matrix, genes
+    as rows, as float32 counts (:func:`_estimate_shape_for_mtx`)."""
+    matrix = _10x_mtx_files(path, prefix, "read_10x_mtx")[0]
+    return _estimate_shape_for_mtx(matrix, name="read_10x_mtx", dtype="float32", transpose=True)
+
+
+def _10x_mtx_files(folder: Path, prefix: str | None, name: str) -> tuple[Path, Path, Path]:
+    """The matrix, barcodes and features (or genes) files of a 10x-style
+    folder, each as it is or gzipped, their names led by ``prefix``."""
+
+    def find(*stems: str) -> Path:
+        for stem in stems:
+            for suffix in (".gz", ""):
+                candidate = folder / f"{prefix or ''}{stem}{suffix}"
+                if candidate.is_file():
+                    return candidate
+        wanted = " or ".join(f"{prefix or ''}{stem}" for stem in stems)
+        raise FileNotFoundError(f"{name}: no {wanted} (as it is or .gz) in {folder}")
+
+    return find("matrix.mtx"), find("barcodes.tsv"), find("features.tsv", "genes.tsv")
+
+
 def _read_mtx(
     name: str, path: Path, *, output_path, fingerprint: dict, dtype, transpose: bool,
     names: "Callable[[], tuple[pd.DataFrame, pd.DataFrame, np.ndarray | None]] | None",
@@ -712,14 +769,7 @@ def _read_mtx(
                     var = var[keep_genes]
                 n_genes = len(var)
 
-                cell_dtype, gene_dtype = (
-                    np.dtype(np.int32 if n <= np.iinfo(np.int32).max else np.int64) for n in (n_cells, n_genes)
-                )
-                # Widest field first, so every field is aligned.
-                record_dtype = np.dtype(sorted(
-                    [("cell", cell_dtype), ("gene", gene_dtype), ("value", dtype)],
-                    key=lambda field: -field[1].itemsize,
-                ), align=True)
+                record_dtype = _mtx_record_dtype(n_cells, n_genes, dtype)
                 # A band holds its records twice while its block is built
                 # (as read, then field by field). Cells go in contiguous
                 # bands of one width: with the non-zeros spread evenly, each
@@ -941,17 +991,7 @@ def read_10x_mtx(
     if var_names not in ("gene_symbols", "gene_ids"):
         raise ValueError(f"{name}: var_names must be 'gene_symbols' or 'gene_ids'; received {var_names!r}")
     folder = Path(path)
-
-    def find(*stems: str) -> Path:
-        for stem in stems:
-            for suffix in (".gz", ""):
-                candidate = folder / f"{prefix or ''}{stem}{suffix}"
-                if candidate.is_file():
-                    return candidate
-        wanted = " or ".join(f"{prefix or ''}{stem}" for stem in stems)
-        raise FileNotFoundError(f"{name}: no {wanted} (as it is or .gz) in {folder}")
-
-    matrix, barcode_file, feature_file = find("matrix.mtx"), find("barcodes.tsv"), find("features.tsv", "genes.tsv")
+    matrix, barcode_file, feature_file = _10x_mtx_files(folder, prefix, name)
     params = {"var_names": var_names, "make_unique": bool(make_unique), "gex_only": bool(gex_only)}
     fingerprint = run_fingerprint(
         matrix, params=params, inputs=[_file_identity(barcode_file), _file_identity(feature_file)],

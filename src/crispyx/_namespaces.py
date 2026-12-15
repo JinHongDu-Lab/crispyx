@@ -8,7 +8,7 @@ docstring are written once, where the function is.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 from . import plotting as _plotting
 from ._core.budget import DiskEstimate, assess_bytes
@@ -56,6 +56,10 @@ _RESOLVERS: dict[str, Callable[..., dict[str, float]]] = {
     "sort_by_perturbation": _subset._estimate_shape_for_sort_by_perturbation,
     "compress_h5ad": _convert._estimate_shape_for_compress_h5ad,
     "read_10x_h5": _readers._estimate_shape_for_read_10x_h5,
+    "read_mtx": _readers._estimate_shape_for_read_mtx,
+    "read_10x_mtx": _readers._estimate_shape_for_read_10x_mtx,
+    "concat_h5ad": _subset._estimate_shape_for_concat_h5ad,
+    "pca": _embedding._estimate_shape_for_pca,
     "infercnv": _cnv._estimate_shape_for_infercnv,
     "copykat": _cnv._estimate_shape_for_copykat,
 }
@@ -63,11 +67,13 @@ _RESOLVERS: dict[str, Callable[..., dict[str, float]]] = {
 # Locations that live in the system temp directory rather than next to the
 # output file. Anything not listed here is assessed against the output path.
 _TEMPDIR_LOCATIONS = {"tempdir"}
+#: The functions whose ``data`` is a list of files.
+_READ_MANY = {"concat_h5ad"}
 
 
 def estimate_disk_usage(
     func: str | Callable,
-    data: str | Path | AnnData,
+    data: str | Path | AnnData | Sequence[str | Path],
     **kwargs,
 ) -> dict[str, DiskEstimate]:
     """Estimate the disk space a crispyx function will need, before running it.
@@ -95,13 +101,16 @@ def estimate_disk_usage(
     func
         Either the function's name (e.g. ``"compute_normalized_effects"``,
         ``"t_test"``, ``"convert_to_csc"``; every function that warns about
-        disk space has one) or the function object itself
+        disk space has one, as do ``pca``, ``read_mtx``, ``read_10x_mtx`` and
+        ``concat_h5ad``) or the function object itself
         (e.g. ``crispyx.t_test``). Both are accepted: the string form is the
         primary interface, and accepting the callable too costs one
         ``getattr`` while removing a class of typo'd-string bugs.
     data
-        Path to an h5ad file, or a backed/wrapped AnnData -- same meaning as
-        every other crispyx function's ``data`` parameter.
+        What the function reads: a path to an h5ad file, or a backed/wrapped
+        AnnData, as every other crispyx function's ``data`` parameter; for
+        ``read_mtx``, ``read_10x_mtx`` and ``read_10x_h5`` the file or folder
+        they read, and for ``concat_h5ad`` the list of its files.
     **kwargs
         The subset of the target function's keyword arguments that affect
         group/shape counts (e.g. ``perturbation_column``, ``control_label``,
@@ -120,8 +129,10 @@ def estimate_disk_usage(
     dict[str, DiskEstimate]
         Keyed by filesystem location -- ``"tempdir"`` for disk-backed
         intermediate accumulators in ``$TMPDIR``, ``"output"`` for the final
-        result file, and ``"scratch"`` for the temporary fast-axis copy a
-        ``format_mismatch_policy="convert"`` call writes beside the output.
+        result file (what a function writing into its input adds to it), and
+        ``"scratch"`` for a temporary file written beside the output: the
+        fast-axis copy of a ``format_mismatch_policy="convert"`` call,
+        ``pca``'s scores before they are copied in.
         Not every function uses all of them; a conversion function like
         ``convert_to_csc`` only has ``"output"``. ``"output"`` and
         ``"scratch"`` are assessed where the target function would write:
@@ -143,12 +154,21 @@ def estimate_disk_usage(
             f"{sorted(_RESOLVERS)}"
         ) from None
 
-    path = resolve_data_path(data)
+    if isinstance(data, (list, tuple)) != (name in _READ_MANY):
+        wanted = "a list of files" if name in _READ_MANY else "one file"
+        raise TypeError(f"estimate_disk_usage: {name} reads {wanted}; received {type(data).__name__}")
+    if name in _READ_MANY:
+        if not data:
+            raise ValueError(f"estimate_disk_usage: {name} needs at least one input file")
+        path = [resolve_data_path(item) for item in data]
+        first = path[0]
+    else:
+        path = first = resolve_data_path(data)
     required_by_location = resolver(path, **kwargs)
     # Same resolution the target functions apply to their own output (the
     # suffix only affects the filename, never the directory).
     output_parent = resolve_output_path(
-        path, suffix="estimate",
+        first, suffix="estimate",
         output_path=kwargs.get("output_path"),
         data_name=kwargs.get("data_name"),
     ).parent
