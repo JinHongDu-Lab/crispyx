@@ -384,10 +384,11 @@ class ResumableRun:
     grow with the result.
 
     The checkpoint JSON records the call's :func:`run_fingerprint` plus
-    caller-defined progress. :meth:`save` hands the file's pending data to the
-    operating system and evicts its pages before writing the checkpoint, so
-    everything a checkpoint lists as done survives the process being killed
-    and little of it stays charged to the process's memory.
+    caller-defined progress. :meth:`save` puts the file's pending data on the
+    disk (``fsync``) and evicts its pages before writing the checkpoint, so
+    everything a checkpoint lists as done survives the process being killed,
+    and the machine losing power, and little of it stays charged to the
+    process's memory.
 
     A run resumes only when ``resume`` is set, the checkpoint's fingerprint
     matches this call (:func:`fingerprint_difference`), and the work file
@@ -435,8 +436,17 @@ class ResumableRun:
 
     def save(self, **progress) -> None:
         """Put the work file's data on disk, then record ``progress`` in the
-        checkpoint."""
+        checkpoint.
+
+        Without the ``fsync``, a kill loses nothing (the data are with the
+        operating system), but after a power loss a checkpoint could list
+        work whose data never reached the disk, and the resume would read it
+        as zeros. A run saves every few perturbations or gene chunks, so
+        even at the 0.8 s a sync takes on Lustre this costs about a minute
+        of a run of hours.
+        """
         self.file.flush()
+        os.fsync(self.file.id.get_vfd_handle())
         drop_file_cache(self.work_path)
         _write_checkpoint_atomic(self.checkpoint_path, {"fingerprint": self.fingerprint, **progress})
 

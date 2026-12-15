@@ -743,7 +743,9 @@ starts over.
    )
 
 The checkpoint file ``<output>.progress.json`` is written atomically to prevent
-corruption.
+corruption, and only after the results it lists are on the disk (``fsync``),
+so a resume after a power loss, not only after a killed process, reads no
+work that was lost.
 
 ``cx.tl.batch_process`` takes the same ``resume``/``checkpoint_interval``
 parameters, with ``resume=False`` by default. Its unit of resumable progress is a *gene chunk* rather than a

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -1068,6 +1069,7 @@ def batch_process(
                         current_chunk += 1
                         if current_chunk % eff_checkpoint_interval == 0 or current_chunk == n_gene_chunks:
                             out_f.flush()
+                            os.fsync(out_f.id.get_vfd_handle())  # as ResumableRun.save
                             _save_checkpoint(current_chunk - 1)
                         pbar.update(1)
 
