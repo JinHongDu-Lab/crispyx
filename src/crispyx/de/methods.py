@@ -6031,11 +6031,17 @@ def shrink_lfc_arrays(
 def _estimate_shape_for_t_test(
     path: Path,
     *,
-    perturbation_column: str,
+    perturbation_column: str | None = None,
+    groupby: str | None = None,
     control_label: str | None = None,
+    reference: str | None = None,
     perturbations: Iterable[str] | None = None,
     **_ignored,
 ) -> dict[str, float]:
+    perturbation_column, control_label = resolve_group_reference_aliases(
+        perturbation_column=perturbation_column, groupby=groupby, control_label=control_label,
+        reference=reference, fn_name="estimate_disk_usage",
+    )
     backed = read_backed(path)
     try:
         labels = label_strings(backed.obs[perturbation_column])
@@ -6052,11 +6058,18 @@ def _estimate_shape_for_t_test(
 def _estimate_shape_for_nb_glm_test(
     path: Path,
     *,
-    perturbation_column: str,
+    perturbation_column: str | None = None,
+    groupby: str | None = None,
     control_label: str | None = None,
+    reference: str | None = None,
     perturbations: Iterable[str] | None = None,
     **_ignored,
 ) -> dict[str, float]:
+    """Also ``nb_offset_test``'s: the same result layers, one row per perturbation."""
+    perturbation_column, control_label = resolve_group_reference_aliases(
+        perturbation_column=perturbation_column, groupby=groupby, control_label=control_label,
+        reference=reference, fn_name="estimate_disk_usage",
+    )
     backed = read_backed(path)
     try:
         labels = label_strings(backed.obs[perturbation_column])
@@ -6072,8 +6085,10 @@ def _estimate_shape_for_nb_glm_test(
 def _estimate_shape_for_wilcoxon_test(
     path: Path,
     *,
-    perturbation_column: str | pd.Series,
+    perturbation_column: str | pd.Series | None = None,
+    groupby: str | pd.Series | None = None,
     control_label: str | None = None,
+    reference: str | None = None,
     perturbations: Iterable[str] | None = None,
     batch_column: str | None = None,
     format_mismatch_policy: str = "auto",
@@ -6081,6 +6096,10 @@ def _estimate_shape_for_wilcoxon_test(
     memory_limit_gb: float | None = None,
     **_ignored,
 ) -> dict[str, float]:
+    perturbation_column, control_label = resolve_group_reference_aliases(
+        perturbation_column=perturbation_column, groupby=groupby, control_label=control_label,
+        reference=reference, fn_name="estimate_disk_usage",
+    )
     validate_format_mismatch_policy(format_mismatch_policy)
     backed = read_backed(path)
     try:

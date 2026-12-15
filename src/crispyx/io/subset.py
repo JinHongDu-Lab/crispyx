@@ -1295,7 +1295,7 @@ def sort_by_perturbation(
     # Create output file
     output_path.parent.mkdir(parents=True, exist_ok=True)
     warn_if_disk_space_low(
-        1.1 * float(h5ad_data_bytes(path)), output_path,
+        _estimate_shape_for_sort_by_perturbation(path)["output"], output_path,
         context="sort_by_perturbation",
     )
 
@@ -1454,3 +1454,8 @@ def _write_sorted_sparse(
         value_dtype=value_dtype, minor_dtype=minor_dtype, fn_name=fn_name, band_kind="row", verbose=verbose,
         group=key, label=fn_name if key == "X" else f"{fn_name} ({key})",
     )
+
+
+def _estimate_shape_for_sort_by_perturbation(path: Path, **_ignored) -> dict[str, float]:
+    """The sorted copy holds the source's data, written uncompressed."""
+    return {"output": 1.1 * float(h5ad_data_bytes(path))}

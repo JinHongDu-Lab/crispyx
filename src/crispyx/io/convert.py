@@ -1151,9 +1151,9 @@ def compress_h5ad(
         raise FileExistsError(f"compress_h5ad: {dst} exists; pass overwrite=True to replace it")
     n_threads = _resolve_n_jobs(n_jobs)
     src_bytes = src.stat().st_size
-
-    # Worst case the output is as large as the source, and both coexist.
-    estimate = warn_if_disk_space_low(src_bytes, dst, context="compress_h5ad")
+    estimate = warn_if_disk_space_low(
+        _estimate_shape_for_compress_h5ad(src)["output"], dst, context="compress_h5ad",
+    )
     _messages.print_disk_estimate(verbose, "compress_h5ad", estimate)
     _messages.print_saving(verbose, "compress_h5ad", dst)
 
@@ -1224,6 +1224,11 @@ def _estimate_shape_for_normalize_total_log1p(
         path, axis=0, policy=format_mismatch_policy, chunk_size=chunk_size
     )
     return {} if scratch is None else {"scratch": scratch}
+
+
+def _estimate_shape_for_compress_h5ad(path: Path, **_ignored) -> dict[str, float]:
+    """At worst the compressed file is as large as the source, beside it."""
+    return {"output": float(Path(path).stat().st_size)}
 
 
 def _converted_file_bytes(path: str | Path) -> float:

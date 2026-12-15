@@ -549,6 +549,14 @@ the page cache. Pass ``chunk_size`` and ``memory_limit_gb`` here if you will
 pass them to the call: they set how many chunks it streams, which is what the
 convert-or-stream decision turns on.
 
+Every function that warns about disk space has an estimate. Where the size is
+known only once the call has read the data (the cells QC keeps, a subset,
+thinned or recovered counts, the genes ``copykat`` keeps), the estimate is an
+upper bound: the input's values. Two functions have none:
+``read_csv``/``read_text``, as a text table's non-zeros are known only once it
+is read (the call warns then), and ``concat_h5ad``, whose output is about the
+sum of its inputs.
+
 Every scratch file goes to the temporary directory (``$TMPDIR``) when that is
 on disk and has room for it, else beside the output; a RAM-backed ``$TMPDIR``
 (``tmpfs``) is skipped, since a file there counts against the job's memory.

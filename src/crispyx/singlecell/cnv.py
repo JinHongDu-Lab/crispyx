@@ -30,7 +30,15 @@ from ..io.backed import (
     resolve_path_to_update,
 )
 from ..io.files import _sweep_stale_scratch_copies, partial_name, scratch
-from ..io.h5 import _close_wrappers_on, load_obs, load_var, write_obs_columns, write_obsm_to_h5ad, write_var_columns
+from ..io.h5 import (
+    _close_wrappers_on,
+    _h5_index_length,
+    load_obs,
+    load_var,
+    write_obs_columns,
+    write_obsm_to_h5ad,
+    write_var_columns,
+)
 from ..io.readers import _append_sparse_block
 from ..io.stream import _open_matrix, iter_matrix_chunks
 
@@ -246,6 +254,33 @@ def _windows(
         (np.concatenate(weights), (np.concatenate(rows), np.concatenate(cols))), shape=(n_genes, n_windows),
     )
     return np.concatenate(order), matrix, chr_pos, pd.concat(tables, ignore_index=True)
+
+
+def _estimate_shape_for_infercnv(
+    path: Path, *, window_size: int = 100, step: int = 10, dynamic_threshold: float | None = 1.5,
+    exclude_chromosomes: str | Sequence[str] | None = ("chrX", "chrY"), **_ignored,
+) -> dict[str, float]:
+    """The profiles, cells x windows in float32, written into the file (at
+    most that, as the threshold zeroes some); with ``dynamic_threshold``
+    they are also held in a scratch file before it ("tempdir")."""
+    var = load_var(path)
+    keep = var["chromosome"].notna()
+    if exclude_chromosomes is not None:
+        keep &= ~var["chromosome"].isin([exclude_chromosomes] if isinstance(exclude_chromosomes, str) else exclude_chromosomes)
+    n_windows = len(_windows(var.loc[keep, ["chromosome", "start", "end"]], window_size, step)[3])
+    with h5py.File(path, "r") as f:
+        n_obs = _h5_index_length(f["obs"])
+    size = 4.0 * n_obs * n_windows
+    return {"output": size, **({"tempdir": size} if dynamic_threshold is not None else {})}
+
+
+def _estimate_shape_for_copykat(path: Path, **_ignored) -> dict[str, float]:
+    """The smoothed values of the genes kept, at most every gene placed on a
+    chromosome, cells x genes in float32, in a scratch file ("tempdir")."""
+    n_placed = int(load_var(path)["chromosome"].notna().sum())
+    with h5py.File(path, "r") as f:
+        n_obs = _h5_index_length(f["obs"])
+    return {"tempdir": 4.0 * n_obs * n_placed}
 
 
 def infercnv(

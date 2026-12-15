@@ -21,6 +21,7 @@ from .._core.budget import (
     _default_budget_bytes,
     _EvictEvery,
     _releasing,
+    estimate_sparse_output_bytes,
 )
 from .backed import _rows_as_slice, read_backed
 from .h5 import _element_format, load_var
@@ -137,6 +138,22 @@ def _matrix_shape_and_nbytes(path: Path, key: str = "X") -> tuple[tuple[int, int
             shape = tuple(int(v) for v in x.attrs["shape"])
             return shape, int(x["data"].nbytes + x["indices"].nbytes)
         return tuple(int(v) for v in x.shape), int(x.nbytes)
+
+
+def _stored_values(path: str | Path, key: str = "X") -> int:
+    """Values the matrix at ``key`` stores, from its metadata: the non-zeros
+    of a sparse one, every element of a dense one."""
+    with h5py.File(path, "r") as f:
+        x = f[key]
+        return int(x["data"].shape[0]) if isinstance(x, h5py.Group) else int(np.prod(x.shape))
+
+
+def _estimate_shape_for_a_subset_of_the_input(path: Path, **_ignored) -> dict[str, float]:
+    """Disk for an output that keeps at most the input's values, as a sparse
+    file: an upper bound for the writers whose kept values are known only
+    once they have read them (a subset, thinned or recovered counts, genes
+    summed into fewer)."""
+    return {"output": estimate_sparse_output_bytes(_stored_values(path))}
 
 
 def _x_copy_bytes(path: Path) -> float:

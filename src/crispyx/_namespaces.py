@@ -36,6 +36,9 @@ from .effects.pseudobulk import (
 )
 from .effects.residual import ResidualNull, residual_effects
 from .io import convert as _convert
+from .io import readers as _readers
+from .io import stream as _stream
+from .io import subset as _subset
 from .io.backed import AnnData, resolve_data_path, resolve_output_path
 from .io.convert import convert_to_csc, convert_to_csr
 from .io.files import _scratch_root
@@ -59,6 +62,7 @@ from .plotting import (
     rank_genes_groups_df,
 )
 from .plotting import rank_genes_groups as plot_rank_genes_groups
+from .preprocessing import qc as _qc
 from .preprocessing.hvg import highly_variable_genes
 from .preprocessing.normalize import collapse_genes, downsample_counts, normalize_total_log1p, recover_counts
 from .preprocessing.qc import (
@@ -1481,6 +1485,18 @@ class _PlottingNamespace:
 
 
 
+def _estimate_cnv(name: str) -> Callable[..., dict[str, float]]:
+    """``singlecell.cnv``'s estimator for ``name``, imported when called, as
+    the namespaces import that module."""
+
+    def resolve(path: Path, **kwargs) -> dict[str, float]:
+        from .singlecell import cnv
+
+        return getattr(cnv, f"_estimate_shape_for_{name}")(path, **kwargs)
+
+    return resolve
+
+
 _RESOLVERS: dict[str, Callable[..., dict[str, float]]] = {
     "compute_normalized_effects": _pseudobulk._estimate_shape_for_normalized_effects,
     "aggregate_pseudobulk": _pseudobulk._estimate_shape_for_aggregate_pseudobulk,
@@ -1494,6 +1510,19 @@ _RESOLVERS: dict[str, Callable[..., dict[str, float]]] = {
     "convert_to_csc": _convert._estimate_shape_for_conversion,
     "convert_to_csr": _convert._estimate_shape_for_conversion,
     "normalize_total_log1p": _convert._estimate_shape_for_normalize_total_log1p,
+    "nb_offset_test": _de._estimate_shape_for_nb_glm_test,
+    "quality_control_summary": _qc._estimate_shape_for_quality_control_summary,
+    "qc_summary": _qc._estimate_shape_for_quality_control_summary,
+    "write_filtered_subset": _stream._estimate_shape_for_a_subset_of_the_input,
+    "subsample": _stream._estimate_shape_for_a_subset_of_the_input,
+    "downsample_counts": _stream._estimate_shape_for_a_subset_of_the_input,
+    "recover_counts": _stream._estimate_shape_for_a_subset_of_the_input,
+    "collapse_genes": _stream._estimate_shape_for_a_subset_of_the_input,
+    "sort_by_perturbation": _subset._estimate_shape_for_sort_by_perturbation,
+    "compress_h5ad": _convert._estimate_shape_for_compress_h5ad,
+    "read_10x_h5": _readers._estimate_shape_for_read_10x_h5,
+    "infercnv": _estimate_cnv("infercnv"),
+    "copykat": _estimate_cnv("copykat"),
 }
 
 # Locations that live in the system temp directory rather than next to the
@@ -1530,7 +1559,8 @@ def estimate_disk_usage(
     ----------
     func
         Either the function's name (e.g. ``"compute_normalized_effects"``,
-        ``"t_test"``, ``"convert_to_csc"``) or the function object itself
+        ``"t_test"``, ``"convert_to_csc"``; every function that warns about
+        disk space has one) or the function object itself
         (e.g. ``crispyx.t_test``). Both are accepted: the string form is the
         primary interface, and accepting the callable too costs one
         ``getattr`` while removing a class of typo'd-string bugs.

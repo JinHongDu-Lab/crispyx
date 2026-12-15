@@ -1047,6 +1047,20 @@ def _10x_h5_names(
     return group, obs, var, keep
 
 
+def _estimate_shape_for_read_10x_h5(path: Path, *, genome: str | None = None, **_ignored) -> dict[str, float]:
+    """The ``.h5ad`` holds at most the matrix's non-zeros (fewer when
+    ``gex_only`` or ``genome`` drops features); a file of several Cell
+    Ranger 2 genomes counts the one ``genome`` names, else the largest."""
+    with h5py.File(path, "r") as f:
+        if "matrix" in f:
+            groups = [f["matrix"]]
+        else:
+            groups = [item for key, item in f.items() if isinstance(item, h5py.Group) and _10X_MATRIX_KEYS <= set(item)
+                      and genome in (None, key)]
+        nnz = max((int(group["data"].shape[0]) for group in groups), default=0)
+    return {"output": estimate_sparse_output_bytes(nnz)}
+
+
 def read_10x_h5(
     filename: str | Path,
     *,

@@ -26,6 +26,7 @@ from .._core.budget import (
     _resolve_memory_limit_bytes,
     drop_file_cache,
     estimate_bytes,
+    estimate_sparse_output_bytes,
     release_freed_memory,
     warn_if_disk_space_low,
 )
@@ -58,6 +59,7 @@ from ..io.stream import (
     _selected_columns,
     calculate_optimal_chunk_size,
     calculate_optimal_gene_chunk_size,
+    _stored_values,
     h5ad_data_bytes,
     iter_matrix_chunks,
 )
@@ -2079,6 +2081,23 @@ def _qc_masks_only(
         cell_gene_counts=gene_counts_per_cell,
         gene_cell_counts=gene_cell_counts,
     )
+
+
+def _estimate_shape_for_quality_control_summary(
+    path: Path, *, cache_mode: str = "disk", **_ignored,
+) -> dict[str, float]:
+    """The filtered file keeps at most the input's values; with
+    ``cache_mode="disk"`` the streaming strategy also caches the kept rows'
+    values and indices in a scratch file ("tempdir"), which a file small
+    enough to be filtered in memory does not need."""
+    nnz = _stored_values(path)
+    estimates = {"output": estimate_sparse_output_bytes(nnz)}
+    if cache_mode == "disk":
+        with h5py.File(path, "r") as f:
+            x = f["X"]
+            itemsize = (x["data"] if isinstance(x, h5py.Group) else x).dtype.itemsize
+        estimates["tempdir"] = estimate_bytes(nnz, itemsize=itemsize + 4)
+    return estimates
 
 
 @accepts_in_memory(output_required=False)
