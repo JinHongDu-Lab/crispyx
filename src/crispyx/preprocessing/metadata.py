@@ -12,7 +12,14 @@ import pandas as pd
 
 from .._core import messages as _messages
 from .._core.checkpoint import reuse_mismatch, run_fingerprint, stamp, write_stamp
-from ..io.backed import AnnData, ENSEMBL_PREFIXES, _validate_gene_symbols, read_backed, resolve_control_label, resolve_data_path
+from ..io.backed import (
+    ENSEMBL_PREFIXES,
+    AnnData,
+    _validate_gene_symbols,
+    read_backed,
+    resolve_control_label,
+    resolve_data_path,
+)
 from ..io.convert import _replace_on_success, _write_linked_h5ad
 from ..io.h5 import load_obs, load_var, write_obs_columns, write_var
 
@@ -144,7 +151,7 @@ def standardize_dataset(
         metadata["label_mappings"][detected_control] = "control"
         logger.info(f"  - Standardized control: '{detected_control}' → 'control'")
     else:
-        logger.info(f"  - Control label already standardized: 'control'")
+        logger.info("  - Control label already standardized: 'control'")
     
     # Standardize gene names in var
     if gene_name_column is not None:
@@ -255,7 +262,7 @@ def standardise_gene_names(
             raise ImportError(
                 "The 'mygene' package is required for online symbol lookup. "
                 "Install it with: pip install mygene"
-            )
+            ) from None
         mg = mygene.MyGeneInfo()
         unique_ids = names.unique().tolist()
         symbol_map: dict[str, str] = {}

@@ -22,7 +22,7 @@ def _clustered_screen(path, *, tau2, n_ctrl=4000, n_genes=150, alpha=0.2, seed=0
     k = 0
     for size in sizes:
         for n_guides in guides:
-            for rep in range(4):
+            for _ in range(4):
                 shifts = rng.normal(0, np.sqrt(tau2), (n_guides, n_genes))
                 for cell in range(size):
                     g = cell % n_guides
@@ -146,7 +146,7 @@ def test_the_moment_estimate_pools_and_falls_back():
 
 
 def test_missing_cluster_labels_among_perturbed_cells_are_refused(tmp_path):
-    obs = _clustered_screen(tmp_path / "s.h5ad", tau2=0.0, n_genes=10, n_ctrl=300)
+    _clustered_screen(tmp_path / "s.h5ad", tau2=0.0, n_genes=10, n_ctrl=300)
     adata = ad.read_h5ad(tmp_path / "s.h5ad")
     adata.obs.loc[adata.obs_names[-1], "guide"] = None
     adata.write(tmp_path / "m.h5ad")

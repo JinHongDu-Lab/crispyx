@@ -127,7 +127,7 @@ def test_matches_pydeseq2_given_the_same_size_factors(screen_and_reference, pyde
         y = counts[:, g]
         mu = fit_lin_mu(y, sf, X, 0.5)
 
-        def loss(a):
+        def loss(a, y=y, mu=mu):
             w = mu / (1 + mu * a)
             return nb_nll(y, mu, a) + 0.5 * np.linalg.slogdet((X.T * w) @ X)[1]
 
@@ -152,7 +152,7 @@ def _bound_losses_are_lower(res, dds, counts, design, sf, nb_nll):
     for g in np.flatnonzero(at_bound):
         y, mu = counts[:, g], dds.layers["_mu_hat"][:, g]
 
-        def loss(a):
+        def loss(a, y=y, mu=mu):
             w = mu / (1 + mu * a)
             return nb_nll(y, mu, a) + 0.5 * np.linalg.slogdet((design.T * w) @ design)[1]
 

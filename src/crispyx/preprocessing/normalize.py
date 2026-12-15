@@ -261,7 +261,7 @@ def _normalize_total_log1p_impl(
     backed = read_backed(stream_path)
     try:
         row_offset = 0
-        for slc, block in iter_matrix_chunks(
+        for _, block in iter_matrix_chunks(
             backed, axis=0, chunk_size=chunk_size, convert_to_dense=False,
             warn_slow_axis=False,
         ):
@@ -341,7 +341,7 @@ def _normalize_total_log1p_impl(
             try:
                 offset = 0
                 evict = _EvictEvery(partial, stream_path)
-                for slc, block in iter_matrix_chunks(
+                for _, block in iter_matrix_chunks(
                     backed, axis=0, chunk_size=chunk_size, convert_to_dense=False,
                     warn_slow_axis=False,
                 ):
@@ -594,7 +594,7 @@ def downsample_counts(
                     evict = _EvictEvery(partial, source_path)
                     n_chunks = (n_obs + chunk_size - 1) // chunk_size
                     with _create_progress_context(n_chunks, "pp.downsample_counts", verbose, unit="chunk") as pbar:
-                        for slc, block in iter_matrix_chunks(backed, axis=0, chunk_size=chunk_size, convert_to_dense=False):
+                        for _, block in iter_matrix_chunks(backed, axis=0, chunk_size=chunk_size, convert_to_dense=False):
                             csr = _ensure_csr(block)
                             n_rows = csr.shape[0]
                             chunk_seeds = seeds[row_offset : row_offset + n_rows]

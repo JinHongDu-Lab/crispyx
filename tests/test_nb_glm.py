@@ -18,8 +18,8 @@ except ModuleNotFoundError:  # pragma: no cover - executed when benchmarks unava
     DeseqStats = None
 
 
-import crispyx.de.glm as cxm_de_glm
 import crispyx.de.driver as cxm_de_driver
+import crispyx.de.glm as cxm_de_glm
 import crispyx.de.shrink as cxm_de_shrink
 from crispyx.de.glm import NBGLMBatchFitter, build_design_matrix
 from crispyx.de.nb_glm import nb_glm_test

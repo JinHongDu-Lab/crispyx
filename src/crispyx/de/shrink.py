@@ -30,10 +30,10 @@ from .._core.checkpoint import _create_unfilled_array, _row_blocks
 from .._core.grouping import label_strings
 from ..io.backed import AnnData, _refuse_overwriting_input, read_backed, resolve_data_path
 from ..io.convert import _replace_on_success
-from .glm import _apeglm_prior_scale_from_blocks, _estimate_apeglm_prior_scale, cauchy_map, shrink_lfc_apeglm
-from .size_factors import _library_size_factors
 from .driver import _group_row_indices
-from .result import _h5_index, RankGenesGroupsResult, _uns_value
+from .glm import _apeglm_prior_scale_from_blocks, _estimate_apeglm_prior_scale, cauchy_map, shrink_lfc_apeglm
+from .result import RankGenesGroupsResult, _h5_index, _uns_value
+from .size_factors import _library_size_factors
 
 logger = logging.getLogger(__name__)
 

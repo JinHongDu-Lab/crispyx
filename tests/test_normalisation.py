@@ -6,7 +6,6 @@ import warnings
 from pathlib import Path
 
 import anndata as ad
-import h5py
 import numpy as np
 import pandas as pd
 import pytest
@@ -17,9 +16,9 @@ from scipy.stats import t as t_dist
 
 import crispyx.io.h5 as cxm_io_h5
 import crispyx.io.stream as cxm_io_stream
+from crispyx.de.statistics import _tie_correction
 from crispyx.de.t_test import t_test
 from crispyx.de.wilcoxon import wilcoxon_test
-from crispyx.de.statistics import _tie_correction
 from crispyx.effects.pseudobulk import compute_normalized_effects
 from crispyx.io.backed import ensure_gene_symbol_column
 
@@ -101,8 +100,6 @@ def _assert_t_test_matches_scanpy(path, adata, tmp_path):
         ctrl_var = ctrl_data.var(axis=0, ddof=1)
     else:
         ctrl_var = np.zeros_like(ctrl_mean)
-    raw_ctrl_X = adata[ctrl_mask].X
-    ctrl_expr = np.asarray(_to_dense(raw_ctrl_X) > 0).sum(axis=0).ravel()
 
     for label, result in results.items():
         mask = norm_adata.obs["perturbation"] == label
@@ -118,9 +115,6 @@ def _assert_t_test_matches_scanpy(path, adata, tmp_path):
         var_term_ctrl = ctrl_var / n_ctrl
         var_term_pert = var / n_pert
         se = np.sqrt(var_term_ctrl + var_term_pert)
-        raw_pert_X = adata[mask].X
-        pert_expr = np.asarray(_to_dense(raw_pert_X) > 0).sum(axis=0).ravel()
-        total_expr = ctrl_expr + pert_expr
         valid = se > 0
         z = np.zeros_like(effect)
         pvalue = np.ones_like(effect)

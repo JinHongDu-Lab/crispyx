@@ -27,8 +27,8 @@ from .._core.grouping import REST, UNLABELLED, canonical_call_args
 from .._version import __version__
 from ..io.backed import resolve_data_path, resolve_output_path
 from ..io.h5 import write_obs
-from .statistics import _adjust_pvalue_matrix
 from .result import RankGenesGroupsResult, _write_scanpy_rank_genes_groups
+from .statistics import _adjust_pvalue_matrix
 
 
 def _group_row_indices(labels: np.ndarray, groups: Iterable[str]) -> dict[str, np.ndarray]:

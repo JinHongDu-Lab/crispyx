@@ -785,7 +785,7 @@ def neighbors(
             raise ImportError(
                 "pynndescent is required for method='umap'. "
                 "Install with: pip install pynndescent"
-            )
+            ) from None
         
         # Build index and query
         index = NNDescent(

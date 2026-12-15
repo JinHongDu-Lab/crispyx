@@ -27,8 +27,8 @@ from .._core.grouping import (
     REST,
     UNLABELLED,
     cell_labels,
-    label_strings,
     group_indicator,
+    label_strings,
     perturbation_candidates,
     resolve_group_reference_aliases,
 )
@@ -41,15 +41,6 @@ from ..io.backed import (
 )
 from ..io.convert import scratch_copy_bytes, stream_on_fast_axis, validate_format_mismatch_policy
 from ..io.stream import calculate_wilcoxon_chunk_size, iter_matrix_chunks, wilcoxon_gene_bytes
-from .kernels import (
-    _ZERO_PARTITION_THRESHOLD,
-    _compute_ctrl_tie_sums,
-    _presort_control_nonzeros,
-    _rank_sums_by_group_csc,
-    _wilcoxon_batch_perts_presorted_numba,
-    _wilcoxon_stratified_batch_perts_numba,
-)
-from .statistics import _low_expr_in_both_mask
 from .driver import (
     _check_rest_labels,
     _checkpoint_fingerprint,
@@ -61,7 +52,16 @@ from .driver import (
     _resumable_result,
     _start,
 )
+from .kernels import (
+    _ZERO_PARTITION_THRESHOLD,
+    _compute_ctrl_tie_sums,
+    _presort_control_nonzeros,
+    _rank_sums_by_group_csc,
+    _wilcoxon_batch_perts_presorted_numba,
+    _wilcoxon_stratified_batch_perts_numba,
+)
 from .result import RankGenesGroupsResult
+from .statistics import _low_expr_in_both_mask
 
 logger = logging.getLogger(__name__)
 
@@ -421,7 +421,7 @@ def _wilcoxon_test_stratified(
 
                 # ----- Per-condition low-expression filter (pooled) -----
                 valid_masks = []
-                for idx, label in enumerate(candidates):
+                for idx in range(len(candidates)):
                     group_expr = pert_expr_counts[idx]
                     group_mean = pert_means[idx]
                     total_expr = control_expr + group_expr
@@ -1116,12 +1116,11 @@ def _wilcoxon_test_rest(
                         min_pct_ctrl=min_pct_ctrl, min_pct_pert=min_pct_pert,
                         min_mean_ctrl=min_mean_ctrl, min_mean_pert=min_mean_pert,
                     )
-                def untested(values):
-                    return np.where(tested, values, np.nan)
-
+                auc, u, z, p, lfc = (
+                    np.where(tested, values, np.nan) for values in (auc, u, z, 2 * norm.sf(np.abs(z)), lfc)
+                )
                 _write_wilcoxon_chunk(
-                    run.file, slc, auc=untested(auc), u=untested(u), z=untested(z),
-                    p=untested(2 * norm.sf(np.abs(z))), lfc=untested(lfc),
+                    run.file, slc, auc=auc, u=u, z=z, p=p, lfc=lfc,
                     pts=group_expr / group_n, pts_rest=rest_expr / np.maximum(rest_n, 1),
                 )
                 bar.update(1)
@@ -1280,7 +1279,7 @@ def _wilcoxon_test_standard(
                 # shared per-condition low-expression filter (drop genes
                 # that are jointly low in BOTH groups by both pct and mean).
                 valid_masks = []
-                for idx, label in enumerate(candidates):
+                for idx in range(len(candidates)):
                     group_expr = pert_expr_counts[idx]
                     group_mean = pert_means[idx]
                     total_expr = control_expr + group_expr

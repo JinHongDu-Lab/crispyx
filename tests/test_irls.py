@@ -5,8 +5,6 @@ import numpy as np
 import pytest
 
 from crispyx.de.kernels import (
-    EPS,
-    ETA_MAX,
     ETA_MIN,
     Deviance,
     eta_floor,

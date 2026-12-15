@@ -127,7 +127,7 @@ def test_mad_outliers_matches_direct_rule(tmp_path):
     path = tmp_path / "obs.h5ad"
     ad.AnnData(obs=obs).write_h5ad(path)
     flags = cx.pp.mad_outliers(path, "x", groupby="g", nmads=3)
-    for group, values in obs.groupby("g")["x"]:
+    for _, values in obs.groupby("g")["x"]:
         median = values.median()
         mad = (values - median).abs().median()
         np.testing.assert_array_equal(flags.loc[values.index, "x_high"], values - median > 3 * mad)

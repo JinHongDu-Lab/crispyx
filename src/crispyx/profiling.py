@@ -443,7 +443,7 @@ class Profiler:
         ax.set_title("Timing Breakdown by Section")
         
         # Add time labels on bars
-        for i, (label, t) in enumerate(sorted_timings):
+        for i, (_, t) in enumerate(sorted_timings):
             ax.text(t + 0.1, i, f"{t:.2f}s", va="center", fontsize=9)
         
         plt.tight_layout()

@@ -1000,7 +1000,7 @@ def _read_celltypist(path) -> "LogisticClassifier":
     classes = np.asarray(clf.classes_).astype(str)
     if coef.shape[0] == 1 and classes.size == 2:  # one score s: CellTypist's columns are -s and s
         coef, intercept = np.vstack([-coef, coef]), np.r_[-intercept, intercept]
-    genes = np.asarray(getattr(clf, "features")).astype(str)
+    genes = np.asarray(clf.features).astype(str)
     mean = np.asarray(scaler.mean_, dtype=np.float64) if getattr(scaler, "with_mean", True) else np.zeros(genes.size)
     sd = np.asarray(scaler.scale_, dtype=np.float64) if getattr(scaler, "scale_", None) is not None \
         else np.ones(genes.size)

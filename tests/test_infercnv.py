@@ -5,7 +5,6 @@ from __future__ import annotations
 import gzip
 import re
 import shutil
-from pathlib import Path
 
 import anndata as ad
 import h5py
@@ -59,11 +58,11 @@ def _reference_infercnv(adata, *, reference_key=None, reference_cat=None, lfc_cl
         if n < sub.shape[1]:
             r = np.arange(1, n + 1)
             pyramid = np.minimum(r, r[::-1])
-            smoothed = np.apply_along_axis(lambda row: np.convolve(row, pyramid, mode="valid"), 1, sub) / pyramid.sum()
+            smoothed = np.apply_along_axis(lambda row, pyramid=pyramid: np.convolve(row, pyramid, mode="valid"), 1, sub) / pyramid.sum()
             smoothed = smoothed[:, np.arange(0, smoothed.shape[1], step)]
         else:
             n = sub.shape[1]
-            smoothed = np.apply_along_axis(lambda row: np.convolve(row, np.ones(n), mode="valid"), 1, sub) / n
+            smoothed = np.apply_along_axis(lambda row, n=n: np.convolve(row, np.ones(n), mode="valid"), 1, sub) / n
         chr_pos[chromosome] = start
         start += smoothed.shape[1]
         means.append(smoothed)

@@ -85,7 +85,7 @@ def test_in_memory_input_needs_an_output_path_and_cannot_resume(tmp_path, scratc
 
 
 def test_scratch_copy_is_removed_when_the_run_fails(tmp_path, scratch_root):
-    with pytest.raises(Exception):
+    with pytest.raises(KeyError, match="no_such_column"):
         cx.t_test(_screen(), perturbation_column="no_such_column", control_label="control",
                   output_path=tmp_path / "de.h5ad", verbose=False)
     assert list(scratch_root.iterdir()) == []

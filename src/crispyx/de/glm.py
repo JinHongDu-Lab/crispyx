@@ -267,6 +267,15 @@ def fit_dispersion_trend(
             
             # Convergence criterion from PyDESeq2:
             # while (coeffs > 1e-10).all() and (log(|coeffs/old_coeffs|)^2).sum() >= 1e-6
+            # Gamma GLM loss and gradient
+            def loss(coeffs, X, y):
+                mu = np.maximum(X @ coeffs, 1e-10)
+                return np.nanmean(y / mu + np.log(mu))
+
+            def grad(coeffs, X, y):
+                mu = np.maximum(X @ coeffs, 1e-10)
+                return -np.nanmean(((y / mu - 1)[:, None] * X) / mu[:, None], axis=0)
+
             max_outer_iter = 20
             for outer_iter in range(max_outer_iter):
                 # Check convergence
@@ -276,23 +285,10 @@ def fit_dispersion_trend(
                 
                 old_params = params.copy()
                 
-                # Gamma GLM loss and gradient
-                def loss(coeffs):
-                    mu = X_current @ coeffs
-                    mu = np.maximum(mu, 1e-10)
-                    return np.nanmean(y_current / mu + np.log(mu))
-                
-                def grad(coeffs):
-                    mu = X_current @ coeffs
-                    mu = np.maximum(mu, 1e-10)
-                    return -np.nanmean(
-                        ((y_current / mu - 1)[:, None] * X_current) / mu[:, None],
-                        axis=0
-                    )
-                
                 res = minimize(
                     loss,
                     x0=params,
+                    args=(X_current, y_current),
                     jac=grad,
                     method="L-BFGS-B",
                     bounds=[(1e-12, np.inf), (1e-12, np.inf)],

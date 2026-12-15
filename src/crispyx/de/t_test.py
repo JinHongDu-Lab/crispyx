@@ -33,7 +33,6 @@ from ..io.backed import (
     resolve_control_label,
 )
 from ..io.stream import calculate_optimal_chunk_size, iter_matrix_chunks
-from .statistics import _low_expr_in_both_mask
 from .driver import (
     _check_rest_labels,
     _checkpoint_fingerprint,
@@ -45,6 +44,7 @@ from .driver import (
     _start,
 )
 from .result import RankGenesGroupsResult
+from .statistics import _low_expr_in_both_mask
 
 logger = logging.getLogger(__name__)
 

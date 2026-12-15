@@ -93,6 +93,14 @@ where = ["src"]
 [tool.setuptools.package-data]
 crispyx = ["py.typed", "resources/*.tsv"]
 
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["F", "I", "B"]
+# The zips pair sequences of one length: strict= would add a check, not a fix.
+ignore = ["B905"]
+
 [tool.pytest.ini_options]
 addopts = "-q"
 markers = [

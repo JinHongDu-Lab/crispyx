@@ -268,7 +268,7 @@ class AnnData:
         return self._uns_view
 
     def __enter__(self) -> "AnnData":
-        self.backed  # ensure handle is opened
+        _ = self.backed  # the property opens the file
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:

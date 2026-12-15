@@ -58,9 +58,9 @@ from ..io.stream import (
     _ensure_csr,
     _open_matrix,
     _selected_columns,
+    _stored_values,
     calculate_optimal_chunk_size,
     calculate_optimal_gene_chunk_size,
-    _stored_values,
     h5ad_data_bytes,
     iter_matrix_chunks,
 )

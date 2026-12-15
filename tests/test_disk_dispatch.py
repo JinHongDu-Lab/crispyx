@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import shutil
 import types
 import warnings
@@ -101,7 +102,7 @@ class TestDiskEstimate:
             lambda p: types.SimpleNamespace(total=10**15, used=0, free=10**15),
         )
         estimate = assess_bytes(1e6, tmp_path)
-        with pytest.raises(Exception):
+        with pytest.raises(dataclasses.FrozenInstanceError):
             estimate.required_bytes = 0  # type: ignore[misc]
 
 

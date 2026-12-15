@@ -29,8 +29,8 @@ from .._core.budget import (
 )
 from .._core.checkpoint import _chunk_rows, _create_progress_context, _get_checkpoint_interval, _row_blocks
 from .._core.grouping import (
-    label_strings,
     group_indicator,
+    label_strings,
     perturbation_candidates,
     resolve_group_reference_aliases,
 )
@@ -46,17 +46,6 @@ from ..io.backed import (
 from ..io.h5 import _write_columns
 from ..io.stream import _validate_counts_chunk, read_rows_csc
 from ..io.subset import _resolve_axis_mask
-from .glm import (
-    build_design_matrix,
-    check_full_rank,
-    fit_dispersion_trend,
-    fit_glm_deseq2,
-    map_moment_dispersion,
-    median_scaled_trend,
-)
-from .kernels import ETA_MAX, ETA_MIN, gram_batched
-from .size_factors import _OUTSIDE as _OUTSIDE_MASK
-from .size_factors import _validate_size_factors
 from .driver import (
     _checkpoint_fingerprint,
     _finish_result,
@@ -66,19 +55,30 @@ from .driver import (
     _resumable_result,
     _start,
 )
+from .glm import (
+    build_design_matrix,
+    check_full_rank,
+    fit_dispersion_trend,
+    fit_glm_deseq2,
+    map_moment_dispersion,
+    median_scaled_trend,
+)
+from .kernels import ETA_MAX, ETA_MIN, gram_batched
 from .nb_glm import (
-    _default_min_mu,
     _DENSE_ARRAYS_PER_FIT,
+    _MIN_BLOCK_GENES,
+    _SIZE_FACTOR_METHODS,
+    _default_min_mu,
     _global_size_factors,
     _group_rows,
-    _MIN_BLOCK_GENES,
     _nb_glm_disk_bytes,
     _nb_glm_testable_genes,
-    _SIZE_FACTOR_METHODS,
     _sorted_input,
     _storage_format_warning_csc,
 )
 from .result import RankGenesGroupsResult
+from .size_factors import _OUTSIDE as _OUTSIDE_MASK
+from .size_factors import _validate_size_factors
 
 logger = logging.getLogger(__name__)
 

@@ -221,7 +221,7 @@ def test_backed_pca_memory_does_not_grow_with_the_cells(tmp_path):
         ad.AnnData(X).write(path)
         backed = cx.AnnData(path)
         peaks[n_obs] = _traced_peak(
-            lambda: cx.pp.pca(backed, n_comps=n_comps, chunk_size=2_048, show_progress=False)
+            lambda backed=backed: cx.pp.pca(backed, n_comps=n_comps, chunk_size=2_048, show_progress=False)
         )
         with h5py.File(path, "r") as f:
             assert f["obsm/X_pca"].shape == (n_obs, n_comps)

@@ -45,23 +45,6 @@ from ..io.backed import (
 from ..io.h5 import get_matrix_storage_format
 from ..io.stream import _validate_counts_chunk, read_rows_csc
 from ..io.subset import needs_sorting_for_nbglm, perturbation_sort_order, sort_by_perturbation
-from .glm import (
-    _estimate_apeglm_prior_scale,
-    build_design_matrix,
-    check_full_rank,
-    dense_columns,
-    fit_glm_deseq2,
-    fit_two_group_deseq2,
-    shrink_lfc_apeglm,
-    summarize_controls,
-)
-from .size_factors import (
-    _control_geomeans_size_factors,
-    _control_reference_size_factors,
-    _library_size_factors,
-    _validate_size_factors,
-)
-from .statistics import _low_expr_in_both_mask, _nonestimable_glm_mask
 from .driver import (
     _checkpoint_fingerprint,
     _finish_result,
@@ -72,7 +55,24 @@ from .driver import (
     _resumable_result,
     _start,
 )
+from .glm import (
+    _estimate_apeglm_prior_scale,
+    build_design_matrix,
+    check_full_rank,
+    dense_columns,
+    fit_glm_deseq2,
+    fit_two_group_deseq2,
+    shrink_lfc_apeglm,
+    summarize_controls,
+)
 from .result import RankGenesGroupsResult
+from .size_factors import (
+    _control_geomeans_size_factors,
+    _control_reference_size_factors,
+    _library_size_factors,
+    _validate_size_factors,
+)
+from .statistics import _low_expr_in_both_mask, _nonestimable_glm_mask
 
 logger = logging.getLogger(__name__)
 
@@ -784,7 +784,7 @@ def nb_glm_test(
         pts_list, valids = [], []
         backed = read_backed(path)
         try:
-            for rows, mask in zip(rows_in_fit, masks):
+            for rows in rows_in_fit:
                 # A slice on a file sorted by perturbation (one contiguous
                 # read), else ascending row indices: file order either way.
                 group = sp.csr_matrix(backed.X[rows, :], dtype=np.float64)
@@ -1201,7 +1201,7 @@ def nb_glm_test(
         # NaN, not the file's zeros: a p-value of 0 would report every gene
         # as significant for it.
         idx = candidate_to_idx[label]
-        for key, dataset in out.items():
+        for dataset in out.values():
             dataset[idx] = np.nan if dataset.dtype.kind == "f" else 0
 
     # Helper to save checkpoint

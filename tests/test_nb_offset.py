@@ -17,7 +17,7 @@ import crispyx.de.nb_glm as cxm_de_nb_glm
 import crispyx.de.nb_offset as cxm_de_nb_offset
 import crispyx.io.backed as cxm_io_backed
 import crispyx.io.subset as cxm_io_subset
-from crispyx.de.nb_offset import _DesignVariance, _StrataVariance, _design_baseline, _offset_baseline
+from crispyx.de.nb_offset import _design_baseline, _DesignVariance, _offset_baseline, _StrataVariance
 
 NO_FILTERS = dict(min_pct_ctrl=0, min_pct_pert=0, min_mean_ctrl=0, min_mean_pert=0, min_total_count=0)
 

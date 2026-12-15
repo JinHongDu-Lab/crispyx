@@ -10,9 +10,9 @@ import scipy.sparse as sp
 from scipy.stats import norm, rankdata
 from scipy.stats import t as t_dist
 
+from crispyx.de.statistics import _tie_correction
 from crispyx.de.t_test import t_test
 from crispyx.de.wilcoxon import wilcoxon_test
-from crispyx.de.statistics import _tie_correction
 from crispyx.effects.pseudobulk import compute_normalized_effects
 from crispyx.io.stream import iter_matrix_chunks
 from crispyx.preprocessing.normalize import normalize_total_block
@@ -209,10 +209,6 @@ def test_differential_expression_matches_scanpy(subset_dataset, tmp_path):
 
     filtered = sc.read_h5ad(qc_result.filtered_path)
     labels = filtered.obs[PERTURBATION_COLUMN].to_numpy(dtype=str)
-    if "gene_symbols" in filtered.var.columns:
-        gene_symbols = filtered.var["gene_symbols"].astype(str)
-    else:
-        gene_symbols = filtered.var_names.astype(str)
     toolkit_norm = []
     toolkit_log = []
     for _, block in iter_matrix_chunks(filtered, axis=0, chunk_size=CHUNK_SIZE):

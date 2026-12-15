@@ -205,7 +205,7 @@ def test_categories_of_another_dtype_or_order_are_unioned(tmp_path):
 
 
 def test_var_or_uns_h5ad_cannot_hold_fails_before_any_block(tmp_path):
-    with pytest.raises(Exception):
+    with pytest.raises(Exception, match="No method registered for writing <class .set.>"):
         cx.H5adWriter(tmp_path / "w.h5ad", var=_var(), uns={"run": {1, 2}}, verbose=False)
     assert list(tmp_path.iterdir()) == []
 
