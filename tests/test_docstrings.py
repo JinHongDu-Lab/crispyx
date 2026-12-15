@@ -10,6 +10,8 @@ import shutil
 from pathlib import Path
 
 import matplotlib
+import numpy as np
+import pandas as pd
 import pytest
 
 import crispyx as cx
@@ -130,10 +132,14 @@ def test_the_examples_not_run_say_why():
 @pytest.mark.parametrize("name", sorted(set(EXAMPLES) - set(NEEDS_OTHER_FILES)))
 def test_each_example_runs(name, tmp_path, monkeypatch):
     """In a new folder holding the demo screen as ``screen.h5ad``: perturbations
-    ``AARS`` and ``AMIGO3``, controls labelled ``control``."""
+    ``AARS`` and ``AMIGO3``, controls labelled ``control``, and two lanes in
+    ``obs["lane"]`` for the examples that adjust for one."""
     import matplotlib.pyplot as plt
 
     shutil.copyfile(ROOT / "data" / "Adamson_subset.h5ad", tmp_path / "screen.h5ad")
+    obs = cx.load_obs(tmp_path / "screen.h5ad")
+    obs["lane"] = pd.Categorical(np.where(np.arange(len(obs)) % 2, "L2", "L1"))
+    cx.write_obs(tmp_path / "screen.h5ad", obs)
     monkeypatch.chdir(tmp_path)
     try:
         exec(compile(EXAMPLES[name], name, "exec"), {})
