@@ -237,8 +237,9 @@ def test_wilcoxon_test_matches_scanpy(small_adata, tmp_path):
                 stats.append(float(z))
                 pvals.append(float(2 * norm.sf(abs(z))))
 
-        np.testing.assert_allclose(result.auc, np.asarray(effects), atol=1e-12, rtol=1e-12)
-        np.testing.assert_allclose(result.statistic, np.asarray(stats), atol=1e-12, rtol=1e-12)
+        # the AUC and z are stored as float32, as Scanpy stores its scores
+        np.testing.assert_allclose(result.auc, np.asarray(effects), atol=1e-7, rtol=1e-7)
+        np.testing.assert_allclose(result.statistic, np.asarray(stats), atol=1e-7, rtol=1e-7)
         np.testing.assert_allclose(result.pvalue, np.asarray(pvals), atol=1e-9, rtol=1e-7)
         assert result.result_path == output_path
 

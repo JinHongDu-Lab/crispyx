@@ -54,9 +54,9 @@ def _t_test_disk_bytes(n_groups: int, n_genes: int, rest: bool = False) -> float
     final h5ad, which coexist until it finishes. Its low-disk warning and
     ``estimate_disk_usage`` both use this."""
     # partial: statistics/pvalues/pvalues_adj/order (8 B) + lfc/effect/pts (4 B)
-    # output: z/pvalue/pvalue_adj (8 B) + X/logfoldchanges/pts (4 B)
+    # output: pvalue/pvalue_adj (8 B) + X/z/logfoldchanges/pts (4 B)
     # + with the rest as reference, the pts_rest layer in each (4 B)
-    return estimate_bytes(n_groups, n_genes, itemsize=8) * 7 + estimate_bytes(n_groups, n_genes, itemsize=4) * (6 + 2 * rest)
+    return estimate_bytes(n_groups, n_genes, itemsize=8) * 6 + estimate_bytes(n_groups, n_genes, itemsize=4) * (7 + 2 * rest)
 
 
 @accepts_in_memory
@@ -395,7 +395,7 @@ def t_test(
         },
         x_dtype=np.float32,  # the difference of means
         layers={
-            "z_score": np.float64,  # t-statistic (converges to z for large n)
+            "z_score": np.float32,  # t-statistic (converges to z for large n)
             "pvalue": np.float64,
             "pvalue_adj": np.float64,
             "logfoldchanges": np.float32,

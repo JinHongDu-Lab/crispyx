@@ -206,10 +206,11 @@ def shrink_lfc(
     RankGenesGroupsResult
         Updated differential expression results with shrunken LFCs.
         The result h5ad has:
-        - `logfoldchange`: shrunken LFC values
-        - `logfoldchange_raw`: original MLE LFC values (preserved)
+        - `X`: the shrunken LFC
+        - `logfoldchange_raw`: the MLE LFC (preserved)
         - `standard_error`: posterior SE reflecting shrinkage uncertainty
-        - `X`: updated to the shrunken LFC
+        - `standard_error_raw`: the MLE SE (preserved), so the result can be
+          shrunk again
 
     Examples
     --------
@@ -274,17 +275,13 @@ def shrink_lfc(
         candidates = [str(g) for g in _h5_index(handle["obs"])]
         n_groups, n_genes = handle["X"].shape
 
-    # MLE LFC in the file's base: X, unless X was already shrunk, in which
-    # case nb_glm_test / shrink_lfc kept the MLE as logfoldchange_raw.
+    # The MLE's LFC and SE in the file's base: X and standard_error, unless
+    # the result is already shrunk, in which case nb_glm_test / shrink_lfc
+    # kept them as logfoldchange_raw and standard_error_raw. apeGLM works on
+    # the ln scale.
     mle_key = "layers/logfoldchange_raw" if "logfoldchange_raw" in layer_names else "X"
-    # ln-scale MLE LFC and SE (apeGLM works on the ln scale). With a log2
-    # base they are stored as *_ln layers; with an ln base the main layers
-    # already hold them.
-    if lfc_base == "ln":
-        raw_key = mle_key
-        se_key = "layers/standard_error_ln" if "standard_error_ln" in layer_names else "layers/standard_error"
-    else:
-        raw_key, se_key = "layers/logfoldchange_raw_ln", "layers/standard_error_ln"
+    se_key = "layers/standard_error_raw" if "standard_error_raw" in layer_names else "layers/standard_error"
+    lfc_scale = np.log(2) if lfc_base == "log2" else 1.0
 
     if profiling and profiler is not None:
         profiler.snapshot("after_load")
@@ -294,7 +291,8 @@ def shrink_lfc(
     budget = _resolve_memory_limit_bytes(memory_limit_gb, "shrink_lfc")
 
     def read_rows(handle: h5py.File, sl: slice) -> dict[str, np.ndarray]:
-        rows = {"mle": handle[mle_key][sl], "raw": handle[raw_key][sl], "se": handle[se_key][sl]}
+        rows = {"mle": handle[mle_key][sl], "se_mle": handle[se_key][sl]}
+        rows["raw"], rows["se"] = rows["mle"] * lfc_scale, rows["se_mle"] * lfc_scale  # ln scale
         if method == "full":
             rows["intercept"] = handle["layers/intercept"][sl]
             rows["dispersion"] = handle["layers/dispersion"][sl]
@@ -326,7 +324,7 @@ def shrink_lfc(
     def read_blocks():
         with h5py.File(path, "r") as handle:
             for sl in _row_blocks(n_groups, n_genes):
-                yield (sl, *prepared(handle[raw_key][sl], handle[se_key][sl], sl))
+                yield (sl, *prepared(handle[mle_key][sl] * lfc_scale, handle[se_key][sl] * lfc_scale, sl))
     if n_groups * n_genes * 16 <= 0.25 * budget:
         cached = list(read_blocks())
         blocks = lambda: cached  # noqa: E731
@@ -460,25 +458,22 @@ def shrink_lfc(
     _messages.print_saving(verbose, "shrink_lfc", output_path)
 
     # The output is the input with X shrunk: copied, then rewritten a block
-    # of rows at a time. X becomes the shrunk LFC (the effect size); the MLE
-    # LFC and, with an ln base, the MLE SE, which the posterior values
-    # replace, are kept.
-    lfc_scale = np.log(2) if lfc_base == "log2" else 1.0
+    # of rows at a time. X becomes the shrunk LFC (the effect size), and the
+    # MLE's LFC and SE, which the posterior values replace, are kept.
     try:
         with _replace_on_success(output_path) as partial:
             shutil.copyfile(path, partial)
             drop_file_cache(path)
             with h5py.File(partial, "r+") as out:
                 layers = out["layers"]
-                for name in ("logfoldchange_raw", *(("standard_error_ln",) if lfc_base == "ln" else ())):
+                for name in ("logfoldchange_raw", "standard_error_raw"):
                     if name not in layers:
                         _create_unfilled_array(layers, name, (n_groups, n_genes), np.float64)
                 for sl in _row_blocks(n_groups, n_genes):
                     rows = read_rows(out, sl)
                     shrunk_lfc, shrunk_se = shrink_rows(rows, sl if method == "stats" else sl.start)
                     layers["logfoldchange_raw"][sl] = rows["mle"]
-                    if lfc_base == "ln":
-                        layers["standard_error_ln"][sl] = rows["se"]
+                    layers["standard_error_raw"][sl] = rows["se_mle"]
                     layers["standard_error"][sl] = shrunk_se / lfc_scale  # Posterior SE
                     out["X"][sl] = shrunk_lfc / lfc_scale
                     out.flush()

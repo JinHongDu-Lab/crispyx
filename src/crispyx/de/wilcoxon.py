@@ -70,11 +70,11 @@ def _wilcoxon_disk_bytes(n_groups: int, n_genes: int, rest: bool = False) -> flo
     """Disk the run needs beside its output: the resumable partial arrays and the
     final h5ad, which coexist until it finishes. Its low-disk warning and
     ``estimate_disk_usage`` both use this."""
-    # partial: effect/u/pvalue/pvalue_adj/z/lfc (8 B) + pts (4 B); the output
+    # partial: pvalue/pvalue_adj (8 B) + effect/u/z/lfc/pts (4 B); the output
     # holds the same seven matrices, + with the rest as reference the pts_rest
     # layer in each (4 B). The streaming path writes only the output-sized
     # file, so this bounds every path.
-    return estimate_bytes(n_groups, n_genes, itemsize=8) * 12 + estimate_bytes(n_groups, n_genes, itemsize=4) * (2 + 2 * rest)
+    return estimate_bytes(n_groups, n_genes, itemsize=8) * 4 + estimate_bytes(n_groups, n_genes, itemsize=4) * (10 + 2 * rest)
 
 
 class _PhaseTimer:
@@ -153,10 +153,10 @@ def _wilcoxon_resumable_result(
             control_label=control_label, perturbation_column=perturbation_column,
             tie_correct=tie_correct, corr_method=corr_method, batch_column=batch_column, distribution=distribution,
         ),
-        x_dtype=np.float64,
+        x_dtype=np.float32,  # the AUC; the statistics are computed in float64 and stored as float32
         layers={
-            "z_score": np.float64, "pvalue": np.float64, "pvalue_adj": np.float64,
-            "logfoldchanges": np.float64, "u_statistic": np.float64, "pts": np.float32,
+            "z_score": np.float32, "pvalue": np.float64, "pvalue_adj": np.float64,
+            "logfoldchanges": np.float32, "u_statistic": np.float32, "pts": np.float32,
             **({"pts_rest": np.float32} if rest else {}),
         },
         chunks=_column_block_chunks(len(candidates), len(gene_symbols), chunk_size),

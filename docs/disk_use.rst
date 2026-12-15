@@ -71,7 +71,10 @@ The steps that write most:
        (``<name>_sorted.h5ad``), which later runs reuse
        (:ref:`sorting <large-data-sorting>`).
    * - ``t_test``, ``wilcoxon_test``, ``nb_glm_test``
-     - Perturbations × genes for each statistic they report.
+     - Perturbations × genes for each statistic they report: about 32
+       bytes per perturbation and gene for ``t_test``, 36 for
+       ``wilcoxon_test`` and 65 for ``nb_glm_test`` (81 with apeGLM), so
+       13 GB for 10,000 perturbations × 20,000 genes.
 
 Swap
 ----

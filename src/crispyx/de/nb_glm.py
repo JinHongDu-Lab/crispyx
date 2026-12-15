@@ -174,12 +174,13 @@ def _nb_glm_disk_bytes(n_groups: int, n_genes: int) -> float:
     """Disk the run needs beside its output: the resumable partial arrays and the
     final h5ad, which coexist until it finishes. Its low-disk warning and
     ``estimate_disk_usage`` both use this."""
-    # partial and output alike (upper bound): X, z, p, padj, intercept, se,
-    # 2 ln-scale, a raw LFC and 3 dispersion layers (8 B) + pts (4 B) +
-    # converged (1 B)
+    # partial and output alike (upper bound): X, p, padj, intercept, se,
+    # dispersion, and the MLE's LFC and SE of a shrunk result or
+    # nb_offset_test's model SE (8 B); z, the raw and trend dispersions, pts
+    # and nb_offset_test's effective clusters (4 B); converged (1 B)
     return (
-        estimate_bytes(n_groups, n_genes, itemsize=8) * 24
-        + estimate_bytes(n_groups, n_genes, itemsize=4) * 2
+        estimate_bytes(n_groups, n_genes, itemsize=8) * 16
+        + estimate_bytes(n_groups, n_genes, itemsize=4) * 10
         + estimate_bytes(n_groups, n_genes, itemsize=1) * 2
     )
 
@@ -521,16 +522,19 @@ def nb_glm_test(
 
         The h5ad file holds one row per perturbation. ``X`` is the fold
         change in ``lfc_base`` (shrunk under ``lfc_shrinkage_type="apeglm"``).
-        Layers: ``z_score``, ``pvalue``, ``pvalue_adj``, ``standard_error``,
-        ``intercept`` (ln scale), ``pts``, ``converged`` (bool), and the
-        dispersions each comparison tested at (``dispersion``), its gene-wise
-        estimates (``dispersion_raw``) and trend (``dispersion_trend``);
-        ``logfoldchange_raw`` holds the MLE fold change only when ``X`` is
-        shrunk, and with a log2 base ``logfoldchange_raw_ln`` /
-        ``standard_error_ln`` keep the ln-scale values :func:`~crispyx.tl.shrink_lfc`
-        needs. ``var["pts_rest"]`` is the controls' fraction of expressing
-        cells. ``obs["n_genes_tested"]`` counts the genes each perturbation
-        was tested on, after the filters.
+        Layers: ``z_score``, ``pvalue``, ``pvalue_adj``, ``standard_error``
+        (in ``lfc_base``), ``intercept`` (ln scale), ``pts``, ``converged``
+        (bool), and the dispersions each comparison tested at
+        (``dispersion``), its gene-wise estimates (``dispersion_raw``) and
+        trend (``dispersion_trend``). When ``X`` is shrunk,
+        ``logfoldchange_raw`` and ``standard_error_raw`` keep the MLE's fold
+        change and standard error, from which :func:`~crispyx.tl.shrink_lfc`
+        can shrink again. The p-values and the values a later step computes
+        from are float64; ``z_score``, ``dispersion_raw``,
+        ``dispersion_trend`` and ``pts`` are float32.
+        ``var["pts_rest"]`` is the controls' fraction of expressing cells.
+        ``obs["n_genes_tested"]`` counts the genes each perturbation was
+        tested on, after the filters.
 
     Notes
     -----
@@ -874,6 +878,7 @@ def nb_glm_test(
                     )
                     shrunk_lfc[cols] = shrunk_coef[column, :]
                 result["logfc"] = shrunk_lfc
+                result["se_raw"] = result["se"]
                 result["se"] = shrunk_se
             results.append(result)
         return failed + results
@@ -958,18 +963,17 @@ def nb_glm_test(
     shrunk = lfc_shrinkage_type == "apeglm"
     obs = _result_obs(candidates, perturbation_column)
     var = pd.DataFrame({"pts_rest": pts_rest}, index=pd.Index(gene_symbols).astype(str))
-    # X holds the LFC (shrunk or not), in lfc_base. shrink_lfc needs the
-    # ln-scale MLE values; with a log2 base they are kept as separate *_ln
-    # layers, with an ln base the main layers already are.
-    layers = {"z_score": np.float64, "pvalue": np.float64, "pvalue_adj": np.float64}
+    # X holds the LFC (shrunk or not), in lfc_base; a shrunk result keeps the
+    # MLE's LFC and SE, which shrink_lfc starts from. What a later step
+    # computes from stays float64 (shrink_lfc reads the LFCs, SEs, intercept
+    # and dispersion); what is only read is float32.
+    layers = {"z_score": np.float32, "pvalue": np.float64, "pvalue_adj": np.float64}
     if shrunk:
         layers["logfoldchange_raw"] = np.float64  # the MLE LFC
+        layers["standard_error_raw"] = np.float64  # the MLE SE
     layers["intercept"] = np.float64  # MLE intercept (ln-scale) for shrink_lfc
     layers["standard_error"] = np.float64
-    if lfc_base == "log2":
-        layers["logfoldchange_raw_ln"] = np.float64
-        layers["standard_error_ln"] = np.float64
-    layers.update(dispersion=np.float64, dispersion_raw=np.float64, dispersion_trend=np.float64)
+    layers.update(dispersion=np.float64, dispersion_raw=np.float32, dispersion_trend=np.float32)
     layers["converged"] = np.bool_
     layers["pts"] = np.float32
     run = _resumable_result(
@@ -1186,11 +1190,9 @@ def nb_glm_test(
         out["layers/pvalue"][idx] = res["pvalue"]
         if shrunk:
             out["layers/logfoldchange_raw"][idx] = res["logfc_raw"] / lfc_scale
+            out["layers/standard_error_raw"][idx] = res["se_raw"] / lfc_scale
         out["layers/intercept"][idx] = res["intercept"]
         out["layers/standard_error"][idx] = res["se"] / lfc_scale
-        if lfc_base == "log2":
-            out["layers/logfoldchange_raw_ln"][idx] = res["logfc_raw"]
-            out["layers/standard_error_ln"][idx] = res["se"]
         out["layers/dispersion"][idx] = res["dispersion"]
         out["layers/dispersion_raw"][idx] = res["dispersion_raw"]
         out["layers/dispersion_trend"][idx] = res["dispersion_trend"]

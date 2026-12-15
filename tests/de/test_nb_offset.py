@@ -161,7 +161,10 @@ def test_log2_layers_and_shrink_lfc_on_the_result(tmp_path):
         output_path=tmp_path / "off.h5ad", verbose=False,
     )
     got = ad.read_h5ad(result.result_path)
-    np.testing.assert_allclose(got.X * np.log(2), got.layers["logfoldchange_raw_ln"], equal_nan=True)
+    # the standard errors are in X's base, and the result keeps no ln-scale copies
+    np.testing.assert_allclose(got.layers["z_score"], got.X / got.layers["standard_error"], rtol=1e-6,
+                               equal_nan=True)
+    assert not {"logfoldchange_raw_ln", "standard_error_ln"} & set(got.layers)
     assert result.method == "nb_offset" and result["p0"].logfoldchanges.shape == (60,)
     shrunk = ad.read_h5ad(cx.shrink_lfc(result.result_path, verbose=False).result_path)
     finite = np.isfinite(got.X)
@@ -410,7 +413,7 @@ def test_shrink_lfc_on_a_file_matches_the_arrays_with_its_options(tmp_path):
     _screen(tmp_path / "s.h5ad")
     fit = _run(tmp_path / "s.h5ad", tmp_path / "off.h5ad", strata="stratum", **NO_FILTERS)
     source = tmp_path / "off.h5ad"
-    ln, se = fit.layers["logfoldchange_raw_ln"], fit.layers["standard_error_ln"]
+    ln, se = fit.X * np.log(2), fit.layers["standard_error"] * np.log(2)
     own = sp.lil_matrix(ln.shape, dtype=bool)
     own[0, 0] = own[1, 1] = True
     floor = np.full((ln.shape[0], 1), np.nan)

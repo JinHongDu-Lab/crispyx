@@ -1124,12 +1124,11 @@ def nb_offset_test(
             for rows in (group_rows[label] for label in candidates)
         ]
     var = pd.DataFrame({"pts_rest": pts_rest}, index=pd.Index(gene_symbols).astype(str))
-    layers = {"z_score": np.float64, "pvalue": np.float64, "pvalue_adj": np.float64, "intercept": np.float64,
+    # As nb_glm_test's: what a later step computes from is float64, what is
+    # only read float32.
+    layers = {"z_score": np.float32, "pvalue": np.float64, "pvalue_adj": np.float64, "intercept": np.float64,
               "standard_error": np.float64}
-    if lfc_base == "log2":
-        layers["logfoldchange_raw_ln"] = np.float64
-        layers["standard_error_ln"] = np.float64
-    layers.update(dispersion=np.float64, dispersion_raw=np.float64, dispersion_trend=np.float64)
+    layers.update(dispersion=np.float64, dispersion_raw=np.float32, dispersion_trend=np.float32)
     layers["converged"] = np.bool_
     layers["pts"] = np.float32
     if cluster is not None:
@@ -1249,9 +1248,6 @@ def nb_offset_test(
         out["layers/pvalue"][idx] = res["pvalue"]
         out["layers/intercept"][idx] = res["intercept"]
         out["layers/standard_error"][idx] = res["se"] / lfc_scale
-        if lfc_base == "log2":
-            out["layers/logfoldchange_raw_ln"][idx] = res["lfc"]
-            out["layers/standard_error_ln"][idx] = res["se"]
         out["layers/dispersion"][idx] = baseline.dispersion
         out["layers/dispersion_raw"][idx] = baseline.dispersion_raw
         out["layers/dispersion_trend"][idx] = baseline.dispersion_trend
@@ -1336,7 +1332,7 @@ def nb_offset_test(
                 verbose, name, f"cluster variance tau^2 (ln scale): median {np.median(tau2):.3g} over genes, "
                                f"pooled {pooled:.3g}; {own} of {n_genes} genes with their own estimate",
             )
-        _apply_cluster_variance(run.file, tau2, lfc_scale=lfc_scale, log2=lfc_base == "log2")
+        _apply_cluster_variance(run.file, tau2, lfc_scale=lfc_scale)
         _write_columns(run.file, run.file["var"], {"cluster_variance": tau2}, unit="genes")
         late_uns = {"cluster_variance_pooled": pooled}
     _messages.print_saving(verbose, name, output_path)
@@ -1361,7 +1357,7 @@ def _unpack_floats(packed: str, n: int) -> np.ndarray:
     return values
 
 
-def _apply_cluster_variance(handle: h5py.File, tau2: np.ndarray, *, lfc_scale: float, log2: bool) -> None:
+def _apply_cluster_variance(handle: h5py.File, tau2: np.ndarray, *, lfc_scale: float) -> None:
     """Rewrite the standard errors, z-scores and p-values of an
     ``nb_offset_test`` result with ``cluster`` from its model standard errors
     (``standard_error_model``, ``sqrt(1/I + V_base)``) and ``clusters_effective``: ``se^2 = se_model^2
@@ -1373,7 +1369,5 @@ def _apply_cluster_variance(handle: h5py.File, tau2: np.ndarray, *, lfc_scale: f
             se_ln = np.sqrt((se_model[sl] * lfc_scale) ** 2 + tau2[None, :] / effective[sl].astype(np.float64))
             z = handle["X"][sl] * lfc_scale / se_ln
         handle["layers/standard_error"][sl] = se_ln / lfc_scale
-        if log2:
-            handle["layers/standard_error_ln"][sl] = se_ln
         handle["layers/z_score"][sl] = z
         handle["layers/pvalue"][sl] = np.where(np.isfinite(z), 2.0 * norm.sf(np.abs(z)), np.nan)

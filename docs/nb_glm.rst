@@ -494,9 +494,10 @@ the prior estimate; ``floor`` raises a fold change at the fitted-mean floor
 
 .. code-block:: python
 
-   ln_lfc = result.result["layers/logfoldchange_raw_ln"]   # or X with lfc_base="ln"
-   ln_se = result.result["layers/standard_error_ln"]
-   own_target = np.zeros(ln_lfc.shape, dtype=bool)         # each row's target gene column
+   scale = np.log(2)                                        # 1.0 for a result with lfc_base="ln"
+   ln_lfc = result.result.X[:] * scale                      # the MLE fold changes, unshrunk
+   ln_se = result.result.layers["standard_error"][:] * scale
+   own_target = np.zeros(ln_lfc.shape, dtype=bool)          # each row's target gene column
    shrunk = cx.tl.shrink_lfc_arrays(ln_lfc, ln_se, exclude=own_target)
    shrunk.lfc, shrunk.se, shrunk.prior_scale
 

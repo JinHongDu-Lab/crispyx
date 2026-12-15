@@ -202,8 +202,8 @@ class TestEstimateDiskUsage:
         result = estimate_disk_usage(
             "t_test", path, perturbation_column="perturbation", control_label="control",
         )
-        # Partial arrays + final h5ad: 5 groups x 500 genes x (7 x 8-byte + 6 x 4-byte).
-        assert result["output"].required_bytes == pytest.approx(5 * 500 * (7 * 8 + 6 * 4))
+        # Partial arrays + final h5ad: 5 groups x 500 genes x (6 x 8-byte + 7 x 4-byte).
+        assert result["output"].required_bytes == pytest.approx(5 * 500 * (6 * 8 + 7 * 4))
 
 
 def test_scratch_follows_output_path_like_the_real_call(tmp_path):

@@ -207,8 +207,12 @@ def test_result_layout(tmp_path):
     result = _small_result(tmp_path, tie_correct=False, corr_method="bonferroni")
     with h5py.File(result.result_path, "r") as hf:
         assert sorted(hf["layers"]) == ["logfoldchanges", "pts", "pvalue", "pvalue_adj", "u_statistic", "z_score"]
-        assert hf["X"].shape == (6, 24) and hf["X"].dtype == np.float64
-        assert hf["layers/pts"].dtype == np.float32
+        # the p-values are float64; the AUC and the other statistics, only read, float32
+        assert hf["X"].shape == (6, 24) and hf["X"].dtype == np.float32
+        assert {name: hf["layers"][name].dtype for name in hf["layers"]} == {
+            "logfoldchanges": np.float32, "pts": np.float32, "pvalue": np.float64, "pvalue_adj": np.float64,
+            "u_statistic": np.float32, "z_score": np.float32,
+        }
     stored = ad.read_h5ad(result.result_path)
     assert stored.obs_names.tolist() == [f"p{i}" for i in range(6)]
     assert stored.var["pts_rest"].dtype == np.float32 and (stored.var["pts_rest"] > 0).all()

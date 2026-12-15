@@ -142,7 +142,7 @@ def logreg_test(
         resume=False, obs=result_obs, var=result_var,
         uns={"method": "logreg", "control_label": control_label, "perturbation_column": perturbation_column,
              "pvalue_correction": "benjamini-hochberg"},
-        x_dtype=np.float64,
+        x_dtype=np.float32,
         layers={"pvalue": np.float64, "pvalue_adj": np.float64, "logfoldchanges": np.float32, "pts": np.float32,
                 **({"pts_rest": np.float32} if rest else {})},
     )
