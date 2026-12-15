@@ -9,11 +9,13 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx._core.grouping as cxm__core_grouping
+import crispyx.de.nb_glm as cxm_de_nb_glm
 import crispyx.de.t_test as cxm_de_t_test
 import crispyx.io.convert as cxm_io_convert
 import crispyx.io.readers as cxm_io_readers
 import crispyx.io.subset as cxm_io_subset
 from crispyx._core.checkpoint import read_stamp
+from crispyx.io.backed import resolve_output_path
 from crispyx.io.subset import perturbation_sort_order, sort_by_perturbation
 
 
@@ -155,6 +157,22 @@ def test_t_test_on_a_subset_reads_only_its_rows_of_a_sorted_file(tmp_path, monke
             np.testing.assert_allclose(on_sorted[label].pvalue, result[label].pvalue, rtol=1e-10)
 
 
+def test_nb_glm_names_its_result_after_the_callers_file_and_reuses_it(tmp_path, monkeypatch):
+    """The sorted copy is an implementation detail: without output_path the
+    result is named after the file the caller gave, where a repeated call
+    looks for it."""
+    path, _, _ = _screen(tmp_path, "csr")
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *a, **k: True)
+    kw = dict(perturbation_column="perturbation", control_label="ctrl", n_jobs=1, verbose=False)
+    first = cxm_de_nb_glm.nb_glm_test(path, **kw)
+    assert (tmp_path / "csr_sorted.h5ad").exists()
+    assert first.result_path == resolve_output_path(path, suffix="nb_glm")
+
+    def sorted_input(*args, **kwargs):
+        raise AssertionError("fitted again instead of reusing the result")
+
+    monkeypatch.setattr(cxm_de_nb_glm, "_sorted_input", sorted_input)
+    assert cxm_de_nb_glm.nb_glm_test(path, **kw).result_path == first.result_path
 @pytest.mark.parametrize("fmt", ["csr", "csc", "dense"])
 @pytest.mark.parametrize("bands", ["one", "several", "spilled"])
 def test_layers_and_cell_slots_follow_the_cells(tmp_path, monkeypatch, fmt, bands):
