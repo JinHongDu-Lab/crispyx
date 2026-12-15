@@ -546,10 +546,7 @@ into place when complete, so an interrupted run leaves any previous output
 untouched (:doc:`faq`). crispyx warns
 automatically -- without
 blocking the call -- if free space on the relevant filesystem looks tight or
-the write is unusually large. The one certainty is checked rather than
-warned about: a DE result's datasets are created at their final size before
-the first pass, so a run whose result exceeds the free space raises
-``OSError`` (no space left on device) at once instead of hours in. There is no configurable disk budget analogous
+the write is unusually large. There is no configurable disk budget analogous
 to ``memory_limit_gb``: the check is a feasibility heads-up, not a resource
 allocator, so it always reads the real filesystem via ``shutil.disk_usage``.
 
