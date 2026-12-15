@@ -102,6 +102,7 @@ def _sweep_stale_scratch_copies(
     except OSError:
         return
     now = _time.time()
+    removed, freed = 0, 0
     for entry in entries:
         match = _OWNED_NAME.match(entry.name)
         if match is None:
@@ -122,15 +123,28 @@ def _sweep_stale_scratch_copies(
             continue
         try:
             if entry.is_dir():
+                size = sum(child.stat().st_size for child in entry.rglob("*") if child.is_file())
                 shutil.rmtree(entry)
             else:
+                size = entry.stat().st_size
                 entry.unlink()
         except OSError:
             continue
+        removed, freed = removed + 1, freed + size
+    if removed:
+        # Counted, not named: a name carries its run's host.
         _messages.vprint(
             verbose, fn_name,
-            f"removed a temporary copy left by an interrupted run: {entry.name}",
+            f"removed {removed} temporary file{'s' if removed > 1 else ''} that interrupted runs "
+            f"left behind ({_messages.format_bytes(freed)})",
         )
+
+
+def _shown(folder: Path) -> str:
+    """A scratch folder as a message shows it: the temporary directory by
+    that name (its path is particular to the machine and user), any other
+    as the caller gave it."""
+    return "the temporary directory" if Path(folder) == Path(tempfile.gettempdir()) else str(folder)
 
 
 def _file_identity(path: Path) -> dict:

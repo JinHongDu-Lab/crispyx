@@ -31,6 +31,7 @@ Version 0.3.0
 **Fixed**
 
 * A partial output (``.<name>.<pid>-<host>.partial``) that a killed run left beside its file is removed by the next crispyx call that writes to that folder, once it is a day old and its process is gone, as its scratch files are; ``pp.pca``'s and ``infercnv``'s in-place partials carry the host as well.
+* Messages name no host and no temporary path, so a notebook's saved output names no machine: the sweep of files that killed runs left reports their number and size, and a scratch file in the temporary directory is said to be there.
 * ``cx.tl.ingest`` on Scanpy 1.13, whose ``Ingest`` passes its neighbour index an ``rng``.
 
 Version 0.2.18

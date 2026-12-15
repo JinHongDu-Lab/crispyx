@@ -489,7 +489,7 @@ def _check_results_writable(path: Path, partial: Path | None, name: str, alterna
         partial.unlink()
     except OSError as err:
         raise PermissionError(
-            f"{name} cannot create its scratch file {partial} beside {path} ({err}); {alternative}."
+            f"{name} cannot create its scratch file beside {path} ({err.strerror or err}); {alternative}."
         ) from err
 
 
