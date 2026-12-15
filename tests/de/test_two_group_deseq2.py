@@ -517,6 +517,49 @@ def test_apeglm_refits_do_not_depend_on_the_thread_count():
     assert np.isfinite(one[0][1]).sum() > 30
 
 
+def _apeglm_objective(beta, y, X, offset, dispersion, prior_scale):
+    """apeGLM's negative log posterior for one gene, shrinking column 1, as
+    PyDESeq2's nbinomGLM has it, and its gradient."""
+    size = 1.0 / dispersion
+    scale = max(1.0, y.sum() / 1e6)
+    eta = X @ beta + offset
+    mu = np.exp(eta)
+    value = np.sum((y + size) * np.logaddexp(eta, np.log(size)) - y * eta) / scale
+    grad = X.T @ ((y + size) * mu / (mu + size) - y) / scale
+    value += beta[0] ** 2 / (2 * 15.0**2) + np.log1p((beta[1] / prior_scale) ** 2)
+    grad[0] += beta[0] / 15.0**2
+    grad[1] += 2 * beta[1] / (prior_scale**2 + beta[1] ** 2)
+    return value, grad
+
+
+def test_apeglm_refits_reach_the_posterior_mode():
+    """Under a small prior scale a gene's posterior can have a mode near its
+    MLE and a lower one near no effect, and a refit from the MLE alone stops
+    in the first. Each refit reaches the lowest objective of a tight L-BFGS-B
+    started from the MLE and from 13 fold changes over [-3, 3]."""
+    from scipy.optimize import minimize
+
+    from crispyx.de.glm import shrink_lfc_apeglm
+
+    counts, labels, sf = _screen(seed=2)
+    design = np.column_stack([np.ones(labels.size), (labels == "KO1").astype(float)])
+    fit = fit_glm_deseq2(design, counts, sf, 1, min_mu=1e-6)
+    genes = np.where(fit.converged & (np.abs(fit.coef[:, 1]) > 0.2))[0]
+    mle = fit.coef.T[:, genes]
+    shrunk, _, _ = shrink_lfc_apeglm(counts[:, genes], design, sf, fit.dispersion[genes], mle,
+                                     fit.coef_se[genes, 1], prior_scale=0.05, n_jobs=1)
+    tight = dict(method="L-BFGS-B", jac=True, bounds=[(-30, 30)] * 2,
+                 options=dict(ftol=1e-15, gtol=1e-10, maxiter=2000))
+    stuck = 0
+    for i, g in enumerate(genes):
+        args = (counts[:, g], design, np.log(sf), fit.dispersion[g], 0.05)
+        starts = [mle[:, i]] + [np.array([mle[0, i], b]) for b in np.linspace(-3, 3, 13)]
+        best = min(minimize(_apeglm_objective, x0, args=args, **tight).fun for x0 in starts)
+        stuck += minimize(_apeglm_objective, mle[:, i], args=args, **tight).fun > best + 1e-6 * abs(best)
+        assert _apeglm_objective(shrunk[:, i], *args)[0] <= best + 1e-12 * max(abs(best), 1.0)
+    assert stuck >= 1  # a gene whose MLE start stops in the higher mode
+
+
 @pytest.mark.parametrize("covariate", [False, True])
 def test_fits_are_the_same_on_one_thread_and_several(covariate):
     """fit_glm_deseq2's IRLS fits each gene on one thread, in the numba
