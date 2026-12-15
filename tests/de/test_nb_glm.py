@@ -1040,6 +1040,27 @@ _NB_KW = dict(perturbation_column="perturbation", control_label="ctrl", verbose=
               size_factor_method="deseq2")
 
 
+@pytest.mark.parametrize("lfc_base", ["log2", "ln"])
+def test_shrinking_an_apeglm_result_again_starts_from_its_mle(tmp_path, lfc_base):
+    """A result nb_glm_test shrank keeps its MLE standard errors beside its
+    MLE fold changes, so shrink_lfc on it shrinks from the MLE, as on the
+    unshrunk result. (The two fits agree to their convergence tolerance; a
+    posterior standard error, where the MLE's belongs, is some 15% smaller.)"""
+    path, _ = _dense_screen(tmp_path / "s.h5ad", ["ctrl"] * 60 + ["P1"] * 30 + ["P2"] * 30)
+    kw = dict(_NB_KW, lfc_base=lfc_base)
+    shrunk = nb_glm_test(path, lfc_shrinkage_type="apeglm", output_path=tmp_path / "apeglm.h5ad", **kw)
+    mle = nb_glm_test(path, output_path=tmp_path / "mle.h5ad", **kw)
+    np.testing.assert_allclose(
+        ad.read_h5ad(shrunk.result_path).layers["logfoldchange_raw"], ad.read_h5ad(mle.result_path).X, rtol=1e-5
+    )
+    again = ad.read_h5ad(shrink_lfc(shrunk.result_path, output_path=tmp_path / "again.h5ad", verbose=False)
+                         .result_path)
+    once = ad.read_h5ad(shrink_lfc(mle.result_path, output_path=tmp_path / "once.h5ad", verbose=False).result_path)
+    np.testing.assert_allclose(again.X, once.X, rtol=1e-4, equal_nan=True)
+    np.testing.assert_allclose(again.layers["standard_error"], once.layers["standard_error"], rtol=1e-4,
+                               equal_nan=True)
+
+
 @pytest.mark.parametrize("lam, given, expected", [
     (0.3, None, 1e-6),   # mostly zeros: single cells
     (20.0, None, 0.5),   # mostly non-zero: pseudo-bulk / bulk
