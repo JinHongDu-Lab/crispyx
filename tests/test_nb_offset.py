@@ -818,6 +818,24 @@ def test_nb_offset_test_leaves_the_covariate_information_what_it_does_not_hold(t
     assert seen["spare"] == 0.05 * budget
 
 
+def test_the_ledger_shows_what_each_phase_holds_and_shares(tmp_path, capsys):
+    """With verbose=2 the call prints its budget's ledger: the covariate
+    controls' inputs and information held, each step's share, and the
+    inputs freed before the perturbations' fits."""
+    _screen(tmp_path / "s.h5ad", n_ctrl=400, n_pert=2, n_genes=30)
+    cx.tl.nb_offset_test(
+        tmp_path / "s.h5ad", perturbation_column="perturbation", control_label="control", covariates=["stratum"],
+        output_path=tmp_path / "off.h5ad", verbose=2, n_jobs=1, **NO_FILTERS,
+    )
+    ledger = next(line for line in capsys.readouterr().out.splitlines() if "memory budget" in line)
+    items = [entry.split(", ")[0] for entry in ledger.split(": ", 2)[2].split("; ")]
+    assert items == [
+        "the controls' counts and the designs", "the controls' fit", "the controls' coefficient information",
+        "the controls' fit's per-gene arrays", "the information's waves", "the controls' counts and the designs",
+        "the controls' fit's per-gene arrays", "the fits' blocks of cells, one per thread",
+    ]
+
+
 def test_nb_offset_test_fits_the_covariate_controls_within_what_their_inputs_leave(tmp_path, monkeypatch):
     """The controls' fit takes gene blocks of eight dense controls x genes
     arrays within half of the budget less the counts and designs it holds:

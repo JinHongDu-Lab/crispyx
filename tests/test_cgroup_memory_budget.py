@@ -459,3 +459,23 @@ def test_page_cache_is_evicted_only_under_a_memory_limit(no_slurm, tmp_path, cgr
     finally:
         _memory._page_cache_is_charged.cache_clear()
     assert bool(calls) is charged
+
+
+def test_a_budget_books_what_a_call_holds_and_shares_out_what_is_left(monkeypatch, capsys):
+    """take and release move what is held; share gives a step a fraction of
+    what is left, and no less than its floor of the whole; the ledger lists
+    each in order, printed at verbose 2 only."""
+    monkeypatch.setattr(_memory, "_resolve_memory_limit_bytes", lambda limit, name=None: 1000.0)
+    budget = _memory.Budget(1.0, "f")
+    assert budget.take(300, "a") == 300 and budget.left == 700
+    assert budget.share(0.5, "b") == 350
+    budget.take(650, "c")
+    assert budget.share(0.5, "d", floor=0.1) == 100  # half of the 50 left is under the floor
+    budget.release("a")
+    assert budget.left == 350
+    budget.report(True)
+    assert capsys.readouterr().out == ""
+    budget.report(2)
+    assert capsys.readouterr().out == (
+        "[cx] f: memory budget 1.0 KB: a, 300 B held; b, 350 B; c, 650 B held; d, 100 B; a, 300 B freed\n"
+    )
