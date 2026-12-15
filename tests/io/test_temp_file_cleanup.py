@@ -176,7 +176,7 @@ def test_a_scratch_output_is_not_announced_by_its_path(tmp_path, monkeypatch, ca
 def test_scratch_files_come_from_the_one_helper():
     """Only :func:`crispyx.io.files.scratch` creates temporary files, so every
     one is placed off a RAM-backed $TMPDIR, named for the sweep and removed."""
-    package = Path(__file__).resolve().parents[1] / "src" / "crispyx"
+    package = Path(__file__).resolve().parents[2] / "src" / "crispyx"
     makers = {"mkstemp", "mkdtemp", "NamedTemporaryFile", "TemporaryDirectory", "TemporaryFile", "SpooledTemporaryFile"}
     found = []
     for path in sorted(package.rglob("*.py")):

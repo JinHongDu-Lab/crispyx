@@ -25,7 +25,7 @@ import crispyx.de.wilcoxon as cxm_de_wilcoxon
 from crispyx.de.kernels import _compute_ctrl_tie_sums, _presort_control_nonzeros, _wilcoxon_batch_perts_presorted_numba
 from crispyx.de.wilcoxon import wilcoxon_test
 
-ADAMSON_PATH = Path(__file__).resolve().parents[1] / "data" / "Adamson_subset.h5ad"
+ADAMSON_PATH = Path(__file__).resolve().parents[2] / "data" / "Adamson_subset.h5ad"
 
 @pytest.fixture(autouse=True)
 def _no_garbage_collection(monkeypatch):

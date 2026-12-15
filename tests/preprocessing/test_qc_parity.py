@@ -18,7 +18,7 @@ import crispyx.io.subset as cxm_io_subset
 from crispyx.preprocessing.qc import _qc_column_oriented, _qc_in_memory, _qc_row_oriented, quality_control_summary
 
 ADAMSON = {
-    "path": Path(__file__).resolve().parents[1] / "data" / "Adamson_subset.h5ad",
+    "path": Path(__file__).resolve().parents[2] / "data" / "Adamson_subset.h5ad",
     "perturbation_column": "perturbation",
 }
 

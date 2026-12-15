@@ -18,7 +18,7 @@ from crispyx.io.stream import iter_matrix_chunks
 from crispyx.preprocessing.normalize import normalize_total_block
 from crispyx.preprocessing.qc import quality_control_summary
 
-DATA_PATH = Path(__file__).resolve().parents[1] / "data" / "Adamson_subset.h5ad"
+DATA_PATH = Path(__file__).resolve().parents[2] / "data" / "Adamson_subset.h5ad"
 PERTURBATION_COLUMN = "batch_group"
 MIN_GENES = 100
 MIN_CELLS_PER_PERTURBATION = 15

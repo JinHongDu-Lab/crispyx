@@ -189,7 +189,7 @@ On 48 simulated null perturbations of 20-600 cells with 1, 2 or 4 guides,
 each guide shifting every gene by ``N(0, 0.05)``, the model's z-scores of the
 600-cell perturbations had a variance above 5; with ``cluster="guide"`` the
 variance was 0.8-1.25 at every size, and the median estimated ``tau^2`` 0.035-0.065
-(``tests/test_nb_offset_cluster.py``). The pooled ``tau^2`` fits the genes a
+(``tests/de/test_nb_offset_cluster.py``). The pooled ``tau^2`` fits the genes a
 perturbation leaves alone, which decide the false-discovery rate; unequal
 knockdown also spreads a strong effect in proportion to its size, which it
 understates.
