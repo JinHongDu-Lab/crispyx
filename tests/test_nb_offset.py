@@ -828,11 +828,13 @@ def test_the_ledger_shows_what_each_phase_holds_and_shares(tmp_path, capsys):
         output_path=tmp_path / "off.h5ad", verbose=2, n_jobs=1, **NO_FILTERS,
     )
     ledger = next(line for line in capsys.readouterr().out.splitlines() if "memory budget" in line)
-    items = [entry.split(", ")[0] for entry in ledger.split(": ", 2)[2].split("; ")]
+    # an entry is "<item>, <amount>[ held| freed]": an item may hold a comma, an amount never does
+    items = [entry.rsplit(", ", 1)[0] for entry in ledger.split(": ", 2)[2].split("; ")]
     assert items == [
-        "the controls' counts and the designs", "the controls' fit", "the controls' coefficient information",
-        "the controls' fit's per-gene arrays", "the information's waves", "the controls' counts and the designs",
-        "the controls' fit's per-gene arrays", "the fits' blocks of cells, one per thread",
+        "the controls' counts and the designs", "the controls' fit, a block of genes at a time",
+        "the controls' coefficient information", "the controls' fit's per-gene arrays", "the information's waves",
+        "the controls' counts and the designs", "the controls' fit's per-gene arrays",
+        "the fits' blocks of cells, one per thread",
     ]
 
 
