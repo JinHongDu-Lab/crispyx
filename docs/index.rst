@@ -79,6 +79,7 @@ Key features
    nb_glm
    covariate_adjustment
    large_data
+   disk_use
 
 .. toctree::
    :maxdepth: 1

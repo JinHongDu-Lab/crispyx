@@ -1236,10 +1236,10 @@ def compute_pseudobulk_effects(
     >>> import crispyx as cx
     >>> cx.pp.normalize_total_log1p("screen.h5ad", output_path="normalized.h5ad")
     >>> effects = cx.pb.effects(
-    ...     "normalized.h5ad", perturbation_column="perturbation", batch_column="dataset",
+    ...     "normalized.h5ad", perturbation_column="perturbation", batch_column="lane",
     ...     output_path="effects.h5ad",
     ... )
-    >>> effects.obs[["perturbation", "dataset", "n_cells_target"]]  # one row per perturbation and batch
+    >>> effects.obs[["perturbation", "lane", "n_cells_target"]]  # one row per perturbation and lane
     """
     call_args = dict(locals())  # for the result fingerprint, before any other local
     _check_method(method, PseudobulkMethod, "compute_pseudobulk_effects")

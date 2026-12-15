@@ -87,6 +87,8 @@ The function uses format-aware streaming: CSC sources are read in
 column-chunks (axis=1) and scattered into CSR buffers; dense sources are
 read in row-chunks (axis=0).
 
+.. _large-data-sorting:
+
 Sorting by perturbation
 -----------------------
 
@@ -144,27 +146,60 @@ Memory model
 
 crispyx aims for memory you can predict before a run: each step holds a chunk
 of cells or genes rather than the matrix, and where it takes
-``memory_limit_gb`` it sizes that chunk from it. When it is not given, a call
-budgets the memory available to the process (on a job, what the job still
-grants) less a reserve for the rest of the system, a tenth of it and at least
-1 GB, so a laptop's other programs do not push the system into swap; on a
-Slurm job set it to ``--mem``. A pass that sees the system move more than
-1 GB of memory to swap warns, once a session. The limit is the
-whole process's, and one above the job's allocation counts as the
-allocation: what the process held once crispyx was imported (crispyx
-and the libraries it imports, Scanpy among them, 0.4 GB, and anything loaded
-before) is taken off it, measured once so that a budget moves neither with the
-session nor with the order of the imports. Data you load after importing
-crispyx is not counted: leave room for it. Sizes that identify a result take
-the limit as given: PCA's method and chunk, capped by the job's whole
-allocation (when data the job holds leaves less free, they are chosen again
-with the same headroom: a lower chunk, or IncrementalPCA for ``auto``, which
-warns that its result changes; a method whose smallest chunk does not fit in
-what is free raises ``MemoryError`` before the passes), and a resumable run's
-chunks. A limit within what the process held at the import raises
-``MemoryError`` naming the function. Some terms still
-grow with the screen. The table says, for each streaming function, what its
-peak grows with beyond the chunk, so a run can be sized from the file's shape.
+``memory_limit_gb`` it sizes that chunk from it.
+
+.. _choose-memory-limit:
+
+Choosing ``memory_limit_gb``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 35 40
+
+   * - Where it runs
+     - ``memory_limit_gb``
+     - Why
+   * - A laptop
+     - Below the free memory, for example 70% of RAM less what other
+       programs hold
+     - Other programs grow during a long run, and what does not fit goes to
+       swap on the boot drive (:doc:`disk_use`).
+   * - A workstation running little else
+     - Unset
+     - The call budgets the memory available, less a reserve.
+   * - A Slurm job, or another scheduler's
+     - The job's ``--mem``
+     - The limit is the job's, for the whole process.
+
+What the limit covers:
+
+* **Unset**, a call budgets the memory available to the process (on a job,
+  what the job still grants) less a reserve for the rest of the system: a
+  tenth of it, at least 1 GB. A pass that sees the system move more than
+  1 GB of memory to swap warns, once a session.
+* **The whole process.** What the process held once crispyx was imported
+  (crispyx and the libraries it imports, Scanpy among them, 0.4 GB, and
+  anything loaded before) is taken off the limit, measured once, so that a
+  budget moves neither with the session nor with the order of the imports.
+  Data you load after importing crispyx is not counted: leave room for it.
+  A limit within what the process held at the import raises
+  ``MemoryError`` naming the function; one above the job's allocation counts
+  as the allocation.
+* **Sizes that identify a result take the limit as given**: PCA's method and
+  chunk, and a resumable run's chunks, so the same limit gives the same
+  result on any machine. PCA's are capped by the job's whole allocation; when
+  data the job holds leaves less free, they are chosen again with the same
+  headroom (a lower chunk, or IncrementalPCA for ``method="auto"``, which
+  warns that its result changes), and a method whose smallest chunk does not
+  fit in what is free raises ``MemoryError`` before the passes.
+
+Peak memory by function
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Some terms still grow with the screen. The table says, for each streaming
+function, what its peak grows with beyond the chunk, so a run can be sized
+from the file's shape.
 
 Notation: n cells, g genes, c cells (or genes) per chunk, P perturbations,
 B batches or strata, k principal components.

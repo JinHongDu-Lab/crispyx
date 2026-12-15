@@ -107,5 +107,6 @@ Benchmarked across 12 public CRISPR screen datasets (21K–1.97M cells):
 - Basic tutorial 3, effects and differential expression: https://crispyx.readthedocs.io/en/latest/notebooks/basics_3_effects_tests.html
 - Covariate adjustment (batches, donors, lines): https://crispyx.readthedocs.io/en/latest/covariate_adjustment.html
 - Working with large data (formats, memory, disk, resume): https://crispyx.readthedocs.io/en/latest/large_data.html
+- Disk use and drive wear (where files go, swap, clusters): https://crispyx.readthedocs.io/en/latest/disk_use.html
 - API reference: https://crispyx.readthedocs.io/en/latest/api.html
 - Comparison: https://crispyx.readthedocs.io/en/latest/comparison.html

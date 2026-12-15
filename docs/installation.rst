@@ -4,7 +4,9 @@ Installation
 Requirements
 ------------
 
-* **Python ≥ 3.11**
+* **Python 3.11–3.13**, with anndata 0.11 or later (0.13 included) and pandas
+  1.5 or later (3.0 included, whose string metadata is stored on disk in the
+  nullable-string encoding)
 * A working C compiler for Numba JIT (usually ships with your OS)
 * Memory: the streaming steps hold a chunk of cells or genes, sized from
   ``memory_limit_gb`` where the function takes it, rather than the whole

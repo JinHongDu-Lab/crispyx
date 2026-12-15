@@ -209,7 +209,7 @@ def residual_effects(
     --------
     >>> import crispyx as cx
     >>> effects = cx.tl.residual_effects(
-    ...     "screen.h5ad", "perturbation", covariates=["log_total_counts"], output_path="residual.h5ad",
+    ...     "screen.h5ad", "perturbation", covariates=["lane"], output_path="residual.h5ad",
     ... )
     >>> effects.obs  # each perturbation's cells, genes tested and leverage
     """
