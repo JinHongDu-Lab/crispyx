@@ -125,6 +125,28 @@ def test_a_write_sweeps_the_partial_outputs_dead_runs_left_beside_it(tmp_path):
     assert left["live"].exists()
 
 
+def test_messages_name_no_host_and_no_temporary_path(tmp_path, capsys):
+    """Notebooks commit what crispyx prints: the sweep counts what it
+    removed rather than naming it (a name carries its run's host), and a
+    scratch folder in the temporary directory is shown by that name."""
+    stale = 2 * files._STALE_SCRATCH_SECONDS
+    dead = 999_999
+    while files._process_is_alive(dead):  # pragma: no cover - practically never loops
+        dead -= 1
+    folder = tmp_path / f".cx_qc_{dead}-{_HOST_TAG}_x"
+    folder.mkdir()
+    (folder / "chunk").write_bytes(b"x" * 1500)
+    (tmp_path / f".out.h5ad.{dead}-{_HOST_TAG}.partial").write_bytes(b"x" * 500)
+    for entry in (folder / "chunk", folder, tmp_path / f".out.h5ad.{dead}-{_HOST_TAG}.partial"):
+        os.utime(entry, (os.path.getmtime(entry) - stale,) * 2)
+    files._sweep_stale_scratch_copies(tmp_path, fn_name="qc", verbose=True)
+    out = capsys.readouterr().out
+    assert out == "[cx] qc: removed 2 temporary files that interrupted runs left behind (2.0 KB)\n"
+    assert not list(tmp_path.iterdir())
+    assert files._shown(Path(tempfile.gettempdir())) == "the temporary directory"
+    assert files._shown(Path("outputs")) == "outputs"
+
+
 def test_scratch_files_come_from_the_one_helper():
     """Only :func:`crispyx.io.files.scratch` creates temporary files, so every
     one is placed off a RAM-backed $TMPDIR, named for the sweep and removed."""
