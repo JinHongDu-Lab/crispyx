@@ -208,7 +208,7 @@ def test_detected_memory_is_capped_by_the_cgroup(cgroup, monkeypatch):
 
     monkeypatch.setattr(psutil, "virtual_memory", lambda: _HostMemory())
     assert _memory._detected_available_bytes() == pytest.approx(200 * GIB)
-    assert _memory._resolve_memory_limit_bytes(None) == pytest.approx(200 * GIB)
+    assert _memory._resolve_memory_limit_bytes(None) == pytest.approx(0.9 * 200 * GIB)  # less the reserve
 
 
 def test_explicit_limit_larger_than_the_cgroup_is_capped(monkeypatch):

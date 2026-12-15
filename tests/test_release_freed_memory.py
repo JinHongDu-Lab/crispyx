@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import anndata as ad
 import numpy as np
 import pandas as pd
@@ -77,6 +79,31 @@ def test_pseudobulk_passes_release(tmp_path, monkeypatch):
     pb = ad.read_h5ad(tmp_path / "pb.h5ad")
     np.testing.assert_array_equal(np.asarray(pb.X.todense() if sp.issparse(pb.X) else pb.X),
                                   np.vstack([adata.X[:20].sum(axis=0), adata.X[20:].sum(axis=0)]))
+
+
+def test_a_pass_that_pushes_the_system_into_swap_warns_once(monkeypatch):
+    """Swap in use growing by more than 1 GB during a pass warns, once per
+    process; growth below that, or swap that cannot be read, does not."""
+    readings = []
+    monkeypatch.setattr(_memory, "_swap_used", lambda: readings.pop(0))  # reading more fails
+    monkeypatch.setattr(_memory, "_RELEASE_SECONDS", 0.0)
+    monkeypatch.setattr(_memory, "_warned_swap", False)
+
+    def one_pass(*swap):
+        """A one-chunk pass reading the swap in use at its start, during it and at its end."""
+        readings[:] = swap
+        for _ in _memory._releasing(range(1)):
+            pass
+        assert readings == []
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        one_pass(0.0, 0.5e9, 0.9e9)  # under 1 GB more
+        one_pass(None)  # cannot be read: nothing to compare with
+        assert not caught
+        one_pass(0.0, 2e9)  # 2 GB more: warns, and checks no more
+        one_pass(0.0)
+    assert len(caught) == 1 and "moved 2.0 GB of memory to swap" in str(caught[0].message)
 
 
 def test_release_freed_memory_is_public():

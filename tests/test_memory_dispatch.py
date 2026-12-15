@@ -43,6 +43,17 @@ def test_detected_memory_limit_is_positive():
     assert _resolve_memory_limit_bytes(None) > 0
 
 
+@pytest.mark.parametrize("available_gb, budget_gb", [(100.0, 90.0), (5.0, 4.0), (1.5, 0.75)])
+def test_the_default_budget_leaves_a_reserve(monkeypatch, available_gb, budget_gb):
+    """Without memory_limit_gb a call takes the detected memory less a tenth
+    of it, at least 1 GB but never more than half, for everything else."""
+    from crispyx._core import budget
+
+    monkeypatch.setattr(budget, "_detected_available_bytes", lambda: available_gb * 1e9)
+    assert _resolve_memory_limit_bytes(None) == pytest.approx(budget_gb * 1e9)
+    assert budget._given_limit_bytes(None) == pytest.approx(budget_gb * 1e9)
+
+
 @pytest.mark.parametrize("name, n_groups, n_genes, n_cells", DATASETS, ids=_IDS)
 def test_gene_chunk_size_is_bounded_and_capped_by_cell_count(name, n_groups, n_genes, n_cells):
     """Hard caps by cell count apply below 32 GB; at 128 GB the memory formula

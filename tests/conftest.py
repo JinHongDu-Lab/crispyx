@@ -43,6 +43,8 @@ def _empty_process(monkeypatch):
     from crispyx._core import budget as _memory
 
     monkeypatch.setattr(_memory, "_baseline_bytes", lambda: 0)
+    # The system's swap moves with whatever else runs; its test sets it.
+    monkeypatch.setattr(_memory, "_swap_used", lambda: None)
 
 
 @pytest.fixture
