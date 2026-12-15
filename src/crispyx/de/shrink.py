@@ -165,6 +165,7 @@ def shrink_lfc(
     RankGenesGroupsResult
         Updated differential expression results with shrunken LFCs.
         The result h5ad has:
+
         - `X`: the shrunken LFC
         - `logfoldchange_raw`: the MLE LFC (preserved)
         - `standard_error`: posterior SE reflecting shrinkage uncertainty
