@@ -9,8 +9,8 @@ import pytest
 # Pin NUMBA_NUM_THREADS before any import so umap-learn / pynndescent cannot
 # raise "Cannot set NUMBA_NUM_THREADS to a different value once the threads
 # have been launched" across the full test session.
-# NUMBA_THREADING_LAYER is handled by crispyx.__init__ (workqueue, to avoid
-# the libiomp5 / libomp conflict when torch is co-installed).
+# NUMBA_THREADING_LAYER is set by crispyx.__init__ (workqueue: no OpenMP
+# runtime to clash with another library's).
 os.environ.setdefault("NUMBA_NUM_THREADS", "4")
 
 

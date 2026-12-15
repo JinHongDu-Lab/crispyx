@@ -7,11 +7,15 @@ import os
 # ---------------------------------------------------------------------------
 # OpenMP conflict guard — must precede any Numba import
 # ---------------------------------------------------------------------------
-# A process that also imports PyTorch (directly, or through anndata 0.11, which
-# imports it when installed) loads PyTorch's libiomp5 (Intel OMP) beside Numba's
-# libomp (LLVM OMP); the two runtimes crash Numba prange on macOS (Segfault 11).
-# Numba's "workqueue" backend avoids OMP entirely while preserving parallelism.
-# Override with NUMBA_THREADING_LAYER=omp if you manage the OMP conflict yourself.
+# A process that loads another OpenMP runtime beside Numba's (PyTorch's, or
+# Intel's with MKL) can crash Numba's "omp" layer (Segfault 11 on macOS,
+# where anndata 0.11 imported PyTorch whenever it was installed);
+# pynndescent, UMAP's neighbour search, also moves off that layer.
+# "workqueue" uses no OpenMP, and crispyx's parallel kernels (the Wilcoxon
+# test, nb_offset_test, UMAP) run as fast on it as on "omp" or "tbb". It
+# aborts when two threads launch parallel kernels at once; crispyx's thread
+# pools run NumPy, SciPy and serial kernels only. Set NUMBA_THREADING_LAYER
+# to override.
 os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
 
 from ._core.budget import release_freed_memory
