@@ -318,6 +318,20 @@ def test_resume_restarts_when_the_work_file_is_unreadable(screen, reference_of, 
     _assert_same_result(reference, out)
 
 
+def test_a_checkpoint_follows_the_work_files_sync(screen, tmp_path, monkeypatch):
+    """After a power loss a checkpoint must list only work on the disk:
+    each save syncs the work file before writing the checkpoint."""
+    from crispyx._core import checkpoint
+
+    events: list[str] = []
+    real_write = checkpoint._write_checkpoint_atomic
+    monkeypatch.setattr(checkpoint.os, "fsync", lambda fd: events.append("sync"))
+    monkeypatch.setattr(checkpoint, "_write_checkpoint_atomic",
+                        lambda *args: (events.append("checkpoint"), real_write(*args)))
+    _run("t_test", screen, tmp_path / "result.h5ad", resume=True)
+    assert events and events == ["sync", "checkpoint"] * (len(events) // 2)
+
+
 def test_t_test_checkpoints_once_a_batch_crosses_the_interval(screen, tmp_path, monkeypatch):
     # Batches of 4 never land on a multiple of 3 before the last one.
     saved: list[int] = []
