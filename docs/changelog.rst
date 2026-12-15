@@ -21,10 +21,14 @@ Version 0.3.0
 
 **Changed**
 
+* Every scratch file comes from one helper, ``crispyx.io.files.scratch``: in the temporary directory when it is on disk and has room, else beside the output, named ``.cx_<function>_<pid>-<host>_*``. QC's chunk cache, the pseudo-bulk accumulators and copies, and the scratch files of ``infercnv``, ``copykat`` and ``celltypist`` used the temporary directory even when it was RAM-backed (``tmpfs``), where they counted against a job's memory, and the sweep after a killed run did not recognise them.
+* ``cx.pb.aggregate`` keeps its profiles in memory when they fit in half the memory budget, as ``cx.pb.normalized_effects`` keeps its accumulators, and sizes its chunks from what is left; they always went to a memory-mapped file, filled with zeros first.
+* ``estimate_disk_usage`` assesses a ``"tempdir"`` entry where the call would put its scratch file.
 * ``nb_offset_test``'s standard error includes the control baseline's own variance, ``sqrt(1/I + V_base)`` by the delta method (with ``strata`` through each stratum's control total and the pooled mean, with ``covariates`` through the controls' coefficient covariance); with ``cluster``, ``tau^2`` no longer takes the baseline's error for a cluster effect. With few controls the z-scores were inflated by about ``1 + N_pert/N_ctrl`` (variance up to 5 with 50 controls against 200 cells); they now match ``nb_glm_test``'s to a few percent, and with tens of thousands of controls change by under 0.5%. With ``covariates`` the controls' coefficient information (genes x columns², float64) is held for the run and counted in the memory budget; a ``MemoryError`` names it when it alone would take over 90%.
 
 **Fixed**
 
+* A partial output (``.<name>.<pid>-<host>.partial``) that a killed run left beside its file is removed by the next crispyx call that writes to that folder, once it is a day old and its process is gone, as its scratch files are; ``pp.pca``'s and ``infercnv``'s in-place partials carry the host as well.
 * ``cx.tl.ingest`` on Scanpy 1.13, whose ``Ingest`` passes its neighbour index an ``rng``.
 
 Version 0.2.18

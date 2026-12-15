@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterable, Literal, Sequence
@@ -39,6 +38,7 @@ from .effects.residual import ResidualNull, residual_effects
 from .io import convert as _convert
 from .io.backed import AnnData, resolve_data_path, resolve_output_path
 from .io.convert import convert_to_csc, convert_to_csr
+from .io.files import _scratch_root
 from .io.subset import concat_h5ad
 from .plotting import (
     materialize_rank_genes_groups,
@@ -1567,7 +1567,6 @@ def estimate_disk_usage(
 
     path = resolve_data_path(data)
     required_by_location = resolver(path, **kwargs)
-    tempdir = Path(tempfile.gettempdir())
     # Same resolution the target functions apply to their own output (the
     # suffix only affects the filename, never the directory).
     output_parent = resolve_output_path(
@@ -1577,7 +1576,9 @@ def estimate_disk_usage(
     ).parent
     return {
         location: assess_bytes(
-            required_bytes, tempdir if location in _TEMPDIR_LOCATIONS else output_parent,
+            required_bytes,
+            # where the call's scratch file would go (crispyx.io.files.scratch)
+            _scratch_root(required_bytes, output_parent) if location in _TEMPDIR_LOCATIONS else output_parent,
         )
         for location, required_bytes in required_by_location.items()
     }

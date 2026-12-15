@@ -10,7 +10,6 @@ memory model (docs/large_data.rst, ``memory-model``).
 from __future__ import annotations
 
 import logging
-import os
 import warnings
 from collections.abc import Iterator
 from pathlib import Path
@@ -37,6 +36,7 @@ from ..io.backed import (
     read_backed,
     resolve_path_to_update,
 )
+from ..io.files import _sweep_stale_scratch_copies, partial_name
 from ..io.h5 import (
     _close_wrappers_on,
     _swap_dataframe,
@@ -367,10 +367,8 @@ def _pca_uns(fit: dict, use_highly_variable: bool, method: str, chunk: int) -> d
 
 
 def _pca_scratch_path(path) -> Path:
-    """Hidden, and named per process: with HDF5 file locking off (common on
-    network filesystems), two runs on one file must not share it."""
-    path = Path(path)
-    return path.with_name(f".{path.name}.X_pca.{os.getpid()}.partial")
+    """Where the scores are written before they are copied into ``path``."""
+    return partial_name(Path(path), "X_pca")
 
 
 def _check_writable(path) -> None:
@@ -522,8 +520,8 @@ def pca(
             # Scores go to a scratch file beside the output (n x k, small) and
             # are copied in, compressed chunks as they are, once complete: a
             # run killed partway leaves the output as it was.
+            _sweep_stale_scratch_copies(Path(path).parent, fn_name="PCA")
             scratch = _pca_scratch_path(path)
-            scratch.unlink(missing_ok=True)
             try:
                 with h5py.File(scratch, "w") as tmp:
                     out = tmp.create_dataset(

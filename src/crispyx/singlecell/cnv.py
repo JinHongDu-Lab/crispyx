@@ -7,10 +7,8 @@ publication."""
 from __future__ import annotations
 
 import csv
-import os
 import re
-import tempfile
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import Iterator, Literal, Sequence
 
@@ -31,7 +29,7 @@ from ..io.backed import (
     resolve_data_path,
     resolve_path_to_update,
 )
-from ..io.files import _scratch_root
+from ..io.files import _sweep_stale_scratch_copies, partial_name, scratch
 from ..io.h5 import _close_wrappers_on, load_obs, load_var, write_obs_columns, write_obsm_to_h5ad, write_var_columns
 from ..io.readers import _append_sparse_block
 from ..io.stream import _open_matrix, iter_matrix_chunks
@@ -424,12 +422,13 @@ def infercnv(
     if holdout_key is not None and holdout_key not in obs.columns:
         raise KeyError(f"{name}: obs has no column {holdout_key!r}")
 
-    scratch = path.with_name(f".{path.name}.X_{key_added}.{os.getpid()}.partial")
+    partial = partial_name(path, f"X_{key_added}")
     alternative = "pass inplace=False to get them in memory"
     if inplace:  # before the passes, not after them
         _close_wrappers_on(path)
-        _check_results_writable(path, scratch, name, alternative)
-    unthresholded = None
+        _check_results_writable(path, partial, name, alternative)
+        _sweep_stale_scratch_copies(path.parent, fn_name=name, verbose=verbose)
+    cleanup = ExitStack()
     parts = []
     try:
         key = "X" if layer is None else f"layers/{layer}"
@@ -586,11 +585,8 @@ def infercnv(
                 # the threshold is then applied to them as read back, rather
                 # than reading X and smoothing again.
                 size = 4.0 * n_obs * len(windows)
-                where = _scratch_root(size, path.parent)
-                warn_if_disk_space_low(size, where, context=f"{name} profiles before the threshold")
-                handle, unthresholded = tempfile.mkstemp(prefix=".cx_infercnv_", suffix=".h5", dir=where)
-                os.close(handle)
-                unthresholded = Path(unthresholded)
+                unthresholded = cleanup.enter_context(scratch(name, path.parent, nbytes=size, suffix=".h5", verbose=verbose))
+                warn_if_disk_space_low(size, unthresholded, context=f"{name} profiles before the threshold")
                 evict = _EvictEvery(unthresholded)
                 count, mean, m2 = np.zeros(n_batches), np.zeros(n_batches), np.zeros(n_batches)
                 with h5py.File(unthresholded, "w") as store:
@@ -631,7 +627,7 @@ def infercnv(
             # complete: a run killed part way leaves the file as it was. The
             # reader is closed on an error too, so its scratch file can be
             # deleted (Windows refuses an open one).
-            with closing(finished), (h5py.File(scratch, "w") if inplace else nullcontext()) as out:
+            with closing(finished), (h5py.File(partial, "w") if inplace else nullcontext()) as out:
                 for values in finished:
                     block = sp.csr_matrix(values.astype(np.float32, copy=False))
                     if inplace:
@@ -647,7 +643,7 @@ def infercnv(
             dst = h5py.File(path, "r+")
         except OSError as err:
             raise _results_open_elsewhere(path, err, name, alternative) from err
-        with dst, h5py.File(scratch, "r") as tmp:
+        with dst, h5py.File(partial, "r") as tmp:
             obsm = dst.require_group("obsm")
             if f"X_{key_added}" in obsm:
                 del obsm[f"X_{key_added}"]
@@ -657,9 +653,8 @@ def infercnv(
                 del group[key_added]
             write_elem(group, key_added, uns)
     finally:
-        scratch.unlink(missing_ok=True)
-        if unthresholded is not None:
-            unthresholded.unlink(missing_ok=True)
+        partial.unlink(missing_ok=True)
+        cleanup.close()
     return None
 
 
@@ -1163,7 +1158,7 @@ def copykat(
             raise KeyError(f"{name}: the file has no layer {layer!r}")
     _close_wrappers_on(path)
     _check_results_writable(path, None, name, "work on a copy of the file")
-    smoothed_path = None
+    cleanup = ExitStack()
     try:
         with _open_matrix(path, key) as matrix:
             # Pass 1, the stored values alone: genes per cell, then cells per gene.
@@ -1258,11 +1253,8 @@ def copykat(
                     )
                 chunk_size = int(min(n_obs, 4096, max(_COPYKAT_MIN_CHUNK, 0.25 * (limit - result_bytes) // per_cell)))
             size = 4.0 * n_obs * n_kept
-            where = _scratch_root(size, path.parent)
-            warn_if_disk_space_low(size, where, context=f"{name} smoothed values")
-            handle, smoothed_path = tempfile.mkstemp(prefix=".cx_copykat_", suffix=".h5", dir=where)
-            os.close(handle)
-            smoothed_path = Path(smoothed_path)
+            smoothed_path = cleanup.enter_context(scratch(name, path.parent, nbytes=size, suffix=".h5", verbose=verbose))
+            warn_if_disk_space_low(size, smoothed_path, context=f"{name} smoothed values")
             evict = _EvictEvery(smoothed_path)
             # Pass 2: transformed, centred and smoothed, a chunk of cells at a time.
             with h5py.File(smoothed_path, "w") as store:
@@ -1473,6 +1465,5 @@ def copykat(
                            f"{int((calls == 'aneuploid').sum()):,} aneuploid",
         )
     finally:
-        if smoothed_path is not None:
-            smoothed_path.unlink(missing_ok=True)
+        cleanup.close()
     return None

@@ -9,14 +9,13 @@ import json
 import logging
 import os
 import shutil
-import tempfile
 from pathlib import Path
 from typing import Callable
 
-import anndata as ad
 import h5py
 import numpy as np
 import pandas as pd
+from anndata.io import write_elem
 
 from .._version import __version__
 from . import messages as _messages
@@ -553,17 +552,13 @@ def stamp(kind: str, fingerprint: dict) -> dict:
 
 def write_stamp(path: Path, provenance: dict) -> None:
     """Set ``uns["crispyx"]`` of the existing h5ad at ``path`` in place, for
-    an output that is not written through anndata. The entry is encoded by
-    anndata (into a scratch file) and copied across, so it reads back like
-    one written with the rest of the file."""
-    with tempfile.TemporaryDirectory(prefix="cx_stamp_") as tmpdir:
-        donor = Path(tmpdir) / "stamp.h5ad"
-        ad.AnnData(uns={KEY: provenance}).write(donor)
-        with h5py.File(donor, "r") as src, h5py.File(path, "r+") as dest:
-            uns = dest["uns"]
-            if KEY in uns:
-                del uns[KEY]
-            src.copy(src[f"uns/{KEY}"], uns, name=KEY)
+    an output that is not written through anndata. anndata encodes the
+    entry, so it reads back like one written with the rest of the file."""
+    with h5py.File(path, "r+") as dest:
+        uns = dest.require_group("uns")
+        if KEY in uns:
+            del uns[KEY]
+        write_elem(uns, KEY, provenance)
 
 
 def _decode(value):

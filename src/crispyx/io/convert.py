@@ -4,9 +4,6 @@ when a call reads against the stored one."""
 from __future__ import annotations
 
 import os as _os
-import re as _re
-import shutil
-import tempfile
 import time as _time
 from contextlib import contextmanager
 from pathlib import Path, PurePath
@@ -33,7 +30,7 @@ from .._core.checkpoint import KEY as _PROVENANCE_KEY
 from .._core.checkpoint import _create_progress_context
 from .._core.messages import format_bytes
 from .backed import AnnData, _refuse_overwriting_input, resolve_data_path, resolve_output_path
-from .files import _HOST_TAG, _SCRATCH_PREFIX, _reserve_open_files, _spill_dir, _sweep_stale_scratch_copies
+from .files import _reserve_open_files, _spill_dir, _sweep_stale_scratch_copies, partial_name, scratch
 from .h5 import _copy_h5_object, _element_format, _finish_interrupted_swaps, _table_name, get_matrix_storage_format
 from .stream import (
     _contiguous_bands,
@@ -329,16 +326,7 @@ def stream_on_fast_axis(
         yield path
         return
 
-    # The PID and host in the name are what let a later run recognise this
-    # copy as abandoned; see _sweep_stale_scratch_copies.
-    fd, tmp_name = tempfile.mkstemp(
-        dir=scratch_dir,
-        prefix=f"{_SCRATCH_PREFIX}{fn_name}_{_os.getpid()}-{_HOST_TAG}_",
-        suffix=f".{target}.h5ad",
-    )
-    _os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
+    with scratch(fn_name, scratch_dir, suffix=f".{target}.h5ad", verbose=verbose) as tmp_path:
         _messages.vprint(
             verbose, fn_name,
             f"X is {fmt.upper()}; converting to a temporary {target.upper()} copy for "
@@ -360,9 +348,6 @@ def stream_on_fast_axis(
             memory_limit_gb=memory_limit_gb, verbose=verbose, fn_name=f"pp.convert_to_{target}",
         )
         yield tmp_path
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
 
 
 def _conversion_buffer_budget_bytes(memory_limit_gb: float | None, name: str | None = None) -> float:
@@ -437,12 +422,13 @@ def _replace_on_success(output_path: Path) -> Iterator[Path]:
     Before the rename, :func:`check_sparse_layout` reads the file's
     compressed-sparse ``X`` pointers: a write that stopped short of the
     pointers' last entry is refused here rather than returned.
+
+    A kill skips the removal; the sweep at the start of the next write to
+    the same directory removes such a partial once it is a day old.
     """
-    # Hidden while it is being written, but only one leading dot: the target
-    # may itself be a dot-prefixed scratch copy, and "..cx_x.h5ad.partial"
-    # would not match the stale-copy sweep's pattern.
-    stem = output_path.name if output_path.name.startswith(".") else f".{output_path.name}"
-    partial = output_path.with_name(f"{stem}.{_os.getpid()}-{_HOST_TAG}.partial")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    _sweep_stale_scratch_copies(output_path.parent, fn_name=output_path.name)
+    partial = partial_name(output_path)
     try:
         yield partial
         check_sparse_layout(partial)
@@ -708,14 +694,9 @@ def _transpose_in_bands(
             return
 
         band_of = np.repeat(np.arange(n_bands, dtype=np.int32), [hi - lo for lo, hi in bands])
-        _sweep_stale_scratch_copies(spill_dir, fn_name=fn_name, verbose=verbose)
-        # fn_name may name a matrix ("... (layers/counts)"): no "/" or space in a file name.
-        stem = _re.sub(r"[^\w.-]+", "_", fn_name)
-        scratch = Path(tempfile.mkdtemp(prefix=f"{_SCRATCH_PREFIX}{stem}_{_os.getpid()}-{_HOST_TAG}_",
-                                        dir=spill_dir))
-        paths = [scratch / f"band{b}" for b in range(n_bands)]
-        spill_evict = _EvictEvery(*paths[1:])
-        try:
+        with scratch(fn_name, spill_dir, directory=True, verbose=verbose) as folder:
+            paths = [folder / f"band{b}" for b in range(n_bands)]
+            spill_evict = _EvictEvery(*paths[1:])
             with _create_progress_context(n_chunks + n_bands - 1, label, verbose, unit="step") as pbar:
                 lo0, hi0 = bands[0]
                 base0, band_vals, band_minor, offset0 = band_buffers(lo0, hi0)
@@ -761,8 +742,6 @@ def _transpose_in_bands(
                     _write_band(ds_data, ds_minor, base, band_vals, band_minor, evict)
                     del band_vals, band_minor
                     pbar.update(1)
-        finally:
-            shutil.rmtree(scratch, ignore_errors=True)
 
 
 _CARRIED_SLOTS = ("obsm", "varm", "obsp", "varp", "uns", "raw")

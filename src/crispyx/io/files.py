@@ -1,4 +1,5 @@
-"""Scratch files beside the outputs, swept after a killed run."""
+"""Scratch files and partial outputs: where they go, how they are named, and
+the sweep that removes those a killed run left behind."""
 
 from __future__ import annotations
 
@@ -8,7 +9,9 @@ import shutil
 import socket as _socket
 import tempfile
 import time as _time
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 from .._core import messages as _messages
 from .._core.budget import (
@@ -16,9 +19,9 @@ from .._core.budget import (
     _is_ram_backed,
 )
 
-#: Prefix of the temporary fast-axis copies :func:`stream_on_fast_axis`
-#: writes. Dot-prefixed so it stays out of the way in an output directory,
-#: and distinctive enough that the sweep below can only ever match our own.
+#: Prefix of every scratch file and folder (:func:`scratch`). Dot-prefixed so
+#: it stays out of the way in an output directory, and distinctive enough
+#: that the sweep below can only ever match our own.
 _SCRATCH_PREFIX = ".cx_"
 #: A temporary copy is only removed once it has gone this long untouched. A
 #: conversion in progress rewrites its copy continuously, so an untouched day
@@ -50,12 +53,34 @@ def _process_is_alive(pid: int) -> bool:
     return True
 
 
+#: The two names a run's own files carry, with its PID and host: a scratch
+#: file or folder, ".cx_{name}_{pid}-{host}_{random}{suffix}"
+#: (:func:`scratch`), and a partial output, ".{output}.{pid}-{host}.partial"
+#: or ".{input}.{slot}.{pid}-{host}.partial" (:func:`partial_name`).
+_OWNED_NAME = _re.compile(
+    rf"^(?:{_re.escape(_SCRATCH_PREFIX)}.+?_(\d+)-([0-9a-z]+)_|\..+\.(\d+)-([0-9a-z]+)\.partial$)"
+)
+
+
+def partial_name(path: Path, slot: str | None = None) -> Path:
+    """The hidden file beside ``path`` that a result is written to before it
+    replaces ``path`` (``slot`` unset) or is copied into it (``slot``, such
+    as ``"X_pca"``). Named per process and host: with HDF5 file locking off,
+    as on many network filesystems, two runs on one file must not share it,
+    and :func:`_sweep_stale_scratch_copies` removes it after a kill."""
+    # One leading dot only: the target may itself be a dot-prefixed scratch
+    # copy, and "..cx_x.h5ad.partial" would not match the sweep's pattern.
+    stem = path.name if path.name.startswith(".") else f".{path.name}"
+    middle = "" if slot is None else f".{slot}"
+    return path.with_name(f"{stem}{middle}.{_os.getpid()}-{_HOST_TAG}.partial")
+
+
 def _sweep_stale_scratch_copies(
     scratch_dir: Path, *, fn_name: str, verbose: int | bool = False
 ) -> None:
-    """Remove scratch files and directories left behind by dead runs: the
-    temporary fast-axis copies, an in-memory input's copy
-    (:func:`accepts_in_memory`) and a conversion's spill files.
+    """Remove the scratch files and folders (:func:`scratch`) and partial
+    outputs (:func:`partial_name`) in ``scratch_dir`` that dead runs left
+    behind.
 
     They are deleted in a ``finally`` block, which a ``SIGKILL`` (an
     out-of-memory kill, a scheduler timeout) skips -- leaving a hidden file
@@ -68,23 +93,20 @@ def _sweep_stale_scratch_copies(
     directory, which a cluster job array shares across nodes, so the owning
     PID may belong to another machine entirely and say nothing about liveness
     here. Hence the age guard below, which is the load-bearing one -- a
-    conversion rewrites its copy continuously, so an untouched day rules out
+    run rewrites its files continuously, so an untouched day rules out
     every live owner, local or remote. The PID check only refines that for
-    copies this host wrote.
+    files this host wrote.
     """
     try:
-        entries = list(scratch_dir.glob(f"{_SCRATCH_PREFIX}*"))
+        entries = [entry for entry in scratch_dir.iterdir() if entry.name.startswith(".")]
     except OSError:
         return
     now = _time.time()
     for entry in entries:
-        # ".cx_{fn}_{pid}-{host}_{random}.{fmt}.h5ad" and its ".partial" sibling.
-        match = _re.match(
-            rf"^{_re.escape(_SCRATCH_PREFIX)}.+?_(\d+)-([0-9a-z]+)_", entry.name
-        )
+        match = _OWNED_NAME.match(entry.name)
         if match is None:
             continue
-        pid, host = int(match.group(1)), match.group(2)
+        pid, host = (int(match[1]), match[2]) if match[1] else (int(match[3]), match[4])
         if pid == _os.getpid() and host == _HOST_TAG:
             continue
         try:
@@ -130,6 +152,41 @@ def _scratch_root(required_bytes: float, fallback: Path) -> Path:
     if not _is_ram_backed(tmp) and free is not None and free >= 1.1 * required_bytes:
         return tmp
     return fallback
+
+
+@contextmanager
+def scratch(
+    name: str, near: str | Path, *, nbytes: float | None = None, directory: bool = False,
+    suffix: str = "", verbose: int | bool = False,
+) -> Iterator[Path]:
+    """A new scratch file, or with ``directory`` a folder, removed on exit.
+
+    Every scratch file crispyx writes comes from here. With ``nbytes`` it
+    goes in the temporary directory when that is on disk with room
+    (:func:`_scratch_root`), else in ``near``; without, in ``near``. Its name,
+    ``.cx_{name}_{pid}-{host}_…{suffix}``, lets a later run's
+    :func:`_sweep_stale_scratch_copies` remove it when a kill skips the
+    removal here; that sweep runs on the chosen directory first, reporting
+    as ``name``.
+    """
+    where = Path(near) if nbytes is None else _scratch_root(nbytes, Path(near))
+    where.mkdir(parents=True, exist_ok=True)
+    _sweep_stale_scratch_copies(where, fn_name=name, verbose=verbose)
+    tag = _re.sub(r"[^\w.-]+", "_", name)  # a matrix's name, "fn (layers/counts)", has "/" and spaces
+    prefix = f"{_SCRATCH_PREFIX}{tag}_{_os.getpid()}-{_HOST_TAG}_"
+    if directory:
+        path = Path(tempfile.mkdtemp(prefix=prefix, suffix=suffix, dir=where))
+    else:
+        handle, filename = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=where)
+        _os.close(handle)
+        path = Path(filename)
+    try:
+        yield path
+    finally:
+        if directory:
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
 
 
 def _spill_dir(

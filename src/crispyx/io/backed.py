@@ -7,8 +7,6 @@ import functools
 import inspect
 import logging
 import os as _os
-import shutil
-import tempfile
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
 
@@ -24,7 +22,7 @@ from .._core.budget import (
     _EvictEvery,
     warn_if_disk_space_low,
 )
-from .files import _HOST_TAG, _SCRATCH_PREFIX, _scratch_root, _sweep_stale_scratch_copies
+from .files import scratch
 from .h5 import (
     _MISSING,
     _WRAPPERS,
@@ -472,11 +470,11 @@ def resolve_data_path(
     return result
 
 
-def _check_results_writable(path: Path, scratch: Path | None, name: str, alternative: str) -> None:
+def _check_results_writable(path: Path, partial: Path | None, name: str, alternative: str) -> None:
     """Fail before a call's passes, not after them, when its results could
     not be written to ``path``: HDF5 opens a file for writing only if no
     other handle has it open -- in this process, or, with file locking on
-    (HDF5's default), another -- and the results' ``scratch`` file, if any,
+    (HDF5's default), another -- and the results' ``partial`` file, if any,
     goes beside it. ``alternative`` says how to get the results in memory."""
     if not _os.access(path, _os.W_OK):
         raise PermissionError(f"{path} is not writable, so {name} could not store its results; {alternative}.")
@@ -484,14 +482,14 @@ def _check_results_writable(path: Path, scratch: Path | None, name: str, alterna
         h5py.File(path, "r+").close()
     except OSError as err:
         raise _results_open_elsewhere(path, err, name, alternative) from err
-    if scratch is None:
+    if partial is None:
         return
     try:
-        scratch.touch()
-        scratch.unlink()
+        partial.touch()
+        partial.unlink()
     except OSError as err:
         raise PermissionError(
-            f"{name} cannot create its scratch file {scratch} beside {path} ({err}); {alternative}."
+            f"{name} cannot create its scratch file {partial} beside {path} ({err}); {alternative}."
         ) from err
 
 
@@ -539,8 +537,8 @@ def _anndata_nbytes(adata: ad.AnnData) -> int:
 def accepts_in_memory(fn: Callable | None = None, *, output_required: bool = True) -> Callable:
     """Let ``fn`` take an in-memory :class:`anndata.AnnData` as ``data``.
 
-    The object is written to a scratch ``.h5ad`` in a new directory under
-    :func:`_scratch_root`, ``fn`` streams that file, and the directory --
+    The object is written to a scratch ``.h5ad`` in a new directory
+    (:func:`~crispyx.io.files.scratch`), ``fn`` streams that file, and the directory --
     with anything ``fn`` derives beside its input, such as ``nb_glm_test``'s
     sorted copy -- is removed when ``fn`` returns or raises, or by a later
     run's sweep after a kill. Paths and backed AnnData pass through
@@ -583,17 +581,11 @@ def accepts_in_memory(fn: Callable | None = None, *, output_required: bool = Tru
         # Room for the copy and one file derived from it (nb_glm_test's sorted copy).
         required = 2 * _anndata_nbytes(data)
         fallback = Path(output_path).parent if output_path is not None else Path(".")
-        root = _scratch_root(required, fallback)
-        root.mkdir(parents=True, exist_ok=True)
-        _sweep_stale_scratch_copies(root, fn_name=name, verbose=given.get("verbose", False))
-        scratch = Path(tempfile.mkdtemp(prefix=f"{_SCRATCH_PREFIX}{name}_{_os.getpid()}-{_HOST_TAG}_", dir=root))
-        try:
-            path = scratch / "input.h5ad"
+        with scratch(name, fallback, nbytes=required, directory=True, verbose=given.get("verbose", False)) as folder:
+            path = folder / "input.h5ad"
             warn_if_disk_space_low(required, path, context=name)
             data.write_h5ad(path)
             return fn(path, *args, **kwargs)
-        finally:
-            shutil.rmtree(scratch, ignore_errors=True)
 
     return wrapper
 

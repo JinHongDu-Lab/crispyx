@@ -7,9 +7,8 @@ from __future__ import annotations
 import math
 import os
 import pickle
-import tempfile
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Sequence
@@ -29,7 +28,7 @@ from .._core.checkpoint import SCHEMAS, _create_progress_context
 from .._core.grouping import _group_moments_csr
 from .._version import __version__
 from ..io.backed import resolve_data_path
-from ..io.files import _scratch_root
+from ..io.files import scratch
 from ..io.h5 import load_obs
 from ..io.stream import (
     _detect_backed_sparse_format,
@@ -477,31 +476,34 @@ class _Rows:
     (removed when closed where an open file cannot be unlinked), so a
     killed job leaves nothing behind."""
 
-    def __init__(self, indptr: np.ndarray, on_disk: bool, scratch_dir: Path):
+    def __init__(self, indptr: np.ndarray, scratch_near: Path | None):
+        """In memory when ``scratch_near`` is ``None``, else in a scratch
+        file there or in the temporary directory (:func:`scratch`)."""
         self.indptr = indptr
         self.nnz = int(indptr[-1])
         self.file = None
-        self._path: Path | None = None
+        self.where: Path | None = None
+        self._cleanup = ExitStack()
         # Zeroed: rows are sized before the kept genes are known (pass 1), so a slot
         # left unwritten (a gene dropped, every square underflowing) must stay a
         # harmless explicit zero in column 0, not a stray column index.
-        if not on_disk:
+        if scratch_near is None:
             self.data = np.zeros(self.nnz, dtype=np.float32)
             self.indices = np.zeros(self.nnz, dtype=np.int32)
             return
-        fd, name = tempfile.mkstemp(prefix=".cx_celltypist_", suffix=".bin", dir=scratch_dir)
-        self.file = os.fdopen(fd, "w+b")
+        path = self._cleanup.enter_context(scratch("celltypist", scratch_near, nbytes=8.0 * self.nnz, suffix=".bin"))
+        self.where = path.parent
+        self.file = open(path, "w+b")
         try:
-            os.unlink(name)
+            os.unlink(path)
         except OSError:
-            self._path = Path(name)
+            pass  # removed on close instead
         self.file.truncate(8 * self.nnz)
 
     def close(self) -> None:
         if self.file is not None:
             self.file.close()
-            if self._path is not None:
-                self._path.unlink(missing_ok=True)
+        self._cleanup.close()
 
     def write(self, lo: int, data: np.ndarray, indices: np.ndarray) -> None:
         """Entries ``lo`` on: into memory, or the file's two regions."""
@@ -686,8 +688,7 @@ def _train_once(
                                      "memory budget; the coefficients differ by rounding from a run on more threads")
             fixed_bytes = 24.0 * n_train + threads * gradient_bytes + 28 * gradient_bytes
             on_disk = 8.0 * nnz + fixed_bytes > _BUDGET_FRACTION * budget
-            where = _scratch_root(8.0 * nnz, path.parent if path is not None else Path.cwd()) if on_disk else None
-            rows = _Rows(indptr, on_disk, where)
+            rows = _Rows(indptr, (path.parent if path is not None else Path.cwd()) if on_disk else None)
             try:
                 # Pass 2: the labelled cells' kept genes, capped, into the compact copy.
                 for slc, block in _row_chunks(matrix, chunk_size, "labelled cells", verbose):
@@ -705,7 +706,7 @@ def _train_once(
                 _messages.vprint(
                     verbose, name,
                     f"fitting {n_classes} classes ({multi_class}) on {n_train:,} cells x {n_genes:,} genes, "
-                    f"{nnz:,} values {'in a scratch file in ' + str(where) if on_disk else 'in memory'}, "
+                    f"{nnz:,} values {'in a scratch file in ' + str(rows.where) if on_disk else 'in memory'}, "
                     f"{threads} threads",
                 )
                 warm = {}

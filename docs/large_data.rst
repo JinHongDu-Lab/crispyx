@@ -263,8 +263,9 @@ B batches or strata, k principal components.
      - The plotted cells x windows, dense (Scanpy's heatmap).
      - ``max_cells``, ``batch``
    * - ``aggregate_pseudobulk``
-     - P × g sums in a memory-mapped file on disk.
-     - Chunk size
+     - P × g sums, in memory when they fit in half the budget, else in a
+       memory-mapped scratch file.
+     - Chunk size, sums in memory or on disk
    * - ``compute_normalized_effects``
      - Up to five P × g float64 result arrays in memory, written at the end.
      - Chunk size, pair sums in memory or on disk
@@ -539,10 +540,17 @@ reads ``X`` at all. The measurement is cached per file, so the call that
 follows reuses it rather than re-measuring a file the query just pulled into
 the page cache. Pass ``chunk_size`` and ``memory_limit_gb`` here if you will
 pass them to the call: they set how many chunks it streams, which is what the
-convert-or-stream decision turns on. Point
-``$TMPDIR`` at a larger volume if the default location is too small; crispyx
-respects it since ``tempfile.*`` reads it automatically, with no code change
-needed. Whole-file conversions (:func:`crispyx.convert_to_csc`,
+convert-or-stream decision turns on.
+
+Every scratch file goes to the temporary directory (``$TMPDIR``) when that is
+on disk and has room for it, else beside the output; a RAM-backed ``$TMPDIR``
+(``tmpfs``) is skipped, since a file there counts against the job's memory.
+Point ``$TMPDIR`` at node-local disk on a cluster, or at a larger volume when
+the default is too small. A scratch file is named
+``.cx_<function>_<pid>-<host>_*`` and a partial output
+``.<name>.<pid>-<host>.partial``: a run removes its own when it ends or fails,
+and the next crispyx call that writes to the same folder removes those a
+killed run left once they are a day old. Whole-file conversions (:func:`crispyx.convert_to_csc`,
 :func:`crispyx.convert_to_csr`, and a converting ``format_mismatch_policy`` in
 ``wilcoxon_test`` or ``batch_process`` on a CSR source) temporarily need
 roughly 2× the source file's size, since the source and destination coexist
@@ -650,7 +658,6 @@ A run with the defaults touches most of this in one pass, for example
 .. code-block:: text
 
    [cx] pb.aggregate: chunk_size=4096 (auto)
-   [cx] pb.aggregate accumulator: estimated disk usage: 0.8 GB (812.3 GB free)
    [cx] pb.aggregate: estimated disk usage: 0.8 GB (812.3 GB free)
    [cx] pb.aggregate: 18 perturbations × 2000 genes
    [cx] pb.aggregate: Saving → screen_pseudobulk_mean_log1p.h5ad

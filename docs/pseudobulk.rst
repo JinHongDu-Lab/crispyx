@@ -190,8 +190,9 @@ Key properties:
   (two with standard errors), where ``n_pairs`` is the number of observed
   ``(perturbation, batch)`` combinations. They stay in memory when they fit in
   half of ``memory_limit_gb`` (detected when omitted) and otherwise go to a
-  disk-backed ``numpy.memmap`` in ``$TMPDIR``, with a warning if free space
-  there looks tight; see :ref:`disk-space` to check usage up front.
+  disk-backed ``numpy.memmap`` scratch file (in ``$TMPDIR``, or beside the
+  output when that is RAM-backed or short of room), with a warning if free
+  space there looks tight; see :ref:`disk-space` to check usage up front.
 
 Memory budget and chunk size
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

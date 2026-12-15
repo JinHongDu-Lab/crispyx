@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import os as _os
-import shutil
-import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Callable, Iterator, Literal
 
@@ -27,7 +25,7 @@ from .._core.budget import (
 from .._core.checkpoint import _create_progress_context, reusable, run_fingerprint, stamp, write_stamp
 from .backed import AnnData, _refuse_overwriting_input
 from .convert import _SPILL_READ_ITEMS, _conversion_buffer_budget_bytes, _convert_layout, _replace_on_success
-from .files import _HOST_TAG, _SCRATCH_PREFIX, _file_identity, _scratch_root, _sweep_stale_scratch_copies
+from .files import _file_identity, scratch
 from .stream import _contiguous_bands, _ensure_csr, _x_copy_bytes
 
 _TEXT_BLOCK_LINES = 65536  # lines held before a block is written: each also holds small Python objects
@@ -409,15 +407,12 @@ def _read_table(
     # the budget for it.
     budget = _resolve_memory_limit_bytes(memory_limit_gb, name)
     block_nnz = int(np.clip(budget * 0.1 / (3 * (dtype.itemsize + 4)), 1e5, 1 << 26))
-    scratch = None
-    if transpose:
-        _sweep_stale_scratch_copies(output_path.parent, fn_name=name, verbose=verbose)
-        scratch = Path(tempfile.mkdtemp(prefix=f"{_SCRATCH_PREFIX}{name}_{_os.getpid()}-{_HOST_TAG}_",
-                                        dir=output_path.parent))
-
     with _replace_on_success(output_path) as partial:
-        work = scratch / "genes_as_columns.h5ad" if transpose else partial
-        try:
+        with ExitStack() as cleanup:
+            work = partial
+            if transpose:  # genes as rows: written as columns, then converted
+                folder = cleanup.enter_context(scratch(name, output_path.parent, directory=True, verbose=verbose))
+                work = folder / "genes_as_columns.h5ad"
             with open(path, "rb") as raw, _text_stream(raw) as handle, h5py.File(work, "w") as h5, \
                     _create_progress_context(max(1, path.stat().st_size >> 20), name, verbose, unit="MB") as pbar:
                 h5.attrs["encoding-type"], h5.attrs["encoding-version"] = "anndata", "0.1.0"
@@ -520,9 +515,6 @@ def _read_table(
                     work, partial, "csr", keys=("X",), carry=True, chunk_size=None,
                     memory_limit_gb=memory_limit_gb, verbose=False, fn_name=name,
                 )
-        finally:
-            if scratch is not None:
-                shutil.rmtree(scratch, ignore_errors=True)
         write_stamp(partial, stamp("text", fingerprint))
     _messages.vprint(verbose, name, f"{path} -> {output_path}: {len(cells):,} cells x {len(genes):,} genes")
     return AnnData(output_path)
@@ -706,9 +698,8 @@ def _read_mtx(
     budget = _resolve_memory_limit_bytes(memory_limit_gb, name)
     block_entries = min(_MTX_BLOCK_ENTRIES, max(100_000, int(budget * 0.1 / _MTX_ENTRY_BYTES)))
 
-    scratch = None
     with _replace_on_success(output_path) as partial:
-        try:
+        with ExitStack() as cleanup:
             with open(path, "rb") as raw, _text_stream(raw) as handle:
                 n_rows, n_cols, n_entries, field = _mtx_header(handle, name, path)
                 n_cells, n_file_genes = (n_cols, n_rows) if transpose else (n_rows, n_cols)
@@ -738,10 +729,10 @@ def _read_mtx(
                 band_items = max(1, int(_conversion_buffer_budget_bytes(memory_limit_gb, name) // (2 * record_dtype.itemsize)))
                 n_bands = max(1, min(n_cells, -(-n_entries // band_items)))
                 width = max(1, -(-n_cells // n_bands))
-                root = _scratch_root(n_entries * record_dtype.itemsize, output_path.parent)
-                _sweep_stale_scratch_copies(root, fn_name=name, verbose=verbose)
-                scratch = Path(tempfile.mkdtemp(prefix=f"{_SCRATCH_PREFIX}{name}_{_os.getpid()}-{_HOST_TAG}_", dir=root))
-                bands = [scratch / f"band{b}" for b in range(-(-n_cells // width) or 1)]
+                folder = cleanup.enter_context(scratch(
+                    name, output_path.parent, nbytes=n_entries * record_dtype.itemsize, directory=True, verbose=verbose,
+                ))
+                bands = [folder / f"band{b}" for b in range(-(-n_cells // width) or 1)]
                 for band in bands:
                     band.touch()
 
@@ -798,9 +789,6 @@ def _read_mtx(
                 write_elem(h5, "obs", obs)
                 write_elem(h5, "var", var)
                 write_elem(h5, "uns", {})
-        finally:
-            if scratch is not None:
-                shutil.rmtree(scratch, ignore_errors=True)
         write_stamp(partial, stamp("mtx", fingerprint))
     _messages.vprint(verbose, name, f"{path} -> {output_path}: {n_cells:,} cells x {n_genes:,} genes")
     return AnnData(output_path)

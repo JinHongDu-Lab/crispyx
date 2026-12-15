@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import gc
 import logging
-import shutil
-import tempfile
 from collections import Counter
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, Literal, Sequence, Tuple, Union
@@ -42,6 +41,7 @@ from ..io.backed import (
     resolve_path_to_update,
 )
 from ..io.convert import _replace_on_success, check_sparse_layout
+from ..io.files import scratch
 from ..io.h5 import (
     get_matrix_storage_format,
     is_dense_storage,
@@ -182,9 +182,11 @@ class _DiskChunkCache:
     """On-disk cache for CSR chunk data during QC streaming.
 
     Chunks are appended to two flat files (values and column indices) in a
-    directory under ``$TMPDIR`` -- node-local disk on a cluster, where a
-    network filesystem read the cache back 1.75x slower end to end -- then
-    read back one chunk at a time for the write phase. The files are written
+    scratch folder (:func:`~crispyx.io.files.scratch`): under ``$TMPDIR`` --
+    node-local disk on a cluster, where a network filesystem read the cache
+    back 1.75x slower end to end -- unless that is RAM-backed or short of
+    room, else beside the output; then read back one chunk at a time for the
+    write phase. The files are written
     and read with plain I/O, not mapped, and every GB of traffic their pages
     are evicted (:class:`~crispyx._core.budget._EvictEvery`), so
     the cache -- as large as the kept cells' matrix -- never accumulates in
@@ -208,13 +210,12 @@ class _DiskChunkCache:
     ) -> None:
         self.output_path = Path(output_path)
         self._data_dtype = np.dtype(data_dtype)
-        self._cache_dir = Path(tempfile.mkdtemp(prefix="crispyx_qc_cache_"))
-        warn_if_disk_space_low(
-            estimate_bytes(estimated_nnz, itemsize=self._data_dtype.itemsize)
-            + estimate_bytes(estimated_nnz, itemsize=4),
-            self._cache_dir,
-            context="qc chunk cache",
+        size = estimate_bytes(estimated_nnz, itemsize=self._data_dtype.itemsize + 4)
+        self._cleanup = ExitStack()
+        self._cache_dir = self._cleanup.enter_context(
+            scratch("qc_summary", self.output_path.parent, nbytes=size, directory=True)
         )
+        warn_if_disk_space_low(size, self._cache_dir, context="qc chunk cache")
         self._data_path = self._cache_dir / "data.bin"
         self._indices_path = self._cache_dir / "indices.bin"
         self._data_file = open(self._data_path, "wb")
@@ -300,7 +301,7 @@ class _DiskChunkCache:
             if handle is not None:
                 handle.close()
         self._data_file = self._indices_file = None
-        shutil.rmtree(self._cache_dir, ignore_errors=True)
+        self._cleanup.close()
 
     @property
     def chunk_count(self) -> int:
@@ -1128,10 +1129,7 @@ def _filter_genes_with_cache(
             # Detect data dtype from file for the cache
             backed = read_backed(path)
             try:
-                if sp.issparse(backed.X):
-                    data_dtype_hint = backed.X.dtype
-                else:
-                    data_dtype_hint = backed.X.dtype
+                data_dtype_hint = backed.X.dtype
             finally:
                 backed.file.close()
             chunk_cache = _DiskChunkCache(output_path, estimated_nnz, data_dtype_hint)

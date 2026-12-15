@@ -304,8 +304,11 @@ name as a hidden partial file, ``.<name>.<pid>-<host>.partial``, and renamed
 into place only once the write is complete and the sparse ``X`` pointers are
 consistent (:func:`crispyx.io.convert.check_sparse_layout`). A run that fails or is
 interrupted removes its partial file; a run killed outright (``SIGKILL``, an
-out-of-memory kill, a scheduler timeout) cannot, and leaves it for you to
-delete. Either way, whatever was at the output path before is still there. The
+out-of-memory kill, a scheduler timeout) cannot. The next crispyx call that
+writes to the same folder removes it once it is a day old and its process is
+gone, as it does a killed run's scratch files (``.cx_<function>_<pid>-<host>_*``;
+see :ref:`disk-space`). Either way, whatever was at the output path before is
+still there. The
 resumable functions (``t_test``, ``wilcoxon_test``, ``nb_glm_test``,
 ``nb_offset_test``, ``batch_process``) keep their work file instead, so a rerun
 can continue it
