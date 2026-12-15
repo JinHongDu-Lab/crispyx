@@ -13,6 +13,7 @@ Version 0.3.0
 * ``output_dir`` removed from every function: ``output_path`` names the output, and without it the output is named from ``data_name`` (or the input) beside the input. ``qc_summary`` writes its filtered file when given ``output_path`` or ``data_name``, and returns the masks only otherwise; ``shrink_lfc`` takes ``output_path``.
 * Outputs and checkpoints of crispyx 0.2 are recomputed, never read: every output kind's schema is now the crispyx version that last changed it (``"0.3.0"``), and a 0.2 file carries an integer.
 * DE results are 20-31% smaller. ``nb_glm_test`` and ``nb_offset_test`` no longer store ``logfoldchange_raw_ln`` and ``standard_error_ln``, which are ``X`` and ``standard_error`` times ln 2 (``shrink_lfc`` derives them), and the statistics that are only read are float32: z-scores, the Wilcoxon test's AUC, U and fold change, and the gene-wise and trend dispersions. P-values, and the values a later step computes from, stay float64.
+* ``shrink_lfc`` no longer takes ``batch_size``, which batched its apeGLM refits as joblib tasks: they run in one kernel, a gene per thread.
 * Classifiers saved by crispyx 0.2 are refused by ``LogisticClassifier.load``, ``HierarchicalClassifier.load`` and ``celltypist(model=...)``: train them again. A saved model records its format.
 * ``cx.pb.effects`` on a file whose only group is the control raises, as the DE functions do, instead of writing an empty result.
 
@@ -36,6 +37,7 @@ Version 0.3.0
 * The README is an overview: what crispyx is, installation, the quick start and a table of what it does, each row linking its guide; the feature paragraphs and the cluster advice live in the docs.
 * A page on disk use and drive wear: where crispyx writes, the steps that write most, swap, cluster storage and checking a drive; the memory model opens with how to choose ``memory_limit_gb``, and the differential expression guide with a table for choosing the method.
 * ``nb_offset_test``'s standard error includes the control baseline's own variance, ``sqrt(1/I + V_base)`` by the delta method (with ``strata`` through each stratum's control total and the pooled mean, with ``covariates`` through the controls' coefficient covariance); with ``cluster``, ``tau^2`` no longer takes the baseline's error for a cluster effect. With few controls the z-scores were inflated by about ``1 + N_pert/N_ctrl`` (variance up to 5 with 50 controls against 200 cells); they now match ``nb_glm_test``'s to a few percent, and with tens of thousands of controls change by under 0.5%. With ``covariates`` the controls' coefficient information (genes x columns², float64) is held for the run and counted in the memory budget; a ``MemoryError`` names it when it alone would take over 90%.
+* apeGLM's refits (``nb_glm_test(lfc_shrinkage_type="apeglm")``, ``shrink_lfc(method="full")``) run in one numba kernel by Newton's method, a gene per thread, instead of SciPy's L-BFGS-B a gene at a time: on 20,500 cells, 3.4 ms a gene on one thread instead of 11.8, and 4,000 genes in 0.7 s on 32 cores. ``nb_glm_test`` with apeGLM on two perturbations of that screen takes 21 s instead of 116 s on 32 cores, and ``shrink_lfc(method="full")`` 1.8 s instead of 5.8 s.
 
 **Fixed**
 
@@ -49,6 +51,7 @@ Version 0.3.0
 * ``cx.tl.rank_genes_groups`` passes every option of its method's function through; before, ``nb_glm``'s ``min_cells_ctrl``, ``min_cells_pert``, ``size_factors``, ``lfc_shrinkage_type``, ``lfc_base`` and ``profiling``, and every method's ``scanpy_format``, raised ``TypeError``.
 * ``nb_glm_test`` on a file it sorts by perturbation, without ``output_path``, names its result after that file as documented, not after the sorted copy, and a repeated call reuses it; before, it fitted again every time.
 * ``shrink_lfc`` on a result that ``nb_glm_test(lfc_shrinkage_type="apeglm")`` had shrunk started from its posterior standard errors, some 15% smaller than the MLE's it needs. A shrunk result now keeps the MLE's in ``standard_error_raw``, beside ``logfoldchange_raw``, so shrinking it again gives what shrinking the unshrunk result does.
+* apeGLM's fold changes are each gene's posterior mode. Under a small prior scale the posterior can also have a lower mode near no effect, which a refit from the MLE alone missed (9 of 23,238 refits on a test screen kept fold changes of 0.5 to 1.6 where the mode is under 0.07), and L-BFGS-B stopped short of the mode in about half of the others, by under 0.01 (natural log).
 
 Version 0.2.18
 --------------

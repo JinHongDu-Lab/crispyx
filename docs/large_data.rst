@@ -332,9 +332,9 @@ B batches or strata, k principal components.
      - Chunk size, the check
    * - ``shrink_lfc``
      - ``method="stats"``: P × g estimates, cached when they fit in a
-       quarter of the budget. ``method="full"``: every control cell, dense
-       (controls × g).
-     - ``"stats"``: the cache; ``"full"``: worker count only
+       quarter of the budget. ``method="full"``: every control cell and one
+       perturbation's, dense ((controls + cells) × g).
+     - ``"stats"``: the cache; ``"full"``: nothing
    * - ``batch_process``
      - One reducer state per (group, batch) pair for a c-gene chunk.
      - Gene chunk width (pair states not counted)

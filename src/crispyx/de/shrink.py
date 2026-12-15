@@ -17,10 +17,7 @@ from numpy.typing import ArrayLike
 
 from .._core import messages as _messages
 from .._core.budget import (
-    _estimate_max_workers,
     _resolve_memory_limit_bytes,
-    _resolve_n_jobs,
-    _worker_base_mb,
     drop_file_cache,
     estimate_bytes,
     warn_if_disk_space_low,
@@ -36,38 +33,6 @@ from .result import RankGenesGroupsResult, _h5_index, _uns_value
 from .size_factors import _library_size_factors
 
 logger = logging.getLogger(__name__)
-
-
-def _apeglm_worker_count(
-    n_jobs: int, n_cells: int, batch_size: int, memory_limit_gb: float | None, control_bytes: float = 0.0
-) -> int:
-    """Workers for apeGLM shrinkage: ``n_jobs``, capped so the workers fit in
-    ``memory_limit_gb`` (or the memory available, when ``None``) beside the
-    dense controls the parent loads next (``control_bytes``): counted before
-    they load, so the probe of a worker's size (:func:`_worker_base_mb`, a
-    process of its own) runs while the job has the room.
-
-    Each task carries one gene's counts, the two-column design and the log
-    size factors (4 float64 vectors of ``n_cells``); a worker holds a batch
-    of ``batch_size`` tasks and works on one gene at a time (about 8 more
-    vectors). joblib also keeps up to two more batches per worker queued in
-    the parent (its default ``pre_dispatch="2*n_jobs"``), so each worker
-    accounts for three batches in all.
-    """
-    requested = _resolve_n_jobs(n_jobs)
-    if requested <= 1:
-        return 1  # no workers, so no probe of their size (_worker_base_mb)
-    per_worker_mb = _worker_base_mb() + (3 * 4 * batch_size + 8) * n_cells * 8 / 1e6
-    return min(
-        requested,
-        _estimate_max_workers(
-            n_cells,
-            1,
-            memory_per_worker_mb=per_worker_mb,
-            memory_limit_gb=memory_limit_gb,
-            reserved_mb=control_bytes / 1e6,
-        ),
-    )
 
 
 def _write_var_column(handle: h5py.File, name: str, values: np.ndarray | None) -> None:
@@ -93,7 +58,6 @@ def shrink_lfc(
     prior_scale_mode: Literal["global", "per_comparison"] = "global",
     min_mu: float = 0.0,
     n_jobs: int = -1,
-    batch_size: int = 128,
     profiling: bool = False,
     memory_limit_gb: float | None = None,
     exclude: "ArrayLike | sp.spmatrix | None" = None,
@@ -169,11 +133,8 @@ def shrink_lfc(
         the shrinkage optimizer. This is intentional: the MLE coefficients represent
         the best fit, and shrinkage should evaluate the same likelihood surface.
     n_jobs
-        Number of parallel jobs for per-gene optimization (only used when
-        method="full"). Default -1 uses all available cores.
-    batch_size
-        Number of genes per joblib batch (only used when method="full").
-        Default: 128, matching PyDESeq2.
+        Threads for the per-gene refits (only used when method="full"), one
+        gene per thread. Default -1 uses all available cores.
     profiling
         If True, enable timing and memory profiling. When enabled, stores
         profiling data in `adata.uns["profiling"]` with fields:
@@ -182,12 +143,10 @@ def shrink_lfc(
         - `profiling_enabled`: True
         When False (default), `adata.uns["profiling"]` is set to "NA".
     memory_limit_gb
-        Optional memory budget in gigabytes. With ``method="full"``, the
-        number of parallel workers is capped so that they fit in the budget
-        (``None``, the default, uses the memory currently available).
-        ``method="stats"`` holds no per-worker data and ignores it, except
-        that the file's fold changes are read once, rather than a block at a
-        time per pass, when they fit a quarter of it.
+        Optional memory budget in gigabytes (``None``, the default, uses the
+        memory currently available). The file's fold changes are read once,
+        rather than a block at a time per pass, when they fit a quarter of
+        it.
     exclude, floor, centre, n_cells
         As in :func:`~crispyx.tl.shrink_lfc_arrays`, over the file's perturbations x
         genes (``method="stats"`` only; with ``"per_comparison"`` each
@@ -384,15 +343,6 @@ def shrink_lfc(
             backed.file.close()
             raise ValueError(f"No control cells found with label '{control_label}'")
         pert_rows = _group_row_indices(labels, candidates)
-        # Workers sized once, for the largest comparison: probing free
-        # memory per perturbation would cost thousands of probes. Sized
-        # before the controls load, with their dense float64 (at most) size
-        # reserved.
-        largest_pert = max((len(rows) for rows in pert_rows.values()), default=0)
-        apeglm_jobs = _apeglm_worker_count(
-            n_jobs, len(control_idx) + largest_pert, batch_size, memory_limit_gb,
-            control_bytes=8.0 * len(control_idx) * backed.n_vars,
-        )
         # Load control cells once (they're reused for all perturbations)
         control_counts = backed.X[control_idx, :]
         control_counts = control_counts.toarray() if sp.issparse(control_counts) else np.asarray(control_counts)
@@ -432,8 +382,7 @@ def shrink_lfc(
                     mle_se=rows["se"][i],
                     shrink_index=1,
                     prior_scale=pert_prior_scale,
-                    n_jobs=apeglm_jobs,
-                    batch_size=batch_size,
+                    n_jobs=n_jobs,
                     min_mu=min_mu,
                 )
                 shrunk_lfc[i] = shrunk_coef[1, :]

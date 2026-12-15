@@ -8,13 +8,12 @@ from typing import Literal, Sequence
 
 import numpy as np
 import scipy.sparse as sp
-from joblib import Parallel, delayed
 from numpy.typing import ArrayLike
 from scipy.linalg import qr as scipy_qr
-from scipy.optimize import brentq, minimize
+from scipy.optimize import brentq
 from scipy.special import polygamma
 
-from .._core.budget import _estimate_gene_batch_size_fitter
+from .._core.budget import _estimate_gene_batch_size_fitter, _numba_threads
 
 # Import Numba kernels from separate module
 from .kernels import (
@@ -25,6 +24,7 @@ from .kernels import (
     Deviance,
     OneHotGroups,
     _accumulate_control_summary,
+    _apeglm_map,
     _irls_batch_numba,
     _nb_loglik_grid_numba,
     _nb_map_grid_search_with_refinement_numba,
@@ -491,223 +491,6 @@ def cauchy_map(mle: ArrayLike, se: ArrayLike, prior_scale: "float | ArrayLike") 
     return out
 
 
-def _fit_gene_apeglm_lbfgsb(
-    y: np.ndarray,
-    design_matrix: np.ndarray,
-    log_size_factors: np.ndarray,
-    disp: float,
-    beta_init: np.ndarray,
-    prior_scale: float,
-    prior_no_shrink_scale: float,
-    shrink_index: int,
-    max_iter: int,
-    tol: float,
-    mle_se_j: float,
-    min_mu: float = 0.0,
-) -> tuple[np.ndarray, float, bool]:
-    """Fit apeGLM for a single gene using L-BFGS-B with grid search fallback.
-    
-    This matches PyDESeq2's nbinomGLM implementation with proper NB likelihood
-    and Cauchy prior on the LFC coefficient.
-    
-    NOTE: By default (min_mu=0.0), no min_mu clamping is applied, matching PyDESeq2.
-    However, if the MLE coefficients were fitted WITH min_mu clamping (as in CRISPYx),
-    using min_mu > 0 here ensures consistency between the MLE and MAP likelihoods,
-    preventing pathological shrinkage behavior (LFC expansion instead of shrinkage).
-    
-    Parameters
-    ----------
-    y : np.ndarray
-        Count vector for this gene (n_cells,).
-    design_matrix : np.ndarray
-        Design matrix (n_cells, n_params).
-    log_size_factors : np.ndarray
-        Log size factors (offset) for each cell (n_cells,).
-    disp : float
-        Dispersion parameter for this gene.
-    beta_init : np.ndarray
-        Initial coefficient values (n_params,).
-    prior_scale : float
-        Scale parameter for Cauchy prior on LFC.
-    prior_no_shrink_scale : float
-        Scale for normal prior on non-shrunk coefficients.
-    shrink_index : int
-        Index of coefficient to shrink (typically 1 for LFC).
-    max_iter : int
-        Maximum L-BFGS-B iterations.
-    tol : float
-        Convergence tolerance.
-    mle_se_j : float
-        MLE standard error, returned unchanged whenever this function does not
-        fit the gene.  ``NaN`` there means the gene was never tested, and it
-        stays ``NaN`` rather than becoming a number that looks like a result.
-        
-    Returns
-    -------
-    beta_map : np.ndarray
-        MAP coefficient estimates.
-    se_map : float
-        Approximate SE for shrunk coefficient.
-    converged : bool
-        Whether optimization converged.
-    """
-    n_params = design_matrix.shape[1]
-    prior_scale_sq = prior_scale ** 2
-    prior_no_shrink_var = prior_no_shrink_scale ** 2
-    
-    # Skip genes with invalid data
-    if not np.isfinite(disp) or disp <= 0 or not np.all(np.isfinite(beta_init)):
-        return beta_init, mle_se_j, False
-    
-    # Safety check for very low dispersion genes (near-Poisson behavior)
-    # With very low dispersion, the NB likelihood becomes flat and optimization
-    # can diverge to extreme values. PyDESeq2 doesn't have this issue because
-    # it uses per-comparison dispersion which produces more reasonable estimates.
-    # For genes with disp < 0.01 and small MLE LFC, return MLE (no shrinkage).
-    if disp < 0.01 and abs(beta_init[shrink_index]) < 1.0:
-        return beta_init, mle_se_j, True
-    
-    size = 1.0 / disp  # NB size parameter (r in NB(r, p))
-    
-    # Scale constant for numerical stability (PyDESeq2 style)
-    scale_cnst = max(1.0, float(y.sum()) / 1e6)
-    
-    # Use log(min_mu) for clamping if min_mu > 0
-    log_min_mu = np.log(min_mu) if min_mu > 0 else -np.inf
-    
-    def neg_log_posterior(beta: np.ndarray) -> float:
-        """Negative log posterior = NB NLL + prior penalties.
-        
-        If min_mu > 0, applies min_mu clamping to match NB-GLM fitting.
-        """
-        # Linear predictor: X @ beta + offset = log(mu)
-        xbeta = design_matrix @ beta
-        eta = xbeta + log_size_factors
-        
-        # Apply min_mu clamping if specified (for consistency with NB-GLM fitting)
-        if min_mu > 0:
-            eta = np.maximum(eta, log_min_mu)
-        
-        # NB log-likelihood
-        log_mu_plus_size = np.logaddexp(eta, np.log(size))
-        nll = np.sum(-y * eta + (y + size) * log_mu_plus_size) / scale_cnst
-        
-        # Prior penalties
-        # Normal prior on intercept and covariates (indices != shrink_index)
-        prior_normal = 0.0
-        for k in range(n_params):
-            if k != shrink_index:
-                prior_normal += beta[k] ** 2 / (2 * prior_no_shrink_var)
-        
-        # Cauchy prior on LFC (shrink_index): log(1 + (beta/scale)^2)
-        prior_cauchy = np.log1p((beta[shrink_index] / prior_scale) ** 2)
-        
-        return nll + prior_normal + prior_cauchy
-    
-    def gradient(beta: np.ndarray) -> np.ndarray:
-        """Gradient of negative log posterior.
-        
-        If min_mu > 0, applies min_mu clamping to match NB-GLM fitting.
-        """
-        xbeta = design_matrix @ beta
-        eta = xbeta + log_size_factors
-        
-        # Apply min_mu clamping if specified
-        if min_mu > 0:
-            # Track which observations are clamped
-            clamped = eta < log_min_mu
-            eta = np.maximum(eta, log_min_mu)
-        else:
-            clamped = np.zeros(len(eta), dtype=bool)
-        
-        mu = np.exp(eta)
-        
-        # NB gradient: d(NLL)/d(beta) = X^T @ ((y + size) * mu / (mu + size) - y)
-        w = (y + size) * mu / (mu + size) - y
-        
-        # Zero out gradient contribution for clamped observations
-        # (they're at the boundary, so changes in beta don't affect NLL)
-        if min_mu > 0 and clamped.any():
-            w[clamped] = 0.0
-        
-        grad_nll = (design_matrix.T @ w) / scale_cnst
-        
-        # Prior gradients
-        grad_prior = np.zeros(n_params, dtype=np.float64)
-        for k in range(n_params):
-            if k != shrink_index:
-                grad_prior[k] = beta[k] / prior_no_shrink_var
-        # Cauchy gradient: 2 * beta / (scale^2 + beta^2)
-        grad_prior[shrink_index] = 2 * beta[shrink_index] / (prior_scale_sq + beta[shrink_index] ** 2)
-        
-        return grad_nll + grad_prior
-    
-    # Try L-BFGS-B optimization first
-    converged = False
-    beta_map = beta_init.copy()
-    
-    try:
-        result = minimize(
-            neg_log_posterior,
-            beta_init,
-            method="L-BFGS-B",
-            jac=gradient,
-            bounds=[(-30, 30)] * n_params,
-            options={"maxiter": max_iter, "ftol": 1e-8, "gtol": 1e-8},
-        )
-        if result.success or result.fun < neg_log_posterior(beta_init):
-            beta_map = result.x
-            converged = result.success
-    except Exception:
-        pass
-    
-    # Grid search fallback if L-BFGS-B failed or didn't improve
-    if not converged:
-        # Grid search over LFC coefficient matching PyDESeq2's grid_fit_shrink_beta
-        grid_lfc = np.linspace(-30.0, 30.0, 60)
-        best_obj = neg_log_posterior(beta_map)
-        best_beta = beta_map.copy()
-        
-        for lfc_val in grid_lfc:
-            beta_test = beta_map.copy()
-            beta_test[shrink_index] = lfc_val
-            obj_val = neg_log_posterior(beta_test)
-            if obj_val < best_obj:
-                best_obj = obj_val
-                best_beta = beta_test.copy()
-        
-        beta_map = best_beta
-        converged = True  # Grid search always "converges"
-    
-    # Estimate SE from inverse Hessian at MAP
-    try:
-        eta = design_matrix @ beta_map + log_size_factors
-        # No min_mu clamping in the SE of the shrunken coefficient (apeglm has no mean floor)
-        mu = np.exp(eta)
-        
-        # NB weights: W = mu * (1 + mu/size)^(-1) = mu * size / (mu + size)
-        W = mu * size / (mu + size)
-        XtWX = design_matrix.T @ (design_matrix * W[:, None]) / scale_cnst
-        
-        # Add prior curvature
-        for k in range(n_params):
-            if k != shrink_index:
-                XtWX[k, k] += 1.0 / prior_no_shrink_var
-        
-        # Cauchy Hessian: 2 * (s^2 - beta^2) / (s^2 + beta^2)^2
-        beta_lfc = beta_map[shrink_index]
-        cauchy_hess = 2 * (prior_scale_sq - beta_lfc**2) / (prior_scale_sq + beta_lfc**2)**2
-        XtWX[shrink_index, shrink_index] += cauchy_hess
-        
-        unit = np.zeros(n_params)
-        unit[shrink_index] = 1.0
-        se_map = np.sqrt(max(np.linalg.solve(XtWX, unit)[shrink_index], 1e-10))
-    except (np.linalg.LinAlgError, ValueError):
-        se_map = mle_se_j
-    
-    return beta_map, se_map, converged
-
-
 def shrink_lfc_apeglm(
     counts: np.ndarray,
     design_matrix: np.ndarray,
@@ -720,25 +503,23 @@ def shrink_lfc_apeglm(
     prior_scale: float | None = None,
     prior_no_shrink_scale: float = 15.0,
     max_iter: int = 100,
-    tol: float = 1e-6,
-    n_jobs: int = -1,
-    batch_size: int = 128,
-    backend: Literal["loky", "threading"] = "loky",
+    n_jobs: int | None = -1,
     min_mu: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Apply apeGLM LFC shrinkage using Cauchy prior (PyDESeq2-compatible).
-    
+
     This implements the apeGLM (approximate posterior estimation for GLM)
     shrinkage method used by DESeq2/PyDESeq2. The method re-fits the NB-GLM
     model with a Cauchy prior penalty on the LFC coefficient.
-    
-    Key features matching PyDESeq2:
-    - L-BFGS-B optimization with analytical gradients
-    - Grid search fallback over [-5, 5] with 50 points when optimization fails
-    - Parallel per-gene optimization using joblib with batch_size=128
-    - Proper NB likelihood formulation with numerical stability
-    - min_mu clamping for consistency with NB-GLM fitting (if min_mu > 0)
-    
+
+    The objective, bounds (every coefficient in [-30, 30]) and grid fallback
+    (60 points over the bounds, for a gene that does not converge) are
+    PyDESeq2's ``nbinomGLM``. Where PyDESeq2 runs SciPy's L-BFGS-B on each
+    gene from one start, every gene here is fitted in one numba kernel, one
+    gene per thread, by Newton's method from the MLE, and also from no effect
+    when the posterior can have a lower mode there
+    (:func:`~crispyx.de.kernels._apeglm_map`).
+
     Parameters
     ----------
     counts
@@ -750,7 +531,8 @@ def shrink_lfc_apeglm(
     dispersion
         Gene-wise dispersion estimates (n_genes,).
     mle_coef
-        MLE coefficient matrix (n_params, n_genes) for warm-starting.
+        MLE coefficient matrix (n_params, n_genes), where each gene's fit
+        starts.
     mle_se
         Standard errors of MLE LFC estimates (n_genes,).
     shrink_index
@@ -761,24 +543,17 @@ def shrink_lfc_apeglm(
     prior_no_shrink_scale
         Scale for normal prior on non-shrunk coefficients (default: 15.0).
     max_iter
-        Maximum iterations for L-BFGS-B optimization.
-    tol
-        Convergence tolerance.
+        Maximum Newton iterations per gene.
     n_jobs
-        Number of parallel jobs. Default -1 uses all available cores.
-    batch_size
-        Number of genes per joblib batch (default: 128, matching PyDESeq2).
-    backend
-        joblib backend: worker processes (``"loky"``), or threads
-        (``"threading"``), which share ``counts`` rather than receive it;
-        a gene's refit is NumPy work over its cells, run without the GIL
-        when there are many.
+        Threads for the kernel, as joblib reads ``n_jobs``: ``-1`` (default)
+        or ``None`` uses every available core. The result does not depend on
+        it.
     min_mu
         Minimum mean value for mu clamping in NB log-likelihood. If > 0,
         mu is clamped to be at least min_mu. This should match the min_mu
         used during NB-GLM fitting to ensure the stored coefficients are
         consistent with the likelihood surface (default: 0.0 = no clamping).
-    
+
     Returns
     -------
     shrunk_coef
@@ -788,58 +563,31 @@ def shrink_lfc_apeglm(
     converged
         Boolean array indicating convergence for each gene (n_genes,).
     """
-    n_cells, n_genes = counts.shape
-    n_params = design_matrix.shape[1]
-    
-    # Ensure arrays are float64
-    counts = np.asarray(counts, dtype=np.float64)
-    design_matrix = np.asarray(design_matrix, dtype=np.float64)
+    n_genes = counts.shape[1]
+    counts = np.asarray(counts)
+    if counts.dtype != np.float32:  # float32 counts are read as they are, not copied
+        counts = counts.astype(np.float64, copy=False)
+    design_matrix = np.ascontiguousarray(design_matrix, dtype=np.float64)
     size_factors = np.asarray(size_factors, dtype=np.float64).ravel()
-    dispersion = np.asarray(dispersion, dtype=np.float64).ravel()
-    mle_coef = np.asarray(mle_coef, dtype=np.float64)
-    mle_se = np.asarray(mle_se, dtype=np.float64).ravel()
-    
+    dispersion = np.ascontiguousarray(dispersion, dtype=np.float64).ravel()
+    mle_coef = np.ascontiguousarray(mle_coef, dtype=np.float64)
+    mle_se = np.ascontiguousarray(mle_se, dtype=np.float64).ravel()
+
     # Pre-compute log size factors (offset)
     log_size_factors = np.log(np.maximum(size_factors, 1e-10))
-    
+
     # Estimate prior scale globally if not provided (matching PyDESeq2)
     if prior_scale is None:
         mle_lfc = mle_coef[shrink_index, :]
         prior_scale = _estimate_apeglm_prior_scale(mle_lfc, mle_se)
-    
+
     logger.debug(f"apeGLM shrinkage: prior_scale={prior_scale:.4f}, n_genes={n_genes}, min_mu={min_mu}")
-    
-    results = Parallel(n_jobs=n_jobs, batch_size=batch_size, backend=backend)(
-        delayed(_fit_gene_apeglm_lbfgsb)(
-            counts[:, j],
-            design_matrix,
-            log_size_factors,
-            dispersion[j],
-            mle_coef[:, j].copy(),
-            prior_scale,
-            prior_no_shrink_scale,
-            shrink_index,
-            max_iter,
-            tol,
-            mle_se[j],
-            min_mu,
+    with _numba_threads(n_jobs):
+        shrunk_coef, shrunk_se, converged = _apeglm_map(
+            counts, design_matrix, log_size_factors, dispersion, mle_coef, mle_se, float(prior_scale),
+            float(prior_no_shrink_scale), int(shrink_index), int(max_iter), float(min_mu),
         )
-        for j in range(n_genes)
-    )
-    
-    # Collect results
-    shrunk_coef = np.zeros((n_params, n_genes), dtype=np.float64)
-    shrunk_se = np.zeros(n_genes, dtype=np.float64)
-    converged = np.zeros(n_genes, dtype=bool)
-    
-    for j, (beta, se, conv) in enumerate(results):
-        shrunk_coef[:, j] = beta
-        shrunk_se[j] = se
-        converged[j] = conv
-    
-    n_converged = converged.sum()
-    logger.debug(f"apeGLM shrinkage complete: {n_converged}/{n_genes} genes converged")
-    
+    logger.debug(f"apeGLM shrinkage complete: {int(converged.sum())}/{n_genes} genes converged")
     return shrunk_coef, shrunk_se, converged
 
 

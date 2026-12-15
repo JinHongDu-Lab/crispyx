@@ -500,9 +500,9 @@ def test_gene_blocks_and_sparse_counts_do_not_change_the_fit(covariate):
         np.testing.assert_array_equal(getattr(stacked, field), getattr(blocked, field), err_msg=field)
 
 
-def test_apeglm_refits_on_threads_are_the_sequential_ones():
-    """nb_glm_test refits a large fit's genes on threads (backend="threading"):
-    each gene's refit is its own, so the result is that of one at a time."""
+def test_apeglm_refits_do_not_depend_on_the_thread_count():
+    """The kernel refits each gene on one thread: the result is that of one
+    thread for all."""
     from crispyx.de.glm import shrink_lfc_apeglm
 
     counts, labels, sf = _screen(seed=4, n_genes=40)
@@ -511,8 +511,7 @@ def test_apeglm_refits_on_threads_are_the_sequential_ones():
     mle = np.where(fit.converged[None, :], fit.coef.T, np.nan)
     kw = dict(shrink_index=1, prior_scale=1.0, min_mu=0.0)
     one = shrink_lfc_apeglm(counts, design, sf, fit.dispersion, mle, fit.coef_se[:, 1], n_jobs=1, **kw)
-    threads = shrink_lfc_apeglm(counts, design, sf, fit.dispersion, mle, fit.coef_se[:, 1], n_jobs=4,
-                                batch_size=1, backend="threading", **kw)
+    threads = shrink_lfc_apeglm(counts, design, sf, fit.dispersion, mle, fit.coef_se[:, 1], n_jobs=4, **kw)
     for a, b in zip(one, threads):
         np.testing.assert_array_equal(a, b)
     assert np.isfinite(one[0][1]).sum() > 30

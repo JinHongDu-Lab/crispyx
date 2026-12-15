@@ -218,9 +218,8 @@ Other options
   default).
 * ``memory_limit_gb``: the memory the analysis may use, capped by what the
   job's cgroup still grants. On a Slurm job, set it to your ``--mem`` value.
-  It sets the worker count for ``nb_glm_test`` and ``shrink_lfc``
-  (``method="full"``), the gene chunk width for ``wilcoxon_test``, and the
-  cell chunk size for ``t_test``. Each perturbation's (or gene chunk's)
+  It sets the worker count for ``nb_glm_test``, the gene chunk width for
+  ``wilcoxon_test``, and the cell chunk size for ``t_test``. Each perturbation's (or gene chunk's)
   results are written to the output file as they are computed, but
   ``t_test`` keeps its perturbations x genes sums in memory while it reads
   (:ref:`memory-model`).

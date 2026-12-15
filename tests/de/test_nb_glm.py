@@ -19,8 +19,6 @@ except ModuleNotFoundError:  # pragma: no cover - executed when benchmarks unava
 
 
 import crispyx.de.driver as cxm_de_driver
-import crispyx.de.glm as cxm_de_glm
-import crispyx.de.shrink as cxm_de_shrink
 from crispyx.de.glm import NBGLMBatchFitter, build_design_matrix
 from crispyx.de.nb_glm import nb_glm_test
 from crispyx.de.shrink import shrink_lfc
@@ -1102,57 +1100,6 @@ def test_nb_glm_finds_the_planted_effects(tmp_path):
     result = nb_glm_test(path, output_path=tmp_path / "per.h5ad", **_NB_KW)
     assert np.isfinite(result.pvalues).all()
     assert (result.pvalues[:, :8] < 1e-6).all()
-
-
-def test_apeglm_worker_count_fits_the_memory_budget(monkeypatch):
-    import crispyx._core.budget as memory
-    from crispyx._core.budget import _resolve_n_jobs
-    from crispyx.de.shrink import _apeglm_worker_count
-
-    monkeypatch.setattr(memory, "_detected_available_bytes", lambda: 1e15)  # the budget decides
-
-    assert _apeglm_worker_count(-1, 10_000, 128, memory_limit_gb=1e-3) == 1
-    assert _apeglm_worker_count(2, 10_000, 128, memory_limit_gb=1e4) == min(2, _resolve_n_jobs(2))
-    # A worker costs three batches of gene columns (its own and two queued by
-    # joblib), not the whole matrix: ~12 GB for 1M cells and batch_size=128,
-    # so a 64 GB budget allows a few workers and 256 GB many.
-    assert 2 <= _apeglm_worker_count(-1, 1_000_000, 128, memory_limit_gb=64) <= 5 or _resolve_n_jobs(-1) < 2
-    assert _apeglm_worker_count(-1, 1_000_000, 128, memory_limit_gb=256) >= min(8, _resolve_n_jobs(-1))
-
-
-def test_shrink_lfc_full_caps_workers_by_memory_limit(tmp_path, monkeypatch):
-    """memory_limit_gb reaches the apeGLM workers and does not change the result."""
-    import shutil
-
-
-    rng = np.random.default_rng(444)
-    labels = np.array(["control"] * 40 + ["g1"] * 20 + ["g2"] * 20)
-    counts = rng.poisson(15, size=(labels.size, 5))
-    path = tmp_path / "counts.h5ad"
-    ad.AnnData(counts, obs=pd.DataFrame({"perturbation": labels}),
-               var=pd.DataFrame(index=[f"gene{i}" for i in range(5)])).write(path)
-    result = nb_glm_test(path, perturbation_column="perturbation", control_label="control",
-                         output_path=tmp_path / "mle.h5ad", n_jobs=1, verbose=False)
-
-    seen = []
-    real = cxm_de_glm.shrink_lfc_apeglm
-
-    def spy(*args, **kwargs):
-        # The workers the cap allows, on threads: the same per-gene refits
-        # without the start-up of worker processes.
-        seen.append(kwargs["n_jobs"])
-        return real(*args, **kwargs, backend="threading")
-
-    monkeypatch.setattr(cxm_de_shrink, "shrink_lfc_apeglm", spy)
-    shrunk = {}
-    for name, limit in [("tight", 1e-6), ("auto", None)]:
-        copy = tmp_path / f"{name}.h5ad"
-        shutil.copy(result.result_path, copy)
-        cxm_de_shrink.shrink_lfc(copy, method="full", n_jobs=2, memory_limit_gb=limit, verbose=False)
-        shrunk[name] = ad.read_h5ad(copy).X
-    assert seen[:2] == [1, 1]  # one call per perturbation under the tight budget
-    assert all(n >= 1 for n in seen[2:])
-    np.testing.assert_allclose(shrunk["tight"], shrunk["auto"], rtol=1e-10)
 
 
 def _batched_bulk(tmp_path, batches, categorical=False):

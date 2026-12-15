@@ -1,6 +1,6 @@
-"""Numerics of the DE models: the numba kernels of the NB fits, Wilcoxon rank sums and structured GLM,
-and the IRLS pieces every GLM fitter shares (the weighted Gram matrix, deviance, weights, the
-working response, the arrowhead Schur solve)."""
+"""Numerics of the DE models: the numba kernels of the NB fits, apeGLM's shrinkage, Wilcoxon rank sums
+and structured GLM, and the IRLS pieces every GLM fitter shares (the weighted Gram matrix, deviance,
+weights, the working response, the arrowhead Schur solve)."""
 
 from __future__ import annotations
 
@@ -2661,3 +2661,298 @@ def _structured_nb_irls(X, labels, offset, Y, alpha, n_groups, const_col, const_
         converged[g] = conv
         n_iter[g] = it
     return coef, se, dev_out, converged, n_iter
+
+
+#: The bounds of every apeGLM coefficient (the box of PyDESeq2's L-BFGS-B fit).
+APEGLM_BOUND = 30.0
+
+
+@nb.njit(cache=True)
+def _apeglm_evaluate(y, X, offset, beta, size, log_size, scale, floored, log_min_mu, shrink_index, prior_scale,
+                     no_shrink_var, grad, hess):
+    """apeGLM's negative log posterior for one gene at ``beta``, returned,
+    with its gradient and Hessian, into ``grad`` and ``hess``: the NB negative
+    log likelihood over ``scale``, a normal prior of variance
+    ``no_shrink_var`` on every coefficient but ``shrink_index``, and a Cauchy
+    prior of scale ``prior_scale`` on that one. With ``floored``, the linear
+    predictor is floored at ``log_min_mu``, and a cell at the floor adds
+    nothing to the derivatives."""
+    n, p = X.shape
+    grad[:] = 0.0
+    hess[:, :] = 0.0
+    nll = 0.0
+    for i in range(n):
+        eta = offset[i]
+        for k in range(p):
+            eta += X[i, k] * beta[k]
+        held = floored and eta < log_min_mu
+        if held:
+            eta = log_min_mu
+        mu = math.exp(eta)
+        # log(mu + size), mu / (mu + size) and size / (mu + size), finite
+        # when mu underflows or overflows.
+        if eta > log_size:
+            ratio = size / mu
+            log_mu_size = eta + math.log1p(ratio)
+            frac = 1.0 / (1.0 + ratio)
+            rest = ratio * frac
+        else:
+            ratio = mu / size
+            log_mu_size = log_size + math.log1p(ratio)
+            rest = 1.0 / (1.0 + ratio)
+            frac = ratio * rest
+        nll += (y[i] + size) * log_mu_size - y[i] * eta
+        if not held:
+            w = (y[i] + size) * frac - y[i]
+            h = (y[i] + size) * frac * rest
+            for k in range(p):
+                grad[k] += X[i, k] * w
+                for m in range(k + 1):
+                    hess[k, m] += X[i, k] * X[i, m] * h
+    value = nll / scale
+    for k in range(p):
+        grad[k] /= scale
+        for m in range(k + 1):
+            hess[k, m] /= scale
+            hess[m, k] = hess[k, m]
+        if k != shrink_index:
+            value += beta[k] * beta[k] / (2.0 * no_shrink_var)
+            grad[k] += beta[k] / no_shrink_var
+            hess[k, k] += 1.0 / no_shrink_var
+    b = beta[shrink_index]
+    s2 = prior_scale * prior_scale
+    value += math.log1p(b * b / s2)
+    grad[shrink_index] += 2.0 * b / (s2 + b * b)
+    hess[shrink_index, shrink_index] += 2.0 * (s2 - b * b) / ((s2 + b * b) * (s2 + b * b))
+    return value
+
+
+@nb.njit(cache=True)
+def _cholesky_solve_small(A, b, L, x):
+    """``x = A^-1 b`` by a Cholesky factor (into ``L``) of a small symmetric
+    ``A``; ``False``, with ``x`` unset, when ``A`` is not positive definite."""
+    m = A.shape[0]
+    for j in range(m):
+        s = A[j, j]
+        for k in range(j):
+            s -= L[j, k] * L[j, k]
+        if not s > 0.0:
+            return False
+        L[j, j] = math.sqrt(s)
+        for i in range(j + 1, m):
+            t = A[i, j]
+            for k in range(j):
+                t -= L[i, k] * L[j, k]
+            L[i, j] = t / L[j, j]
+    for i in range(m):
+        t = b[i]
+        for k in range(i):
+            t -= L[i, k] * x[k]
+        x[i] = t / L[i, i]
+    for i in range(m - 1, -1, -1):
+        t = x[i]
+        for k in range(i + 1, m):
+            t -= L[k, i] * x[k]
+        x[i] = t / L[i, i]
+    return True
+
+
+@nb.njit(cache=True)
+def _apeglm_newton(y, X, offset, beta, size, log_size, scale, floored, log_min_mu, shrink_index, prior_scale,
+                   no_shrink_var, max_iter, ftol):
+    """Minimise :func:`_apeglm_evaluate` by Newton's method from ``beta`` (in
+    the bounds), which is updated in place; returns the objective there and
+    whether it converged.
+
+    A backtracking line search keeps each step in the bounds, and where the
+    Cauchy prior leaves the Hessian indefinite, the step takes the curvature
+    of the prior's quadratic majorizer instead. It converges when the projected
+    gradient is below 1e-8, when a step lowers the objective by less than
+    ``ftol`` of it, or when no step lowers it and even the full step's
+    predicted decrease is below that."""
+    p = X.shape[1]
+    bound = APEGLM_BOUND
+    grad, hess = np.empty(p), np.empty((p, p))
+    trial_grad, trial_hess = np.empty(p), np.empty((p, p))
+    factor = np.zeros((p, p))
+    s2 = prior_scale * prior_scale
+    descent, step, trial = np.empty(p), np.empty(p), np.empty(p)
+    f = _apeglm_evaluate(y, X, offset, beta, size, log_size, scale, floored, log_min_mu, shrink_index, prior_scale,
+                         no_shrink_var, grad, hess)
+    for _iteration in range(max_iter):
+        largest = 0.0  # the projected gradient: none where a bound holds the coefficient
+        for k in range(p):
+            gk = grad[k]
+            if (beta[k] <= -bound and gk > 0.0) or (beta[k] >= bound and gk < 0.0):
+                gk = 0.0
+            largest = max(largest, abs(gk))
+        if largest <= 1e-8:
+            return f, True
+        for k in range(p):
+            descent[k] = -grad[k]
+        slope = 0.0
+        found = False
+        for attempt in range(2):
+            if attempt == 1:
+                # Beyond its scale the Cauchy prior's curvature is negative.
+                # Its quadratic majorizer's, 2 / (S^2 + b^2), is not; adding
+                # 4 b^2 / (S^2 + b^2)^2 swaps it in, and the Hessian is then
+                # positive definite (the likelihood's is semi-definite).
+                b = beta[shrink_index]
+                hess[shrink_index, shrink_index] += 4.0 * b * b / ((s2 + b * b) * (s2 + b * b))
+            if _cholesky_solve_small(hess, descent, factor, step):
+                slope = 0.0
+                for k in range(p):
+                    slope += grad[k] * step[k]
+                if slope < 0.0:
+                    found = True
+                    break
+        if not found:
+            return f, False
+        t = 1.0
+        accepted = False
+        f_trial = f
+        for _halving in range(60):
+            decrease = 0.0
+            for k in range(p):
+                trial[k] = min(max(beta[k] + t * step[k], -bound), bound)
+                decrease += grad[k] * (trial[k] - beta[k])
+            f_trial = _apeglm_evaluate(y, X, offset, trial, size, log_size, scale, floored, log_min_mu,
+                                       shrink_index, prior_scale, no_shrink_var, trial_grad, trial_hess)
+            if f_trial <= f + 1e-4 * decrease:
+                accepted = True
+                break
+            t *= 0.5
+        if not accepted:
+            return f, -slope <= ftol * max(abs(f), 1.0)
+        change = (f - f_trial) / max(abs(f), abs(f_trial), 1.0)
+        beta[:] = trial
+        f = f_trial
+        grad, trial_grad = trial_grad, grad
+        hess, trial_hess = trial_hess, hess
+        if change <= ftol:
+            return f, True
+    return f, False
+
+
+@nb.njit(parallel=True, cache=True)
+def _apeglm_map(counts, X, offset, dispersion, beta_init, mle_se, prior_scale, no_shrink_scale, shrink_index,
+                max_iter, min_mu):
+    """apeGLM's MAP coefficients (params x genes), the shrunk coefficient's
+    standard error and convergence, for each column of ``counts`` (cells x
+    genes), one gene per thread.
+
+    The objective, bounds, skips and grid fallback are those of PyDESeq2's
+    ``nbinomGLM``. :func:`_apeglm_newton` runs from the MLE ``beta_init``.
+    The Cauchy prior can leave a second mode near no effect: where the shrunk
+    coefficient is within the prior's scale, the objective is convex and has
+    one minimum, so when the run ends outside it, does not converge, or the
+    mean floor (``min_mu``) makes the likelihood non-convex, a second run
+    starts from no effect, and the lower end is the MAP. A gene
+    whose MAP run did not converge keeps the better of it and its start, then
+    takes the best shrunk coefficient on a grid over the bounds. The standard
+    error is the shrunk coefficient's in the inverse of the expected
+    information plus the priors' curvature, without the floor; a gene
+    skipped (a dispersion or start that is not finite, or a near-Poisson
+    dispersion with a small fold change) keeps ``beta_init`` and
+    ``mle_se``."""
+    n, p = X.shape
+    n_genes = counts.shape[1]
+    beta_out = beta_init.copy()
+    se_out = mle_se.copy()
+    converged_out = np.zeros(n_genes, dtype=np.bool_)
+    no_shrink_var = no_shrink_scale * no_shrink_scale
+    floored = min_mu > 0.0
+    log_min_mu = math.log(min_mu) if floored else -np.inf
+    bound = APEGLM_BOUND
+    # Newton's method converges quadratically on the smooth objective, so a
+    # tight tolerance costs an iteration; the floor leaves kinks, where it
+    # converges linearly, and stops at L-BFGS-B's.
+    ftol = 1e-8 if floored else 1e-12
+    for g in nb.prange(n_genes):
+        disp = dispersion[g]
+        start = beta_init[:, g].copy()
+        usable = np.isfinite(disp) and disp > 0.0
+        for k in range(p):
+            usable = usable and np.isfinite(start[k])
+        if not usable:
+            continue
+        if disp < 0.01 and abs(start[shrink_index]) < 1.0:
+            # Near-Poisson with a small fold change: the likelihood is too
+            # flat to refit, and the MLE stands.
+            converged_out[g] = True
+            continue
+        y = np.empty(n)
+        total = 0.0
+        for i in range(n):
+            y[i] = counts[i, g]
+            total += y[i]
+        size = 1.0 / disp
+        log_size = math.log(size)
+        scale = max(1.0, total / 1e6)
+        best = np.empty(p)
+        for k in range(p):
+            best[k] = min(max(start[k], -bound), bound)
+        f_best, converged = _apeglm_newton(y, X, offset, best, size, log_size, scale, floored, log_min_mu,
+                                           shrink_index, prior_scale, no_shrink_var, max_iter, ftol)
+        if floored or not converged or abs(best[shrink_index]) > prior_scale:
+            other = np.empty(p)
+            for k in range(p):
+                other[k] = min(max(start[k], -bound), bound)
+            other[shrink_index] = 0.0
+            f_other, other_converged = _apeglm_newton(y, X, offset, other, size, log_size, scale, floored,
+                                                      log_min_mu, shrink_index, prior_scale, no_shrink_var,
+                                                      max_iter, ftol)
+            if f_other < f_best:
+                best, f_best, converged = other, f_other, other_converged
+        if not converged:
+            grad, hess = np.empty(p), np.empty((p, p))
+            f_start = _apeglm_evaluate(y, X, offset, start, size, log_size, scale, floored, log_min_mu,
+                                       shrink_index, prior_scale, no_shrink_var, grad, hess)
+            if not f_best < f_start:
+                best, f_best = start.copy(), f_start
+            # Grid fallback over the shrunk coefficient, the others held.
+            trial = best.copy()
+            for v in range(60):
+                trial[shrink_index] = bound if v == 59 else -bound + v * (2.0 * bound / 59.0)  # np.linspace
+                f_trial = _apeglm_evaluate(y, X, offset, trial, size, log_size, scale, floored, log_min_mu,
+                                           shrink_index, prior_scale, no_shrink_var, grad, hess)
+                if f_trial < f_best:
+                    f_best = f_trial
+                    best[:] = trial
+            converged = True
+        # The standard error: the expected information (no floor) plus the priors' curvature.
+        info = np.zeros((p, p))
+        for i in range(n):
+            eta = offset[i]
+            for k in range(p):
+                eta += X[i, k] * best[k]
+            mu = math.exp(eta)
+            w = mu * size / (mu + size)
+            for k in range(p):
+                for m in range(k + 1):
+                    info[k, m] += X[i, k] * X[i, m] * w
+        for k in range(p):
+            for m in range(k + 1):
+                info[k, m] /= scale
+                info[m, k] = info[k, m]
+            if k != shrink_index:
+                info[k, k] += 1.0 / no_shrink_var
+        b = best[shrink_index]
+        s2 = prior_scale * prior_scale
+        info[shrink_index, shrink_index] += 2.0 * (s2 - b * b) / ((s2 + b * b) * (s2 + b * b))
+        unit = np.zeros((p, 1))
+        unit[shrink_index, 0] = 1.0
+        variance = _solve_small(info, unit)[shrink_index, 0]
+        finite_info = True
+        for k in range(p):
+            for m in range(p):
+                finite_info = finite_info and np.isfinite(info[k, m])
+        if np.isnan(variance) and finite_info:
+            se_out[g] = mle_se[g]  # singular: no standard error but the MLE's
+        else:
+            se_out[g] = math.sqrt(variance if not variance < 1e-10 else 1e-10)
+        for k in range(p):
+            beta_out[k, g] = best[k]
+        converged_out[g] = converged
+    return beta_out, se_out, converged_out
