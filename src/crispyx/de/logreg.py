@@ -11,14 +11,13 @@ import pandas as pd
 
 from .._core import messages as _messages
 from .._core.grouping import REST, resolve_group_reference_aliases
-from ..io.backed import AnnData, accepts_in_memory, resolve_data_path, resolve_output_path
+from ..io.backed import AnnData, accepts_in_memory
 from .driver import (
     _checkpoint_fingerprint,
-    _de_fingerprint,
     _finish_result,
     _result_obs,
     _resumable_result,
-    _try_load_existing_de_result,
+    _start,
 )
 from .result import RankGenesGroupsResult
 
@@ -79,14 +78,12 @@ def logreg_test(
         raise ValueError("logreg_test: give the grouping column (perturbation_column or groupby)")
     control_label = REST if control_label is None else control_label
     rest = control_label == REST
-    path = resolve_data_path(data)
-    output_path = resolve_output_path(path, suffix="logreg", data_name=data_name,
-                                      output_path=output_path)
-    fingerprint = _de_fingerprint(
-        path, call_args, method="logreg", perturbation_column=perturbation_column, control_label=control_label,
+    path, output_path, fingerprint, reused = _start(
+        data, call_args, method="logreg", data_name=data_name, output_path=output_path,
+        perturbation_column=perturbation_column, control_label=control_label, force=force, verbose=verbose,
     )
-    if (r := _try_load_existing_de_result(output_path, force=force, verbose=verbose, fingerprint=fingerprint)):
-        return r
+    if reused is not None:
+        return reused
 
     obs = load_obs(path)
     if perturbation_column not in obs:

@@ -41,8 +41,6 @@ from ..io.backed import (
     ensure_gene_symbol_column,
     read_backed,
     resolve_control_label,
-    resolve_data_path,
-    resolve_output_path,
 )
 from ..io.h5 import get_matrix_storage_format
 from ..io.stream import _validate_counts_chunk, read_rows_csc
@@ -66,14 +64,13 @@ from .size_factors import (
 from .statistics import _low_expr_in_both_mask, _nonestimable_glm_mask
 from .driver import (
     _checkpoint_fingerprint,
-    _de_fingerprint,
     _finish_result,
     _group_row_indices,
     _print_de_perturbation_verbose,
     _print_de_summary,
     _result_obs,
     _resumable_result,
-    _try_load_existing_de_result,
+    _start,
 )
 from .result import RankGenesGroupsResult
 
@@ -600,22 +597,14 @@ def nb_glm_test(
         profiler.start("total")
         profiler.start("fit")  # Start fit timing (excludes shrinkage which is separate)
 
-    path = resolve_data_path(data)
     # Named and identified by the caller's file: a sorted copy made below is
     # an implementation detail of this run.
-    output_path = resolve_output_path(
-        path, suffix="nb_glm", data_name=data_name,
-        output_path=output_path,
+    path, output_path, fingerprint, reused = _start(
+        data, call_args, method="nb_glm", data_name=data_name, output_path=output_path,
+        perturbation_column=perturbation_column, control_label=control_label, force=force, verbose=verbose,
     )
-    fingerprint = _de_fingerprint(
-        path, call_args, method="nb_glm",
-        perturbation_column=perturbation_column, control_label=control_label,
-    )
-    if (r := _try_load_existing_de_result(
-        output_path, force=force, verbose=verbose,
-        fingerprint=fingerprint,
-    )):
-        return r
+    if reused is not None:
+        return reused
     resume = resume and not force
 
     _storage_fmt = _storage_format_warning_csc(path, "nb_glm_test")
@@ -1378,10 +1367,10 @@ def _estimate_shape_for_nb_glm_test(
     perturbations: Iterable[str] | None = None,
     **_ignored,
 ) -> dict[str, float]:
-    """``estimate_disk_usage``'s resolver: the obs-only preamble the call runs
-    before allocating, then the same counts as its own disk warning, so the
-    two never disagree."""
-    """Also ``nb_offset_test``'s: the same result layers, one row per perturbation."""
+    """``estimate_disk_usage``'s resolver, also ``nb_offset_test``'s (the same
+    result layers, one row per perturbation): the obs-only preamble the call
+    runs before allocating, then the same counts as its own disk warning, so
+    the two never disagree."""
     perturbation_column, control_label = resolve_group_reference_aliases(
         perturbation_column=perturbation_column, groupby=groupby, control_label=control_label,
         reference=reference, fn_name="estimate_disk_usage",

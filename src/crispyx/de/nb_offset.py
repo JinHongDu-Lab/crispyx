@@ -42,7 +42,6 @@ from ..io.backed import (
     read_backed,
     resolve_control_label,
     resolve_data_path,
-    resolve_output_path,
 )
 from ..io.h5 import _write_columns
 from ..io.stream import _validate_counts_chunk, read_rows_csc
@@ -60,13 +59,12 @@ from .size_factors import _OUTSIDE as _OUTSIDE_MASK
 from .size_factors import _validate_size_factors
 from .driver import (
     _checkpoint_fingerprint,
-    _de_fingerprint,
     _finish_result,
     _print_de_perturbation_verbose,
     _print_de_summary,
     _result_obs,
     _resumable_result,
-    _try_load_existing_de_result,
+    _start,
 )
 from .nb_glm import (
     _default_min_mu,
@@ -885,15 +883,15 @@ def nb_offset_test(
             raise ValueError(f"{name}: dispersion must be positive and finite")
 
     path = resolve_data_path(data)
-    output_path = resolve_output_path(path, suffix="nb_offset", data_name=data_name, output_path=output_path)
     cell_mask = _resolve_axis_mask(cell_mask, path, "obs", name="cell_mask")
     gene_mask = _resolve_axis_mask(gene_mask, path, "var", name="gene_mask")
     call_args.update(cell_mask=cell_mask, gene_mask=gene_mask)  # names and booleans that agree, one result
-    fingerprint = _de_fingerprint(
-        path, call_args, method="nb_offset", perturbation_column=perturbation_column, control_label=control_label,
+    path, output_path, fingerprint, reused = _start(
+        path, call_args, method="nb_offset", data_name=data_name, output_path=output_path,
+        perturbation_column=perturbation_column, control_label=control_label, force=force, verbose=verbose,
     )
-    if (existing := _try_load_existing_de_result(output_path, force=force, verbose=verbose, fingerprint=fingerprint)):
-        return existing
+    if reused is not None:
+        return reused
     resume = resume and not force
 
     storage_format = _storage_format_warning_csc(path, name)

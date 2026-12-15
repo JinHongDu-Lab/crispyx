@@ -31,21 +31,18 @@ from ..io.backed import (
     ensure_gene_symbol_column,
     read_backed,
     resolve_control_label,
-    resolve_data_path,
-    resolve_output_path,
 )
 from ..io.stream import calculate_optimal_chunk_size, iter_matrix_chunks
 from .statistics import _low_expr_in_both_mask
 from .driver import (
     _check_rest_labels,
     _checkpoint_fingerprint,
-    _de_fingerprint,
     _finish_result,
     _print_de_perturbation_verbose,
     _print_de_summary,
     _result_obs,
     _resumable_result,
-    _try_load_existing_de_result,
+    _start,
 )
 from .result import RankGenesGroupsResult
 
@@ -252,21 +249,12 @@ def t_test(
     if corr_method not in {"benjamini-hochberg", "bonferroni"}:
         raise ValueError("corr_method must be 'benjamini-hochberg' or 'bonferroni'")
 
-    path = resolve_data_path(data)
-    output_path = resolve_output_path(
-        path, suffix="t_test", data_name=data_name,
-        output_path=output_path,
+    path, output_path, fingerprint, reused = _start(
+        data, call_args, method="t_test", data_name=data_name, output_path=output_path,
+        perturbation_column=perturbation_column, control_label=control_label, force=force, verbose=verbose,
     )
-
-    fingerprint = _de_fingerprint(
-        path, call_args, method="t_test",
-        perturbation_column=perturbation_column, control_label=control_label,
-    )
-    if (r := _try_load_existing_de_result(
-        output_path, force=force, verbose=verbose,
-        fingerprint=fingerprint,
-    )):
-        return r
+    if reused is not None:
+        return reused
     resume = resume and not force
 
     backed = read_backed(path)

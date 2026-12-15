@@ -25,6 +25,7 @@ from .._core.checkpoint import (
 )
 from .._core.grouping import REST, UNLABELLED, canonical_call_args
 from .._version import __version__
+from ..io.backed import resolve_data_path, resolve_output_path
 from ..io.h5 import write_obs
 from .statistics import _adjust_pvalue_matrix
 from .result import RankGenesGroupsResult, _write_scanpy_rank_genes_groups
@@ -65,16 +66,30 @@ _OPERATIONAL_ARGS = frozenset({
 })
 
 
-def _de_fingerprint(
-    path: Path, call_args: dict, method: str, *, perturbation_column: str, control_label: str | None,
-) -> dict:
-    """Identity of a DE call, stamped into its result: see
-    :func:`~crispyx._core.checkpoint.call_fingerprint`. The grouping column and
-    control are recorded as resolved from their aliases."""
+def _start(
+    data, call_args: dict, *, method: str, data_name: str | None, output_path: str | Path | None,
+    perturbation_column: str, control_label: str | None, force: bool, verbose: int | bool,
+    suffix: str | None = None,
+) -> tuple[Path, Path, dict, RankGenesGroupsResult | None]:
+    """The start every DE test shares, before it reads any data.
+
+    Returns the input's path; the output's (``output_path``, or named from
+    ``data_name`` or the input and ``suffix``, by default ``method``); the
+    call's identity, stamped into its result (see
+    :func:`~crispyx._core.checkpoint.call_fingerprint`), with the grouping
+    column and control as resolved from their aliases; and the result already
+    at the output when a call with this identity wrote it and ``force`` is
+    off, else ``None``.
+    """
+    path = resolve_data_path(data)
+    output_path = resolve_output_path(path, suffix=suffix or method, data_name=data_name, output_path=output_path)
     call_args = canonical_call_args(
         call_args, perturbation_column=perturbation_column, control_label=control_label,
     )
-    return call_fingerprint(path, call_args, _OPERATIONAL_ARGS, method=method)
+    fingerprint = call_fingerprint(path, call_args, _OPERATIONAL_ARGS, method=method)
+    if force or not reusable(output_path, "de_result", fingerprint, verbose):
+        return path, output_path, fingerprint, None
+    return path, output_path, fingerprint, RankGenesGroupsResult(output_path)
 
 
 def _checkpoint_fingerprint(fingerprint: dict, **extra) -> dict:
@@ -171,20 +186,6 @@ def _count_tested(pvalues) -> np.ndarray:
     for sl in _row_blocks(n_rows, n_genes, _chunk_rows(pvalues)):
         counts[sl] = np.isfinite(np.asarray(pvalues[sl])).sum(axis=1)
     return counts
-
-
-def _try_load_existing_de_result(
-    output_path: "Path",
-    *,
-    force: bool,
-    verbose: int | bool,
-    fingerprint: dict,
-) -> "RankGenesGroupsResult | None":
-    """Return the existing result at ``output_path`` when ``force=False``
-    and it was computed by a call with this ``fingerprint``, else ``None``."""
-    if force or not reusable(output_path, "de_result", fingerprint, verbose):
-        return None
-    return RankGenesGroupsResult(output_path)
 
 
 def _print_de_summary(

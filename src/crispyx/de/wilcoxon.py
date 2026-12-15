@@ -38,8 +38,6 @@ from ..io.backed import (
     ensure_gene_symbol_column,
     read_backed,
     resolve_control_label,
-    resolve_data_path,
-    resolve_output_path,
 )
 from ..io.convert import scratch_copy_bytes, stream_on_fast_axis, validate_format_mismatch_policy
 from ..io.stream import calculate_wilcoxon_chunk_size, iter_matrix_chunks
@@ -56,13 +54,12 @@ from .driver import (
     _check_rest_labels,
     _checkpoint_fingerprint,
     _count_tested,
-    _de_fingerprint,
     _finish_result,
     _group_row_indices,
     _print_de_perturbation_verbose,
     _result_obs,
     _resumable_result,
-    _try_load_existing_de_result,
+    _start,
 )
 from .result import RankGenesGroupsResult
 
@@ -899,22 +896,13 @@ def wilcoxon_test(
     if control_label == REST and (batch_column is not None or distribution != "normal"):
         raise ValueError("wilcoxon_test: reference='rest' takes neither batch_column nor distribution='hypergeometric'")
 
-    path = resolve_data_path(data)
-    output_suffix = "wilcoxon_stratified" if batch_column is not None else "wilcoxon"
-    output_path = resolve_output_path(
-        path, suffix=output_suffix, data_name=data_name,
-        output_path=output_path,
+    path, output_path, fingerprint, reused = _start(
+        data, call_args, method="wilcoxon",
+        suffix="wilcoxon_stratified" if batch_column is not None else None, data_name=data_name, output_path=output_path,
+        perturbation_column=perturbation_column, control_label=control_label, force=force, verbose=verbose,
     )
-
-    fingerprint = _de_fingerprint(
-        path, call_args, method="wilcoxon",
-        perturbation_column=perturbation_column, control_label=control_label,
-    )
-    if (r := _try_load_existing_de_result(
-        output_path, force=force, verbose=verbose,
-        fingerprint=fingerprint,
-    )):
-        return r
+    if reused is not None:
+        return reused
     resume = resume and not force
     given_labels = perturbation_column if isinstance(perturbation_column, pd.Series) else None
     if given_labels is not None:
