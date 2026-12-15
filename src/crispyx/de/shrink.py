@@ -27,6 +27,7 @@ from .._core.checkpoint import _create_unfilled_array, _row_blocks
 from .._core.grouping import label_strings
 from ..io.backed import AnnData, _refuse_overwriting_input, read_backed, resolve_data_path
 from ..io.convert import _replace_on_success
+from ..io.stream import read_matrix_rows
 from .driver import _group_row_indices
 from .glm import _apeglm_prior_scale_from_blocks, _estimate_apeglm_prior_scale, cauchy_map, shrink_lfc_apeglm
 from .result import RankGenesGroupsResult, _h5_index, _uns_value
@@ -345,7 +346,7 @@ def shrink_lfc(
             raise ValueError(f"No control cells found with label '{control_label}'")
         pert_rows = _group_row_indices(labels, candidates)
         # Load control cells once (they're reused for all perturbations)
-        control_counts = backed.X[control_idx, :]
+        control_counts = read_matrix_rows(backed.X, control_idx)
         control_counts = control_counts.toarray() if sp.issparse(control_counts) else np.asarray(control_counts)
         control_size_factors = size_factors_all[control_idx]
         n_control = len(control_idx)
@@ -359,7 +360,7 @@ def shrink_lfc(
                 if len(pert_idx) == 0:
                     shrunk_lfc[i], shrunk_se[i] = rows["raw"][i], rows["se"][i]
                     continue
-                pert_counts = backed.X[pert_idx, :]
+                pert_counts = read_matrix_rows(backed.X, pert_idx)
                 pert_counts = pert_counts.toarray() if sp.issparse(pert_counts) else np.asarray(pert_counts)
                 combined_counts = np.vstack([control_counts, pert_counts])
                 combined_size_factors = np.concatenate([control_size_factors, size_factors_all[pert_idx]])

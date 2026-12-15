@@ -36,7 +36,6 @@ from .._core.grouping import (
 )
 from ..io.backed import (
     AnnData,
-    _rows_as_slice,
     accepts_in_memory,
     ensure_gene_symbol_column,
     read_backed,
@@ -44,7 +43,7 @@ from ..io.backed import (
     resolve_data_path,
 )
 from ..io.h5 import _write_columns
-from ..io.stream import _validate_counts_chunk, read_rows_csc
+from ..io.stream import _validate_counts_chunk, read_matrix_rows, read_rows_csc
 from ..io.subset import _resolve_axis_mask
 from .driver import (
     _checkpoint_fingerprint,
@@ -1032,7 +1031,7 @@ def nb_offset_test(
             def control_blocks():
                 for start in _releasing(range(0, control_rows.size, 4096)):
                     rows = control_rows[start:start + 4096]
-                    block = backed.X[_rows_as_slice(rows), :]
+                    block = read_matrix_rows(backed.X, rows)
                     yield rows, (block if gene_columns is None else sp.csr_matrix(block)[:, gene_columns])
 
             baseline = _offset_baseline(
@@ -1283,7 +1282,7 @@ def nb_offset_test(
             # the pool: numpy releases the GIL in the fits' array work.
             for label in to_run:
                 rows = group_rows[label]
-                y = sp.csr_matrix(backed.X[rows, :], dtype=np.float64)
+                y = sp.csr_matrix(read_matrix_rows(backed.X, rows), dtype=np.float64)
                 if gene_columns is not None:
                     y = y[:, gene_columns]
                 y.sum_duplicates()

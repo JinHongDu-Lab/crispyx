@@ -36,14 +36,13 @@ from .._core.grouping import (
 )
 from ..io.backed import (
     AnnData,
-    _rows_as_slice,
     accepts_in_memory,
     ensure_gene_symbol_column,
     read_backed,
     resolve_control_label,
 )
 from ..io.h5 import get_matrix_storage_format
-from ..io.stream import _validate_counts_chunk, read_rows_csc
+from ..io.stream import _validate_counts_chunk, read_matrix_rows, read_rows_csc
 from ..io.subset import needs_sorting_for_nbglm, perturbation_sort_order, sort_by_perturbation
 from .driver import (
     _checkpoint_fingerprint,
@@ -791,7 +790,7 @@ def nb_glm_test(
             for rows in rows_in_fit:
                 # A slice on a file sorted by perturbation (one contiguous
                 # read), else ascending row indices: file order either way.
-                group = sp.csr_matrix(backed.X[rows, :], dtype=np.float64)
+                group = sp.csr_matrix(read_matrix_rows(backed.X, rows), dtype=np.float64)
                 group.eliminate_zeros()
                 group_n = group.shape[0]
                 group_expr_counts = group.getnnz(axis=0)
@@ -910,7 +909,7 @@ def nb_glm_test(
             def _control_blocks():
                 for start in _releasing(range(0, control_rows.size, 4096)):
                     rows = control_rows[start:start + 4096]
-                    yield np.arange(start, start + rows.size), backed.X[_rows_as_slice(rows), :]
+                    yield np.arange(start, start + rows.size), read_matrix_rows(backed.X, rows)
 
             control_summary = summarize_controls(_control_blocks(), control_sf, n_genes)
         finally:
@@ -1118,7 +1117,7 @@ def nb_glm_test(
         other workers, natural-log LFC and SE."""
         # Sparse throughout: a large group (a non-targeting guide fitted as a
         # perturbation) would not fit in memory densely.
-        y = sp.csr_matrix(backed_x[rows, :], dtype=np.float64)
+        y = sp.csr_matrix(read_matrix_rows(backed_x, rows), dtype=np.float64)
         y.sum_duplicates()
         y.eliminate_zeros()
         s_t = np.asarray(size_factors, dtype=np.float64)[rows]

@@ -63,6 +63,7 @@ from ..io.stream import (
     calculate_optimal_gene_chunk_size,
     h5ad_data_bytes,
     iter_matrix_chunks,
+    read_matrix_rows,
 )
 from ..io.subset import filtered_sorting_metadata, perturbation_sort_order, sorting_metadata, write_filtered_subset
 from .metadata import detect_gene_symbol_column
@@ -610,16 +611,13 @@ def mad_outliers(
 
 
 def _selected_rows(matrix, selected: np.ndarray) -> sp.csr_matrix:
-    """The rows of a backed ``matrix`` where ``selected`` is true, as CSR,
-    read in chunks on its fast axis: indexing a CSC dataset by rows would
-    read it whole into memory."""
+    """The rows of a backed ``matrix`` where ``selected`` is true, as CSR:
+    a CSC file's gathered in one pass over its columns
+    (:func:`~crispyx.io.stream.read_matrix_rows`), a CSR file's read in
+    chunks that skip the stretches with none selected."""
     n_obs, n_vars = matrix.shape
     if _detect_backed_sparse_format(matrix) == "csc":
-        chunks = iter_matrix_chunks(
-            None, axis=1, matrix=matrix, chunk_size=calculate_optimal_gene_chunk_size(n_obs, n_vars),
-            convert_to_dense=False,
-        )
-        return sp.hstack([sp.csc_matrix(block)[selected] for _, block in chunks], format="csr")
+        return sp.csr_matrix(read_matrix_rows(matrix, selected))
     chunks = iter_matrix_chunks(
         None, axis=0, matrix=matrix, chunk_size=calculate_optimal_chunk_size(n_obs, n_vars),
         convert_to_dense=False, selected=selected,
@@ -2598,7 +2596,7 @@ def control_guide_correlation(
     try:
         for start in _releasing(range(0, rows.size, chunk_size)):
             block_rows = rows[start:start + chunk_size]
-            block = sp.csr_matrix(backed.X[block_rows, :], dtype=np.float64)
+            block = sp.csr_matrix(read_matrix_rows(backed.X, block_rows), dtype=np.float64)
             member = sp.csr_matrix((np.ones(block_rows.size), (code[block_rows], np.arange(block_rows.size))),
                                    shape=(len(names), block_rows.size))
             sums += np.asarray((member @ block).todense())
@@ -3174,9 +3172,9 @@ def calculate_adaptive_qc_thresholds(
             if not mask.any():
                 continue
             chunk_indices = sample_idx[mask] - chunk_start
-            X_chunk = adata.X[chunk_start:chunk_end][chunk_indices]
+            X_chunk = read_matrix_rows(adata.X, slice(chunk_start, chunk_end))[chunk_indices]
         else:
-            X_chunk = adata.X[chunk_start:chunk_end]
+            X_chunk = read_matrix_rows(adata.X, slice(chunk_start, chunk_end))
         
         # Process chunk (works with both sparse and dense)
         if sp.issparse(X_chunk):

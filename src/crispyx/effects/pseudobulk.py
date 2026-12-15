@@ -55,6 +55,7 @@ from ..io.stream import (
     _x_copy_bytes,
     calculate_optimal_chunk_size,
     iter_matrix_chunks,
+    read_matrix_rows,
     read_rows_csc,
 )
 from ..io.subset import _resolve_axis_mask
@@ -613,10 +614,6 @@ def compute_normalized_effects(
     return AnnData(resolved_output)
 
 
-def _matrix_block(matrix, start: int, end: int):
-    return matrix[start:end]
-
-
 def _validate_expression_block(block, *, context: str) -> bool:
     """Validate one expression block and report whether all values are integer-like."""
     values = block.data if sparse.issparse(block) else np.asarray(block)
@@ -899,7 +896,7 @@ def aggregate_pseudobulk(
             gene_symbols = gene_symbols[kept_genes]
 
         def block_of(start: int, end: int, rows: np.ndarray):
-            block = _matrix_block(matrix, start, end)[rows]
+            block = read_matrix_rows(matrix, slice(start, end))[rows]
             return block if kept_genes is None else block[:, kept_genes]
 
         grouping = backed.obs[columns]

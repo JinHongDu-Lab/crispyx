@@ -16,7 +16,7 @@ import scipy.sparse as sp
 from .._core.budget import _releasing
 from .._core.grouping import group_indicator
 from ..io.backed import read_backed
-from ..io.stream import iter_matrix_chunks
+from ..io.stream import iter_matrix_chunks, read_matrix_rows
 
 logger = logging.getLogger(__name__)
 
@@ -193,7 +193,7 @@ def _control_statistics(
     log_sum = np.zeros(n_genes, dtype=np.float64)
     try:
         for start in _releasing(range(0, control_rows.size, chunk_size)):
-            csc = sp.csc_matrix(backed.X[control_rows[start:start + chunk_size], :], dtype=np.float64)
+            csc = sp.csc_matrix(read_matrix_rows(backed.X, control_rows[start:start + chunk_size]), dtype=np.float64)
             if genes is not None:
                 csc = csc[:, genes]
             csc.sum_duplicates()

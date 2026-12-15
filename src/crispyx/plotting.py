@@ -20,7 +20,7 @@ from anndata.io import read_elem
 from .de.statistics import _rank_order
 from .io.backed import AnnData, read_backed, resolve_data_path
 from .io.h5 import load_obs, load_var
-from .io.stream import _expression_source, _open_matrix, _selected_columns, iter_matrix_chunks
+from .io.stream import _expression_source, _open_matrix, _selected_columns, iter_matrix_chunks, read_matrix_rows
 from .preprocessing.normalize import normalize_total_block
 from .preprocessing.qc import QualityControlResult
 
@@ -1843,7 +1843,7 @@ def plot_chromosome_heatmap(
             rows = rows[np.sort(np.concatenate([
                 rng.choice(m, max_cells, replace=False) if len(m) > max_cells else m for m in members
             ]))]
-        X = matrix[rows] if len(rows) < matrix.shape[0] else matrix[:]
+        X = read_matrix_rows(matrix, rows) if len(rows) < matrix.shape[0] else matrix[:]
     X = sp.csr_matrix(X) if sp.issparse(X) else np.asarray(X)
     labels = obs[groupby].astype("category").iloc[rows]  # the categories the stored colours follow
     adata = ad.AnnData(X, obs=pd.DataFrame({groupby: labels.cat.remove_unused_categories()}))

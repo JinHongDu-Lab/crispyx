@@ -40,7 +40,7 @@ from ..io.h5 import (
     write_var_columns,
 )
 from ..io.readers import _append_sparse_block
-from ..io.stream import _open_matrix, iter_matrix_chunks
+from ..io.stream import _open_matrix, iter_matrix_chunks, read_matrix_rows
 
 #: GTF lines parsed per block.
 _GTF_BLOCK_LINES = 200_000
@@ -764,7 +764,7 @@ def cnv_summary(
         n_obs, n_windows = matrix.shape
         sums, magnitude = np.zeros((len(sizes), n_windows)), np.zeros(len(sizes))
         for start in _releasing(range(0, n_obs, _SUMMARY_ROWS)):
-            block = matrix[start:start + _SUMMARY_ROWS]
+            block = read_matrix_rows(matrix, slice(start, start + _SUMMARY_ROWS))
             block = block.tocsr() if sp.issparse(block) else sp.csr_matrix(np.asarray(block))
             member = _members(codes[start:start + block.shape[0]], len(sizes))
             sums += (member @ block).toarray()

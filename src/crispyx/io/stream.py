@@ -66,20 +66,26 @@ def read_rows_csc(path: str | Path, rows: np.ndarray, chunk_rows: int = 4096) ->
     """The rows ``rows`` (ascending) of ``path``'s ``X`` as an in-memory CSC
     matrix, in the file's dtype, without stored zeros.
 
-    Built in two passes over the rows, ``chunk_rows`` at a time -- the
-    column counts, then the non-zeros scattered into place (as
-    :func:`convert_to_csc` transposes) -- so memory peaks at the result plus
-    one chunk, where reading CSR and converting holds both and more.
+    A CSR or dense file's are built in two passes over the rows,
+    ``chunk_rows`` at a time -- the column counts, then the non-zeros
+    scattered into place (as :func:`convert_to_csc` transposes) -- so memory
+    peaks at the result plus one chunk, where reading CSR and converting
+    holds both and more. A CSC file's are gathered in one pass over its
+    columns (:func:`read_matrix_rows`), already by column.
     """
     rows = np.asarray(rows)
     starts = range(0, rows.size, chunk_rows)
     backed = read_backed(path)
     try:
+        if _detect_backed_sparse_format(backed.X) == "csc":
+            matrix = sp.csc_matrix(read_matrix_rows(backed.X, rows))
+            matrix.eliminate_zeros()
+            return matrix
         n_cols = backed.n_vars
 
         def chunks():
             for start in _releasing(starts):
-                chunk = sp.csr_matrix(backed.X[_rows_as_slice(rows[start:start + chunk_rows]), :])
+                chunk = sp.csr_matrix(read_matrix_rows(backed.X, rows[start:start + chunk_rows]))
                 chunk.eliminate_zeros()
                 yield start, chunk
 
@@ -448,6 +454,29 @@ def _slow_axis_block_reader(matrix, fmt: str | None, axis: int, evict: Callable[
         return gather(*gather.position(slice(start, end)))
 
     return read_block
+
+
+def read_matrix_rows(matrix, rows: "slice | np.ndarray"):
+    """``matrix[rows]`` -- the rows ``rows`` (a slice, indices or a mask) of
+    a matrix in memory or backed -- in bounded memory whatever its layout.
+
+    The rows of a backed CSC matrix are gathered from blocks of its columns
+    (:class:`_SlowAxisGather`), where indexing it would read it whole into
+    memory: one pass over the file, holding the rows and a block. Any other
+    matrix is indexed, consecutive indices as one slice (one read of a
+    backed CSR matrix instead of one per row).
+    """
+    if not isinstance(rows, slice):
+        rows = _rows_as_slice(np.asarray(rows))
+    slow = _detect_backed_sparse_format(matrix) == "csc" and isinstance(getattr(matrix, "group", None), h5py.Group)
+    if not slow:
+        return matrix[rows]
+    if isinstance(rows, np.ndarray) and rows.dtype.kind in "iu" and not (np.diff(rows) > 0).all():
+        # Gathered rows come in the file's order: read each once, then order them.
+        unique, inverse = np.unique(rows, return_inverse=True)
+        return read_matrix_rows(matrix, unique)[inverse]
+    gather = _SlowAxisGather(matrix)
+    return gather(*gather.position(rows))
 
 
 def _to_dense(matrix: np.ndarray) -> np.ndarray:

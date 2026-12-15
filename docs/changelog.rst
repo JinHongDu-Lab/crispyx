@@ -53,6 +53,7 @@ Version 0.3.0
 * ``shrink_lfc`` on a result that ``nb_glm_test(lfc_shrinkage_type="apeglm")`` had shrunk started from its posterior standard errors, some 15% smaller than the MLE's it needs. A shrunk result now keeps the MLE's in ``standard_error_raw``, beside ``logfoldchange_raw``, so shrinking it again gives what shrinking the unshrunk result does.
 * apeGLM's fold changes are each gene's posterior mode. Under a small prior scale the posterior can also have a lower mode near no effect, which a refit from the MLE alone missed (9 of 23,238 refits on a test screen kept fold changes of 0.5 to 1.6 where the mode is under 0.07), and L-BFGS-B stopped short of the mode in about half of the others, by under 0.01 (natural log).
 * A sparse file read across its slow axis (a CSR file by gene: ``wilcoxon_test``, ``tl.batch_process``; a CSC file by cell: QC, normalisation, the cell-level tests) holds each chunk and a 64 MB block, not the whole matrix: anndata's slicing read all of its values and indices into memory for every chunk, so a call could exceed ``memory_limit_gb`` by the size of the matrix. ``wilcoxon_test``'s ledger lists the block.
+* The cells that ``nb_glm_test``, ``nb_offset_test``, ``shrink_lfc(method="full")``, ``pb.aggregate``, ``pp.control_guide_correlation``, ``pp.scrublet``, ``tl.cnv_summary`` and ``pl.chromosome_heatmap`` read from a CSC file are gathered from blocks of its genes, holding those cells and a block, instead of the whole matrix for each group or chunk of cells.
 
 Version 0.2.18
 --------------
