@@ -140,7 +140,7 @@ def test_rest_is_refused_where_it_does_not_apply(tmp_path):
     adata = _clusters()
     path = tmp_path / "clusters.h5ad"
     adata.write_h5ad(path)
-    with pytest.raises(ValueError, match="NB-GLM needs a control label"):
+    with pytest.raises(ValueError, match="'nb_glm' needs a control label"):
         cx.tl.rank_genes_groups(path, groupby="cluster", reference="rest", method="nb_glm", verbose=False)
     with pytest.raises(ValueError, match="neither batch_column"):
         cx.wilcoxon_test(path, groupby="cluster", reference="rest", batch_column="cluster", verbose=False)

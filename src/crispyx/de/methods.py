@@ -1,18 +1,67 @@
-"""``rank_genes_groups``: Scanpy's entry to the DE tests, by ``method``."""
+"""``rank_genes_groups``, Scanpy's entry to the DE tests, and the table of
+those tests that it, ``estimate_disk_usage`` and the result reader share."""
 
 from __future__ import annotations
 
+import inspect
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable, Mapping
 
 import anndata as ad
 
 from .._core.grouping import REST, resolve_group_reference_aliases
 from ..io.backed import AnnData
 from .logreg import logreg_test
-from .nb_glm import nb_glm_test
-from .t_test import t_test
-from .wilcoxon import wilcoxon_test
+from .nb_glm import _estimate_shape_for_nb_glm_test, nb_glm_test
+from .nb_offset import nb_offset_test
+from .result import RankGenesGroupsResult, _result_keys
+from .t_test import _estimate_shape_for_t_test, t_test
+from .wilcoxon import _estimate_shape_for_wilcoxon_test, wilcoxon_test
+
+
+@dataclass(frozen=True)
+class Method:
+    """A DE test, as the package looks it up by name."""
+
+    #: The test.
+    function: Callable[..., RankGenesGroupsResult]
+    #: Where each field of its result lives in the h5ad (see ``_result_keys``).
+    keys: Mapping[str, str | None]
+    #: ``estimate_disk_usage``'s resolver; ``None`` for a test that writes no
+    #: more than its result and so warns about no disk.
+    estimate: Callable[..., dict[str, float]] | None = None
+    #: Its names in ``rank_genes_groups(method=...)``, the first shown in
+    #: messages; empty when it is not offered there.
+    names: tuple[str, ...] = ()
+    #: Whether it takes ``reference="rest"``.
+    rest: bool = False
+
+
+#: The DE tests, by the name their result stores (``uns["method"]``). A new
+#: test is one entry here.
+METHODS: dict[str, Method] = {
+    "wilcoxon": Method(
+        wilcoxon_test, _result_keys(effect="auc", u_statistics=True), _estimate_shape_for_wilcoxon_test,
+        names=("wilcoxon", "wilcox", "wilcoxon_test", "wilcox_test"), rest=True,
+    ),
+    "t_test": Method(
+        t_test, _result_keys(effect="mean_difference"), _estimate_shape_for_t_test,
+        names=("t-test", "ttest"), rest=True,
+    ),
+    "nb_glm": Method(
+        nb_glm_test, _result_keys(effect="logfoldchanges"), _estimate_shape_for_nb_glm_test,
+        names=("nb_glm", "nb_glm_test"),
+    ),
+    # nb_glm_test's result layers, one row per perturbation, so its estimate too
+    "nb_offset": Method(nb_offset_test, _result_keys(effect="logfoldchanges"), _estimate_shape_for_nb_glm_test),
+    # the coefficients are the scores; no p-values (NaN layers)
+    "logreg": Method(logreg_test, _result_keys(effect="statistics"), names=("logreg",), rest=True),
+}
+
+
+def _normalised(name: str) -> str:
+    return name.lower().replace("_", "-")
 
 
 def rank_genes_groups(
@@ -51,16 +100,12 @@ def rank_genes_groups(
     control_label, reference
         The control's label; ``reference`` is Scanpy's name for it. Inferred
         when neither is given. ``"rest"`` tests each perturbation against all
-        other cells (``wilcoxon`` and ``t-test`` only).
+        other cells (``wilcoxon``, ``t-test`` and ``logreg`` only).
     gene_name_column, perturbations, output_path, data_name, corr_method, verbose, memory_limit_gb, force
         As in the method's function (``logreg`` takes no ``corr_method``).
     **kwargs
-        The method's own options, passed through: for ``wilcoxon``
-        ``min_cells_expressed``, ``min_pct_ctrl``, ``min_pct_pert``,
-        ``min_mean_ctrl``, ``min_mean_pert``, ``chunk_size``,
-        ``tie_correct``, ``distribution``, ``checkpoint_interval``,
-        ``resume``, ``batch_column`` and ``format_mismatch_policy``; see each
-        function for its own. Another raises :class:`TypeError`.
+        Any other parameter of the method's function, passed through; one
+        it does not take raises :class:`TypeError`.
 
     Returns
     -------
@@ -85,26 +130,33 @@ def rank_genes_groups(
         reference=reference,
         fn_name="rank_genes_groups",
     )
-
-    method_key = method.lower().replace("_", "-")
-    method_map = {
-        "wilcoxon": "wilcoxon",
-        "wilcox": "wilcoxon",
-        "wilcoxon-test": "wilcoxon",
-        "wilcox-test": "wilcoxon",
-        "t-test": "t_test",
-        "ttest": "t_test",
-        "nb-glm": "nb_glm",
-        "nb-glm-test": "nb_glm",
-        "logreg": "logreg",
-    }
-    normalised = method_map.get(method_key, method_key)
-    if normalised == "nb_glm" and control_label == REST:
-        raise ValueError("reference='rest' is for method='wilcoxon' and 't-test'; NB-GLM needs a control label")
+    offered = [entry for entry in METHODS.values() if entry.names]
+    entry = next((e for e in offered if _normalised(method) in map(_normalised, e.names)), None)
+    if entry is None:
+        choices = [repr(e.names[0]) for e in offered]
+        raise ValueError(
+            f"Unsupported differential expression method: {method}. "
+            f"Choose from {', '.join(choices[:-1])} or {choices[-1]}."
+        )
+    if control_label == REST and not entry.rest:
+        choices = [repr(e.names[0]) for e in offered if e.rest]
+        raise ValueError(
+            f"reference='rest' is for method={', '.join(choices[:-1])} or {choices[-1]}; "
+            f"{entry.names[0]!r} needs a control label"
+        )
+    parameters = inspect.signature(entry.function).parameters
+    unexpected = sorted(set(kwargs) - set(parameters))
+    if unexpected:
+        raise TypeError(
+            f"rank_genes_groups(method={method!r}): {entry.function.__name__} takes no {', '.join(unexpected)}"
+        )
+    if "corr_method" in parameters:
+        kwargs["corr_method"] = corr_method
     # The control, when not given, is inferred by the DE function itself,
     # so this call records the same arguments as a direct one and reuses
     # (and is reused by) its result.
-    base_kwargs = dict(
+    return entry.function(
+        data,
         perturbation_column=perturbation_column,
         control_label=control_label,
         gene_name_column=gene_name_column,
@@ -114,111 +166,5 @@ def rank_genes_groups(
         verbose=verbose,
         memory_limit_gb=memory_limit_gb,
         force=force,
-    )
-
-    if normalised == "wilcoxon":
-        allowed = {
-            "min_cells_expressed", "min_pct_ctrl", "min_pct_pert",
-            "min_mean_ctrl", "min_mean_pert", "chunk_size", "tie_correct", "distribution",
-            "checkpoint_interval", "resume",
-            "batch_column",
-            "format_mismatch_policy",
-        }
-        unexpected = set(kwargs) - allowed
-        if unexpected:
-            raise TypeError(
-                "Unexpected keyword arguments for wilcoxon method: %s"
-                % ", ".join(sorted(unexpected))
-            )
-        method_kwargs = {key: kwargs[key] for key in allowed if key in kwargs}
-        result = wilcoxon_test(
-            data,
-            corr_method=corr_method,
-            **base_kwargs,
-            **method_kwargs,
-        )
-        if result.result is None:
-            raise RuntimeError("Wilcoxon test did not produce an AnnData result.")
-        return result.result
-
-    if normalised == "nb_glm":
-        allowed = {
-            "covariates",
-            "size_factor_method",
-            "dispersion",
-            "shrink_dispersion",
-            "targets_per_fit",
-            "max_iter",
-            "min_mu",
-            "tol",
-            "poisson_init_iter",
-            "min_cells_expressed",
-            "min_pct_ctrl", "min_pct_pert",
-            "min_mean_ctrl",
-            "min_mean_pert",
-            "min_total_count",
-            "chunk_size",
-            "n_jobs",
-            "checkpoint_interval", "resume",
-        }
-        unexpected = set(kwargs) - allowed
-        if unexpected:
-            raise TypeError(
-                "Unexpected keyword arguments for nb_glm method: %s"
-                % ", ".join(sorted(unexpected))
-            )
-        method_kwargs = {key: kwargs[key] for key in allowed if key in kwargs}
-        result = nb_glm_test(
-            data,
-            corr_method=corr_method,
-            **base_kwargs,
-            **method_kwargs,
-        )
-        if result.result is None:
-            raise RuntimeError("NB-GLM test did not produce an AnnData result.")
-        return result.result
-
-    if normalised == "t_test":
-        allowed = {
-            "min_cells_expressed", "min_pct_ctrl", "min_pct_pert",
-            "min_mean_ctrl", "min_mean_pert", "cell_chunk_size",
-            "n_jobs",
-            "checkpoint_interval", "resume",
-        }
-        unexpected = set(kwargs) - allowed
-        if unexpected:
-            raise TypeError(
-                (
-                    "Unexpected keyword arguments for t_test method: %s. "
-                    "Supported options include cell_chunk_size (cells per chunk), "
-                    "min_cells_expressed, and n_jobs; perturbation_chunk_size is not yet supported."
-                )
-                % ", ".join(sorted(unexpected))
-            )
-        method_kwargs = {key: kwargs[key] for key in allowed if key in kwargs}
-        result = t_test(
-            data,
-            corr_method=corr_method,
-            **base_kwargs,
-            **method_kwargs,
-        )
-        if result.result is None:
-            raise RuntimeError("t-test did not produce an AnnData result.")
-        return result.result
-
-    if normalised == "logreg":
-        allowed = {"C", "max_iter", "tol", "chunk_size", "n_jobs"}
-        unexpected = set(kwargs) - allowed
-        if unexpected:
-            raise TypeError(
-                "Unexpected keyword arguments for logreg method: %s" % ", ".join(sorted(unexpected))
-            )
-        result = logreg_test(data, **base_kwargs, **{key: kwargs[key] for key in allowed if key in kwargs})
-        if result.result is None:
-            raise RuntimeError("logreg did not produce an AnnData result.")
-        return result.result
-
-    raise ValueError(
-        f"Unsupported differential expression method: {method}. "
-        "Choose from 'wilcoxon', 't-test', 'nb_glm' or 'logreg'."
-    )
+        **kwargs,
+    ).result

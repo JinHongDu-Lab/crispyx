@@ -20,24 +20,29 @@ from ..io.h5 import _read_h5_1d
 from .statistics import _rank_order
 
 
-#: Where each field of a DE result lives in its h5ad, by method. ``X`` holds
-#: each method's own effect size; ``None`` marks a field the method does not
-#: have.
-_RESULT_KEYS: dict[str, dict[str, str | None]] = {
-    method: {
+def _result_keys(*, effect: str, u_statistics: bool = False) -> dict[str, str | None]:
+    """Where each field of a DE result lives in its h5ad: the test's own
+    effect size (the field ``effect``) in ``X``, the others in layers;
+    ``None`` marks a field the test does not have."""
+    keys: dict[str, str | None] = {
         "statistics": "layers/z_score",
         "pvalues": "layers/pvalue",
         "pvalues_adj": "layers/pvalue_adj",
-        "logfoldchanges": "X" if method in ("nb_glm", "nb_offset") else "layers/logfoldchanges",
+        "logfoldchanges": "layers/logfoldchanges",
         "pts": "layers/pts",
-        "u_statistics": "layers/u_statistic" if method == "wilcoxon" else None,
-        "auc": "X" if method == "wilcoxon" else None,
-        "mean_difference": "X" if method == "t_test" else None,
+        "u_statistics": "layers/u_statistic" if u_statistics else None,
+        "auc": None,
+        "mean_difference": None,
     }
-    for method in ("t_test", "nb_glm", "nb_offset", "wilcoxon")
-}
-# logreg_test: the coefficients are the scores (X); no p-values (NaN layers)
-_RESULT_KEYS["logreg"] = {**_RESULT_KEYS["t_test"], "statistics": "X", "mean_difference": None}
+    keys[effect] = "X"
+    return keys
+
+
+def _keys_of(method: str) -> Mapping[str, str | None]:
+    """The result keys of the test that wrote a result, by its stored name."""
+    from .methods import METHODS  # the table names the tests, which import this module
+
+    return METHODS[method].keys
 
 
 def _is_row_key(key) -> bool:
@@ -253,7 +258,7 @@ class RankGenesGroupsResult(Mapping[str, DifferentialExpressionResult]):
             per_group = "pts_rest" in handle["layers"]
             if not per_group:
                 pts_rest = np.asarray(handle["var/pts_rest"][()], dtype=np.float32)
-        for name, key in _RESULT_KEYS[self.method].items():
+        for name, key in _keys_of(self.method).items():
             setattr(self, name, None if key is None else _ResultLayer(self.path, key))
         self.pts_rest = (
             _ResultLayer(self.path, "layers/pts_rest") if per_group
@@ -414,7 +419,7 @@ def _write_scanpy_rank_genes_groups(path: Path, *, method: str) -> None:
     avoids the recarray format, which hits HDF5 header size limits at ~2000+
     groups.
     """
-    keys = _RESULT_KEYS[method]
+    keys = _keys_of(method)
     fields = {
         "scores": keys["statistics"], "pvals": keys["pvalues"], "pvals_adj": keys["pvalues_adj"],
         "logfoldchanges": keys["logfoldchanges"], "pts": keys["pts"],

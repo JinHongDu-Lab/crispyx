@@ -43,6 +43,7 @@ Version 0.3.0
 * A checkpoint is written only after the results it lists are on the disk (``fsync``); before, a resume after a power loss could read as zeros work its checkpoint listed as done.
 * A DE run whose result exceeds the free space raises ``OSError`` (``ENOSPC``) before its first pass, since the result's datasets are created at their final size, instead of failing with no space left hours in.
 * ``cx.tl.ingest`` on Scanpy 1.13, whose ``Ingest`` passes its neighbour index an ``rng``.
+* ``cx.tl.rank_genes_groups`` passes every option of its method's function through; before, ``nb_glm``'s ``min_cells_ctrl``, ``min_cells_pert``, ``size_factors``, ``lfc_shrinkage_type``, ``lfc_base`` and ``profiling``, and every method's ``scanpy_format``, raised ``TypeError``.
 * ``nb_glm_test`` on a file it sorts by perturbation, without ``output_path``, names its result after that file as documented, not after the sorted copy, and a repeated call reuses it; before, it fitted again every time.
 
 Version 0.2.18

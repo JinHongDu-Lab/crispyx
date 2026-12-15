@@ -282,7 +282,7 @@ def _materialize_rank_genes_groups_from_layers(
             return None
 
         score_layer = pick_layer(["z_score", "u_statistic", "u_stat", "scores"])
-        logreg = backed.uns.get("method") == "logreg"  # its scores are the coefficients, X (de._RESULT_KEYS)
+        logreg = backed.uns.get("method") == "logreg"  # its scores are the coefficients, X (de.methods.METHODS)
         if score_layer is None and not logreg:
             raise KeyError("No score layer found for rank_genes_groups materialization")
 
@@ -302,7 +302,7 @@ def _materialize_rank_genes_groups_from_layers(
         if lfc_layer is not None:
             rows["logfoldchanges"] = layer_row(lfc_layer)
         elif backed.uns.get("method") in ("nb_glm", "nb_offset"):
-            # the NB tests store the log fold change as X (de._RESULT_KEYS)
+            # the NB tests store the log fold change as X (de.methods.METHODS)
             rows["logfoldchanges"] = x_row
         for metric, options in (
             ("pvals", ["pvalue", "pvals"]), ("pvals_adj", ["pvalue_adj", "pvals_adj"]),
