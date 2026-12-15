@@ -126,9 +126,10 @@ class TestEstimateDiskUsage:
         )
         assert result.keys() == {"output"}
 
-    def test_wilcoxon_stratified_reports_output_and_csc_scratch_copy(self, tmp_path):
-        """A CSR source that will be converted also needs scratch space beside
-        the output for the temporary CSC copy."""
+    def test_wilcoxon_stratified_reports_output_and_csc_scratch_copy(self, tmp_path, monkeypatch):
+        """A CSR source converted to a file -- its CSC copy too large for
+        memory -- also needs scratch space beside the output for it."""
+        monkeypatch.setattr(cx.io.convert, "other_layout_bytes", lambda *args, **kwargs: 1e15)
         path = _make_normalised_h5ad(tmp_path, with_batch=True)  # written as CSR
         result = estimate_disk_usage(
             "wilcoxon_test", path,
@@ -206,7 +207,8 @@ class TestEstimateDiskUsage:
         assert result["output"].required_bytes == pytest.approx(5 * 500 * (6 * 8 + 7 * 4))
 
 
-def test_scratch_follows_output_path_like_the_real_call(tmp_path):
+def test_scratch_follows_output_path_like_the_real_call(tmp_path, monkeypatch):
+    monkeypatch.setattr(cx.io.convert, "other_layout_bytes", lambda *args, **kwargs: 1e15)  # a copy on disk
     path = _make_normalised_h5ad(tmp_path)
     out_dir = tmp_path / "results"
     out_dir.mkdir()

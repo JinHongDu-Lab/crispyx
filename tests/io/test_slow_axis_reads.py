@@ -296,3 +296,106 @@ def test_a_heatmap_of_some_cells_reads_only_theirs(tmp_path, slicing_across_the_
     matplotlib.use("Agg")
     path = _screen(tmp_path / "screen.h5ad", "csc")
     cx.pl.chromosome_heatmap(path, "perturbation", max_cells=10, show=False)
+
+
+# ---------------------------------------------------------------------------
+# X read once into memory in the other layout (read_in_other_layout)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("compressed", [False, True], ids=["plain", "gzip"])
+@pytest.mark.parametrize("fmt", ["csr", "csc"])
+def test_a_matrix_read_in_the_other_layout_is_scipys_conversion(tmp_path, monkeypatch, fmt, compressed):
+    """Through blocks small enough that each pass spans many, with stored
+    zeros kept, and exactly the bytes other_layout_bytes gives."""
+    monkeypatch.setattr(stream, "_SLOW_AXIS_BLOCK_BYTES", 512)
+    X = _counts()
+    X.data[::7] = 0  # stored zeros
+    path = _write(tmp_path / "x.h5ad", X, fmt=fmt, compressed=compressed)
+    backed = read_backed(path)
+    try:
+        got = stream.read_in_other_layout(backed.X)
+        expected = (X.tocsc() if fmt == "csr" else sp.csc_matrix(X).tocsr())
+        assert type(got) is (sp.csc_matrix if fmt == "csr" else sp.csr_matrix)
+    finally:
+        backed.file.close()
+    assert got.has_canonical_format and got.dtype == X.dtype and got.nnz == X.nnz
+    for attr in ("data", "indices", "indptr"):
+        assert np.array_equal(getattr(got, attr), getattr(expected, attr)), attr
+    assert stream.other_layout_bytes(path) == got.data.nbytes + got.indices.nbytes + got.indptr.nbytes
+
+
+def test_a_matrix_read_in_the_other_layout_holds_the_copy_and_a_block(tmp_path, monkeypatch):
+    monkeypatch.setattr(stream, "_SLOW_AXIS_BLOCK_BYTES", 1 << 20)
+    X = sp.random(40_000, 2_000, density=0.05, format="csr", random_state=np.random.default_rng(0), dtype=np.float32)
+    path = tmp_path / "x.h5ad"
+    ad.AnnData(X).write_h5ad(path)
+    copy_bytes = stream.other_layout_bytes(path)  # 32 MB
+    backed = read_backed(path)
+    try:
+        tracemalloc.start()
+        got = stream.read_in_other_layout(backed.X)
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+    finally:
+        backed.file.close()
+    assert peak < copy_bytes + 4 * (1 << 20)
+    assert (got != X.tocsc()).nnz == 0
+
+
+def _wilcoxon_screen(path, fmt: str):
+    rng = np.random.default_rng(0)
+    X = sp.random(300, 40, density=0.3, format="csr", random_state=rng, dtype=np.float32)  # log-like values
+    obs = pd.DataFrame({"perturbation": np.repeat(["control", "A", "B"], 100)}, index=[f"c{i}" for i in range(300)])
+    ad.AnnData(X if fmt == "csr" else sp.csc_matrix(X), obs=obs).write_h5ad(path)
+    return path
+
+
+def test_wilcoxon_reads_a_csr_file_into_memory_by_gene_when_it_fits(tmp_path, capsys):
+    """Converting, the CSC copy goes to memory: one read, no temporary file,
+    listed in the ledger, and the disk estimate has no scratch entry. The
+    results are the CSC file's."""
+    from crispyx._namespaces import estimate_disk_usage
+
+    csr, csc = _wilcoxon_screen(tmp_path / "csr.h5ad", "csr"), _wilcoxon_screen(tmp_path / "csc.h5ad", "csc")
+    out = tmp_path / "out"
+    assert "scratch" not in estimate_disk_usage(
+        "wilcoxon_test", csr, perturbation_column="perturbation", control_label="control",
+        output_path=out / "w.h5ad", format_mismatch_policy="convert",
+    )
+    capsys.readouterr()
+    result = cx.wilcoxon_test(
+        csr, perturbation_column="perturbation", control_label="control", output_path=out / "w.h5ad",
+        format_mismatch_policy="convert", verbose=2,
+    )
+    printed = capsys.readouterr().out
+    ledger = next(line for line in printed.splitlines() if "memory budget" in line)
+    items = [entry.rsplit(", ", 1)[0] for entry in ledger.split(": ", 2)[2].split("; ")]
+    assert items == ["a chunk of 40 genes, its cells dense and every group's results", "X, read once and held by gene"]
+    assert "reading it into memory by gene" in printed and "converting to a temporary" not in printed
+    assert sorted(p.name for p in out.iterdir()) == ["w.h5ad"]
+    expected = cx.wilcoxon_test(
+        csc, perturbation_column="perturbation", control_label="control", output_path=tmp_path / "w_csc.h5ad", verbose=0,
+    )
+    got, want = ad.read_h5ad(result.result_path), ad.read_h5ad(expected.result_path)
+    for layer in ("z_score", "pvalue", "logfoldchanges", "pts"):
+        np.testing.assert_array_equal(got.layers[layer], want.layers[layer])
+
+
+def test_wilcoxon_converts_to_a_file_when_the_copy_does_not_fit(tmp_path, monkeypatch, capsys):
+    """A copy larger than half of what the budget leaves goes to a temporary
+    file, as the disk estimate says, and the budget holds no X."""
+    from crispyx._namespaces import estimate_disk_usage
+    from crispyx.io import convert
+
+    monkeypatch.setattr(convert, "other_layout_bytes", lambda *args, **kwargs: 1e15)
+    csr = _wilcoxon_screen(tmp_path / "csr.h5ad", "csr")
+    kwargs = dict(perturbation_column="perturbation", control_label="control", output_path=tmp_path / "w.h5ad",
+                  format_mismatch_policy="convert")
+    assert "scratch" in estimate_disk_usage("wilcoxon_test", csr, **kwargs)
+    capsys.readouterr()
+    cx.wilcoxon_test(csr, verbose=2, **kwargs)
+    printed = capsys.readouterr().out
+    assert "converting to a temporary CSC copy" in printed and "reading it into memory" not in printed
+    ledger = next(line for line in printed.splitlines() if "memory budget" in line)
+    assert "X, read once" not in ledger and "a block of cells" not in ledger
