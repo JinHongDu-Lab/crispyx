@@ -932,19 +932,25 @@ def _estimate_shape_for_concat_h5ad(
     file it converts (``"scratch"``), the largest one as each is removed
     before the next file is written."""
     paths = [Path(path) for path in paths]
-    output = 0.0
-    with ExitStack() as stack:
-        files = [stack.enter_context(h5py.File(path, "r")) for path in paths]
-        var_names = [_table_index(f, "var") for f in files]
-        genes = functools.reduce(pd.Index.intersection if join == "inner" else pd.Index.union, var_names)
-        n_cells = len(functools.reduce(pd.Index.union, (_table_index(f, "obs") for f in files)))
-        layers = set.intersection(*(set(f["layers"]) if "layers" in f else set() for f in files))
-        for key in ("X", *(f"layers/{name}" for name in sorted(layers))):
-            elements = [f[key] for f in files]
-            output += estimate_sparse_output_bytes(
-                sum(int(e["data"].shape[0]) if isinstance(e, h5py.Group) else int(np.prod(e.shape)) for e in elements),
-                value_itemsize=np.result_type(*(e["data"].dtype if isinstance(e, h5py.Group) else e.dtype for e in elements)).itemsize,
-            )
+    var_names, obs_names, matrices = [], [], []  # each file's names, and its matrices' stored values and dtype
+    for path in paths:  # one file open at a time, as the call reads them
+        with h5py.File(path, "r") as f:
+            var_names.append(_table_index(f, "var"))
+            obs_names.append(_table_index(f, "obs"))
+            matrices.append({
+                key: (int(e["data"].shape[0]), e["data"].dtype) if isinstance(e, h5py.Group) else (int(np.prod(e.shape)), e.dtype)
+                for key in ("X", *(f"layers/{name}" for name in f.get("layers", {})))
+                for e in (f[key],)
+            })
+    genes = functools.reduce(pd.Index.intersection if join == "inner" else pd.Index.union, var_names)
+    n_cells = len(functools.reduce(pd.Index.union, obs_names))
+    output = sum(
+        estimate_sparse_output_bytes(
+            sum(found[key][0] for found in matrices),
+            value_itemsize=np.result_type(*(found[key][1] for found in matrices)).itemsize,
+        )
+        for key in set.intersection(*(set(found) for found in matrices))
+    )
     if chunk_size is None:
         chunk_size = _concat_chunk_size(n_cells, len(genes), [len(names) for names in var_names], memory_limit_gb)
     copies = [
