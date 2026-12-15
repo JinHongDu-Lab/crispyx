@@ -253,9 +253,9 @@ _COVERED_BY = {
     "_convert_file": ["convert_to_csc", "convert_to_csr"],
     "compress_h5ad": ["compress_h5ad"],
     "read_10x_h5": ["read_10x_h5"],
-    # concat_h5ad writes through it too, but takes several files, where
-    # estimate_disk_usage takes one: its output is about their sum.
-    "_stream_write_matrix_subset": ["write_filtered_subset", "subsample", "quality_control_summary", "qc_summary"],
+    "_stream_write_matrix_subset": [
+        "write_filtered_subset", "subsample", "quality_control_summary", "qc_summary", "concat_h5ad",
+    ],
     "sort_by_perturbation": ["sort_by_perturbation"],
     "recover_counts": ["recover_counts"],
     "collapse_genes": ["collapse_genes"],
@@ -314,6 +314,16 @@ def test_writers_of_part_of_the_input_are_bounded_by_it(tmp_path, name):
     path = _make_csr_h5ad(tmp_path)
     nnz = ad.read_h5ad(path).X.nnz
     assert estimate_disk_usage(name, path)["output"].required_bytes == estimate_sparse_output_bytes(nnz)
+
+
+def test_concat_takes_a_list_of_files_and_the_others_one(tmp_path):
+    path = _make_csr_h5ad(tmp_path)
+    with pytest.raises(TypeError, match="concat_h5ad reads a list of files"):
+        estimate_disk_usage("concat_h5ad", path)
+    with pytest.raises(ValueError, match="at least one input file"):
+        estimate_disk_usage("concat_h5ad", [])
+    with pytest.raises(TypeError, match="subsample reads one file"):
+        estimate_disk_usage("subsample", [path])
 
 
 def test_qc_summary_counts_its_chunk_cache_unless_it_keeps_none(tmp_path):

@@ -7,6 +7,7 @@ import gzip
 import os
 
 import anndata as ad
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
@@ -72,6 +73,30 @@ def _x(path):
 
 def _no_scratch(folder):
     return not any(p.name.startswith(".") for p in folder.iterdir())
+
+
+@pytest.mark.parametrize("name, dtype", [("read_mtx", "float32"), ("read_mtx", "float64"), ("read_10x_mtx", None)])
+def test_disk_estimate_is_the_spill_the_read_sizes_and_bounds_its_matrix(tmp_path, monkeypatch, name, dtype):
+    """estimate_disk_usage gives, from the header alone, the spill the read
+    sizes its scratch folder for, and at least the matrix it writes (the
+    10x folder's guide capture rows are dropped)."""
+    sized = []
+    real = cxm_io_readers.scratch
+    monkeypatch.setattr(cxm_io_readers, "scratch", lambda *a, **k: sized.append(k["nbytes"]) or real(*a, **k))
+    out = tmp_path / "out" / "x.h5ad"
+    if name == "read_mtx":
+        data = tmp_path / "m.mtx.gz"
+        _write_mtx(data, _counts().T.tocoo())  # cells x genes
+        estimate = cx.estimate_disk_usage(name, data, output_path=out, dtype=dtype)
+        cx.read_mtx(data, output_path=out, dtype=dtype, verbose=False)
+    else:
+        data = _write_folder(tmp_path / "tenx", _counts())
+        estimate = cx.estimate_disk_usage(name, data, output_path=out)
+        cx.read_10x_mtx(data, output_path=out, verbose=False)
+    assert sized == [estimate["tempdir"].required_bytes] == [_counts().nnz * (16 if dtype == "float64" else 12)]
+    with h5py.File(out, "r") as f:
+        assert f["X/data"].nbytes + f["X/indices"].nbytes <= estimate["output"].required_bytes
+    assert str(estimate["output"].path) == str(out.parent)
 
 
 @pytest.mark.parametrize("gz", [True, False])

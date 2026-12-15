@@ -321,6 +321,24 @@ def test_pca_on_a_path_writes_to_the_file(tmp_path):
     assert ad.read_h5ad(path).obsm["X_pca"].shape == (400, 8)
 
 
+def test_pca_disk_estimate_is_what_it_writes(tmp_path):
+    """estimate_disk_usage("pca") gives the arrays pca adds to the file, over
+    the components it can have (12 highly variable genes, so 12 of the 20
+    asked), and its uncompressed scores for the scratch file beside it."""
+    X = _counts()
+    path = _write(tmp_path / "pca.h5ad", X, var={"highly_variable": np.arange(X.shape[1]) < 12})
+    estimate = cx.estimate_disk_usage("pca", path, n_comps=20)
+    assert cx.estimate_disk_usage("pca", path, n_comps=20, copy=True) == {}  # nothing is written
+    cx.pp.pca(path, n_comps=20, show_progress=False)
+    with h5py.File(path, "r") as f:
+        assert f["obsm/X_pca"].shape == (X.shape[0], 12)
+        written = sum(f[key][()].nbytes for key in ("obsm/X_pca", "varm/PCs", "var/pca_mean"))
+        scores_on_disk = f["obsm/X_pca"].id.get_storage_size()
+    assert estimate["output"].required_bytes == written
+    assert scores_on_disk <= estimate["scratch"].required_bytes == 4 * X.shape[0] * 12
+    assert str(estimate["scratch"].path) == str(tmp_path)
+
+
 def test_pca_copy_from_a_path_returns_the_same_embedding(tmp_path):
     path = _write(tmp_path / "pca.h5ad", _counts())
     copied = cx.pp.pca(path, n_comps=8, copy=True, show_progress=False)

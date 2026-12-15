@@ -10,6 +10,7 @@ import os
 import warnings
 
 import anndata as ad
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
@@ -304,6 +305,29 @@ def test_csc_inputs(tmp_path, monkeypatch, policy):
     assert sorted(p.name for p in out.iterdir()) == ["x.h5ad"]
     # One temporary copy at a time, made while that file's rows are written.
     assert open_copies == ([1, 1] if policy == "convert" else [0, 0])
+
+
+@pytest.mark.parametrize("policy", ["convert", "off"])
+def test_disk_estimate_bounds_the_output_and_counts_a_conversion(tmp_path, policy):
+    """estimate_disk_usage("concat_h5ad") takes the list of files: at least
+    the X and layers written, and the temporary CSR copy of the CSC file
+    only when the call converts it."""
+    paths, _, second = _pilot(tmp_path)
+    second.X = sp.csc_matrix(second.X)
+    second.write(paths[1])
+    out = tmp_path / "out" / "x.h5ad"
+    estimate = cx.estimate_disk_usage("concat_h5ad", paths, output_path=out, format_mismatch_policy=policy)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        cx.pp.concat_h5ad(paths, output_path=out, format_mismatch_policy=policy, verbose=False)
+    with h5py.File(out, "r") as f:
+        written = sum(f[key]["data"].nbytes + f[key]["indices"].nbytes for key in ("X", "layers/counts"))
+    assert 0 < written <= estimate["output"].required_bytes
+    if policy == "convert":
+        assert estimate["scratch"].required_bytes == cxm_io_stream._x_copy_bytes(paths[1])
+        assert str(estimate["scratch"].path) == str(out.parent)
+    else:
+        assert "scratch" not in estimate
 
 
 def test_no_file_is_opened_as_a_backed_anndata(tmp_path, monkeypatch):
