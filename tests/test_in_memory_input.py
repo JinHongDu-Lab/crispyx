@@ -76,6 +76,8 @@ def test_in_memory_input_needs_an_output_path_and_cannot_resume(tmp_path, scratc
     adata = _screen()
     with pytest.raises(ValueError, match="in-memory AnnData has no file to name the output after"):
         cx.t_test(_screen(log=True), perturbation_column="perturbation", control_label="control", verbose=False)
+    with pytest.raises(ValueError, match="in-memory AnnData has no file to name the output after"):
+        cx.pp.qc_summary(adata, perturbation_column="perturbation", control_label="control", verbose=False)
     with pytest.raises(ValueError, match="resume identifies a run by its input file"):
         cx.t_test(adata, perturbation_column="perturbation", control_label="control",
                   output_path=tmp_path / "de.h5ad", resume=True, verbose=False)

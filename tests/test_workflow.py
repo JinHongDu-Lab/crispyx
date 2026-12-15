@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import anndata as ad
 import h5py
 import numpy as np
@@ -193,6 +195,20 @@ def test_downstream_effect_outputs(tmp_path):
     avg.close()
     pseudo.close()
     qc_result.filtered.close()
+
+
+def test_qc_summary_without_a_path_writes_beside_the_input(tmp_path):
+    """cx.pp.qc_summary returns the filtered file, so without output_path or
+    data_name it names one from the input, as every writer does
+    (quality_control_summary returns only the masks then)."""
+    path, _ = create_test_dataset(tmp_path)
+    kwargs = dict(min_genes=1, min_cells_per_perturbation=2, min_cells_per_gene=1,
+                  perturbation_column="perturbation", control_label="ctrl", verbose=False)
+    filtered = cx.pp.qc_summary(path, **kwargs)
+    assert Path(filtered.path) == path.parent / f"{path.stem}_cx_filtered.h5ad"
+    assert filtered.n_obs > 0
+    filtered.close()
+    assert quality_control_summary(path, **kwargs).filtered is None
 
 
 def test_scanpy_style_namespaces_match_direct(tmp_path):
