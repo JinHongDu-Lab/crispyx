@@ -95,6 +95,9 @@ crispyx = ["py.typed", "resources/*.tsv"]
 
 [tool.pytest.ini_options]
 addopts = "-q"
+markers = [
+    "slow: runs crispyx in processes of its own on screens large enough that the memory budget binds (deselect with -m 'not slow')",
+]
 filterwarnings = [
     # Ignore h5py deprecation warnings about numpy.product (third-party issue)
     "ignore:`product` is deprecated as of NumPy 1.25.0:DeprecationWarning",
