@@ -23,7 +23,7 @@ from anndata.io import sparse_dataset
 from scipy import sparse
 from scipy.linalg import eigh
 from scipy.linalg.blas import dsymv, dsyrk
-from scipy.sparse.linalg import ArpackNoConvergence, LinearOperator, eigsh
+from scipy.sparse.linalg import ArpackError, LinearOperator, eigsh
 
 from .._core import budget as _memory
 from .._core import messages as _messages
@@ -268,14 +268,15 @@ def _leading_eigenpairs(upper: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarr
     2-3x faster even for pure noise, whose eigenvalues crowd the cut-off.
     Both are exact to rounding. The fixed start vector makes a result the
     same on every run; ``eigh`` remains for small matrices and in case
-    ARPACK does not converge.
+    ARPACK fails: it does not converge, or the matrix is zero (every gene
+    constant) and its start vector is lost.
     """
     n = upper.shape[0]
     if n > _LANCZOS_MIN_GENES_PER_COMPONENT * k:
         product = LinearOperator((n, n), matvec=lambda x: dsymv(1.0, upper, x.ravel(), lower=0), dtype=np.float64)
         try:
             values, vectors = eigsh(product, k=k, which="LA", tol=0, v0=np.random.default_rng(0).standard_normal(n))
-        except ArpackNoConvergence:
+        except ArpackError:  # ArpackNoConvergence included
             pass
         else:
             order = np.argsort(values)[::-1]
