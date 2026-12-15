@@ -1104,11 +1104,18 @@ def copykat(
         ``ngene.chr``, ``win.size`` and ``KS.cut``, with its defaults.
     min_reference_cells
         A batch with fewer reference cells is an error.
+    min_group_cells
+        The fewest cells a ``groupby`` group needs to enter the breakpoints
+        (step 5) and the clusters' check (step 8), and an aneuploid cluster
+        to be called one.
     exclude_genes
         Genes left out (CopyKAT drops HLA and cell-cycle genes; pass them
         here, e.g. those of :func:`crispyx.cell_cycle_genes`).
     exclude_chromosomes
         Chromosome(s) left out.
+    dlm_ratio
+        The smoothing model's state to observation variance ratio (step 3);
+        smaller smooths over more genes.
     key_added
         The values go to ``obsm["X_<key_added>"]`` (cells x windows), the
         calls to ``obs["<key_added>_pred"]`` (``aneuploid``, ``diploid``, or

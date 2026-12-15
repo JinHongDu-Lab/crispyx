@@ -314,6 +314,18 @@ def read_backed(path: str | Path, mode: Literal["r", "r+"] = "r") -> ad.AnnData:
 
     Close the file with ``adata.file.close()``; the layers, like ``X``,
     cannot be read after that. ``adata.to_memory()`` loads everything.
+
+    Parameters
+    ----------
+    path
+        The ``.h5ad`` file.
+    mode
+        ``"r"`` to read, ``"r+"`` to write through the handle as well.
+
+    Returns
+    -------
+    anndata.AnnData
+        Backed on ``path``.
     """
     path = str(path)
     _finish_interrupted_swaps(path)
@@ -684,7 +696,23 @@ def ensure_gene_symbol_column(
     adata: ad.AnnData | ad._core.anndata.AnnDataMixin,
     gene_name_column: str | None,
 ) -> pd.Index:
-    """Return a vector of gene symbols and verify they look like symbols, not Ensembl IDs."""
+    """The genes' symbols, checked to look like symbols rather than Ensembl IDs.
+
+    Parameters
+    ----------
+    adata
+        An AnnData, in memory or backed.
+    gene_name_column
+        The ``var`` column of symbols; ``var_names`` when ``None``, or when it
+        is ``"gene_symbols"`` and absent. Another absent column raises
+        :class:`KeyError`.
+
+    Returns
+    -------
+    pandas.Index
+        One symbol per gene, as strings. Raises :class:`ValueError` when most
+        start like Ensembl IDs, or there are none.
+    """
 
     if gene_name_column is None:
         raw_names = adata.var_names
@@ -787,7 +815,29 @@ def read_h5ad_ondisk(
     n_obs: int = 5,
     n_vars: int = 5,
 ) -> AnnData:
-    """Open an ``.h5ad`` file on disk, print a preview, and return a read-only view."""
+    """Open an ``.h5ad`` file on disk, print a preview, and return a read-only view.
+
+    Nothing of ``X`` or the layers is read; the preview is the AnnData's
+    summary and the first rows of ``obs`` and ``var``.
+
+    Parameters
+    ----------
+    path
+        The ``.h5ad`` file.
+    n_obs, n_vars
+        Rows of ``obs`` and ``var`` printed; none when 0.
+
+    Returns
+    -------
+    crispyx.AnnData
+        The file, opened read-only; every crispyx function takes it.
+
+    Examples
+    --------
+    >>> import crispyx as cx
+    >>> adata = cx.read_h5ad_ondisk("screen.h5ad")
+    >>> adata.obs["perturbation"].value_counts().head()
+    """
 
     adata_ro = AnnData(path)
     backed = adata_ro.backed

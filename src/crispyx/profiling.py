@@ -506,6 +506,11 @@ class TimingProfiler(Profiler):
     """Timing-only profiler.
 
     Thin wrapper around ``Profiler`` with ``timing=True``.
+
+    Parameters
+    ----------
+    enabled
+        Record; a disabled profiler costs nothing.
     """
 
     def __init__(self, enabled: bool = False):
@@ -518,6 +523,13 @@ class MemoryProfiler(Profiler):
     """Memory-only profiler.
 
     Thin wrapper around ``Profiler`` with ``memory=True``.
+
+    Parameters
+    ----------
+    enabled
+        Record; a disabled profiler costs nothing.
+    top_n
+        Allocation sites reported.
     """
 
     def __init__(self, enabled: bool = False, top_n: int = 10):

@@ -1174,6 +1174,54 @@ def compute_pseudobulk_effects(
     ``[perturbation_column, batch_column]``. By default, one effect is retained
     per perturbation and batch. Set ``aggregate_batches=True`` to combine
     within-batch effects using harmonic target/control cell-count weights.
+
+    The contrast is on the input's own scale, without normalising library
+    size: give log1p-normalised data (or ``method="mean_log1p"`` on counts),
+    or use :func:`~crispyx.pb.normalized_effects`, which normalises.
+
+    Parameters
+    ----------
+    data
+        Path to a pseudo-bulk file from :func:`~crispyx.pb.aggregate` or a
+        cell-level h5ad file, or an AnnData of either.
+    perturbation_column, groupby
+        The ``obs`` column of perturbation labels; ``groupby`` is Scanpy's
+        name for it.
+    batch_column
+        The ``obs`` column of batches. Required for cell-level input; for a
+        pseudo-bulk file, inferred when it was aggregated on exactly two
+        columns.
+    control_label, reference
+        The control's label; ``reference`` is Scanpy's name for it. Inferred
+        when neither is given.
+    aggregate_batches
+        Combine each perturbation's within-batch effects into one, weighting
+        each batch by the harmonic mean of its target and control cell
+        counts; else one effect per perturbation and batch.
+    method, layer, gene_name_column, min_cells, bootstrap_size, random_state, chunk_size, memory_limit_gb
+        For cell-level input, as in :func:`~crispyx.pb.aggregate`, which
+        aggregates it first.
+    perturbations
+        Only these perturbations' effects.
+    bulk_output_path
+        Keep the pseudo-bulk profiles of cell-level input there; else they go
+        to a scratch file, removed when the call ends.
+    data_name, output_path
+        Output naming controls. ``output_path`` takes precedence.
+    verbose
+        Level 1 reports input interpretation and save summaries.
+    force
+        Recompute an existing output instead of reloading a matching result.
+
+    Returns
+    -------
+    crispyx.AnnData
+        The result file, backed: one row per effect (per perturbation and
+        batch, or per perturbation with ``aggregate_batches``), with the
+        effect as ``X``, the two profiles as ``layers["target_profile"]`` and
+        ``layers["reference_profile"]``, and the cells behind each in
+        ``obs``. A target profile without a control in its batch is dropped,
+        with a warning.
     """
     call_args = dict(locals())  # for the result fingerprint, before any other local
     _check_method(method, PseudobulkMethod, "compute_pseudobulk_effects")

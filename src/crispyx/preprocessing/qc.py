@@ -2177,7 +2177,9 @@ def quality_control_summary(
         ``nb_offset_test`` read each perturbation as one block without a
         separate sort. The kept cells are placed from the same passes over
         the source, in bands that fit half of ``memory_limit_gb``.
-        
+    verbose
+        Level 1 reports the strategy chosen, the passes and what was kept.
+
     Returns
     -------
     QualityControlResult
@@ -3048,7 +3050,15 @@ def check_perturbation_data(
 
 
 def raise_on_errors(issues: "Iterable[Issue]", *, context: str = "check_perturbation_data") -> None:
-    """Raise ``ValueError`` listing every ``error``-level issue, if any."""
+    """Raise ``ValueError`` listing every ``error``-level issue, if any.
+
+    Parameters
+    ----------
+    issues
+        :func:`~crispyx.pp.check_data`'s findings.
+    context
+        The function named at the head of the message.
+    """
     errors = [issue for issue in issues if issue.level == "error"]
     if errors:
         raise ValueError(f"{context}: {len(errors)} error(s):\n" + "\n".join(f"- {e.message}" for e in errors))

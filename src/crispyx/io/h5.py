@@ -563,8 +563,15 @@ def write_obs_columns(path: str | Path, columns: "Mapping[str, np.ndarray | pd.S
 
 
 def write_var_columns(path: str | Path, columns: "Mapping[str, np.ndarray | pd.Series | Sequence]") -> None:
-    """:func:`write_obs_columns` for var: write or overwrite the named var
-    columns, one value per gene, leaving everything else untouched."""
+    """:func:`~crispyx.write_obs_columns` for var: write or overwrite the
+    named var columns, one value per gene, leaving everything else untouched.
+
+    Parameters
+    ----------
+    path
+        The ``.h5ad`` file, changed in place.
+    columns
+        Column name to values, one per gene."""
     _write_dataframe_columns(Path(path), "var", columns, unit="genes")
 
 
