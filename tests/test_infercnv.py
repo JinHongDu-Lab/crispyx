@@ -8,6 +8,7 @@ import shutil
 from pathlib import Path
 
 import anndata as ad
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
@@ -140,6 +141,17 @@ def test_profiles_are_written_to_the_file(tumour, tmp_path):
     pd.testing.assert_frame_equal(stored.uns["cnv"]["windows"].reset_index(drop=True),
                                   cx.tl.infercnv(path, reference_key="type", reference_cat=["T", "B"], inplace=False,
                                                  verbose=False)[0]["windows"])
+
+
+def test_the_disk_estimate_counts_the_windows_infercnv_writes(tumour, tmp_path):
+    """estimate_disk_usage counts infercnv's windows from var, as the run does."""
+    path, _ = _tumour(tumour, tmp_path)
+    estimate = cx.estimate_disk_usage("infercnv", path)
+    cx.tl.infercnv(path, reference_key="type", reference_cat=["T", "B"], verbose=False)
+    with h5py.File(path, "r") as f:
+        n_obs, n_windows = (int(n) for n in f["obsm/X_cnv"].attrs["shape"])
+    assert estimate["output"].required_bytes == estimate["tempdir"].required_bytes == 4.0 * n_obs * n_windows
+    assert "tempdir" not in cx.estimate_disk_usage("infercnv", path, dynamic_threshold=None)
 
 
 def test_only_the_matrix_is_read(tumour, tmp_path, monkeypatch):

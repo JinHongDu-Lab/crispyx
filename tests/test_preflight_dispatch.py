@@ -229,3 +229,110 @@ def test_invalid_policy_raises_instead_of_dropping_scratch(tmp_path):
             "batch_process", path, perturbation_column="perturbation", batch_column="batch",
             format_mismatch_policy="convrt",
         )
+
+
+#: The function holding each disk-space warning, and the public functions whose
+#: estimator (cx.estimate_disk_usage) covers it.
+_COVERED_BY = {
+    "t_test": ["t_test"],
+    "nb_glm_test": ["nb_glm_test"],
+    "nb_offset_test": ["nb_offset_test"],
+    "_wilcoxon_test_standard": ["wilcoxon_test"],
+    "_wilcoxon_test_stratified": ["wilcoxon_test"],
+    "_wilcoxon_test_rest": ["wilcoxon_test"],
+    "shrink_lfc": ["shrink_lfc"],
+    "batch_process": ["batch_process"],
+    "compute_normalized_effects": ["compute_normalized_effects"],
+    "_accumulator": ["aggregate_pseudobulk", "compute_normalized_effects"],
+    "aggregate_pseudobulk": ["aggregate_pseudobulk"],
+    "_profiles_by_column": ["compute_pseudobulk_effects"],
+    "compute_pseudobulk_effects._run_from_bulk": ["compute_pseudobulk_effects"],
+    "residual_effects": ["residual_effects"],
+    "_convert_file": ["convert_to_csc", "convert_to_csr"],
+    "compress_h5ad": ["compress_h5ad"],
+    "read_10x_h5": ["read_10x_h5"],
+    # concat_h5ad writes through it too, but takes several files, where
+    # estimate_disk_usage takes one: its output is about their sum.
+    "_stream_write_matrix_subset": ["write_filtered_subset", "subsample", "quality_control_summary", "qc_summary"],
+    "sort_by_perturbation": ["sort_by_perturbation"],
+    "recover_counts": ["recover_counts"],
+    "collapse_genes": ["collapse_genes"],
+    "downsample_counts": ["downsample_counts"],
+    "_DiskChunkCache.__init__": ["quality_control_summary", "qc_summary"],
+    "infercnv": ["infercnv"],
+    "copykat": ["copykat"],
+}
+#: Disk-space warnings no estimator can cover, and why.
+_UNCOVERED = {
+    "accepts_in_memory.wrapper": "the copy of an in-memory AnnData, which estimate_disk_usage does not take",
+    "_read_table": "read_csv and read_text: a text table's non-zeros are known only once it is read",
+}
+
+
+def _disk_warning_holders() -> set[str]:
+    """Each function (``Class.method`` for a method, ``outer.inner`` for a
+    nested function) holding a call to warn_if_disk_space_low."""
+    import ast
+
+    package = Path(__file__).resolve().parents[1] / "src" / "crispyx"
+    holders = set()
+
+    def visit(node, scope):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                visit(child, [*scope, child.name])
+                continue
+            if isinstance(child, ast.Call):
+                callee = child.func
+                if getattr(callee, "id", getattr(callee, "attr", None)) == "warn_if_disk_space_low":
+                    holders.add(".".join(scope[-2:]))
+            visit(child, scope)
+
+    for path in package.rglob("*.py"):
+        visit(ast.parse(path.read_text()), [])
+    return holders - {"warn_if_disk_space_low"}
+
+
+def test_every_disk_warning_has_an_estimator():
+    """A function that warns about disk space before writing has an
+    estimator, so the size can be asked before the call; a new warning
+    fails here until it is given one or a reason it cannot have one."""
+    from crispyx._namespaces import _RESOLVERS
+
+    assert _disk_warning_holders() == set(_COVERED_BY) | set(_UNCOVERED)
+    missing = sorted({name for names in _COVERED_BY.values() for name in names} - set(_RESOLVERS))
+    assert missing == []
+
+
+@pytest.mark.parametrize("name", ["write_filtered_subset", "subsample", "downsample_counts", "recover_counts",
+                                  "collapse_genes"])
+def test_writers_of_part_of_the_input_are_bounded_by_it(tmp_path, name):
+    from crispyx._core.budget import estimate_sparse_output_bytes
+
+    path = _make_csr_h5ad(tmp_path)
+    nnz = ad.read_h5ad(path).X.nnz
+    assert estimate_disk_usage(name, path)["output"].required_bytes == estimate_sparse_output_bytes(nnz)
+
+
+def test_qc_summary_counts_its_chunk_cache_unless_it_keeps_none(tmp_path):
+    path = _make_csr_h5ad(tmp_path)
+    assert {"output", "tempdir"} == set(estimate_disk_usage("qc_summary", path))
+    assert {"output"} == set(estimate_disk_usage("quality_control_summary", path, cache_mode="memory"))
+
+
+def test_sort_and_compress_estimates_are_what_the_calls_warn_with(tmp_path):
+    from crispyx.io.stream import h5ad_data_bytes
+
+    path = _make_csr_h5ad(tmp_path)
+    assert estimate_disk_usage("sort_by_perturbation", path)["output"].required_bytes == pytest.approx(
+        1.1 * h5ad_data_bytes(path))
+    assert estimate_disk_usage("compress_h5ad", path)["output"].required_bytes == path.stat().st_size
+
+
+def test_de_estimates_take_scanpys_names(tmp_path):
+    path = _make_normalised_h5ad(tmp_path)
+    for name in ("t_test", "wilcoxon_test", "nb_glm_test", "nb_offset_test"):
+        by_alias = estimate_disk_usage(name, path, groupby="perturbation", reference="control")
+        by_name = estimate_disk_usage(name, path, perturbation_column="perturbation", control_label="control")
+        assert by_alias["output"].required_bytes == by_name["output"].required_bytes > 0
+
