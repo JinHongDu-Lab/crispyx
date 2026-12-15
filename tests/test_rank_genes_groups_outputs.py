@@ -10,6 +10,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
+import crispyx.de.methods as cxm_de_methods
 import crispyx.de.nb_glm as cxm_de_nb_glm
 import crispyx.de.t_test as cxm_de_t_test
 import crispyx.de.wilcoxon as cxm_de_wilcoxon
@@ -103,7 +104,7 @@ def test_rank_genes_groups_and_readers_report_the_stored_values(screen, tmp_path
 
 def test_an_nb_offset_result_materialises_its_log_fold_changes(screen, tmp_path):
     """nb_offset_test stores the log fold change as X like nb_glm_test
-    (de._RESULT_KEYS); the Scanpy readers took only nb_glm's X."""
+    (de.methods.METHODS); the Scanpy readers took only nb_glm's X."""
     direct = cx.tl.nb_offset_test(
         screen / "counts.h5ad", perturbation_column="perturbation", control_label="control",
         output_path=tmp_path / "offset.h5ad", verbose=False, min_pct_ctrl=0, min_pct_pert=0, min_mean_ctrl=0,
@@ -129,3 +130,34 @@ def test_rank_genes_groups_writes_where_output_path_says(screen, tmp_path, metho
     )
     assert target.is_file() and str(result.path) == str(target)
     result.close()
+
+
+SOURCES = {"wilcoxon": "norm.h5ad", "t_test": "norm.h5ad", "logreg": "norm.h5ad", "nb_glm": "counts.h5ad",
+           "nb_offset": "counts.h5ad"}
+
+
+@pytest.mark.parametrize("name", list(cxm_de_methods.METHODS))
+def test_each_test_stores_the_name_it_is_listed_under(screen, tmp_path, name):
+    """The result reader finds a file's fields by the name the file stores,
+    so a test listed under another name would write files nothing reads."""
+    entry = cxm_de_methods.METHODS[name]
+    result = entry.function(screen / SOURCES[name], perturbation_column="perturbation", control_label="control",
+                            output_path=tmp_path / "result.h5ad", verbose=False)
+    assert result.method == name
+    assert np.asarray(result.statistics).shape == (2, 60)
+
+
+def test_rank_genes_groups_passes_every_option_of_the_method_through(screen, tmp_path):
+    """Options the wrapper does not name go to the method's function as
+    they are: here nb_glm_test's cell filters and Scanpy's structure."""
+    common = dict(method="nb_glm", perturbation_column="perturbation", control_label="control", verbose=False)
+    loose = cx.tl.rank_genes_groups(screen / "counts.h5ad", output_path=tmp_path / "loose.h5ad", **common)
+    strict = cx.tl.rank_genes_groups(
+        screen / "counts.h5ad", output_path=tmp_path / "strict.h5ad", min_cells_ctrl=1000, scanpy_format=True,
+        **common,
+    )
+    assert np.isfinite(np.asarray(loose.layers["pvalue"])).any()
+    assert np.isnan(np.asarray(strict.layers["pvalue"])).all()  # 150 control cells, fewer than asked for
+    assert "rank_genes_groups" in strict.uns and "rank_genes_groups" not in loose.uns
+    with pytest.raises(TypeError, match="nb_glm_test takes no batch_column"):
+        cx.tl.rank_genes_groups(screen / "counts.h5ad", output_path=tmp_path / "x.h5ad", batch_column="b", **common)
