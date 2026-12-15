@@ -34,7 +34,8 @@ Version 0.3.0
 * A partial output (``.<name>.<pid>-<host>.partial``) that a killed run left beside its file is removed by the next crispyx call that writes to that folder, once it is a day old and its process is gone, as its scratch files are; ``pp.pca``'s and ``infercnv``'s in-place partials carry the host as well.
 * Messages name no host and no temporary path, so a notebook's saved output names no machine: the sweep of files that killed runs left reports their number and size, and a scratch file in the temporary directory is said to be there.
 * The README's and the quick start's first run and the QC guide's example run as written, on the small screen in ``data/``; a test runs every example marked to run.
-* A checkpoint is written only after the results it lists are on the disk (``fsync``): after a power loss, a resume could read work the checkpoint listed as done as zeros.
+* A checkpoint is written only after the results it lists are on the disk (``fsync``); before, a resume after a power loss could read as zeros work its checkpoint listed as done.
+* A DE run whose result exceeds the free space raises ``OSError`` (``ENOSPC``) before its first pass, since the result's datasets are created at their final size, instead of failing with no space left hours in.
 * ``cx.tl.ingest`` on Scanpy 1.13, whose ``Ingest`` passes its neighbour index an ``rng``.
 
 Version 0.2.18

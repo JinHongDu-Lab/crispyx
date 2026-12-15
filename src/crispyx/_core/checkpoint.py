@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import hashlib
 import json
 import logging
@@ -19,7 +20,8 @@ from anndata.io import write_elem
 
 from .._version import __version__
 from . import messages as _messages
-from .budget import drop_file_cache
+from .budget import _free_bytes_at, drop_file_cache
+from .messages import format_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -396,6 +398,10 @@ class ResumableRun:
     Otherwise the stale checkpoint and directory are discarded and the run
     starts fresh, so a checkpoint can never be paired with another run's
     data; a resume that throws away a checkpoint warns and says why.
+
+    The datasets' size is what the run will write, not an estimate, so a
+    fresh run whose datasets exceed the free space raises ``OSError``
+    (``ENOSPC``) before its first pass rather than hours into it.
     """
 
     def __init__(
@@ -430,6 +436,14 @@ class ResumableRun:
         self.progress = {k: v for k, v in checkpoint.items() if k != "fingerprint"} if self.resumed else {}
         if not self.resumed:
             self.discard()
+            needed = sum(int(np.prod(shape)) * np.dtype(dtype).itemsize for shape, dtype in datasets.values())
+            free = _free_bytes_at(output_path.parent)
+            if free is not None and needed > free:
+                raise OSError(
+                    errno.ENOSPC,
+                    f"the result needs {format_bytes(needed)} on disk and {format_bytes(free)} is free "
+                    f"where {output_path} goes; free some, or write the output to a volume with room",
+                )
             self.directory.mkdir(parents=True, exist_ok=True)
             scaffold(self.work_path)
         self.file = h5py.File(self.work_path, "r+")
