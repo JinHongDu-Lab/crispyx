@@ -57,6 +57,7 @@ Version 0.3.0
 * A sparse file read across its slow axis (a CSR file by gene: ``wilcoxon_test``, ``tl.batch_process``; a CSC file by cell: QC, normalisation, the cell-level tests) holds each chunk and a 64 MB block, not the whole matrix: anndata's slicing read all of its values and indices into memory for every chunk, so a call could exceed ``memory_limit_gb`` by the size of the matrix. ``wilcoxon_test``'s ledger lists the block.
 * The cells that ``nb_glm_test``, ``nb_offset_test``, ``shrink_lfc(method="full")``, ``pb.aggregate``, ``pp.control_guide_correlation``, ``pp.scrublet``, ``tl.cnv_summary`` and ``pl.chromosome_heatmap`` read from a CSC file are gathered from blocks of its genes, holding those cells and a block, instead of the whole matrix for each group or chunk of cells.
 * ``nb_offset_test`` raises when a control or a tested perturbation's cell has no ``strata`` or covariate value, as ``residual_effects`` does, instead of making the missing value a level named "nan" (pandas 2) or failing with an unrelated error (pandas 3); ``residual_effects`` reports a control's missing covariate on pandas 3 too.
+* ``wilcoxon_test(batch_column=...)`` warns about the controls and tested cells without a batch, not about cells without a label, which it leaves out anyway.
 
 Version 0.2.18
 --------------

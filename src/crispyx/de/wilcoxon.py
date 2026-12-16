@@ -269,7 +269,9 @@ def _wilcoxon_test_stratified(
         batch_codes, _batch_uniques = pd.factorize(batch_values, sort=True)
         batch_codes = batch_codes.astype(np.int64)
         n_batches = len(_batch_uniques)
-        n_excluded = int((batch_codes < 0).sum())
+        # Among the cells the test uses: a cell without a label is left out anyway.
+        used = control_mask | pd.Index(labels).isin(candidates)
+        n_excluded = int(((batch_codes < 0) & used).sum())
         if n_excluded > 0:
             _messages.warn(
                 "wilcoxon_test",
