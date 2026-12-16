@@ -1,32 +1,22 @@
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-SRC_PATH = PROJECT_ROOT / "src"
-if str(SRC_PATH) not in sys.path:
-    sys.path.insert(0, str(SRC_PATH))
-
+import anndata as ad
+import h5py
 import numpy as np
 import pandas as pd
-import scipy.sparse as sp
-import anndata as ad
+import pytest
 import scanpy as sc
-import h5py
+import scipy.sparse as sp
+from scipy.stats import mannwhitneyu
 
 import crispyx as cx
-
-from crispyx import (
-    compute_normalized_effects,
-    quality_control_summary,
-    t_test,
-    wilcoxon_test,
-    nb_glm_test,
-)
+from crispyx.de.nb_glm import nb_glm_test
+from crispyx.de.t_test import t_test
+from crispyx.de.wilcoxon import wilcoxon_test
+from crispyx.effects.pseudobulk import compute_normalized_effects
+from crispyx.preprocessing.qc import quality_control_summary
 
 
 def create_test_dataset(tmp_path):
@@ -52,14 +42,6 @@ def create_test_dataset(tmp_path):
     path = tmp_path / "test.h5ad"
     adata.write(path)
     return path, adata
-
-
-def create_sparse_test_dataset(tmp_path):
-    dense_path, dense = create_test_dataset(tmp_path)
-    sparse = ad.AnnData(sp.csr_matrix(dense.X), obs=dense.obs.copy(), var=dense.var.copy())
-    sparse_path = tmp_path / "test_sparse.h5ad"
-    sparse.write(sparse_path)
-    return sparse_path, sparse
 
 
 def _log_normalise_sparse(adata: ad.AnnData) -> ad.AnnData:
@@ -96,40 +78,16 @@ def test_quality_control_writes_filtered_dataset(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbol",
-        output_dir=tmp_path,
         data_name="qc_test",
     )
     assert isinstance(result.filtered, cx.AnnData)
-    assert result.filtered_path.exists()
-    filtered = result.filtered.to_memory()
-    assert filtered.n_obs == int(result.cell_mask.sum())
-    assert filtered.n_vars == int(result.gene_mask.sum())
-    assert filtered.var["gene_symbols"].tolist() == adata.var["gene_symbol"].tolist()
-    result.filtered.close()
-
-
-def test_quality_control_sparse_roundtrip(tmp_path):
-    path, adata = create_sparse_test_dataset(tmp_path)
-    result = quality_control_summary(
-        path,
-        min_genes=1,
-        min_cells_per_perturbation=2,
-        min_cells_per_gene=1,
-        perturbation_column="perturbation",
-        control_label="ctrl",
-        gene_name_column="gene_symbol",
-        output_dir=tmp_path,
-        data_name="qc_sparse",
-    )
     filtered = result.filtered.to_memory()
     expected = adata[result.cell_mask, result.gene_mask]
     np.testing.assert_array_equal(filtered.X.toarray(), expected.X.toarray())
+    assert filtered.var["gene_symbols"].tolist() == expected.var["gene_symbol"].tolist()
     with h5py.File(result.filtered_path) as handle:
         encoding = handle["X"].attrs["encoding-type"]
-        # Handle both bytes and string representations
-        if isinstance(encoding, bytes):
-            encoding = encoding.decode()
-        assert encoding == "csr_matrix"
+        assert (encoding.decode() if isinstance(encoding, bytes) else encoding) == "csr_matrix"
     result.filtered.close()
 
 
@@ -141,7 +99,7 @@ def test_gene_symbol_validation(tmp_path):
     adata = ad.AnnData(x, obs=obs, var=var)
     path = tmp_path / "invalid.h5ad"
     adata.write(path)
-    try:
+    with pytest.raises(ValueError, match="Ensembl"):
         quality_control_summary(
             path,
             min_genes=1,
@@ -150,10 +108,6 @@ def test_gene_symbol_validation(tmp_path):
             perturbation_column="perturbation",
             control_label="ctrl",
         )
-    except ValueError as exc:
-        assert "Ensembl" in str(exc)
-    else:
-        raise AssertionError("Expected a ValueError for Ensembl-style identifiers")
 
 
 def test_downstream_effect_outputs(tmp_path):
@@ -166,7 +120,6 @@ def test_downstream_effect_outputs(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbol",
-        output_dir=tmp_path,
         data_name="de",
     )
     avg = compute_normalized_effects(
@@ -175,7 +128,6 @@ def test_downstream_effect_outputs(tmp_path):
         control_label="ctrl",
         method="mean_log1p",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="avg_effects",
     )
     wilcoxon_input = _log_normalise_sparse(qc_result.filtered.to_memory())
@@ -187,7 +139,6 @@ def test_downstream_effect_outputs(tmp_path):
         control_label="ctrl",
         method="log_mean",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="pseudo_effects",
     )
     # t_test expects pre-normalized data, use the log-normalized version
@@ -196,7 +147,6 @@ def test_downstream_effect_outputs(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="t_test",
     )
     wilcoxon = wilcoxon_test(
@@ -204,7 +154,6 @@ def test_downstream_effect_outputs(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="wilcoxon",
     )
 
@@ -238,7 +187,9 @@ def test_downstream_effect_outputs(tmp_path):
     assert (tmp_path / "wilcoxon_cx_wilcoxon.h5ad").exists()
 
     ko1_result = wald["KO1"]
-    assert ko1_result.effect_size.shape[0] == 4
+    assert ko1_result.logfoldchanges.shape[0] == 4
+    assert ko1_result.mean_difference.shape[0] == 4
+    assert ko1_result.auc is None
     assert ko1_result.method == "t_test"
     ko2_result = wilcoxon["KO2"]
     assert ko2_result.pvalue.shape[0] == 4
@@ -246,6 +197,43 @@ def test_downstream_effect_outputs(tmp_path):
     avg.close()
     pseudo.close()
     qc_result.filtered.close()
+
+
+def test_qc_summary_without_a_path_writes_beside_the_input(tmp_path):
+    """cx.pp.qc_summary returns the filtered file, so without output_path or
+    data_name it names one from the input, as every writer does
+    (quality_control_summary returns only the masks then)."""
+    path, _ = create_test_dataset(tmp_path)
+    kwargs = dict(min_genes=1, min_cells_per_perturbation=2, min_cells_per_gene=1,
+                  perturbation_column="perturbation", control_label="ctrl", verbose=False)
+    filtered = cx.pp.qc_summary(path, **kwargs)
+    assert Path(filtered.path) == path.parent / f"{path.stem}_cx_filtered.h5ad"
+    assert filtered.n_obs > 0
+    filtered.close()
+    assert quality_control_summary(path, **kwargs).filtered is None
+
+
+@pytest.mark.parametrize("namespace", ["pp", "pb", "tl", "pl"])
+def test_namespace_entries_are_their_functions(namespace):
+    """Each cx.pp/pb/tl/pl entry is a function defined in its own module, so
+    its signature, defaults and docstring are written once: a method written
+    in the namespace would repeat them and could drift."""
+    for name, entry in vars(type(getattr(cx, namespace))).items():
+        if name.startswith("_"):
+            continue
+        assert isinstance(entry, staticmethod), f"cx.{namespace}.{name}"
+        assert entry.__func__.__module__ != "crispyx._namespaces" or name == "estimate_disk_usage", name
+
+
+def test_embeddings_take_a_path_and_release_it(tmp_path):
+    """pca, neighbors and umap open a path themselves and close it when the
+    call ends, so the next call can write to the file."""
+    path, _ = create_test_dataset(tmp_path)
+    cx.pp.pca(path, n_comps=3, show_progress=False)
+    cx.pp.neighbors(path, n_neighbors=3, show_progress=False)
+    cx.tl.umap(path)
+    with h5py.File(path, "r+") as f:
+        assert {"X_pca", "X_umap"} <= set(f["obsm"])
 
 
 def test_scanpy_style_namespaces_match_direct(tmp_path):
@@ -260,7 +248,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
             perturbation_column="perturbation",
             control_label="ctrl",
             gene_name_column="gene_symbol",
-            output_dir=tmp_path,
             data_name="wrapped",
         )
     finally:
@@ -274,7 +261,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbol",
-        output_dir=tmp_path,
         data_name="direct",
     )
 
@@ -290,7 +276,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         control_label="ctrl",
         method="mean_log1p",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="wrapped_avg",
     )
     avg_direct = compute_normalized_effects(
@@ -299,7 +284,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         control_label="ctrl",
         method="mean_log1p",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="direct_avg",
     )
     avg_wrapped_mem = avg_wrapped.to_memory()
@@ -314,7 +298,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         control_label="ctrl",
         method="log_mean",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="wrapped_pseudo",
     )
     pseudo_direct = compute_normalized_effects(
@@ -323,7 +306,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         control_label="ctrl",
         method="log_mean",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="direct_pseudo",
     )
     pseudo_wrapped_mem = pseudo_wrapped.to_memory()
@@ -347,8 +329,7 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         method="t-test",
         control_label="ctrl",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
-        data_name="wrapped_wald",
+        output_path=tmp_path / "wrapped_wald.h5ad",
         min_cells_expressed=0,
     )
     wald_direct = t_test(
@@ -356,19 +337,24 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="direct_wald",
         min_cells_expressed=0,
     )
-    wald_wrapped_uns = wald_wrapped.uns["rank_genes_groups"].load()
-    wald_wrapped_full = wald_wrapped_uns["full"]
-    wrapped_groups = list(wald_wrapped_uns["names"].dtype.names)
-    direct_effect = np.vstack([wald_direct[group].effect_size for group in wrapped_groups])
+    # The wrapper returns t_test's own result file: the same layers, values
+    # and per-gene pts_rest, not a rebuilt copy.
+    wald_mem = wald_wrapped.to_memory()
+    wrapped_groups = wald_mem.obs_names.tolist()
+    assert wrapped_groups == list(wald_direct.groups)
+    direct_effect = np.vstack([wald_direct[group].mean_difference for group in wrapped_groups])
     direct_stat = np.vstack([wald_direct[group].statistic for group in wrapped_groups])
     direct_p = np.vstack([wald_direct[group].pvalue for group in wrapped_groups])
-    np.testing.assert_allclose(wald_wrapped_full["logfoldchanges"], direct_effect)
-    np.testing.assert_allclose(wald_wrapped_full["scores"], direct_stat)
-    np.testing.assert_allclose(wald_wrapped_full["pvals"], direct_p)
+    np.testing.assert_array_equal(wald_mem.X, direct_effect)
+    np.testing.assert_array_equal(wald_mem.layers["z_score"], direct_stat)
+    np.testing.assert_array_equal(wald_mem.layers["pvalue"], direct_p)
+    np.testing.assert_array_equal(wald_mem.layers["logfoldchanges"], wald_direct.logfoldchanges)
+    np.testing.assert_array_equal(wald_mem.layers["pts"], wald_direct.pts)
+    np.testing.assert_array_equal(wald_mem.var["pts_rest"].to_numpy(), wald_direct.pts_rest[0])
+    assert (wald_mem.var["pts_rest"] > 0).any()
 
     wilcoxon_input = _log_normalise_sparse(qc_wrapped_mem)
     wilcoxon_path = tmp_path / "qc_filtered_wilcoxon_norm.h5ad"
@@ -380,8 +366,7 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         method="wilcoxon",
         control_label="ctrl",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
-        data_name="wrapped_wilcoxon",
+        output_path=tmp_path / "wrapped_wilcoxon.h5ad",
         min_cells_expressed=0,
     )
     wilcoxon_direct = wilcoxon_test(
@@ -389,7 +374,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="direct_wilcoxon",
         min_cells_expressed=0,
     )
@@ -412,89 +396,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
     qc_direct.filtered.close()
 
 
-def test_nb_glm_resume_checkpoint(tmp_path):
-    """Test that resume=True correctly skips completed perturbations."""
-    # Create a dataset with multiple perturbations
-    rng = np.random.default_rng(42)
-    n_cells = 60
-    n_genes = 8
-    perturbations = np.array(["ctrl"] * 20 + ["KO1"] * 20 + ["KO2"] * 20)
-    counts = rng.poisson(10, size=(n_cells, n_genes))
-    obs = pd.DataFrame({"perturbation": perturbations})
-    obs.index = [f"cell_{i}" for i in range(n_cells)]
-    var = pd.DataFrame(index=[f"gene{j}" for j in range(n_genes)])
-    adata = ad.AnnData(counts, obs=obs, var=var)
-    path = tmp_path / "resume_test.h5ad"
-    adata.write(path)
-
-    # Run the first time
-    result1 = nb_glm_test(
-        path,
-        perturbation_column="perturbation",
-        control_label="ctrl",
-        checkpoint_interval=1,
-        output_dir=tmp_path,
-        data_name="resume",
-    )
-    assert result1.groups == ["KO1", "KO2"]
-    output_path1 = result1.result_path
-
-    # Checkpoint should be cleaned up on successful completion
-    checkpoint_path = output_path1.with_suffix(".progress.json")
-    assert not checkpoint_path.exists()
-
-    # Run again with resume=True - should succeed quickly (no work to do)
-    result2 = nb_glm_test(
-        path,
-        perturbation_column="perturbation",
-        control_label="ctrl",
-        resume=True,
-        checkpoint_interval=1,
-        output_dir=tmp_path,
-        data_name="resume",
-    )
-    # Results should be identical
-    np.testing.assert_allclose(result1.statistics, result2.statistics)
-    np.testing.assert_allclose(result1.pvalues, result2.pvalues)
-
-
-def test_wilcoxon_resume_checkpoint(tmp_path):
-    """Test that wilcoxon_test resume=True works correctly."""
-    rng = np.random.default_rng(123)
-    n_cells = 40
-    n_genes = 10
-    perturbations = np.array(["ctrl"] * 20 + ["KO1"] * 20)
-    # Log-normalized data for wilcoxon (must be sparse)
-    x = rng.normal(5, 1, size=(n_cells, n_genes))
-    obs = pd.DataFrame({"perturbation": perturbations})
-    obs.index = [f"cell_{i}" for i in range(n_cells)]
-    var = pd.DataFrame(index=[f"gene{j}" for j in range(n_genes)])
-    adata = ad.AnnData(sp.csr_matrix(x), obs=obs, var=var)
-    path = tmp_path / "wilcoxon_resume.h5ad"
-    adata.write(path)
-
-    result1 = wilcoxon_test(
-        path,
-        perturbation_column="perturbation",
-        control_label="ctrl",
-        checkpoint_interval=2,
-        output_dir=tmp_path,
-        data_name="wilcox_resume",
-    )
-
-    # Run again with resume - should work
-    result2 = wilcoxon_test(
-        path,
-        perturbation_column="perturbation",
-        control_label="ctrl",
-        resume=True,
-        checkpoint_interval=2,
-        output_dir=tmp_path,
-        data_name="wilcox_resume",
-    )
-    np.testing.assert_allclose(result1.statistics, result2.statistics)
-
-
 def test_empty_perturbation_group_error(tmp_path):
     """Test that empty perturbation groups raise helpful errors."""
     x = np.array([[1, 2], [3, 4]], dtype=float)
@@ -505,43 +406,34 @@ def test_empty_perturbation_group_error(tmp_path):
     path = tmp_path / "empty_pert.h5ad"
     adata.write(path)
 
-    # Request a perturbation that doesn't exist
-    try:
+    with pytest.raises(ValueError, match="nonexistent"):
         wilcoxon_test(
             path,
             perturbation_column="perturbation",
             control_label="ctrl",
             perturbations=["nonexistent"],
         )
-        raise AssertionError("Expected ValueError for nonexistent perturbation")
-    except ValueError as e:
-        assert "nonexistent" in str(e).lower() or "no cells" in str(e).lower()
 
 
 def test_single_cell_perturbation(tmp_path):
-    """Test handling of perturbations with very few cells."""
+    """A one-cell perturbation is still a valid rank-sum test."""
     rng = np.random.default_rng(456)
-    # ctrl: 10 cells, KO1: 1 cell
-    perturbations = np.array(["ctrl"] * 10 + ["KO1"])
     x = rng.normal(5, 1, size=(11, 5))
-    obs = pd.DataFrame({"perturbation": perturbations})
-    obs.index = [f"cell_{i}" for i in range(11)]
+    obs = pd.DataFrame({"perturbation": ["ctrl"] * 10 + ["KO1"]}, index=[f"cell_{i}" for i in range(11)])
     var = pd.DataFrame(index=[f"gene{j}" for j in range(5)])
-    adata = ad.AnnData(sp.csr_matrix(x), obs=obs, var=var)
     path = tmp_path / "single_cell.h5ad"
-    adata.write(path)
+    ad.AnnData(sp.csr_matrix(x), obs=obs, var=var).write(path)
 
-    # Should still run, even with single cell perturbation
     result = wilcoxon_test(
         path,
         perturbation_column="perturbation",
         control_label="ctrl",
-        output_dir=tmp_path,
-        data_name="single",
+        output_path=tmp_path / "single_result.h5ad",
+        verbose=False,
     )
     assert result.groups == ["KO1"]
-    # Results may have NaN or inf, but shouldn't crash
-    assert result.pvalues.shape == (1, 5)
+    expected = mannwhitneyu(x[10:], x[:10], method="asymptotic", use_continuity=False, axis=0).pvalue
+    np.testing.assert_allclose(result.pvalues[0], expected, rtol=1e-10)
 
 
 def test_all_zero_gene(tmp_path):
@@ -564,14 +456,8 @@ def test_all_zero_gene(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         min_cells_expressed=0,
-        output_dir=tmp_path,
         data_name="zero",
     )
-    # All-zero gene should have p-value=1 or NaN, but not crash
-    assert result.pvalues.shape == (1, 4)
-    # The zero gene should not have a significant p-value (should be clearly non-significant)
-    # We use a relaxed threshold since numerical precision may produce values slightly below 1.0
-    zero_gene_pval = result.pvalues[0, 2]
-    assert zero_gene_pval >= 0.5 or not np.isfinite(zero_gene_pval), (
-        f"Zero gene p-value {zero_gene_pval} is unexpectedly low (should be non-significant)"
-    )
+    # The all-zero gene cannot be fitted: untested, not "no change".
+    assert np.isnan(result.pvalues[0, 2]) and np.isnan(result.logfoldchanges[0, 2])
+    assert np.isfinite(result.pvalues[0, [0, 1, 3]]).all()

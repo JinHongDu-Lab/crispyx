@@ -4,10 +4,16 @@ Installation
 Requirements
 ------------
 
-* **Python ≥ 3.10**
+* **Python 3.11–3.13**, with anndata 0.11 or later (0.13 included) and pandas
+  1.5 or later (3.0 included, whose string metadata is stored on disk in the
+  nullable-string encoding)
 * A working C compiler for Numba JIT (usually ships with your OS)
-* Approximately 4 GB of RAM for typical datasets; larger genome-wide screens
-  benefit from 16–64 GB
+* Memory: the streaming steps hold a chunk of cells or genes, sized from
+  ``memory_limit_gb`` where the function takes it, rather than the whole
+  matrix. Some terms still grow with the screen (per-perturbation results
+  or accumulators, the control cells of a cell-level NB-GLM with covariates,
+  about 50 GB for 535,000 controls); :ref:`memory-model` lists each
+  function's peak.
 
 Install from PyPI
 -----------------
@@ -37,7 +43,7 @@ crispyx offers optional dependency groups for different use cases:
    # Testing dependencies (pytest, statsmodels, pydeseq2)
    pip install -e ".[test]"
 
-   # Benchmarking dependencies (pertpy, pyyaml, psutil)
+   # Benchmarking dependencies (pertpy, pyyaml)
    pip install -e ".[benchmark]"
 
    # Documentation dependencies (sphinx, nbsphinx, etc.)

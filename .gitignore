@@ -70,6 +70,7 @@ instance/
 
 # Sphinx documentation
 docs/_build/
+docs/generated/
 
 # PyBuilder
 .pybuilder/
@@ -214,6 +215,7 @@ AGENTS.md
 .vscode/
 
 tutorial_outputs/
+docs/notebooks/tutorial_outputs
 
 # benchmarking/ IS tracked on this branch (unlike crispyx main) -- only
 # ignore its generated/external artifacts, not the folder itself.

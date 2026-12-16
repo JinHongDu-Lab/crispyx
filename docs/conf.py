@@ -2,24 +2,17 @@
 
 from __future__ import annotations
 
+import runpy
 import sys
 from pathlib import Path
-
-try:
-    import tomllib  # Python 3.11+
-except ModuleNotFoundError:
-    import tomli as tomllib  # Python 3.10 fallback
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SRC_PATH = PROJECT_ROOT / "src"
 if str(SRC_PATH) not in sys.path:
     sys.path.insert(0, str(SRC_PATH))
 
-with (PROJECT_ROOT / "pyproject.toml").open("rb") as fh:
-    project_meta = tomllib.load(fh)
-
 project = "crispyx"
-version = project_meta.get("project", {}).get("version", "0.0.0")
+version = runpy.run_path(str(SRC_PATH / "crispyx" / "_version.py"))["__version__"]
 release = version
 copyright = "2026, crispyx Team"
 author = "crispyx Team"
@@ -35,7 +28,12 @@ extensions = [
 ]
 
 autosummary_generate = True
+# A function's page documents it under its public name, cx.pp.pca included
+# (_templates/autosummary).
+templates_path = ["_templates"]
 autodoc_typehints = "description"
+# Shown by name: unfolded, ArrayLike is a screenful of NumPy internals.
+autodoc_type_aliases = {"ArrayLike": "numpy.typing.ArrayLike"}
 autodoc_member_order = "bysource"
 napoleon_google_docstring = False
 napoleon_numpy_docstring = True
@@ -50,11 +48,13 @@ intersphinx_mapping = {
     "pandas": ("https://pandas.pydata.org/docs/", None),
     "anndata": ("https://anndata.readthedocs.io/en/latest/", None),
     "scanpy": ("https://scanpy.readthedocs.io/en/stable/", None),
+    "infercnvpy": ("https://infercnvpy.readthedocs.io/en/latest/", None),
 }
 intersphinx_timeout = 10
 
 # -- nbsphinx settings -------------------------------------------------------
 nbsphinx_execute = "never"  # use pre-existing cell outputs
+nbsphinx_widgets_path = ""  # no output is a widget
 
 exclude_patterns = ["_build", "tutorial_outputs"]
 

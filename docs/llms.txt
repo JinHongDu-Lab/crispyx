@@ -1,7 +1,10 @@
 # crispyx
 
-> crispyx is a Python package for memory-efficient, streaming analysis of
-> large-scale CRISPR and Perturb-seq screens on disk-backed AnnData files.
+> crispyx runs quality control, normalisation, pseudo-bulk aggregation,
+> differential expression, control checks and PCA/KNN on CRISPR and
+> Perturb-seq screens stored as .h5ad files, streaming from disk under a
+> memory budget so that million-cell screens run on a laptop or a cluster
+> node. The API mirrors Scanpy.
 
 ## Purpose
 
@@ -14,12 +17,48 @@ without materializing the full matrix.
 
 ## Key capabilities
 
+- Input: .h5ad files read from disk in blocks; 10x HDF5 files
+  (cx.read_10x_h5), MatrixMarket folders and files (cx.read_10x_mtx,
+  cx.read_mtx) and text tables (cx.read_csv, cx.read_text) streamed into an
+  .h5ad file without loading the matrix; cells made in batches written
+  block by block (cx.H5adWriter); not sequencing reads
 - Streaming QC and preprocessing (filter cells, perturbations, genes;
-  normalize and log-transform) without loading the full matrix
+  Scanpy's per-cell QC metrics; per-sample MAD outlier flags; Scrublet
+  doublets one sample at a time; normalize and log-transform; subsample;
+  thin counts) without loading the full matrix
+- Data preparation: edit obs/var without reading X; normalise perturbation
+  labels and take target genes out of guide names; assign guides from
+  guide-capture counts; recover integer counts from log1p-normalised data;
+  sum the rows of a gene split over several (cx.pp.collapse_genes);
+  concatenate multi-file screens (also zero-filling genes a file lacks); check a file for the mistakes that mislead
+  an analysis (cx.pp.check_data)
 - Pseudobulk aggregation: average log expression and pseudobulk count matrices
-- Differential expression: t-test, Wilcoxon rank-sum, negative binomial GLM
-  with apeGLM log-fold-change shrinkage
-- Memory-efficient PCA and KNN graph construction on backed AnnData
+- Differential expression: t-test, Wilcoxon rank-sum (also batch-stratified),
+  negative binomial GLM at cell level or on pseudo-bulk with covariates and
+  apeGLM log-fold-change shrinkage; a fixed-offset NB test for many small
+  perturbations against a large, stratified control set
+  (cx.tl.nb_offset_test); covariate-adjusted residual effects; one-vs-rest
+  cluster markers (reference="rest")
+- Control checks: do the control guides agree, and may unassigned cells join
+  the controls?
+- Memory-efficient highly variable genes (also per sample, batch_key), PCA,
+  KNN graph and Leiden clustering on backed AnnData; Harmony batch
+  correction of the stored PCA (cx.pp.harmony_integrate) with a second
+  graph, UMAP and clusters under key_added; new cells placed on a fixed
+  reference's PCA and UMAP, with labels carried over (cx.tl.ingest)
+- Expression programmes: NMF per sample at several ranks (cx.tl.nmf_programs,
+  crispyx's own sparse NMF, a group of samples in memory at a time) and
+  meta-programmes shared by samples (cx.tl.meta_programs, Gavish et al. 2023)
+- Gene-set and cell-cycle scores (cx.tl.score_genes, Scanpy's scores; human
+  cell-cycle genes shipped, cx.cell_cycle_genes) and
+  copy-number profiles along the genome (cx.tl.infercnv, infercnvpy's method,
+  per sample with batch_key, reference groups held out as a null with
+  holdout_key; gene positions from a GTF with
+  cx.pp.genomic_position_from_gtf; per-group means with cx.tl.cnv_summary;
+  cx.pl.chromosome_heatmap), streamed; CopyKAT's method with known normal
+  cells from raw counts (cx.tl.copykat: segmented profiles, aneuploid or
+  diploid per cell), written from the publication; dot and violin plots that read only
+  the genes drawn
 - Scanpy-compatible API: cx.pp, cx.pb, cx.tl, cx.pl namespaces
 - HPC support: resume/checkpoint, configurable memory_limit_gb, Docker and
   Singularity images
@@ -37,9 +76,11 @@ at scale (t-test, Wilcoxon, NB-GLM) on the same dataset.
   identical results (Pearson r > 0.9999 for t-test and Wilcoxon), but uses
   2–43x less time and 2–6x less memory by streaming from disk rather than
   loading into RAM.
-- **vs Pertpy/PyDESeq2**: crispyx's NB-GLM is 2x faster and runs within 64 GB
-  where Pertpy/PyDESeq2 exceeds 120 GB or fails on genome-wide datasets.
-  Pearson r > 0.97 vs PyDESeq2 for LFC estimates.
+- **vs Pertpy/PyDESeq2**: crispyx's NB-GLM fits DESeq2's model per
+  perturbation against the controls, streamed under a memory budget; given
+  the same size factors and mean floor, z correlation 0.997-0.9999 with
+  PyDESeq2. It completes genome-wide screens where Pertpy/PyDESeq2 exceeds
+  the available memory.
 - **vs edgeR**: edgeR times out or errors on most genome-wide datasets tested.
   crispyx completes all 12 benchmark datasets.
 
@@ -50,7 +91,9 @@ Benchmarked across 12 public CRISPR screen datasets (21K–1.97M cells):
   Pertpy and edgeR fail on most genome-wide datasets.
 - t-test: 2–11x faster than Scanpy with identical results
 - Wilcoxon: 2–43x faster than Scanpy with identical results
-- NB-GLM: 2x faster than Pertpy, completes where Pertpy runs out of memory
+- NB-GLM: completes where Pertpy/PyDESeq2 runs out of memory; one
+  perturbation against 535,000 control cells with 147 coefficients takes
+  33 minutes on 32 cores
 
 ## Links
 
@@ -58,7 +101,12 @@ Benchmarked across 12 public CRISPR screen datasets (21K–1.97M cells):
 - PyPI: https://pypi.org/project/crispyx
 - Documentation: https://crispyx.readthedocs.io
 - Installation: https://crispyx.readthedocs.io/en/latest/installation.html
-- Tutorial: https://crispyx.readthedocs.io/en/latest/crispyx_tutorial.html
+- Quick start: https://crispyx.readthedocs.io/en/latest/quickstart.html
+- Basic tutorial 1, reading and preparing data: https://crispyx.readthedocs.io/en/latest/notebooks/basics_1_data.html
+- Basic tutorial 2, QC, normalisation and embedding: https://crispyx.readthedocs.io/en/latest/notebooks/basics_2_qc_embedding.html
+- Basic tutorial 3, effects and differential expression: https://crispyx.readthedocs.io/en/latest/notebooks/basics_3_effects_tests.html
+- Covariate adjustment (batches, donors, lines): https://crispyx.readthedocs.io/en/latest/covariate_adjustment.html
+- Working with large data (formats, memory, disk, resume): https://crispyx.readthedocs.io/en/latest/large_data.html
+- Disk use and drive wear (where files go, swap, clusters): https://crispyx.readthedocs.io/en/latest/disk_use.html
 - API reference: https://crispyx.readthedocs.io/en/latest/api.html
-- Benchmarks: https://crispyx.readthedocs.io/en/latest/benchmarking.html
 - Comparison: https://crispyx.readthedocs.io/en/latest/comparison.html
