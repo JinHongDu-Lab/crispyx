@@ -966,13 +966,9 @@ def nb_offset_test(
             stratum_codes, stratum_names = np.zeros(labels.size, dtype=np.int64), np.array(["all"])
         else:
             _require_values(backed.obs, strata, used, name)
-            values = label_strings(backed.obs[strata])
-            if cell_mask is None:
-                stratum_codes, stratum_names = pd.factorize(values)
-            else:  # the strata of the kept cells; the others' code is never read
-                stratum_codes = np.zeros(labels.size, dtype=np.int64)
-                stratum_codes[cell_mask], stratum_names = pd.factorize(values[cell_mask])
-            stratum_codes = stratum_codes.astype(np.int64)
+            # The strata of the cells used, so none is empty; the others' code is never read.
+            stratum_codes = np.zeros(labels.size, dtype=np.int64)
+            stratum_codes[used], stratum_names = pd.factorize(label_strings(backed.obs[strata])[used])
         cluster_codes = None
         if cluster is not None:
             values = backed.obs[cluster]
