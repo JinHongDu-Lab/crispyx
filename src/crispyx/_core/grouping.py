@@ -79,6 +79,7 @@ def canonical_call_args(
 
 # Cells with a missing label carry this, which no real group can be named, so
 # they fall into no comparison (``str(NaN)`` would make a group named "nan").
+# In memory only: an HDF5 string cannot hold its NUL.
 UNLABELLED = "\0unlabelled"
 
 # The reference that compares each group with every other labelled cell
@@ -108,8 +109,17 @@ def cell_labels(obs: pd.DataFrame, labels: str | pd.Series) -> tuple[pd.Series, 
 
 
 def label_strings(labels: pd.Series) -> np.ndarray:
-    """Per-cell labels as strings, missing ones as :data:`UNLABELLED`."""
+    """Per-cell labels as strings, missing ones as :data:`UNLABELLED`, the
+    same on pandas 2 and 3 (``astype(str)`` writes a missing label as "nan" on
+    2 and keeps it on 3)."""
     return labels.astype(object).where(labels.notna(), UNLABELLED).astype(str).to_numpy()
+
+
+def as_text(values: pd.Series) -> pd.Series:
+    """``values`` as text with missing ones left missing, the same on pandas
+    2 and 3: for values written to a file or shown, where
+    :data:`UNLABELLED` cannot go."""
+    return values.astype(str).where(values.notna())
 
 
 def contiguous_ranges(labels: np.ndarray) -> dict[str, slice]:

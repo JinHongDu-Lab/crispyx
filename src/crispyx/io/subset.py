@@ -611,7 +611,7 @@ def _obs_differs(a: pd.Series, b: pd.Series) -> np.ndarray:
     if pd.api.types.is_numeric_dtype(a) and pd.api.types.is_numeric_dtype(b):
         same = a.to_numpy(dtype=np.float64, na_value=np.nan) == b.to_numpy(dtype=np.float64, na_value=np.nan)
     else:
-        same = a.astype(str).to_numpy() == b.astype(str).to_numpy()
+        same = label_strings(a) == label_strings(b)
     return ~(same | both_missing)
 
 
@@ -1125,7 +1125,7 @@ def needs_sorting_for_nbglm(
             logger.warning(f"Perturbation column '{perturbation_column}' not found")
             return False
         
-        labels = backed.obs[perturbation_column].astype(str).to_numpy()
+        labels = label_strings(backed.obs[perturbation_column])
         unique_labels = np.unique(labels)
         n_perts = len(unique_labels)
         if len(contiguous_ranges(labels)) == n_perts:  # already sorted: one exact pass
@@ -1322,7 +1322,7 @@ def sort_by_perturbation(
                 f"Available: {list(backed.obs.columns)}"
             )
         
-        labels = backed.obs[perturbation_column].astype(str).to_numpy()
+        labels = label_strings(backed.obs[perturbation_column])
         
         # Detect control label if not specified
         if control_label is None:

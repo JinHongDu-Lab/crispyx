@@ -12,6 +12,7 @@ import pandas as pd
 
 from .._core import messages as _messages
 from .._core.checkpoint import reuse_mismatch, run_fingerprint, stamp, write_stamp
+from .._core.grouping import as_text, label_strings
 from ..io.backed import (
     ENSEMBL_PREFIXES,
     AnnData,
@@ -139,15 +140,11 @@ def standardize_dataset(
         logger.info(f"  - Renamed '{perturbation_column}' → 'perturbation'")
     
     # Standardize control label
-    labels = obs_df["perturbation"].astype(str).to_numpy()
+    labels = label_strings(obs_df["perturbation"])
     detected_control = resolve_control_label(labels, control_label, verbose=False)
     
     if detected_control != "control":
-        obs_df["perturbation"] = (
-            obs_df["perturbation"]
-            .astype(str)
-            .replace({detected_control: "control"})
-        )
+        obs_df["perturbation"] = as_text(obs_df["perturbation"]).replace({detected_control: "control"})
         metadata["label_mappings"][detected_control] = "control"
         logger.info(f"  - Standardized control: '{detected_control}' → 'control'")
     else:
@@ -244,7 +241,7 @@ def standardise_gene_names(
                 f"Column '{column}' not found in var. "
                 f"Available: {list(df.columns)}"
             )
-        names = df[column].astype(str).copy()
+        names = as_text(df[column])  # a gene without a name keeps none
 
     # Step 1: strip Ensembl version suffix
     if strip_version:
@@ -392,7 +389,7 @@ def normalise_perturbation_labels(
             f"Column '{column}' not found in obs. "
             f"Available: {list(df.columns)}"
         )
-    labels = df[column].astype(str)
+    labels = as_text(df[column])  # a cell without a label keeps none
 
     # Step 1: strip prefixes (vectorised)
     if strip_prefixes:

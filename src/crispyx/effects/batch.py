@@ -33,7 +33,7 @@ from .._core.checkpoint import (
     run_fingerprint,
     stamp,
 )
-from .._core.grouping import resolve_group_reference_aliases
+from .._core.grouping import UNLABELLED, label_strings, resolve_group_reference_aliases
 from ..io.backed import (
     AnnData,
     ensure_gene_symbol_column,
@@ -624,8 +624,8 @@ def batch_process(
                 f"Available columns: {list(backed.obs.columns)}"
             )
         gene_symbols = ensure_gene_symbol_column(backed, gene_name_column).astype(str)
-        labels = backed.obs[perturbation_column].astype(str).to_numpy()
-        observed = _unique_strings(labels)
+        labels = label_strings(backed.obs[perturbation_column])
+        observed = _unique_strings(labels[labels != UNLABELLED])  # a cell without a label is in no group
 
         if mode == "comparison":
             control_label = resolve_control_label(labels, control_label)
@@ -653,12 +653,6 @@ def batch_process(
         batch_ids = [str(x) for x in batch_uniques]
         if not batch_ids:
             raise ValueError(f"Batch column '{batch_column}' contains no usable batches.")
-        n_missing_batch = int(np.sum(batch_codes < 0))
-        if n_missing_batch:
-            _messages.warn(
-                "tl.batch_process",
-                f"{n_missing_batch} cells have a missing '{batch_column}' value and are excluded.",
-            )
 
         reference_code = -2
         # Map cells to group codes through the distinct labels rather than
@@ -673,6 +667,14 @@ def batch_process(
             unique_group_codes[label_uniques == control_label] = reference_code
         # A label pandas could not code (-1) indexes the appended sentinel.
         group_codes = np.append(unique_group_codes, -1)[label_codes]
+        # Counted among the cells a group or the reference uses: a cell outside
+        # them is left out whatever its batch.
+        n_missing_batch = int(np.sum((batch_codes < 0) & (group_codes != -1)))
+        if n_missing_batch:
+            _messages.warn(
+                "tl.batch_process",
+                f"{n_missing_batch} cells have a missing '{batch_column}' value and are excluded.",
+            )
 
         n_groups = len(groups)
         n_genes = backed.n_vars
@@ -1177,8 +1179,8 @@ def _estimate_shape_for_batch_process(
     backed = read_backed(path)
     try:
         n_obs, n_genes = backed.n_obs, backed.n_vars
-        labels = backed.obs[perturbation_column].astype(str).to_numpy()
-        observed = _unique_strings(labels)
+        labels = label_strings(backed.obs[perturbation_column])
+        observed = _unique_strings(labels[labels != UNLABELLED])  # a cell without a label is in no group
         if mode == "comparison":
             control_label = resolve_control_label(labels, control_label)
         if perturbations is None:

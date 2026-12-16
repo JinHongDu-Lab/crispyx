@@ -5,7 +5,6 @@ from __future__ import annotations
 import gc
 import inspect
 import logging
-from collections import Counter
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +31,7 @@ from .._core.budget import (
     warn_if_disk_space_low,
 )
 from .._core.checkpoint import _create_progress_context
+from .._core.grouping import UNLABELLED, label_strings
 from ..io.backed import (
     AnnData,
     accepts_in_memory,
@@ -75,6 +75,17 @@ def _kept_order(labels: np.ndarray, cell_mask: np.ndarray, control_label: str, s
     """The kept cells' order in the output: perturbation order (controls
     first) when ``sort``, else None for the source's order."""
     return perturbation_sort_order(labels[cell_mask], control_label) if sort else None
+
+
+def _perturbation_mask(
+    labels: np.ndarray, cells: np.ndarray, control_label: str, min_cells: int,
+) -> tuple[np.ndarray, pd.Series]:
+    """The cells of ``cells`` that are controls or whose perturbation has at
+    least ``min_cells`` of them, and each label's number of them. A cell
+    without a label (:data:`UNLABELLED`) belongs to no perturbation."""
+    counts = pd.Series(labels[cells & (labels != UNLABELLED)]).value_counts()
+    enough = counts.index[counts.to_numpy() >= min_cells]
+    return cells & ((labels == control_label) | pd.Index(labels).isin(enough)), counts
 
 
 def _stamp_sorted(output_path: Path, *, perturbation_column: str, control_label: str, source_path: Path) -> None:
@@ -841,7 +852,8 @@ def filter_perturbations_by_cell_count(
     control_label
         Label identifying control cells. If None, auto-detected.
     min_cells
-        Minimum number of cells required per perturbation.
+        Minimum number of cells required per perturbation. A cell without a
+        perturbation label belongs to none, so it is not kept.
     base_mask
         Optional mask for cells to consider (e.g., from prior filtering).
     return_counts
@@ -862,7 +874,7 @@ def filter_perturbations_by_cell_count(
             raise KeyError(
                 f"Perturbation column '{perturbation_column}' was not found in adata.obs. Available columns: {list(backed.obs.columns)}"
             )
-        labels = backed.obs[perturbation_column].astype(str).to_numpy()
+        labels = label_strings(backed.obs[perturbation_column])
         control_label = resolve_control_label(labels, control_label)
     finally:
         backed.file.close()
@@ -870,17 +882,7 @@ def filter_perturbations_by_cell_count(
     if base_mask is None:
         base_mask = np.ones_like(labels, dtype=bool)
 
-    # Vectorized implementation: count cells per perturbation among base_mask cells
-    label_series = pd.Series(labels)
-    counts = label_series[base_mask].value_counts()
-    
-    # Map counts back to each cell (vectorized lookup)
-    count_per_cell = label_series.map(counts).fillna(0).to_numpy()
-    
-    # Keep cell if: (is control) OR (has enough cells AND passes base_mask)
-    is_control = labels == control_label
-    has_enough_cells = count_per_cell >= min_cells
-    mask = (is_control | has_enough_cells) & base_mask
+    mask, counts = _perturbation_mask(labels, base_mask, control_label, min_cells)
 
     total_perturbations = int(counts.size)
     if total_perturbations > 0:
@@ -1379,21 +1381,9 @@ def _qc_in_memory(
     cell_mask_genes = gene_counts_per_cell >= min_genes
     
     # Step 2: Perturbation filter - compute on original data with gene mask
-    labels_full = adata.obs[perturbation_column].astype(str).to_numpy()
-    # Only count cells that pass gene filter
-    labels_passing = labels_full.copy()
-    labels_passing[~cell_mask_genes] = '__FILTERED__'
-    pert_counts = Counter(labels_passing)
-    del pert_counts['__FILTERED__']  # Remove placeholder
-    
-    # Build perturbation mask on original cells
-    cell_mask_pert = np.array([
-        cell_mask_genes[i] and (
-            labels_full[i] == control_label or 
-            pert_counts.get(labels_full[i], 0) >= min_cells_per_perturbation
-        )
-        for i in range(len(labels_full))
-    ])
+    labels_full = label_strings(adata.obs[perturbation_column])
+    # Counted among the cells that pass the gene filter
+    cell_mask_pert, _ = _perturbation_mask(labels_full, cell_mask_genes, control_label, min_cells_per_perturbation)
     
     # Combined cell mask
     combined_cell_mask = cell_mask_pert  # Already includes gene filter
@@ -1446,7 +1436,7 @@ def _qc_in_memory(
     gene_cell_counts_full[gene_mask] = gene_cell_counts[gene_mask]
     
     # Build perturbation_keep dict from filtered data
-    filtered_labels = adata_filtered.obs[perturbation_column].astype(str)
+    filtered_labels = pd.Series(label_strings(adata_filtered.obs[perturbation_column]))
     pert_counts_final = filtered_labels.value_counts()
     perturbation_keep = {
         label: (label == control_label) or (pert_counts_final.get(label, 0) >= min_cells_per_perturbation)
@@ -1522,7 +1512,7 @@ def _qc_column_oriented(
     try:
         n_obs, n_vars = backed.n_obs, backed.n_vars
         gene_names = ensure_gene_symbol_column(backed, gene_name_column)
-        labels = backed.obs[perturbation_column].astype(str).to_numpy()
+        labels = label_strings(backed.obs[perturbation_column])
     finally:
         backed.file.close()
     
@@ -1559,12 +1549,7 @@ def _qc_column_oriented(
     cell_mask = genes_per_cell >= min_genes
     
     # Perturbation filtering (metadata only)
-    label_series = pd.Series(labels)
-    counts = label_series[cell_mask].value_counts()
-    count_per_cell = label_series.map(counts).fillna(0).to_numpy()
-    is_control = labels == control_label
-    has_enough = count_per_cell >= min_cells_per_perturbation
-    combined_cell_mask = (is_control | has_enough) & cell_mask
+    combined_cell_mask, _ = _perturbation_mask(labels, cell_mask, control_label, min_cells_per_perturbation)
     
     # Recompute cells_per_gene for filtered cells if needed
     # (only if perturbation filtering removed cells)
@@ -1606,7 +1591,7 @@ def _qc_column_oriented(
                       source_path=Path(path))
     
     filtered = AnnData(output_path)
-    filtered_labels = filtered.obs[perturbation_column].astype(str)
+    filtered_labels = pd.Series(label_strings(filtered.obs[perturbation_column]))
     filtered_counts = filtered_labels.value_counts()
     perturbation_keep = {
         label: (label == control_label) or (filtered_counts[label] >= min_cells_per_perturbation)
@@ -1683,7 +1668,7 @@ def _qc_row_oriented(
     backed = read_backed(path)
     try:
         gene_names = ensure_gene_symbol_column(backed, gene_name_column)
-        labels = backed.obs[perturbation_column].astype(str).to_numpy()
+        labels = label_strings(backed.obs[perturbation_column])
     finally:
         backed.file.close()
 
@@ -1801,7 +1786,7 @@ def _qc_row_oriented(
                       source_path=Path(path))
 
     filtered = AnnData(output_path)
-    filtered_labels = filtered.obs[perturbation_column].astype(str)
+    filtered_labels = pd.Series(label_strings(filtered.obs[perturbation_column]))
     filtered_counts = filtered_labels.value_counts()
     perturbation_keep = {
         label: (label == control_label) or (filtered_counts[label] >= min_cells_per_perturbation)
@@ -1864,7 +1849,7 @@ def _qc_masks_only_column_oriented(
     backed = read_backed(path)
     try:
         n_obs, n_vars = backed.n_obs, backed.n_vars
-        labels = backed.obs[perturbation_column].astype(str).to_numpy()
+        labels = label_strings(backed.obs[perturbation_column])
     finally:
         backed.file.close()
 
@@ -1893,12 +1878,7 @@ def _qc_masks_only_column_oriented(
     cell_mask = genes_per_cell >= min_genes
 
     # Perturbation filtering (metadata only)
-    label_series = pd.Series(labels)
-    counts = label_series[cell_mask].value_counts()
-    count_per_cell = label_series.map(counts).fillna(0).to_numpy()
-    is_control = labels == control_label
-    has_enough = count_per_cell >= min_cells_per_perturbation
-    combined_cell_mask = (is_control | has_enough) & cell_mask
+    combined_cell_mask, _ = _perturbation_mask(labels, cell_mask, control_label, min_cells_per_perturbation)
 
     # Recompute cells_per_gene for filtered cells if perturbation filtering
     # removed any cells (column-oriented pass, fast for CSC).
@@ -2009,7 +1989,7 @@ def _qc_masks_only(
     # Read metadata
     backed = read_backed(path)
     try:
-        labels = backed.obs[perturbation_column].astype(str).to_numpy()
+        labels = label_strings(backed.obs[perturbation_column])
     finally:
         backed.file.close()
 
@@ -2135,7 +2115,8 @@ def quality_control_summary(
     min_genes
         Minimum number of expressed genes per cell.
     min_cells_per_perturbation
-        Minimum number of cells required per perturbation.
+        Minimum number of cells required per perturbation. A cell without a
+        perturbation label belongs to none, so it is not kept.
     min_cells_per_gene
         Minimum number of cells expressing each gene.
     perturbation_column
@@ -2208,7 +2189,7 @@ def quality_control_summary(
                 f"Perturbation column '{perturbation_column}' was not found in adata.obs. "
                 f"Available columns: {list(backed.obs.columns)}"
             )
-        labels = backed.obs[perturbation_column].astype(str).to_numpy()
+        labels = label_strings(backed.obs[perturbation_column])
         control_label_resolved = resolve_control_label(labels, control_label)
     finally:
         backed.file.close()
@@ -2940,7 +2921,7 @@ def check_perturbation_data(
             errors.append(f"no cell carries the control label {control!r}")
         targets = unique[unique != control] if control is not None else unique
         var_names = pd.Index(var.index.astype(str))
-        symbols = pd.Index(var[gene_name_column].astype(str)) if gene_name_column else var_names
+        symbols = pd.Index(var[gene_name_column].dropna().astype(str)) if gene_name_column else var_names
         measured = pd.Index(symbols).union(var_names)
 
         upper = targets.str.upper()

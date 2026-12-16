@@ -624,7 +624,7 @@ def nb_glm_test(
             )
         if size_factors is not None:
             size_factors = _validate_size_factors(size_factors, backed.n_obs)
-            input_labels = backed.obs[perturbation_column].astype(str).to_numpy()
+            input_labels = label_strings(backed.obs[perturbation_column])  # as sort_by_perturbation orders them
     finally:
         backed.file.close()
     _validate_counts_chunk(sample, context="nb_glm_test")

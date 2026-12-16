@@ -919,7 +919,7 @@ def nb_offset_test(
         if size_factors is not None:
             size_factors = _validate_size_factors(size_factors, backed.n_obs, cell_mask)
         if size_factors is not None or cell_mask is not None:
-            input_labels = backed.obs[perturbation_column].astype(str).to_numpy()
+            input_labels = label_strings(backed.obs[perturbation_column])  # as sort_by_perturbation orders them
         if dispersion is not None and dispersion.ndim and dispersion.shape != (backed.n_vars,):
             raise ValueError(
                 f"{name}: dispersion has shape {dispersion.shape}; expected one value or ({backed.n_vars},)"

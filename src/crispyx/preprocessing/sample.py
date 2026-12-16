@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from .._core import messages as _messages
-from .._core.grouping import _group_seed, groupby_columns
+from .._core.grouping import _group_seed, groupby_columns, label_strings
 from ..io.backed import (
     AnnData,
     accepts_in_memory,
@@ -68,13 +68,16 @@ def subsample(
     groupby
         One obs column, a sequence of obs columns, or ``None`` (default).
         Defines the strata that are sampled independently of each other.
-        ``None`` means a single global stratum (the whole dataset).
+        ``None`` means a single global stratum (the whole dataset). A cell
+        missing a value in any of these columns is in no stratum and is not
+        drawn, as ``DataFrame.groupby`` leaves it out.
     unit
         ``"cell"`` (default) draws individual cells. Any other value must
         name an obs column (e.g. ``"batch"``): each unique value of that
         column *within a stratum* becomes one indivisible sampling item — a
         chosen unit keeps ALL of its cells in that stratum, an unchosen unit
-        keeps NONE. ``n``/``frac`` then count units, not cells.
+        keeps NONE. ``n``/``frac`` then count units, not cells. A cell
+        without a unit is not drawn.
     drop_insufficient
         When a stratum's item pool is smaller than the requested count: if
         True (default), the stratum is excluded entirely from the output; if
@@ -127,27 +130,32 @@ def subsample(
             )
         n_obs = backed.n_obs
         n_vars = backed.n_vars
+        used = backed.obs[columns + ([] if unit == "cell" else [unit])].notna().all(axis=1).to_numpy()
+        stratum_codes = np.full(n_obs, -1, dtype=np.int64)  # -1: a missing value, in no stratum
         if columns:
-            multi = pd.MultiIndex.from_frame(backed.obs[columns].astype(str))
-            stratum_codes, stratum_keys_raw = pd.factorize(multi, sort=False)
+            multi = pd.MultiIndex.from_frame(backed.obs.loc[used, columns].astype(str))
+            stratum_codes[used], stratum_keys_raw = pd.factorize(multi, sort=False)
             stratum_keys = [
                 tuple(str(v) for v in key) if isinstance(key, tuple) else (str(key),)
                 for key in stratum_keys_raw.tolist()
             ]
         else:
-            stratum_codes = np.zeros(n_obs, dtype=np.int64)
+            stratum_codes[used] = 0
             stratum_keys = [()]
-        unit_values = (
-            backed.obs[unit].astype(str).to_numpy() if unit != "cell" else None
-        )
+        unit_values = label_strings(backed.obs[unit]) if unit != "cell" else None
     finally:
         backed.file.close()
+    if not used.all():
+        what = " or ".join(map(repr, dict.fromkeys(columns + ([] if unit == "cell" else [unit]))))
+        _messages.warn("pp.subsample", f"{int((~used).sum()):,} cells have no value in {what} and are not drawn")
 
     cell_mask = np.zeros(n_obs, dtype=bool)
     outcomes: list[_StratumOutcome] = []
 
     rows_by_stratum = pd.Series(np.arange(n_obs)).groupby(stratum_codes).indices
     for stratum_code, rows in rows_by_stratum.items():
+        if stratum_code < 0:
+            continue
         key = stratum_keys[stratum_code]
         rows = np.asarray(rows)
 

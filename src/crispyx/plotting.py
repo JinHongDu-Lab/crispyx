@@ -17,6 +17,7 @@ import pandas as pd
 import scipy.sparse as sp
 from anndata.io import read_elem
 
+from ._core.grouping import UNLABELLED, label_strings
 from .de.statistics import _rank_order
 from .io.backed import AnnData, read_backed, resolve_data_path
 from .io.h5 import load_obs, load_var
@@ -945,7 +946,7 @@ def plot_ma(
             raise KeyError(
                 f"Perturbation column '{perturbation_column}' not found in adata.obs"
             )
-        labels = backed.obs[perturbation_column].astype(str).to_numpy()
+        labels = label_strings(backed.obs[perturbation_column])
         if reference is None:
             params = _infer_rgg_params(_resolve_path(de_result), key)
             reference = str(params.get("reference", "reference"))
@@ -1070,14 +1071,14 @@ def plot_qc_perturbation_counts(
             raise KeyError(
                 f"Perturbation column '{perturbation_column}' not found in adata.obs"
             )
-        labels = backed.obs[perturbation_column].astype(str).to_numpy()
+        labels = label_strings(backed.obs[perturbation_column])
     finally:
         backed.file.close()
 
     if cell_mask is not None:
         labels = labels[cell_mask]
 
-    counts = pd.Series(labels).value_counts()
+    counts = pd.Series(labels[labels != UNLABELLED]).value_counts()  # a cell without a label: no perturbation
     if top_n is not None:
         counts = counts.head(top_n)
 

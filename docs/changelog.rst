@@ -58,6 +58,11 @@ Version 0.3.0
 * The cells that ``nb_glm_test``, ``nb_offset_test``, ``shrink_lfc(method="full")``, ``pb.aggregate``, ``pp.control_guide_correlation``, ``pp.scrublet``, ``tl.cnv_summary`` and ``pl.chromosome_heatmap`` read from a CSC file are gathered from blocks of its genes, holding those cells and a block, instead of the whole matrix for each group or chunk of cells.
 * ``nb_offset_test`` raises when a control or a tested perturbation's cell has no ``strata`` or covariate value, as ``residual_effects`` does, instead of making the missing value a level named "nan" (pandas 2) or failing with an unrelated error (pandas 3); ``residual_effects`` reports a control's missing covariate on pandas 3 too.
 * ``wilcoxon_test(batch_column=...)`` warns about the controls and tested cells without a batch, not about cells without a label, which it leaves out anyway.
+* A cell without a perturbation label belongs to no perturbation, on pandas 2 as on pandas 3: ``qc_summary`` and ``pp.filter_perturbations`` drop it, ``tl.batch_process`` makes no group of it and ``pl.qc_perturbation_counts`` no bar. Before, pandas 2 made such cells a group named "nan", and on pandas 3 inferring the control label and ``sort_by_perturbation`` (which ``nb_glm_test`` and ``nb_offset_test`` call on a large, scattered file) raised a ``TypeError``.
+* ``tl.batch_process`` warns about missing batches among the cells its groups and reference use, as ``wilcoxon_test`` does.
+* ``pp.subsample`` draws no cell without a value in ``groupby`` or ``unit``, as ``DataFrame.groupby`` leaves such a cell out, and warns how many there are; before, those cells made a stratum of their own, and on pandas 3 a missing ``unit`` raised a ``TypeError``.
+* A gene without a symbol in ``gene_name_column`` is named by its ``var_name`` in results; pandas 2 named it "nan", and on pandas 3 the result could not be written.
+* ``normalise_perturbation_labels`` leaves a missing label missing, as pandas 3 did; pandas 2 wrote it as the label "nan".
 
 Version 0.2.18
 --------------

@@ -22,6 +22,7 @@ from .._core.budget import (
     _EvictEvery,
     warn_if_disk_space_low,
 )
+from .._core.grouping import UNLABELLED
 from .files import scratch
 from .h5 import (
     _MISSING,
@@ -714,8 +715,9 @@ def ensure_gene_symbol_column(
     Returns
     -------
     pandas.Index
-        One symbol per gene, as strings. Raises :class:`ValueError` when most
-        start like Ensembl IDs, or there are none.
+        One symbol per gene, as strings; a gene without one keeps its
+        ``var_name``. Raises :class:`ValueError` when most start like Ensembl
+        IDs, or there are none.
     """
 
     if gene_name_column is None:
@@ -737,7 +739,8 @@ def ensure_gene_symbol_column(
                 )
         else:
             raw_names = adata.var[gene_name_column]
-    names = pd.Index(raw_names).astype(str)
+    names = pd.Index(raw_names, dtype=object)  # not categorical: a var_name is no category
+    names = names.where(names.notna(), adata.var_names).astype(str)
     _validate_gene_symbols(names)
     return names
 
@@ -771,13 +774,14 @@ def resolve_control_label(
     the choice is not crispyx's to make -- in Huang et al.'s screens
     ``CTRL`` is the chymotrypsin-like gene, knocked down like any other,
     beside the ``Non-Targeting`` controls -- so it raises and asks for
-    ``control_label``.
+    ``control_label``. Missing labels are not considered.
     """
 
     if control_label is not None:
         return str(control_label)
 
-    index = pd.Index(pd.unique(pd.Index(labels).astype(str)))
+    labels = pd.Index(labels)
+    index = pd.Index(pd.unique(labels[labels.notna()].astype(str))).drop(UNLABELLED, errors="ignore")
     if index.empty:
         raise ValueError(
             "Cannot infer control label because no perturbation labels were provided."

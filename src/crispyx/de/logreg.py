@@ -118,7 +118,8 @@ def logreg_test(
         stored, counts = np.zeros((len(classes), n_vars), dtype=np.int64), np.zeros(len(classes), dtype=np.int64)
         for slc, block in _row_chunks(matrix, chunk_size, "group sums", verbose):
             _group_moments_csr(block.indptr, block.indices, block.data, codes[slc], sums, squares, stored, counts)
-        gene_symbols = (var[gene_name_column] if gene_name_column else var.index).astype(str)
+        gene_symbols = pd.Index(var[gene_name_column] if gene_name_column else var.index, dtype=object)
+        gene_symbols = gene_symbols.where(gene_symbols.notna(), var.index).astype(str)  # none: its var_name
         var_index = pd.Index(var.index.astype(str))
     n = counts[:, None].astype(np.float64)
     mean, pts = sums / n, stored / n

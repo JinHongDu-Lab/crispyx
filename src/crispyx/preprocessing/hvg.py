@@ -22,7 +22,7 @@ import scipy.sparse as sp
 
 from .._core import messages as _messages
 from .._core.checkpoint import _create_progress_context
-from .._core.grouping import group_indicator
+from .._core.grouping import group_indicator, label_strings
 from ..io.backed import (
     AnnData,
     ensure_gene_symbol_column,
@@ -485,7 +485,7 @@ def _resolve_cell_mask(
                 f"Perturbation column {perturbation_column!r} was not found in adata.obs. "
                 f"Available columns: {list(obs.columns)}"
             )
-        labels = obs[perturbation_column].astype(str).to_numpy()
+        labels = label_strings(obs[perturbation_column])
         resolved_control_label = resolve_control_label(labels, control_label, verbose=verbose)
         mask = labels == resolved_control_label
         if not mask.any():

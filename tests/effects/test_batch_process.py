@@ -322,9 +322,10 @@ def test_missing_batch_labels_are_excluded_and_callback_errors_have_context(tmp_
     path, *_ = _write_data(tmp_path)
     adata = ad.read_h5ad(path)
     adata.obs["batch"] = adata.obs["batch"].astype(object)
-    adata.obs.iloc[0, adata.obs.columns.get_loc("batch")] = None
+    # A cell of A, which the call uses (a cell outside the groups is not reported).
+    adata.obs.iloc[5, adata.obs.columns.get_loc("batch")] = None
     adata.write(path)
-    with pytest.warns(UserWarning, match="missing 'batch'"):
+    with pytest.warns(UserWarning, match="1 cells have a missing 'batch'"):
         result = cx.batch_process(
             path,
             _moment_reducer(),

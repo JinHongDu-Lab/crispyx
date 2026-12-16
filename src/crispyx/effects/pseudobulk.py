@@ -31,6 +31,7 @@ from .._core.checkpoint import (
 )
 from .._core.grouping import (
     _group_seed,
+    as_text,
     canonical_call_args,
     cell_labels,
     group_indicator,
@@ -552,7 +553,7 @@ def compute_normalized_effects(
         if use_batch:
             batch_series, batch_name = cell_labels(backed.obs, batch_column)
             label_series = label_series.where(batch_series.notna())  # no batch: not used
-            batch_labels = batch_series.astype(str).to_numpy()
+            batch_labels = as_text(batch_series).to_numpy()  # no batch: NaN, which factorize leaves out
         else:
             batch_labels = np.zeros(backed.n_obs, dtype=np.int8)  # one batch
         labels = label_strings(label_series)
@@ -1553,7 +1554,7 @@ def _estimate_shape_for_normalized_effects(
                 "tempdir": estimate_bytes(max(len(candidates), 1), n_genes, 2 if with_se else 1),
                 "output": estimate_bytes(len(candidates), n_genes, n_outputs, overhead=1.10),
             }
-        batch_labels = batch_series.astype(str).to_numpy()
+        batch_labels = as_text(batch_series).to_numpy()
         pert_code = pd.Index(candidates).get_indexer(pd.Index(labels))
         batch_code, batch_uniques = pd.factorize(batch_labels, sort=False)
         n_batches = len(batch_uniques)

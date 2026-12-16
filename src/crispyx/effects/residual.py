@@ -243,7 +243,7 @@ def residual_effects(
         n_obs, n_vars = backed.n_obs, backed.n_vars
         labels, label_name = cell_labels(backed.obs, perturbation_column)
         labelled = labels.notna().to_numpy()
-        values = labels.astype(str).to_numpy()
+        values = label_strings(labels)
         control_label = resolve_control_label(values[labelled], control_label, verbose=verbose)
         groups, targets = _group_codes(
             values, labelled, control_label, perturbations, min_cells, verbose,
@@ -660,8 +660,9 @@ class _Design:
                 continuous_values.append(values)
                 columns.append(name)
                 continue
-            levels = pd.Index(pd.unique(series[used].astype(str))).sort_values()
-            codes = levels.get_indexer(series.astype(str))
+            text = label_strings(series)
+            levels = pd.Index(pd.unique(text[used])).sort_values()
+            codes = levels.get_indexer(text)
             offset = len(columns) - 1  # level 0 is the reference and gets no column
             category_codes.append(np.where(codes > 0, codes + offset, -1))
             columns.extend(f"{name}[{level}]" for level in levels[1:])
@@ -738,7 +739,7 @@ def _estimate_shape_for_residual_effects(
         n_obs, n_vars = backed.n_obs, backed.n_vars
         labels, _ = cell_labels(backed.obs, perturbation_column)
         labelled = labels.notna().to_numpy()
-        values = labels.astype(str).to_numpy()
+        values = label_strings(labels)
         control_label = resolve_control_label(values[labelled], control_label, verbose=False)
         _, targets = _group_codes(values, labelled, control_label, perturbations, min_cells, False)
     finally:
