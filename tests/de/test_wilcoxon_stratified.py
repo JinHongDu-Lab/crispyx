@@ -402,6 +402,23 @@ class TestUntestableBatchLayouts:
         with h5py.File(result.result_path, "r") as hf:
             assert hf["uns/stratified_n_untestable_perturbations"][()] == 1
 
+    def test_a_missing_batch_is_reported_only_for_a_cell_the_test_uses(self, tmp_path):
+        """A cell without a label is left out whatever its batch; a control
+        without a batch is reported."""
+        counts = np.random.default_rng(6).poisson(5, (61, 4))
+        labels = ["control"] * 30 + ["pert_0"] * 30 + [None]
+        batch = [0, 1] * 30 + [None]
+        kwargs = dict(perturbation_column="perturbation", control_label="control", batch_column="batch", **_NO_FILTER)
+        path, _ = _make_h5ad(tmp_path / "unlabelled", counts, labels, batch)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            wilcoxon_test(path, **kwargs)
+        assert not [w for w in caught if "missing 'batch'" in str(w.message)]
+        batch[0] = None  # a control
+        path, _ = _make_h5ad(tmp_path / "control", counts, labels, batch)
+        with pytest.warns(UserWarning, match="1 cells have a missing 'batch' value"):
+            wilcoxon_test(path, **kwargs)
+
 
 # ---------------------------------------------------------------------------
 # 6. Interrupted checkpoint resume guard
