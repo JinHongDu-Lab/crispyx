@@ -780,7 +780,7 @@ def resolve_control_label(
     if control_label is not None:
         return str(control_label)
 
-    labels = pd.Index(labels)
+    labels = pd.Index(pd.unique(pd.Index(labels)))  # each label once: what follows is per label
     index = pd.Index(pd.unique(labels[labels.notna()].astype(str))).drop(UNLABELLED, errors="ignore")
     if index.empty:
         raise ValueError(
