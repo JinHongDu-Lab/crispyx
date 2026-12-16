@@ -6,6 +6,7 @@ avoid loading full count matrices into memory.
 
 from __future__ import annotations
 
+import inspect
 import logging
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Sequence
@@ -1639,7 +1640,10 @@ def _file_dendrogram(path: Path, adata: ad.AnnData, groupby: list[str], name: st
                                  f"uns[{key!r}] (sc.tl.dendrogram)")
             pca = np.asarray(read_elem(handle["obsm/X_pca"]))
         helper = ad.AnnData(obs=adata.obs[groupby], obsm={"X_pca": pca})
-        sc.tl.dendrogram(helper, groupby, use_rep="X_pca", key_added=key)
+        # Scanpy 1.13 names the representation use="obsm.X_pca" and warns on
+        # use_rep, the only name 1.11 and 1.12 know.
+        rep = {"use": "obsm.X_pca"} if "use" in inspect.signature(sc.tl.dendrogram).parameters else {"use_rep": "X_pca"}
+        sc.tl.dendrogram(helper, groupby, **rep, key_added=key)
     adata.uns[key] = helper.uns[key]
 
 

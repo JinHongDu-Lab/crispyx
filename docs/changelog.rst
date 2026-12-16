@@ -63,6 +63,7 @@ Version 0.3.0
 * ``pp.subsample`` draws no cell without a value in ``groupby`` or ``unit``, as ``DataFrame.groupby`` leaves such a cell out, and warns how many there are; before, those cells made a stratum of their own, and on pandas 3 a missing ``unit`` raised a ``TypeError``.
 * A gene without a symbol in ``gene_name_column`` is named by its ``var_name`` in results; pandas 2 named it "nan", and on pandas 3 the result could not be written.
 * ``normalise_perturbation_labels`` leaves a missing label missing, as pandas 3 did; pandas 2 wrote it as the label "nan".
+* ``pl.dotplot(dendrogram=True)`` on a file raises no ``FutureWarning`` on Scanpy 1.13, which renamed ``tl.dendrogram``'s ``use_rep`` to ``use``.
 
 Version 0.2.18
 --------------
