@@ -2,12 +2,15 @@
 its own with a budget of 200 MB on a screen whose counts take 320 MB dense,
 grows by no more than the budget (5% over for the allocator's rounding).
 
-Measured as the peak resident size (``ru_maxrss``) less the size before
-the call, after a first call on a small file has compiled the kernels,
-with the allocator returning freed blocks to the system at once: macOS's
-default keeps them resident for reuse (100 MB or more here) and glibc's
-moves its mmap threshold up after a free, so either would add memory the
-call no longer holds. Slow: deselect with ``-m "not slow"``.
+Measured as the peak resident size less the size before the call, after a
+first call on a small file has compiled the kernels, with the allocator
+returning freed blocks to the system at once: macOS's default keeps them
+resident for reuse (100 MB or more here) and glibc's moves its mmap
+threshold up after a free, so either would add memory the call no longer
+holds. The peak is the probe's own: on Linux ``VmHWM``, restarted just
+before the call, as ``ru_maxrss`` there also holds the peak of the pytest
+process that started the probe; on macOS ``ru_maxrss``, the probe's
+lifetime peak. Slow: deselect with ``-m "not slow"``.
 """
 
 from __future__ import annotations
@@ -86,4 +89,5 @@ def test_a_call_grows_by_no_more_than_its_budget(screens, tmp_path, case):
     measured = json.loads(run.stdout.strip().splitlines()[-1])
     grown = measured["peak"] - measured["before"]
     print(f"{case}: grew {grown / 1e6:.0f} MB within a budget of {measured['budget'] / 1e6:.0f} MB")
-    assert grown <= 1.05 * measured["budget"], f"{case} grew {grown / 1e6:.0f} MB"
+    assert grown <= 1.05 * measured["budget"], \
+        f"{case} grew {grown / 1e6:.0f} MB, from {measured['before'] / 1e6:.0f} MB to {measured['peak'] / 1e6:.0f} MB"
