@@ -3,6 +3,8 @@ checked against ``sc.tl.rank_genes_groups(reference="rest")``."""
 
 from __future__ import annotations
 
+import functools
+
 import anndata as ad
 import h5py
 import numpy as np
@@ -15,6 +17,9 @@ import crispyx as cx
 from crispyx.de.result import RankGenesGroupsResult
 
 NO_FILTERS = dict(min_pct_ctrl=0, min_pct_pert=0, min_mean_ctrl=0, min_mean_pert=0)
+
+
+LOGREG = pytest.param(functools.partial(cx.tl.rank_genes_groups, method="logreg"), id="logreg")
 
 
 def _clusters(n_per: int = 40, n_genes: int = 30, seed: int = 0) -> ad.AnnData:
@@ -156,7 +161,7 @@ def test_rest_with_an_empty_selection_writes_an_empty_result(tmp_path, test):
     assert RankGenesGroupsResult(tmp_path / "empty.h5ad").groups == []
 
 
-@pytest.mark.parametrize("test", [cx.wilcoxon_test, cx.t_test])
+@pytest.mark.parametrize("test", [cx.wilcoxon_test, cx.t_test, LOGREG])
 def test_rest_with_a_group_named_rest_raises(tmp_path, test):
     adata = _clusters()
     adata.obs["cluster"] = adata.obs["cluster"].replace("c3", "rest")
@@ -166,7 +171,7 @@ def test_rest_with_a_group_named_rest_raises(tmp_path, test):
         test(path, groupby="cluster", reference="rest", output_path=tmp_path / "r.h5ad", verbose=False)
 
 
-@pytest.mark.parametrize("test", [cx.wilcoxon_test, cx.t_test])
+@pytest.mark.parametrize("test", [cx.wilcoxon_test, cx.t_test, LOGREG])
 def test_rest_with_one_group_raises(tmp_path, test):
     adata = _clusters()
     adata.obs["cluster"] = "c0"
