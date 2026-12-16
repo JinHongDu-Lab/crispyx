@@ -598,6 +598,14 @@ def _cluster_variance(excess: np.ndarray, b: np.ndarray, n_informative: np.ndarr
     return np.where(n_informative >= min_perturbations, own, pooled), pooled
 
 
+def _require_values(obs: pd.DataFrame, column: str, used: np.ndarray, name: str) -> None:
+    """Raise when a cell the test uses (a control, or a tested perturbation's)
+    has no value in ``obs[column]``: it would fall in no stratum or level."""
+    n_missing = int((obs[column].isna().to_numpy() & used).sum())
+    if n_missing:
+        raise ValueError(f"{name}: obs[{column!r}] is missing for {n_missing} cells used as controls or tested")
+
+
 @accepts_in_memory
 def nb_offset_test(
     data: str | Path | AnnData | ad.AnnData,
@@ -951,10 +959,14 @@ def nb_offset_test(
         for label in candidates:
             if label not in observed:
                 raise ValueError(f"Perturbation '{label}' contains no cells")
+        # A cell outside the controls and the tested perturbations is never
+        # read, so its stratum or covariate may be missing.
+        used = control_mask | pd.Index(labels).isin(candidates)  # a hash lookup: np.isin on strings loops
         if strata is None:
             stratum_codes, stratum_names = np.zeros(labels.size, dtype=np.int64), np.array(["all"])
         else:
-            values = backed.obs[strata].astype(str).to_numpy()
+            _require_values(backed.obs, strata, used, name)
+            values = label_strings(backed.obs[strata])
             if cell_mask is None:
                 stratum_codes, stratum_names = pd.factorize(values)
             else:  # the strata of the kept cells; the others' code is never read
@@ -967,7 +979,7 @@ def nb_offset_test(
             unlabelled = int((values.isna().to_numpy() & ~control_mask & (labels != _OUTSIDE_MASK)).sum())
             if unlabelled:
                 raise ValueError(f"{name}: obs[{cluster!r}] is missing for {unlabelled} perturbed cells")
-            cluster_codes = pd.factorize(values.astype(str).to_numpy())[0].astype(np.int64)
+            cluster_codes = pd.factorize(label_strings(values))[0].astype(np.int64)
         design_all = None
         if covariates:
             # The controls' design, with the same columns for every cell. A
@@ -979,9 +991,10 @@ def nb_offset_test(
             frame = backed.obs[covariates].copy()
             unsupported_cell = np.zeros(labels.size, dtype=bool)
             for column in covariates:
+                _require_values(frame, column, used, name)
                 series = frame[column]
                 if series.dtype.kind in {"O", "U"} or isinstance(series.dtype, pd.CategoricalDtype):
-                    values = series.astype(str).to_numpy()
+                    values = label_strings(series)
                     missing = ~np.isin(values, np.unique(values[control_rows]))
                     if cell_mask is not None:
                         missing &= cell_mask
@@ -1090,7 +1103,7 @@ def nb_offset_test(
         has_baseline_cell = ~unsupported_cell
         no_baseline = "some covariate levels have no control cell"
     drop_file_cache(path)
-    orphan_cells = int((~has_baseline_cell & ~control_mask & (labels != _OUTSIDE_MASK)).sum())
+    orphan_cells = int((~has_baseline_cell & used & ~control_mask).sum())
     if orphan_cells:
         _messages.warn(
             name, f"{no_baseline}; their {orphan_cells} perturbed cells carry no baseline and are left out of the fits.",

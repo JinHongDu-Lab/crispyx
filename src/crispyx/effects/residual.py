@@ -18,7 +18,7 @@ from .._core import messages as _messages
 from .._core.budget import _resolve_memory_limit_bytes, _resolve_n_jobs, estimate_bytes, warn_if_disk_space_low
 from .._core.checkpoint import KEY as _PROVENANCE_KEY
 from .._core.checkpoint import _create_progress_context, call_fingerprint, reusable, stamp
-from .._core.grouping import cell_labels
+from .._core.grouping import cell_labels, label_strings
 from ..de.statistics import _adjust_pvalue_matrix
 from ..io.backed import (
     AnnData,
@@ -592,7 +592,7 @@ def _drop_cells_without_controls(obs: pd.DataFrame, covariates: list[str], group
         if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
             continue
         # Missing values are not a level: _Design.build reports them.
-        values = series.astype(str).to_numpy()
+        values = label_strings(series)
         uncovered |= (groups > 0) & series.notna().to_numpy() & ~np.isin(values, np.unique(values[controls]))
     if not uncovered.any():
         return groups

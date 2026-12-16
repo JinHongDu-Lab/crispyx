@@ -56,6 +56,7 @@ Version 0.3.0
 * apeGLM's fold changes are each gene's posterior mode. Under a small prior scale the posterior can also have a lower mode near no effect, which a refit from the MLE alone missed (9 of 23,238 refits on a test screen kept fold changes of 0.5 to 1.6 where the mode is under 0.07), and L-BFGS-B stopped short of the mode in about half of the others, by under 0.01 (natural log).
 * A sparse file read across its slow axis (a CSR file by gene: ``wilcoxon_test``, ``tl.batch_process``; a CSC file by cell: QC, normalisation, the cell-level tests) holds each chunk and a 64 MB block, not the whole matrix: anndata's slicing read all of its values and indices into memory for every chunk, so a call could exceed ``memory_limit_gb`` by the size of the matrix. ``wilcoxon_test``'s ledger lists the block.
 * The cells that ``nb_glm_test``, ``nb_offset_test``, ``shrink_lfc(method="full")``, ``pb.aggregate``, ``pp.control_guide_correlation``, ``pp.scrublet``, ``tl.cnv_summary`` and ``pl.chromosome_heatmap`` read from a CSC file are gathered from blocks of its genes, holding those cells and a block, instead of the whole matrix for each group or chunk of cells.
+* ``nb_offset_test`` raises when a control or a tested perturbation's cell has no ``strata`` or covariate value, as ``residual_effects`` does, instead of making the missing value a level named "nan" (pandas 2) or failing with an unrelated error (pandas 3); ``residual_effects`` reports a control's missing covariate on pandas 3 too.
 
 Version 0.2.18
 --------------
