@@ -13,6 +13,7 @@ from .._core import messages as _messages
 from .._core.grouping import REST, perturbation_candidates, resolve_group_reference_aliases
 from ..io.backed import AnnData, accepts_in_memory
 from .driver import (
+    _check_rest_labels,
     _checkpoint_fingerprint,
     _finish_result,
     _result_obs,
@@ -91,7 +92,9 @@ def logreg_test(
     values = obs[perturbation_column]
     cells = np.where(values.isna().to_numpy(), None, values.astype(str).to_numpy()).astype(object)
     present = sorted({str(v) for v in cells if v is not None})
-    if not rest and control_label not in present:
+    if rest:
+        _check_rest_labels(np.asarray(present, dtype=object))
+    elif control_label not in present:
         raise ValueError(f"logreg_test: no cell of the control {control_label!r} in {perturbation_column!r}")
     groups = perturbation_candidates(np.asarray(present, dtype=object), control_label, perturbations)
     missing = sorted(set(groups) - set(present))
