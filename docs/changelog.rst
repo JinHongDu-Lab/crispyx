@@ -65,6 +65,7 @@ Version 0.3.0
 * A gene without a symbol in ``gene_name_column`` is named by its ``var_name`` in results; pandas 2 named it "nan", and on pandas 3 the result could not be written.
 * ``normalise_perturbation_labels`` leaves a missing label missing, as pandas 3 did; pandas 2 wrote it as the label "nan".
 * ``pl.dotplot(dendrogram=True)`` on a file raises no ``FutureWarning`` on Scanpy 1.13, which renamed ``tl.dendrogram``'s ``use_rep`` to ``use``.
+* ``tl.rank_genes_groups(method="logreg")`` scores each group by its own coefficients. When the control did not sort last among the labels, or ``perturbations`` was not in sorted order, a group could take another class's; a control named in ``perturbations`` is left out, as the other tests do, instead of raising.
 
 Version 0.2.18
 --------------

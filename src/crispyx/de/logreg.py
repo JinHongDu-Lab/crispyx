@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from .._core import messages as _messages
-from .._core.grouping import REST, resolve_group_reference_aliases
+from .._core.grouping import REST, perturbation_candidates, resolve_group_reference_aliases
 from ..io.backed import AnnData, accepts_in_memory
 from .driver import (
     _checkpoint_fingerprint,
@@ -93,8 +93,7 @@ def logreg_test(
     present = sorted({str(v) for v in cells if v is not None})
     if not rest and control_label not in present:
         raise ValueError(f"logreg_test: no cell of the control {control_label!r} in {perturbation_column!r}")
-    groups = [str(g) for g in perturbations] if perturbations is not None else \
-        [g for g in present if g != control_label]
+    groups = perturbation_candidates(np.asarray(present, dtype=object), control_label, perturbations)
     missing = sorted(set(groups) - set(present))
     if missing:
         raise ValueError(f"logreg_test: no cell of {missing[:5]} in {perturbation_column!r}")
@@ -132,7 +131,8 @@ def logreg_test(
     lfc = np.log2((np.expm1(mean) + 1e-9) / (np.expm1(mean_ref) + 1e-9))
 
     scores = np.zeros((len(classes), n_vars))
-    scores[:, var_index.get_indexer(model.genes.astype(str))] = model.coef_  # genes without counts: 0
+    coef = model.coef_[pd.Index(model.classes.astype(str)).get_indexer(classes)]  # its rows are in label order
+    scores[:, var_index.get_indexer(model.genes.astype(str))] = coef  # genes without counts: 0
     rows = np.array([code_of[g] for g in groups])
     output_path.parent.mkdir(parents=True, exist_ok=True)
     result_obs = _result_obs(groups, perturbation_column)
