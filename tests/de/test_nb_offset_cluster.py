@@ -150,7 +150,7 @@ def test_missing_cluster_labels_among_perturbed_cells_are_refused(tmp_path):
     adata = ad.read_h5ad(tmp_path / "s.h5ad")
     adata.obs.loc[adata.obs_names[-1], "guide"] = None
     adata.write(tmp_path / "m.h5ad")
-    with pytest.raises(ValueError, match="missing for 1 perturbed cells"):
+    with pytest.raises(ValueError, match="missing for 1 tested cells"):
         _fit(tmp_path / "m.h5ad", tmp_path / "o.h5ad", cluster="guide")
 
 

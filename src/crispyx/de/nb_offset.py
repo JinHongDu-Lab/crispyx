@@ -972,9 +972,10 @@ def nb_offset_test(
         cluster_codes = None
         if cluster is not None:
             values = backed.obs[cluster]
-            unlabelled = int((values.isna().to_numpy() & ~control_mask & (labels != _OUTSIDE_MASK)).sum())
-            if unlabelled:
-                raise ValueError(f"{name}: obs[{cluster!r}] is missing for {unlabelled} perturbed cells")
+            # Only a tested cell's cluster is read: not a control's, nor a cell's of no comparison.
+            n_missing = int((values.isna().to_numpy() & used & ~control_mask).sum())
+            if n_missing:
+                raise ValueError(f"{name}: obs[{cluster!r}] is missing for {n_missing} tested cells")
             cluster_codes = pd.factorize(label_strings(values))[0].astype(np.int64)
         design_all = None
         if covariates:
