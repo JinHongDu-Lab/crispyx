@@ -314,6 +314,7 @@ def test_a_used_cell_without_a_value_raises_and_an_unused_one_is_ignored(tmp_pat
     cx.write_obs(path, obs)
     want = _run(path, tmp_path / "want.h5ad", **kwargs, **NO_FILTERS)
     np.testing.assert_allclose(got.X, want.X, rtol=1e-10, atol=1e-12, equal_nan=True)
+    assert got.uns["n_strata"] == want.uns["n_strata"]  # no stratum of its own
 
 
 def test_nb_glm_covariate_path_reports_its_fits_and_timing(tmp_path, capsys):
