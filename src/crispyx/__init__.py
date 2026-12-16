@@ -7,81 +7,62 @@ import os
 # ---------------------------------------------------------------------------
 # OpenMP conflict guard — must precede any Numba import
 # ---------------------------------------------------------------------------
-# anndata 0.11.x eagerly imports torch when it is installed, loading PyTorch's
-# libiomp5 (Intel OMP) into the same process as Numba's libomp (LLVM OMP).
-# The dual OMP runtimes crash Numba prange on macOS (Segfault 11).  Using
-# Numba's "workqueue" backend avoids OMP entirely while preserving parallelism.
-# anndata 0.12+ fixes this but requires Python >=3.11 (crispyx supports 3.10).
-# Override with NUMBA_THREADING_LAYER=omp if you manage the OMP conflict yourself.
+# A process that loads another OpenMP runtime beside Numba's (PyTorch's, or
+# Intel's with MKL) can crash Numba's "omp" layer (Segfault 11 on macOS,
+# where anndata 0.11 imported PyTorch whenever it was installed);
+# pynndescent, UMAP's neighbour search, also moves off that layer.
+# "workqueue" uses no OpenMP, and crispyx's parallel kernels (the Wilcoxon
+# test, nb_offset_test, UMAP) run as fast on it as on "omp" or "tbb". It
+# aborts when two threads launch parallel kernels at once; crispyx's thread
+# pools run NumPy, SciPy and serial kernels only. Set NUMBA_THREADING_LAYER
+# to override.
 os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
 
+from ._core.budget import release_freed_memory
+
+# ---------------------------------------------------------------------------
+# Scanpy-style namespace singletons: cx.pp, cx.pb, cx.tl, cx.pl
+# ---------------------------------------------------------------------------
+from ._namespaces import (
+    _PlottingNamespace,
+    _PreprocessingNamespace,
+    _PseudobulkNamespace,
+    _ToolsNamespace,
+    estimate_disk_usage,
+)
 from ._version import __version__
+from .de.logistic import LogisticClassifier
+from .de.nb_glm import nb_glm_test
+from .de.nb_offset import nb_offset_test
+from .de.overlap import OverlapResult, compute_overlap
+from .de.result import RankGenesGroupsResult
+from .de.shrink import ShrunkLFC, shrink_lfc, shrink_lfc_arrays
+from .de.t_test import t_test
+from .de.wilcoxon import wilcoxon_test
 
 # ---------------------------------------------------------------------------
 # Public API re-exports
 # ---------------------------------------------------------------------------
-
-from .batch import BatchReducer, BatchStatistic, batch_process
-from .data import (
-    AnnData,
-    OverlapResult,
-    compress_h5ad,
-    concat_h5ad,
-    compute_overlap,
-    convert_to_csc,
-    convert_to_csr,
-    detect_gene_symbol_column,
-    detect_perturbation_column,
-    downsample_counts,
-    ensure_gene_symbol_column,
-    infer_columns,
-    load_obs,
-    load_var,
-    normalize_total_log1p,
-    normalise_perturbation_labels,
-    read_h5ad_ondisk,
-    read_backed,
-    read_10x_h5,
-    H5adWriter,
-    read_10x_mtx,
-    read_csv,
-    read_mtx,
-    read_text,
-    recover_counts,
-    collapse_genes,
-    resolve_data_path,
-    standardise_gene_names,
-    write_filtered_subset,
-    write_obs,
-    write_obs_columns,
-    write_var,
-    write_var_columns,
-    rename_obs_categories,
+from .effects.batch import BatchReducer, BatchStatistic, batch_process
+from .effects.pseudobulk import (
+    PseudobulkMethod,
+    aggregate_pseudobulk,
+    compute_normalized_effects,
+    compute_pseudobulk_effects,
 )
-from .de import (
-    RankGenesGroupsResult,
-    nb_glm_test,
-    nb_offset_test,
-    shrink_lfc,
-    shrink_lfc_arrays,
-    ShrunkLFC,
-    t_test,
-    wilcoxon_test,
-)
-from .hvg import highly_variable_genes
-from ._preflight import estimate_disk_usage
-from ._memory import release_freed_memory
-from .profiling import (
-    Profiler,
-    MemoryProfiler,
-    TimingProfiler,
-    plot_benchmark_comparison,
-)
+from .effects.residual import residual_effects
+from .io.backed import AnnData, ensure_gene_symbol_column, read_backed, read_h5ad_ondisk, resolve_data_path
+from .io.convert import compress_h5ad, convert_to_csc, convert_to_csr
+from .io.h5 import load_obs, load_var, rename_obs_categories, write_obs, write_obs_columns, write_var, write_var_columns
+from .io.readers import H5adWriter, read_10x_h5, read_10x_mtx, read_csv, read_mtx, read_text
+from .io.subset import concat_h5ad, write_filtered_subset
 from .plotting import (
     materialize_rank_genes_groups,
+    plot_chromosome_heatmap,
+    plot_control_guide_correlation,
+    plot_dotplot,
     plot_ma,
     plot_overlap_heatmap,
-    plot_control_guide_correlation,
     plot_pca,
     plot_pca_loadings,
     plot_pca_variance_ratio,
@@ -89,19 +70,20 @@ from .plotting import (
     plot_qc_summary,
     plot_top_genes_bar,
     plot_umap,
-    plot_dotplot,
     plot_violin,
-    plot_chromosome_heatmap,
     plot_volcano,
     rank_genes_groups_df,
 )
-from .pseudobulk import (
-    PseudobulkMethod,
-    aggregate_pseudobulk,
-    compute_normalized_effects,
-    compute_pseudobulk_effects,
+from .preprocessing.hvg import highly_variable_genes
+from .preprocessing.metadata import (
+    detect_gene_symbol_column,
+    detect_perturbation_column,
+    infer_columns,
+    normalise_perturbation_labels,
+    standardise_gene_names,
 )
-from .qc import (
+from .preprocessing.normalize import collapse_genes, downsample_counts, normalize_total_log1p, recover_counts
+from .preprocessing.qc import (
     Issue,
     assign_guides,
     calculate_qc_metrics,
@@ -116,20 +98,15 @@ from .qc import (
     raise_on_errors,
     scrublet,
 )
-from .residual import residual_effects
-from .sample import subsample
-from .score import cell_cycle_genes
-
-# ---------------------------------------------------------------------------
-# Scanpy-style namespace singletons: cx.pp, cx.pb, cx.tl, cx.pl
-# ---------------------------------------------------------------------------
-
-from ._namespaces import (
-    _PlottingNamespace,
-    _PreprocessingNamespace,
-    _PseudobulkNamespace,
-    _ToolsNamespace,
+from .preprocessing.sample import subsample
+from .profiling import (
+    MemoryProfiler,
+    Profiler,
+    TimingProfiler,
+    plot_benchmark_comparison,
 )
+from .singlecell.classify import HierarchicalClassifier
+from .singlecell.score import cell_cycle_genes
 
 pp = _PreprocessingNamespace()
 pb = _PseudobulkNamespace()
@@ -220,6 +197,9 @@ __all__ = [
     "infer_columns",
     "OverlapResult",
     "compute_overlap",
+    # Cell-type classifiers (cx.tl.celltypist trains and applies them)
+    "LogisticClassifier",
+    "HierarchicalClassifier",
     # Disk-usage estimation
     "estimate_disk_usage",
     # Memory
@@ -254,6 +234,6 @@ __all__ = [
 # it is counted whether or not the caller imported it first.
 import scanpy as _scanpy  # noqa: E402, F401
 
-from . import _memory  # noqa: E402
+from ._core import budget as _memory  # noqa: E402
 
 _memory._record_import_footprint()

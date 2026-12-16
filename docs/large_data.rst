@@ -19,10 +19,22 @@ speedup on large screens (Feng-gwsf: 3.35 h → ~11 min):
    # Convert normalized CSR file to CSC (streaming, no full-matrix load)
    adata_csc = cx.pp.convert_to_csc(
        adata_norm,
-       output_dir="results/",
+       output_path="results/screen_csc.h5ad",
    )
    # adata_csc is returned immediately and unchanged if input is already CSC.
    # Use adata_csc as input to rank_genes_groups() for fast Wilcoxon.
+
+Given a CSR file, ``wilcoxon_test`` decides for itself
+(``format_mismatch_policy``). Under ``"auto"`` it converts only when reading
+the file once per gene chunk would cost more than a conversion. A conversion
+reads the file once into memory as CSC when that copy fits in half of what
+the memory budget leaves after a gene chunk (8 bytes per non-zero of float32
+data, 12 above 2.1 billion non-zeros), and into a temporary CSC file beside
+the output otherwise. Read by gene instead, the CSR file is read a 64 MB block
+at a time for each chunk. ``memory_limit_gb`` bounds the call whatever the
+layout: the layout decides only how often the file is read and whether a copy
+goes to disk, and ``verbose=2`` prints the budget's ledger with what was
+chosen.
 
 When ``X`` and every layer are already CSC, the function returns the source
 unchanged with no I/O. Every layer is converted along with ``X``, and
@@ -73,7 +85,7 @@ before running NB-GLM:
    # Convert standardised file to CSR (streaming, no full-matrix load)
    adata_csr = cx.pp.convert_to_csr(
        adata,
-       output_dir="results/",
+       output_path="results/screen_csr.h5ad",
    )
    # Returns immediately if already CSR.
 
@@ -86,6 +98,8 @@ before running NB-GLM:
 The function uses format-aware streaming: CSC sources are read in
 column-chunks (axis=1) and scattered into CSR buffers; dense sources are
 read in row-chunks (axis=0).
+
+.. _large-data-sorting:
 
 Sorting by perturbation
 -----------------------
@@ -101,7 +115,7 @@ sorted by perturbation next to the input (``<name>_sorted.h5ad``, the
 controls first) in one streaming pass, and run on that. The step is printed
 when ``verbose`` is on; the copy is reused by later runs on the same input,
 and passing it as the input skips the check. Sort once up front with
-``cx.data.sort_by_perturbation`` for a file under those thresholds that is
+``crispyx.io.subset.sort_by_perturbation`` for a file under those thresholds that is
 still slow (a smaller screen on a network filesystem), or for a script of
 your own that reads the cells of each perturbation. When the file goes
 through QC first, ``cx.pp.qc_summary(..., sort_by_perturbation=True)`` writes
@@ -144,23 +158,60 @@ Memory model
 
 crispyx aims for memory you can predict before a run: each step holds a chunk
 of cells or genes rather than the matrix, and where it takes
-``memory_limit_gb`` (detected from the machine or the job when not given; on
-a Slurm job set it to ``--mem``) it sizes that chunk from it. The limit is the
-whole process's, and one above the job's allocation counts as the
-allocation: what the process held once crispyx was imported (crispyx
-and the libraries it imports, Scanpy among them, 0.4 GB, and anything loaded
-before) is taken off it, measured once so that a budget moves neither with the
-session nor with the order of the imports. Data you load after importing
-crispyx is not counted: leave room for it. Sizes that identify a result take
-the limit as given: PCA's method and chunk, capped by the job's whole
-allocation (when data the job holds leaves less free, they are chosen again
-with the same headroom: a lower chunk, or IncrementalPCA for ``auto``, which
-warns that its result changes; a method whose smallest chunk does not fit in
-what is free raises ``MemoryError`` before the passes), and a resumable run's
-chunks. A limit within what the process held at the import raises
-``MemoryError`` naming the function. Some terms still
-grow with the screen. The table says, for each streaming function, what its
-peak grows with beyond the chunk, so a run can be sized from the file's shape.
+``memory_limit_gb`` it sizes that chunk from it.
+
+.. _choose-memory-limit:
+
+Choosing ``memory_limit_gb``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 35 40
+
+   * - Where it runs
+     - ``memory_limit_gb``
+     - Why
+   * - A laptop
+     - Below the free memory, for example 70% of RAM less what other
+       programs hold
+     - Other programs grow during a long run, and what does not fit goes to
+       swap on the boot drive (:doc:`disk_use`).
+   * - A workstation running little else
+     - Unset
+     - The call budgets the memory available, less a reserve.
+   * - A Slurm job, or another scheduler's
+     - The job's ``--mem``
+     - The limit is the job's, for the whole process.
+
+What the limit covers:
+
+* **Unset**, a call budgets the memory available to the process (on a job,
+  what the job still grants) less a reserve for the rest of the system: a
+  tenth of it, at least 1 GB. A pass that sees the system move more than
+  1 GB of memory to swap warns, once a session.
+* **The whole process.** What the process held once crispyx was imported
+  (crispyx and the libraries it imports, Scanpy among them, 0.4 GB, and
+  anything loaded before) is taken off the limit, measured once, so that a
+  budget moves neither with the session nor with the order of the imports.
+  Data you load after importing crispyx is not counted: leave room for it.
+  A limit within what the process held at the import raises
+  ``MemoryError`` naming the function; one above the job's allocation counts
+  as the allocation.
+* **Sizes that identify a result take the limit as given**: PCA's method and
+  chunk, and a resumable run's chunks, so the same limit gives the same
+  result on any machine. PCA's are capped by the job's whole allocation; when
+  data the job holds leaves less free, they are chosen again with the same
+  headroom (a lower chunk, or IncrementalPCA for ``method="auto"``, which
+  warns that its result changes), and a method whose smallest chunk does not
+  fit in what is free raises ``MemoryError`` before the passes.
+
+Peak memory by function
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Some terms still grow with the screen. The table says, for each streaming
+function, what its peak grows with beyond the chunk, so a run can be sized
+from the file's shape.
 
 Notation: n cells, g genes, c cells (or genes) per chunk, P perturbations,
 B batches or strata, k principal components.
@@ -263,8 +314,9 @@ B batches or strata, k principal components.
      - The plotted cells x windows, dense (Scanpy's heatmap).
      - ``max_cells``, ``batch``
    * - ``aggregate_pseudobulk``
-     - P × g sums in a memory-mapped file on disk.
-     - Chunk size
+     - P × g sums, in memory when they fit in half the budget, else in a
+       memory-mapped scratch file.
+     - Chunk size, sums in memory or on disk
    * - ``compute_normalized_effects``
      - Up to five P × g float64 result arrays in memory, written at the end.
      - Chunk size, pair sums in memory or on disk
@@ -274,8 +326,10 @@ B batches or strata, k principal components.
      - Cell chunk size
    * - ``wilcoxon_test``
      - A dense n × c block of genes and two copies; c is at least 32, so at
-       least 32 × n × 12 bytes whatever the budget.
-     - Gene chunk width
+       least 32 × n × 12 bytes whatever the budget. On a CSR file, also a
+       64 MB block when it is read by gene, or a CSC copy of ``X`` when that
+       fits half of what the chunk leaves and the call converts.
+     - Gene chunk width, CSC copy in memory or on disk
    * - ``nb_glm_test``
      - Without covariates: a summary of the controls plus the largest
        perturbation's cells. With covariates, apeGLM or
@@ -292,9 +346,9 @@ B batches or strata, k principal components.
      - Chunk size, the check
    * - ``shrink_lfc``
      - ``method="stats"``: P × g estimates, cached when they fit in a
-       quarter of the budget. ``method="full"``: every control cell, dense
-       (controls × g).
-     - ``"stats"``: the cache; ``"full"``: worker count only
+       quarter of the budget. ``method="full"``: every control cell and one
+       perturbation's, dense ((controls + cells) × g).
+     - ``"stats"``: the cache; ``"full"``: nothing
    * - ``batch_process``
      - One reducer state per (group, batch) pair for a c-gene chunk.
      - Gene chunk width (pair states not counted)
@@ -539,15 +593,32 @@ reads ``X`` at all. The measurement is cached per file, so the call that
 follows reuses it rather than re-measuring a file the query just pulled into
 the page cache. Pass ``chunk_size`` and ``memory_limit_gb`` here if you will
 pass them to the call: they set how many chunks it streams, which is what the
-convert-or-stream decision turns on. Point
-``$TMPDIR`` at a larger volume if the default location is too small; crispyx
-respects it since ``tempfile.*`` reads it automatically, with no code change
-needed. Whole-file conversions (:func:`crispyx.convert_to_csc`,
-:func:`crispyx.convert_to_csr`, and a converting ``format_mismatch_policy`` in
-``wilcoxon_test`` or ``batch_process`` on a CSR source) temporarily need
-roughly 2× the source file's size, since the source and destination coexist
-until the caller deletes the source -- see :ref:`the CSC conversion note below
-<csc-disk-note>`.
+convert-or-stream decision turns on.
+
+Every function that warns about disk space has an estimate, and so do
+``pca`` (its scores, written to a scratch file beside the input before they
+are copied in), ``read_mtx`` and ``read_10x_mtx`` (from the file's header: the
+entries spilled to scratch, then the matrix) and ``concat_h5ad``, which takes
+the list of its files. Where the size is known only once the call has read the
+data (the cells QC keeps, a subset, thinned or recovered counts, the genes
+``copykat`` keeps, the cells ``concat_h5ad`` finds shared), the estimate is an
+upper bound: the input's values. ``read_csv`` and ``read_text`` have none, as
+a text table's non-zeros are known only once it is read (the call warns then).
+
+Every scratch file goes to the temporary directory (``$TMPDIR``) when that is
+on disk and has room for it, else beside the output; a RAM-backed ``$TMPDIR``
+(``tmpfs``) is skipped, since a file there counts against the job's memory.
+Point ``$TMPDIR`` at node-local disk on a cluster, or at a larger volume when
+the default is too small. A scratch file is named
+``.cx_<function>_<pid>-<host>_*`` and a partial output
+``.<name>.<pid>-<host>.partial``: a run removes its own when it ends or fails,
+and the next crispyx call that writes to the same folder removes those a
+killed run left once they are a day old. Whole-file conversions (:func:`crispyx.pp.convert_to_csc`,
+:func:`crispyx.pp.convert_to_csr`, and a converting ``format_mismatch_policy`` in
+``batch_process``, or in ``wilcoxon_test`` when the copy does not fit in
+memory, on a CSR source) temporarily need roughly 2× the source file's size,
+since the source and destination coexist until the caller deletes the source
+-- see :ref:`the CSC conversion note below <csc-disk-note>`.
 
 Combining files that share cells
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -650,7 +721,6 @@ A run with the defaults touches most of this in one pass, for example
 .. code-block:: text
 
    [cx] pb.aggregate: chunk_size=4096 (auto)
-   [cx] pb.aggregate accumulator: estimated disk usage: 0.8 GB (812.3 GB free)
    [cx] pb.aggregate: estimated disk usage: 0.8 GB (812.3 GB free)
    [cx] pb.aggregate: 18 perturbations × 2000 genes
    [cx] pb.aggregate: Saving → screen_pseudobulk_mean_log1p.h5ad
@@ -732,7 +802,9 @@ starts over.
    )
 
 The checkpoint file ``<output>.progress.json`` is written atomically to prevent
-corruption.
+corruption, and only after the results it lists are on the disk (``fsync``),
+so a resume after a power loss, not only after a killed process, reads no
+work that was lost.
 
 ``cx.tl.batch_process`` takes the same ``resume``/``checkpoint_interval``
 parameters, with ``resume=False`` by default. Its unit of resumable progress is a *gene chunk* rather than a

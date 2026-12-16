@@ -12,6 +12,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
+import crispyx.io.files as cxm_io_files
 
 
 def _screen(shuffled: bool = False, log: bool = False) -> ad.AnnData:
@@ -75,6 +76,8 @@ def test_in_memory_input_needs_an_output_path_and_cannot_resume(tmp_path, scratc
     adata = _screen()
     with pytest.raises(ValueError, match="in-memory AnnData has no file to name the output after"):
         cx.t_test(_screen(log=True), perturbation_column="perturbation", control_label="control", verbose=False)
+    with pytest.raises(ValueError, match="in-memory AnnData has no file to name the output after"):
+        cx.pp.qc_summary(adata, perturbation_column="perturbation", control_label="control", verbose=False)
     with pytest.raises(ValueError, match="resume identifies a run by its input file"):
         cx.t_test(adata, perturbation_column="perturbation", control_label="control",
                   output_path=tmp_path / "de.h5ad", resume=True, verbose=False)
@@ -82,7 +85,7 @@ def test_in_memory_input_needs_an_output_path_and_cannot_resume(tmp_path, scratc
 
 
 def test_scratch_copy_is_removed_when_the_run_fails(tmp_path, scratch_root):
-    with pytest.raises(Exception):
+    with pytest.raises(KeyError, match="no_such_column"):
         cx.t_test(_screen(), perturbation_column="no_such_column", control_label="control",
                   output_path=tmp_path / "de.h5ad", verbose=False)
     assert list(scratch_root.iterdir()) == []
@@ -106,13 +109,16 @@ def test_qc_summary_without_an_output_returns_masks_only(tmp_path, scratch_root)
                                         verbose=False)
     assert result.cell_mask.shape == (120,)
     assert list(scratch_root.iterdir()) == [] and list(tmp_path.glob("*.h5ad")) == []
+    # A data_name names a file beside the input, which in-memory data has only in scratch
+    with pytest.raises(ValueError, match="pass output_path"):
+        cx.quality_control_summary(_screen(), perturbation_column="perturbation", control_label="control",
+                                   data_name="qc", verbose=False)
 
 
 def test_scratch_copy_goes_beside_the_output_when_tmp_is_in_memory(tmp_path, scratch_root, monkeypatch):
     """A RAM-backed /tmp would hold the copy in memory, charged to the job."""
-    import crispyx.data as cxd
 
-    monkeypatch.setattr(cxd, "_is_ram_backed", lambda path: True)
+    monkeypatch.setattr(cxm_io_files, "_is_ram_backed", lambda path: True)
     seen = []
     real_write = ad.AnnData.write_h5ad
     monkeypatch.setattr(ad.AnnData, "write_h5ad", lambda self, path, **kw: (seen.append(path), real_write(self, path, **kw))[1])

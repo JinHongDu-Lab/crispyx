@@ -1,19 +1,19 @@
 from __future__ import annotations
 
+import anndata as ad
+import h5py
+import matplotlib
 import numpy as np
 import pandas as pd
 import pytest
 import scanpy as sc
 import scipy.sparse as sp
-import anndata as ad
-import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 import crispyx as cx  # noqa: E402
-
-from crispyx import t_test
+from crispyx.de.t_test import t_test
 from crispyx.plotting import (
     materialize_rank_genes_groups,
     plot_ma,
@@ -23,7 +23,7 @@ from crispyx.plotting import (
     plot_volcano,
     rank_genes_groups_df,
 )
-from crispyx.qc import quality_control_summary
+from crispyx.preprocessing.qc import quality_control_summary
 
 
 @pytest.fixture(scope="module")
@@ -54,8 +54,7 @@ def test_materialize_rank_genes_groups(small_dataset, tmp_path):
         control_label="control",
         cell_chunk_size=10,
         n_jobs=1,
-        output_dir=tmp_path,
-        data_name="toy",
+        output_path=tmp_path / "toy.h5ad",
     )
     adata_plot = materialize_rank_genes_groups(result.result_path, n_genes=10)
     rgg = adata_plot.uns["rank_genes_groups"]
@@ -72,8 +71,7 @@ def test_de_plotting_functions(small_dataset, tmp_path):
         control_label="control",
         cell_chunk_size=10,
         n_jobs=1,
-        output_dir=tmp_path,
-        data_name="toy",
+        output_path=tmp_path / "toy.h5ad",
     )
     df = rank_genes_groups_df(result.result_path, group="pert1", n_genes=50)
     assert len(df) == 25 and set(df["group"]) == {"pert1"}
@@ -103,6 +101,23 @@ def test_de_plotting_functions(small_dataset, tmp_path):
     assert ax.collections[0].get_offsets().shape == (25, 2)
 
 
+def test_rank_genes_groups_df_gives_float32_statistics_as_float64(small_dataset, tmp_path):
+    """A result stores its z-scores as float32; the table gives them as float64,
+    so a rounded table holds (and prints) the rounded values."""
+    result = t_test(
+        small_dataset,
+        perturbation_column="perturbation",
+        control_label="control",
+        n_jobs=1,
+        output_path=tmp_path / "toy.h5ad",
+    )
+    with h5py.File(result.result_path, "r") as handle:
+        assert handle["layers/z_score"].dtype == np.float32
+    df = rank_genes_groups_df(result.result_path, group="pert1")
+    assert (df.drop(columns=["names", "group"]).dtypes == np.float64).all()
+    assert df["scores"].round(3).tolist() == np.round(df["scores"].to_numpy(np.float64), 3).tolist()
+
+
 def test_qc_plotting_functions(small_dataset, tmp_path):
     pytest.importorskip("matplotlib")
     qc = quality_control_summary(
@@ -112,8 +127,7 @@ def test_qc_plotting_functions(small_dataset, tmp_path):
         min_genes=1,
         min_cells_per_perturbation=2,
         min_cells_per_gene=1,
-        output_dir=tmp_path,
-        data_name="toy",
+        output_path=tmp_path / "toy.h5ad",
     )
     ax = plot_qc_perturbation_counts(
         data=small_dataset,
@@ -131,7 +145,7 @@ def test_qc_plotting_functions(small_dataset, tmp_path):
 # Feature 5: plot_overlap_heatmap
 # ============================================================================
 
-from crispyx.data import compute_overlap
+from crispyx.de.overlap import compute_overlap
 from crispyx.plotting import plot_overlap_heatmap
 
 

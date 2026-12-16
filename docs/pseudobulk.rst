@@ -56,7 +56,7 @@ one profile per batch for ``KO_A``.
 ``cell_mask`` and ``gene_mask`` (a boolean array, or obs or var names)
 aggregate part of the file as if it were a file of its own, without writing
 it: the result equals aggregating the output of
-:func:`~crispyx.data.write_filtered_subset`. ``counts_per_cell=N`` thins each
+:func:`~crispyx.write_filtered_subset`. ``counts_per_cell=N`` thins each
 cell to at most ``N`` counts before summing, with the draws
 :func:`crispyx.pp.downsample_counts` makes for the same ``random_state``, so
 depth-matched profiles need no full-size thinned copy:
@@ -190,8 +190,9 @@ Key properties:
   (two with standard errors), where ``n_pairs`` is the number of observed
   ``(perturbation, batch)`` combinations. They stay in memory when they fit in
   half of ``memory_limit_gb`` (detected when omitted) and otherwise go to a
-  disk-backed ``numpy.memmap`` in ``$TMPDIR``, with a warning if free space
-  there looks tight; see :ref:`disk-space` to check usage up front.
+  disk-backed ``numpy.memmap`` scratch file (in ``$TMPDIR``, or beside the
+  output when that is RAM-backed or short of room), with a warning if free
+  space there looks tight; see :ref:`disk-space` to check usage up front.
 
 Memory budget and chunk size
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

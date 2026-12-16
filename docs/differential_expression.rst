@@ -1,22 +1,68 @@
 Differential expression
 =======================
 
-Invoke :func:`crispyx.tl.rank_genes_groups` to compare perturbations
-against the control population while matching the familiar
-:func:`scanpy.tl.rank_genes_groups` interface. Choose ``method="wilcoxon"`` (the
-default) for a Mann-Whitney U test, ``method="wald"`` for the streaming Wald
-test, or ``method="nb_glm"`` to fit DESeq2's negative binomial GLM
-(:doc:`nb_glm`). The helper reuses the automatic control inference so a missing
-``control_label`` triggers the same adaptive search used earlier, and the
-returned :class:`cx.AnnData` wrapper stores previews of the results in
-``.uns`` so printing ``adata.uns["rank_genes_groups"]`` shows the top genes
-per perturbation while ``.load()`` retrieves the full tables on demand.
+Which genes does each perturbation change? Pick the method by the question;
+they differ in the data they take, what they assume and what they cost.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 22 13 21 20
+
+   * - Question
+     - Method
+     - Input
+     - Assumes
+     - Cost
+   * - Which genes' mean expression shifts, quickly?
+     - :func:`~crispyx.t_test`
+     - log1p-normalised
+     - Means of many cells near normal
+     - One pass over the cells; P × g sums in memory
+   * - Which genes shift, without assuming a distribution?
+     - :func:`~crispyx.wilcoxon_test`
+     - log1p-normalised
+     - Independent cells; ties corrected
+     - A pass per gene chunk (once over a CSC file); an n × c block in
+       memory
+   * - Fold changes and p-values on counts, with covariates
+     - :func:`~crispyx.nb_glm_test` (:doc:`nb_glm`)
+     - Raw counts
+     - A negative binomial per gene, DESeq2's model
+     - A fit per perturbation; the controls' summary and the largest
+       perturbation's cells (with covariates, the control cells)
+   * - Many small perturbations against a large control set in strata
+     - :func:`~crispyx.tl.nb_offset_test`
+     - Raw counts
+     - Each stratum's control mean, fixed from the controls
+     - One parameter per perturbation and gene; B × g baselines
+   * - Effects adjusted for donor, lane or batch, fitted on the controls
+     - :func:`~crispyx.tl.residual_effects` (:doc:`covariate_adjustment`)
+     - Raw counts
+     - A linear model of ``log1p(CP10k)`` on the covariates, shared by
+       every perturbation
+     - One pass; three P × g arrays
+   * - Effects within each batch, from pseudo-bulk profiles
+     - :func:`~crispyx.pb.effects` (:doc:`pseudobulk`)
+     - log1p-normalised
+     - A batch's target and controls differ only by the perturbation
+     - One pass to aggregate; P × B profiles
+
+P perturbations, g genes, n cells, c genes per chunk, B batches or strata;
+:ref:`memory-model` gives each function's peak.
+
+The first three also run through :func:`crispyx.tl.rank_genes_groups`, which
+takes Scanpy's arguments: ``method="t-test"``, ``"wilcoxon"`` (the default) or
+``"nb_glm"``, and ``"logreg"`` for markers by logistic regression. Each test
+writes its results to a file; :func:`crispyx.pl.rank_genes_groups_df` reads a
+group's table from it, and ``scanpy_format=True`` also writes
+``uns["rank_genes_groups"]`` for Scanpy's own plots. A missing
+``control_label`` is inferred as in QC.
 
 Scanpy-compatible parameter aliases
 -----------------------------------
 
-All three DE functions (:func:`crispyx.tl.t_test`, :func:`crispyx.tl.wilcoxon_test`,
-:func:`crispyx.tl.nb_glm_test`) and :func:`crispyx.tl.rank_genes_groups` accept
+All three DE functions (:func:`crispyx.t_test`, :func:`crispyx.wilcoxon_test`,
+:func:`crispyx.nb_glm_test`) and :func:`crispyx.tl.rank_genes_groups` accept
 the Scanpy-style aliases ``groupby`` (for ``perturbation_column``) and
 ``reference`` (for ``control_label``), making it easier to port code from
 Scanpy workflows:
@@ -178,7 +224,7 @@ The Series is aligned to ``obs_names`` by its index and needs a label for
 every cell; its ``name`` names the column in the result. Each shuffle is a
 different call, so a result at a fixed ``output_path`` is recomputed for a new
 Series and reused for the same one. Convert a CSR file to CSC once beforehand
-(:func:`crispyx.convert_to_csc`): otherwise every call makes its own temporary
+(:func:`crispyx.pp.convert_to_csc`): otherwise every call makes its own temporary
 CSC copy.
 
 Differential expression visualization

@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import anndata as ad
 import numpy as np
 import pandas as pd
-import scipy.sparse as sp
-import anndata as ad
-import scanpy as sc
 import pytest
+import scanpy as sc
+import scipy.sparse as sp
 
 import crispyx as cx
-from crispyx._disk import DiskEstimate
-from crispyx._preflight import estimate_disk_usage
+from crispyx._core.budget import DiskEstimate
+from crispyx._namespaces import estimate_disk_usage
 
 
 def _make_normalised_h5ad(
@@ -116,7 +116,7 @@ class TestEstimateDiskUsage:
         result = estimate_disk_usage(
             "convert_to_csc", path, chunk_size=4096, verbose=False,
         )
-        from crispyx.data import _matrix_shape_and_nbytes  # X's uncompressed data, linked or not
+        from crispyx.io.stream import _matrix_shape_and_nbytes  # X's uncompressed data, linked or not
         assert result["output"].required_bytes == pytest.approx(2 * _matrix_shape_and_nbytes(path)[1])
 
     def test_wilcoxon_reports_the_output_location(self, tmp_path):
@@ -126,9 +126,10 @@ class TestEstimateDiskUsage:
         )
         assert result.keys() == {"output"}
 
-    def test_wilcoxon_stratified_reports_output_and_csc_scratch_copy(self, tmp_path):
-        """A CSR source that will be converted also needs scratch space beside
-        the output for the temporary CSC copy."""
+    def test_wilcoxon_stratified_reports_output_and_csc_scratch_copy(self, tmp_path, monkeypatch):
+        """A CSR source converted to a file -- its CSC copy too large for
+        memory -- also needs scratch space beside the output for it."""
+        monkeypatch.setattr(cx.io.convert, "other_layout_bytes", lambda *args, **kwargs: 1e15)
         path = _make_normalised_h5ad(tmp_path, with_batch=True)  # written as CSR
         result = estimate_disk_usage(
             "wilcoxon_test", path,
@@ -136,7 +137,7 @@ class TestEstimateDiskUsage:
             format_mismatch_policy="convert",
         )
         assert result.keys() == {"output", "scratch"}
-        from crispyx.data import _matrix_shape_and_nbytes  # X's data, linked or not
+        from crispyx.io.stream import _matrix_shape_and_nbytes  # X's data, linked or not
         assert result["scratch"].required_bytes == pytest.approx(2 * _matrix_shape_and_nbytes(path)[1])
 
         without_conversion = estimate_disk_usage(
@@ -176,8 +177,9 @@ class TestEstimateDiskUsage:
 
     def test_reachable_via_tl_namespace_and_matches_top_level(self, tmp_path, monkeypatch):
         """cx.tl.estimate_disk_usage is the same function as cx.estimate_disk_usage."""
-        import psutil
         from types import SimpleNamespace
+
+        import psutil
 
         # Chunk sizes follow the available memory, which drifts between the
         # two calls; pin it so both estimate the same run.
@@ -201,17 +203,18 @@ class TestEstimateDiskUsage:
         result = estimate_disk_usage(
             "t_test", path, perturbation_column="perturbation", control_label="control",
         )
-        # Partial arrays + final h5ad: 5 groups x 500 genes x (7 x 8-byte + 6 x 4-byte).
-        assert result["output"].required_bytes == pytest.approx(5 * 500 * (7 * 8 + 6 * 4))
+        # Partial arrays + final h5ad: 5 groups x 500 genes x (6 x 8-byte + 7 x 4-byte).
+        assert result["output"].required_bytes == pytest.approx(5 * 500 * (6 * 8 + 7 * 4))
 
 
-def test_scratch_follows_output_dir_like_the_real_call(tmp_path):
+def test_scratch_follows_output_path_like_the_real_call(tmp_path, monkeypatch):
+    monkeypatch.setattr(cx.io.convert, "other_layout_bytes", lambda *args, **kwargs: 1e15)  # a copy on disk
     path = _make_normalised_h5ad(tmp_path)
     out_dir = tmp_path / "results"
     out_dir.mkdir()
     result = estimate_disk_usage(
         "wilcoxon_test", path, perturbation_column="perturbation", control_label="control",
-        output_dir=out_dir, data_name="run1", format_mismatch_policy="convert",
+        output_path=out_dir / "run1.h5ad", format_mismatch_policy="convert",
     )
     assert str(result["scratch"].path) == str(out_dir)
 
@@ -228,3 +231,120 @@ def test_invalid_policy_raises_instead_of_dropping_scratch(tmp_path):
             "batch_process", path, perturbation_column="perturbation", batch_column="batch",
             format_mismatch_policy="convrt",
         )
+
+
+#: The function holding each disk-space warning, and the public functions whose
+#: estimator (cx.estimate_disk_usage) covers it.
+_COVERED_BY = {
+    "t_test": ["t_test"],
+    "nb_glm_test": ["nb_glm_test"],
+    "nb_offset_test": ["nb_offset_test"],
+    "_wilcoxon_test_standard": ["wilcoxon_test"],
+    "_wilcoxon_test_stratified": ["wilcoxon_test"],
+    "_wilcoxon_test_rest": ["wilcoxon_test"],
+    "shrink_lfc": ["shrink_lfc"],
+    "batch_process": ["batch_process"],
+    "compute_normalized_effects": ["compute_normalized_effects"],
+    "_accumulator": ["aggregate_pseudobulk", "compute_normalized_effects"],
+    "aggregate_pseudobulk": ["aggregate_pseudobulk"],
+    "_profiles_by_column": ["compute_pseudobulk_effects"],
+    "compute_pseudobulk_effects._run_from_bulk": ["compute_pseudobulk_effects"],
+    "residual_effects": ["residual_effects"],
+    "_convert_file": ["convert_to_csc", "convert_to_csr"],
+    "compress_h5ad": ["compress_h5ad"],
+    "read_10x_h5": ["read_10x_h5"],
+    "_stream_write_matrix_subset": [
+        "write_filtered_subset", "subsample", "quality_control_summary", "qc_summary", "concat_h5ad",
+    ],
+    "sort_by_perturbation": ["sort_by_perturbation"],
+    "recover_counts": ["recover_counts"],
+    "collapse_genes": ["collapse_genes"],
+    "downsample_counts": ["downsample_counts"],
+    "_DiskChunkCache.__init__": ["quality_control_summary", "qc_summary"],
+    "infercnv": ["infercnv"],
+    "copykat": ["copykat"],
+}
+#: Disk-space warnings no estimator can cover, and why.
+_UNCOVERED = {
+    "accepts_in_memory.wrapper": "the copy of an in-memory AnnData, which estimate_disk_usage does not take",
+    "_read_table": "read_csv and read_text: a text table's non-zeros are known only once it is read",
+}
+
+
+def _disk_warning_holders() -> set[str]:
+    """Each function (``Class.method`` for a method, ``outer.inner`` for a
+    nested function) holding a call to warn_if_disk_space_low."""
+    import ast
+
+    package = Path(__file__).resolve().parents[1] / "src" / "crispyx"
+    holders = set()
+
+    def visit(node, scope):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                visit(child, [*scope, child.name])
+                continue
+            if isinstance(child, ast.Call):
+                callee = child.func
+                if getattr(callee, "id", getattr(callee, "attr", None)) == "warn_if_disk_space_low":
+                    holders.add(".".join(scope[-2:]))
+            visit(child, scope)
+
+    for path in package.rglob("*.py"):
+        visit(ast.parse(path.read_text()), [])
+    return holders - {"warn_if_disk_space_low"}
+
+
+def test_every_disk_warning_has_an_estimator():
+    """A function that warns about disk space before writing has an
+    estimator, so the size can be asked before the call; a new warning
+    fails here until it is given one or a reason it cannot have one."""
+    from crispyx._namespaces import _RESOLVERS
+
+    assert _disk_warning_holders() == set(_COVERED_BY) | set(_UNCOVERED)
+    missing = sorted({name for names in _COVERED_BY.values() for name in names} - set(_RESOLVERS))
+    assert missing == []
+
+
+@pytest.mark.parametrize("name", ["write_filtered_subset", "subsample", "downsample_counts", "recover_counts",
+                                  "collapse_genes"])
+def test_writers_of_part_of_the_input_are_bounded_by_it(tmp_path, name):
+    from crispyx._core.budget import estimate_sparse_output_bytes
+
+    path = _make_csr_h5ad(tmp_path)
+    nnz = ad.read_h5ad(path).X.nnz
+    assert estimate_disk_usage(name, path)["output"].required_bytes == estimate_sparse_output_bytes(nnz)
+
+
+def test_concat_takes_a_list_of_files_and_the_others_one(tmp_path):
+    path = _make_csr_h5ad(tmp_path)
+    with pytest.raises(TypeError, match="concat_h5ad reads a list of files"):
+        estimate_disk_usage("concat_h5ad", path)
+    with pytest.raises(ValueError, match="at least one input file"):
+        estimate_disk_usage("concat_h5ad", [])
+    with pytest.raises(TypeError, match="subsample reads one file"):
+        estimate_disk_usage("subsample", [path])
+
+
+def test_qc_summary_counts_its_chunk_cache_unless_it_keeps_none(tmp_path):
+    path = _make_csr_h5ad(tmp_path)
+    assert {"output", "tempdir"} == set(estimate_disk_usage("qc_summary", path))
+    assert {"output"} == set(estimate_disk_usage("quality_control_summary", path, cache_mode="memory"))
+
+
+def test_sort_and_compress_estimates_are_what_the_calls_warn_with(tmp_path):
+    from crispyx.io.stream import h5ad_data_bytes
+
+    path = _make_csr_h5ad(tmp_path)
+    assert estimate_disk_usage("sort_by_perturbation", path)["output"].required_bytes == pytest.approx(
+        1.1 * h5ad_data_bytes(path))
+    assert estimate_disk_usage("compress_h5ad", path)["output"].required_bytes == path.stat().st_size
+
+
+def test_de_estimates_take_scanpys_names(tmp_path):
+    path = _make_normalised_h5ad(tmp_path)
+    for name in ("t_test", "wilcoxon_test", "nb_glm_test", "nb_offset_test"):
+        by_alias = estimate_disk_usage(name, path, groupby="perturbation", reference="control")
+        by_name = estimate_disk_usage(name, path, perturbation_column="perturbation", control_label="control")
+        assert by_alias["output"].required_bytes == by_name["output"].required_bytes > 0
+

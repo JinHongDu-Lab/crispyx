@@ -3,7 +3,7 @@
 NB-GLM: DESeq2 per comparison
 =============================
 
-``method="nb_glm"`` (or :func:`crispyx.tl.nb_glm_test`) fits DESeq2's negative
+``method="nb_glm"`` (or :func:`crispyx.nb_glm_test`) fits DESeq2's negative
 binomial GLM. Give it raw counts: it raises on normalised or log-transformed
 values.
 
@@ -132,13 +132,30 @@ while a gene that the controls' depth shows is absent from a stratum keeps a
 small baseline there. Cells of a stratum without any control
 carry no baseline and are left out, with a warning.
 
+The baseline is itself estimated, and its error moves every perturbation's
+``beta`` alike. Its variance is about ``1/I_ctrl`` against the fit's
+``1/I``, so leaving it out understates the standard error by a factor of
+about ``sqrt(1 + N_pert/N_ctrl)``: nothing with tens of thousands of
+controls, but on a screen of 437 controls over four strata the z-scores of
+the largest perturbations had a variance near 1.5. The standard error is
+therefore ``sqrt(1/I + V_base)``, ``V_base`` the delta-method variance of
+the baseline as the perturbation's cells weigh it: with ``strata``, each
+stratum's control total enters through its own mean and, through the pooled
+mean in the prior, every other stratum's, the derivatives taken at the
+fitted totals; with ``covariates``, ``xbar' (X0' W0 X0)^-1 xbar``, ``xbar``
+the perturbation's information-weighted mean design row. Neither needs a
+further pass over the controls. With 50-200 controls against 20-200 cells
+per perturbation, the standard error is within a few percent of
+``nb_glm_test``'s and the null z-scores have variance near 1, where without
+``V_base`` they reached 5.
+
 Cells that share a guide, donor or clone
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The Wald standard error treats a perturbation's cells as independent. Cells
+The model's standard error treats a perturbation's cells as independent. Cells
 that share a guide also share its knockdown, so each guide's fold change
 departs from the perturbation's by its own amount: a variance ``tau^2`` that
-more cells do not average out, while the Wald variance ``1/I`` shrinks with
+more cells do not average out, while the fit's variance ``1/I`` shrinks with
 them. The larger the perturbation, the more its z-scores are inflated, which
 one genomic-control factor for the whole screen cannot correct. ``cluster``
 adds that variance:
@@ -153,22 +170,26 @@ adds that variance:
        cluster="guide",             # or "donor", "clone": one string column
    )
 
-The standard error becomes ``sqrt(1/I + tau^2 sum_c (I_c/I)^2)``, ``I_c``
+The standard error becomes ``sqrt(1/I + V_base + tau^2 sum_c (I_c/I)^2)``, ``I_c``
 cluster ``c``'s share of the information: a perturbation with one guide gets
 the whole ``tau^2``, one with four equal guides a quarter. ``tau^2`` is
 estimated per gene by the method of moments from each cluster's score at the
 fitted ``beta``, pooled over every perturbation with cells in two or more
 clusters, so it is stable where a sandwich estimate from one perturbation's
-2-4 guides is not (and defined for a perturbation with one guide). A gene
+2-4 guides is not (and defined for a perturbation with one guide). A
+cluster's score also moves with the baseline's error when its cells' strata
+differ from the perturbation's (most, with ``cluster`` and ``strata`` on the
+same donor column), and its expected share is taken out first, so that
+estimation noise in the baseline is not counted as ``tau^2``. A gene
 with fewer than 10 such perturbations gets the estimate pooled over all
 genes. ``beta`` is unchanged; the result also holds ``standard_error_model``
-(Wald), ``clusters_effective`` and ``var["cluster_variance"]``.
+(``sqrt(1/I + V_base)``), ``clusters_effective`` and ``var["cluster_variance"]``.
 
 On 48 simulated null perturbations of 20-600 cells with 1, 2 or 4 guides,
-each guide shifting every gene by ``N(0, 0.05)``, the Wald z-scores of the
+each guide shifting every gene by ``N(0, 0.05)``, the model's z-scores of the
 600-cell perturbations had a variance above 5; with ``cluster="guide"`` the
 variance was 0.8-1.25 at every size, and the median estimated ``tau^2`` 0.035-0.065
-(``tests/test_nb_offset_cluster.py``). The pooled ``tau^2`` fits the genes a
+(``tests/de/test_nb_offset_cluster.py``). The pooled ``tau^2`` fits the genes a
 perturbation leaves alone, which decide the false-discovery rate; unequal
 knockdown also spreads a strong effect in proportion to its size, which it
 understates.
@@ -178,7 +199,7 @@ A subset of cells or genes
 
 ``cell_mask`` and ``gene_mask`` (a boolean array, or obs or var names) run
 the test on part of the file without writing the subset: the result is the
-one the file :func:`~crispyx.data.write_filtered_subset` would write gives,
+one the file :func:`~crispyx.write_filtered_subset` would write gives,
 size factors and dispersions included (``"libsize"`` totals over the kept
 genes, a panel-restricted normalisation; pass ``size_factors`` for factors
 from all genes). The fits read the kept cells only, and the size-factor pass
@@ -197,9 +218,8 @@ Other options
   default).
 * ``memory_limit_gb``: the memory the analysis may use, capped by what the
   job's cgroup still grants. On a Slurm job, set it to your ``--mem`` value.
-  It sets the worker count for ``nb_glm_test`` and ``shrink_lfc``
-  (``method="full"``), the gene chunk width for ``wilcoxon_test``, and the
-  cell chunk size for ``t_test``. Each perturbation's (or gene chunk's)
+  It sets the worker count for ``nb_glm_test``, the gene chunk width for
+  ``wilcoxon_test``, and the cell chunk size for ``t_test``. Each perturbation's (or gene chunk's)
   results are written to the output file as they are computed, but
   ``t_test`` keeps its perturbations x genes sums in memory while it reads
   (:ref:`memory-model`).
@@ -453,7 +473,7 @@ You can also use ``cx.tl.shrink_lfc()`` for API consistency with other tools:
    )
 
 The default ``method="stats"`` takes each entry's posterior mode from its
-MLE and standard error in closed form (:func:`crispyx.glm.cauchy_map`: the
+MLE and standard error in closed form (``crispyx.de.glm.cauchy_map``: the
 real roots of a cubic, the one with the lowest objective), so a result of a
 hundred million entries shrinks in under a minute and every entry is at the
 exact optimum.
@@ -473,9 +493,10 @@ the prior estimate; ``floor`` raises a fold change at the fitted-mean floor
 
 .. code-block:: python
 
-   ln_lfc = result.result["layers/logfoldchange_raw_ln"]   # or X with lfc_base="ln"
-   ln_se = result.result["layers/standard_error_ln"]
-   own_target = np.zeros(ln_lfc.shape, dtype=bool)         # each row's target gene column
+   scale = np.log(2)                                        # 1.0 for a result with lfc_base="ln"
+   ln_lfc = result.result.X[:] * scale                      # the MLE fold changes, unshrunk
+   ln_se = result.result.layers["standard_error"][:] * scale
+   own_target = np.zeros(ln_lfc.shape, dtype=bool)          # each row's target gene column
    shrunk = cx.tl.shrink_lfc_arrays(ln_lfc, ln_se, exclude=own_target)
    shrunk.lfc, shrunk.se, shrunk.prior_scale
 

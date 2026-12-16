@@ -9,8 +9,8 @@ import pytest
 # Pin NUMBA_NUM_THREADS before any import so umap-learn / pynndescent cannot
 # raise "Cannot set NUMBA_NUM_THREADS to a different value once the threads
 # have been launched" across the full test session.
-# NUMBA_THREADING_LAYER is handled by crispyx.__init__ (workqueue, to avoid
-# the libiomp5 / libomp conflict when torch is co-installed).
+# NUMBA_THREADING_LAYER is set by crispyx.__init__ (workqueue: no OpenMP
+# runtime to clash with another library's).
 os.environ.setdefault("NUMBA_NUM_THREADS", "4")
 
 
@@ -40,9 +40,11 @@ def _empty_process(monkeypatch):
     """An explicit memory_limit_gb reads as the budget it gives: tests pass
     tiny limits to force banded and on-disk paths, which crispyx's import
     footprint (0.3-0.4 GB) would exceed. Tests of that term set it."""
-    from crispyx import _memory
+    from crispyx._core import budget as _memory
 
     monkeypatch.setattr(_memory, "_baseline_bytes", lambda: 0)
+    # The system's swap moves with whatever else runs; its test sets it.
+    monkeypatch.setattr(_memory, "_swap_used", lambda: None)
 
 
 @pytest.fixture
@@ -50,8 +52,8 @@ def pydeseq2_helper():
     """Look up one of PyDESeq2's GLM helpers by name (skipping the test
     without PyDESeq2). 0.6.0 moved ``irls_solver``, ``fit_lin_mu`` and
     ``wald_test`` to ``pydeseq2.glm`` and ``nb_nll`` to
-    ``pydeseq2.distributions``; it needs Python 3.12, so CI's 3.10 and 3.11
-    jobs keep 0.5's ``pydeseq2.utils``."""
+    ``pydeseq2.distributions``; it needs Python 3.12, so the 3.11 job keeps
+    0.5's ``pydeseq2.utils``."""
     import importlib
 
     pytest.importorskip("pydeseq2")

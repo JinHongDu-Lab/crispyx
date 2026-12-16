@@ -5,9 +5,9 @@ crispyx
    :target: https://pypi.org/project/crispyx
    :alt: PyPI
 
-.. image:: https://img.shields.io/badge/python-3.10+-blue.svg
+.. image:: https://img.shields.io/badge/python-3.11+-blue.svg
    :target: https://www.python.org/downloads/
-   :alt: Python 3.10+
+   :alt: Python 3.11+
 
 .. image:: https://img.shields.io/badge/License-Modified%20MIT-yellow.svg
    :target: https://github.com/jinhongdu-lab/crispyx/blob/main/LICENSE
@@ -79,6 +79,7 @@ Key features
    nb_glm
    covariate_adjustment
    large_data
+   disk_use
 
 .. toctree::
    :maxdepth: 1

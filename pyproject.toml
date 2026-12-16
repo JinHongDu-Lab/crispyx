@@ -9,7 +9,7 @@ description = "Memory-efficient streaming analysis of large-scale CRISPR and Per
 readme = "README.md"
 license = {file = "LICENSE"}
 authors = [{name = "Jin-Hong Du"}]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 keywords = [
     "CRISPR",
     "Perturb-seq",
@@ -27,9 +27,9 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
@@ -93,8 +93,19 @@ where = ["src"]
 [tool.setuptools.package-data]
 crispyx = ["py.typed", "resources/*.tsv"]
 
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["F", "I", "B"]
+# The zips pair sequences of one length: strict= would add a check, not a fix.
+ignore = ["B905"]
+
 [tool.pytest.ini_options]
 addopts = "-q"
+markers = [
+    "slow: runs crispyx in processes of its own on screens large enough that the memory budget binds (deselect with -m 'not slow')",
+]
 filterwarnings = [
     # Ignore h5py deprecation warnings about numpy.product (third-party issue)
     "ignore:`product` is deprecated as of NumPy 1.25.0:DeprecationWarning",

@@ -37,7 +37,6 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from dataclasses import dataclass, field
 from typing import Literal
 
 import psutil
@@ -71,14 +70,15 @@ class Profiler:
         Seconds between samples when `sampling=True`.
     top_n : int, default=10
         Number of top allocations to report (only for tracemalloc).
-        
+
     Examples
     --------
-    >>> with Profiler(timing=True, memory=True) as p:
-    ...     p.start("section1")
-    ...     # ... code ...
-    ...     p.stop("section1")
-    >>> print(p.get_report())
+    >>> import crispyx as cx
+    >>> with cx.Profiler(timing=True, memory=True) as profiler:
+    ...     profiler.start("normalize")
+    ...     cx.pp.normalize_total_log1p("screen.h5ad", output_path="normalized.h5ad")
+    ...     profiler.stop("normalize")
+    >>> print(profiler.get_report())
     """
     
     def __init__(
@@ -443,7 +443,7 @@ class Profiler:
         ax.set_title("Timing Breakdown by Section")
         
         # Add time labels on bars
-        for i, (label, t) in enumerate(sorted_timings):
+        for i, (_, t) in enumerate(sorted_timings):
             ax.text(t + 0.1, i, f"{t:.2f}s", va="center", fontsize=9)
         
         plt.tight_layout()
@@ -507,6 +507,11 @@ class TimingProfiler(Profiler):
     """Timing-only profiler.
 
     Thin wrapper around ``Profiler`` with ``timing=True``.
+
+    Parameters
+    ----------
+    enabled
+        Record; a disabled profiler costs nothing.
     """
 
     def __init__(self, enabled: bool = False):
@@ -519,6 +524,13 @@ class MemoryProfiler(Profiler):
     """Memory-only profiler.
 
     Thin wrapper around ``Profiler`` with ``memory=True``.
+
+    Parameters
+    ----------
+    enabled
+        Record; a disabled profiler costs nothing.
+    top_n
+        Allocation sites reported.
     """
 
     def __init__(self, enabled: bool = False, top_n: int = 10):
@@ -557,12 +569,20 @@ def plot_benchmark_comparison(
     -------
     matplotlib.axes.Axes
         The axes with the plot.
-        
+
     Examples
     --------
-    >>> stats_before = profiler_before.get_stats()
-    >>> stats_after = profiler_after.get_stats()
-    >>> plot_benchmark_comparison([stats_before, stats_after], ["Before", "After"])
+    >>> import crispyx as cx
+    >>> stats = []
+    >>> for chunk_size in (512, 4096):
+    ...     with cx.Profiler(timing=True) as profiler:
+    ...         profiler.start("normalize")
+    ...         cx.pp.normalize_total_log1p(
+    ...             "screen.h5ad", output_path=f"normalized_{chunk_size}.h5ad", chunk_size=chunk_size,
+    ...         )
+    ...         profiler.stop("normalize")
+    ...     stats.append(profiler.get_stats())
+    >>> cx.plot_benchmark_comparison(stats, ["chunk_size=512", "chunk_size=4096"])
     """
     try:
         import matplotlib.pyplot as plt

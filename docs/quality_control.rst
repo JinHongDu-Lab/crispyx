@@ -9,8 +9,11 @@ Quality control
 
 Call :func:`crispyx.pp.qc_summary` to filter cells, perturbations,
 and genes. The function writes a filtered AnnData file to disk and returns a
-new :class:`cx.AnnData` view pointing at the result so the next step can reuse
-the same handle without reopening the path. When ``control_label`` is omitted,
+new :class:`crispyx.AnnData` view pointing at the result so the next step can reuse
+the same handle without reopening the path.
+:func:`crispyx.quality_control_summary` takes the same arguments and returns
+the masks and the per-cell and per-gene counts as well, which the QC plots
+take. When ``control_label`` is omitted,
 perturbations containing strings such as ``ctrl`` or ``nontarget`` are chosen
 automatically and logged for reproducibility. Likewise, omitting
 ``gene_name_column`` falls back to ``adata.var_names`` with a helpful message.
@@ -19,21 +22,24 @@ available for customised pipelines.
 
 Plot the QC summary:
 
+.. test: run
+
 .. code-block:: python
 
-   qc = cx.pp.qc_summary(
-       adata_ro,
+   qc = cx.quality_control_summary(
+       "data/Adamson_subset.h5ad",
        perturbation_column="perturbation",
-       min_genes=100,
-       min_cells_per_perturbation=15,
-       min_cells_per_gene=10,
+       min_genes=1000,
+       min_cells_per_perturbation=50,
+       min_cells_per_gene=100,
+       output_path="results/counts.h5ad",
    )
    cx.pl.qc_perturbation_counts(
-       data=adata_ro,
+       data="data/Adamson_subset.h5ad",
        perturbation_column="perturbation",
        cell_mask=qc.cell_mask,
    )
-   cx.pl.qc_summary(qc, min_genes=100, min_cells_per_gene=10)
+   cx.pl.qc_summary(qc, min_genes=1000, min_cells_per_gene=100)
 
 Per-cell metrics, outliers and doublets
 ---------------------------------------
@@ -436,7 +442,9 @@ Plot the embedding:
 PCA streams the cells twice (fit, then project) with one of two methods:
 
 * **Covariance** (``method='covariance'``): exact PCA from the gene × gene
-  covariance, accumulated in place with BLAS. It holds one ``8 × genes²``-byte
+  covariance, accumulated in place with BLAS, whose leading components are
+  found by Lanczos iteration (ARPACK) without a full eigendecomposition: on
+  19,568 genes 1.6 s rather than 95 s. It holds one ``8 × genes²``-byte
   matrix (32 MB for 2,000 HVGs, 2 GB for 16,000 genes, 8.7 GB for 33,000), so
   it suits HVGs. Forced when its peak (chiefly the matrix) exceeds the memory
   budget, it raises ``MemoryError`` before the passes.
@@ -517,7 +525,7 @@ Placing new cells on an existing embedding
 When new cells should not move the axes (a query mapped onto an atlas or a
 published embedding, generated cells beside measured ones, a new screen beside
 an earlier one), place them on the reference's embedding instead of
-recomputing it on the union. Call :func:`crispyx.dimred.ingest` on a
+recomputing it on the union. Call :func:`crispyx.tl.ingest` on a
 reference with PCA, neighbors and UMAP, and a query normalised the same way:
 
 .. code-block:: python

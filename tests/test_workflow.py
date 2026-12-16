@@ -1,23 +1,22 @@
 from __future__ import annotations
 
+from pathlib import Path
+
+import anndata as ad
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
-import scipy.sparse as sp
-import anndata as ad
 import scanpy as sc
-import h5py
+import scipy.sparse as sp
 from scipy.stats import mannwhitneyu
 
 import crispyx as cx
-
-from crispyx import (
-    compute_normalized_effects,
-    quality_control_summary,
-    t_test,
-    wilcoxon_test,
-    nb_glm_test,
-)
+from crispyx.de.nb_glm import nb_glm_test
+from crispyx.de.t_test import t_test
+from crispyx.de.wilcoxon import wilcoxon_test
+from crispyx.effects.pseudobulk import compute_normalized_effects
+from crispyx.preprocessing.qc import quality_control_summary
 
 
 def create_test_dataset(tmp_path):
@@ -79,7 +78,6 @@ def test_quality_control_writes_filtered_dataset(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbol",
-        output_dir=tmp_path,
         data_name="qc_test",
     )
     assert isinstance(result.filtered, cx.AnnData)
@@ -122,7 +120,6 @@ def test_downstream_effect_outputs(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbol",
-        output_dir=tmp_path,
         data_name="de",
     )
     avg = compute_normalized_effects(
@@ -131,7 +128,6 @@ def test_downstream_effect_outputs(tmp_path):
         control_label="ctrl",
         method="mean_log1p",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="avg_effects",
     )
     wilcoxon_input = _log_normalise_sparse(qc_result.filtered.to_memory())
@@ -143,7 +139,6 @@ def test_downstream_effect_outputs(tmp_path):
         control_label="ctrl",
         method="log_mean",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="pseudo_effects",
     )
     # t_test expects pre-normalized data, use the log-normalized version
@@ -152,7 +147,6 @@ def test_downstream_effect_outputs(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="t_test",
     )
     wilcoxon = wilcoxon_test(
@@ -160,7 +154,6 @@ def test_downstream_effect_outputs(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="wilcoxon",
     )
 
@@ -206,6 +199,43 @@ def test_downstream_effect_outputs(tmp_path):
     qc_result.filtered.close()
 
 
+def test_qc_summary_without_a_path_writes_beside_the_input(tmp_path):
+    """cx.pp.qc_summary returns the filtered file, so without output_path or
+    data_name it names one from the input, as every writer does
+    (quality_control_summary returns only the masks then)."""
+    path, _ = create_test_dataset(tmp_path)
+    kwargs = dict(min_genes=1, min_cells_per_perturbation=2, min_cells_per_gene=1,
+                  perturbation_column="perturbation", control_label="ctrl", verbose=False)
+    filtered = cx.pp.qc_summary(path, **kwargs)
+    assert Path(filtered.path) == path.parent / f"{path.stem}_cx_filtered.h5ad"
+    assert filtered.n_obs > 0
+    filtered.close()
+    assert quality_control_summary(path, **kwargs).filtered is None
+
+
+@pytest.mark.parametrize("namespace", ["pp", "pb", "tl", "pl"])
+def test_namespace_entries_are_their_functions(namespace):
+    """Each cx.pp/pb/tl/pl entry is a function defined in its own module, so
+    its signature, defaults and docstring are written once: a method written
+    in the namespace would repeat them and could drift."""
+    for name, entry in vars(type(getattr(cx, namespace))).items():
+        if name.startswith("_"):
+            continue
+        assert isinstance(entry, staticmethod), f"cx.{namespace}.{name}"
+        assert entry.__func__.__module__ != "crispyx._namespaces" or name == "estimate_disk_usage", name
+
+
+def test_embeddings_take_a_path_and_release_it(tmp_path):
+    """pca, neighbors and umap open a path themselves and close it when the
+    call ends, so the next call can write to the file."""
+    path, _ = create_test_dataset(tmp_path)
+    cx.pp.pca(path, n_comps=3, show_progress=False)
+    cx.pp.neighbors(path, n_neighbors=3, show_progress=False)
+    cx.tl.umap(path)
+    with h5py.File(path, "r+") as f:
+        assert {"X_pca", "X_umap"} <= set(f["obsm"])
+
+
 def test_scanpy_style_namespaces_match_direct(tmp_path):
     path, _ = create_test_dataset(tmp_path)
     adata_ro = ad.read_h5ad(path, backed="r")
@@ -218,7 +248,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
             perturbation_column="perturbation",
             control_label="ctrl",
             gene_name_column="gene_symbol",
-            output_dir=tmp_path,
             data_name="wrapped",
         )
     finally:
@@ -232,7 +261,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbol",
-        output_dir=tmp_path,
         data_name="direct",
     )
 
@@ -248,7 +276,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         control_label="ctrl",
         method="mean_log1p",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="wrapped_avg",
     )
     avg_direct = compute_normalized_effects(
@@ -257,7 +284,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         control_label="ctrl",
         method="mean_log1p",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="direct_avg",
     )
     avg_wrapped_mem = avg_wrapped.to_memory()
@@ -272,7 +298,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         control_label="ctrl",
         method="log_mean",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="wrapped_pseudo",
     )
     pseudo_direct = compute_normalized_effects(
@@ -281,7 +306,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         control_label="ctrl",
         method="log_mean",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="direct_pseudo",
     )
     pseudo_wrapped_mem = pseudo_wrapped.to_memory()
@@ -313,7 +337,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="direct_wald",
         min_cells_expressed=0,
     )
@@ -351,7 +374,6 @@ def test_scanpy_style_namespaces_match_direct(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         gene_name_column="gene_symbols",
-        output_dir=tmp_path,
         data_name="direct_wilcoxon",
         min_cells_expressed=0,
     )
@@ -434,7 +456,6 @@ def test_all_zero_gene(tmp_path):
         perturbation_column="perturbation",
         control_label="ctrl",
         min_cells_expressed=0,
-        output_dir=tmp_path,
         data_name="zero",
     )
     # The all-zero gene cannot be fitted: untested, not "no change".
