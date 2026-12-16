@@ -468,6 +468,13 @@ def rank_genes_groups(
     )
 
 
+def _float64_statistics(table: pd.DataFrame) -> pd.DataFrame:
+    """A table's float32 statistics as float64: a result stores them as
+    float32, and a rounded float32 prints its rounding error (-17.276 as
+    -17.275999)."""
+    return table.astype(dict.fromkeys(table.select_dtypes(np.float32).columns, np.float64))
+
+
 def rank_genes_groups_df(
     data: PlotInput,
     group: str | Sequence[str],
@@ -494,8 +501,8 @@ def rank_genes_groups_df(
     pandas.DataFrame
         Columns ``names`` and ``group``, and those of ``scores``,
         ``logfoldchanges``, ``pvals``, ``pvals_adj``, ``pts``, ``pts_rest``,
-        ``auc`` and ``u_stat`` the result holds; each group's genes in rank
-        order.
+        ``auc`` and ``u_stat`` the result holds, as float64; each group's
+        genes in rank order.
 
     Examples
     --------
@@ -536,7 +543,7 @@ def rank_genes_groups_df(
                         df[key_name] = rgg[key_name][group_name]
                 df["group"] = group_name
                 dfs.append(df)
-            return pd.concat(dfs, ignore_index=True)
+            return _float64_statistics(pd.concat(dfs, ignore_index=True))
         rgg = handle[rgg_path]
         if "full" in rgg:
             full = rgg["full"]
@@ -596,8 +603,7 @@ def rank_genes_groups_df(
                 df["group"] = group_name
                 dfs.append(df)
 
-    result = pd.concat(dfs, ignore_index=True)
-    return result
+    return _float64_statistics(pd.concat(dfs, ignore_index=True))
 
 
 # -----------------------------------------------------------------------------
