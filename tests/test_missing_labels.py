@@ -17,6 +17,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 import pytest  # noqa: E402
+import scanpy as sc  # noqa: E402
 import scipy.sparse as sp  # noqa: E402
 
 import crispyx as cx  # noqa: E402
@@ -25,6 +26,7 @@ from crispyx.de.logreg import logreg_test  # noqa: E402
 from crispyx.io.backed import resolve_control_label  # noqa: E402
 from crispyx.io.h5 import load_obs  # noqa: E402
 from crispyx.io.subset import sort_by_perturbation  # noqa: E402
+from crispyx.plotting import _plot_adata  # noqa: E402
 from crispyx.preprocessing.metadata import normalise_perturbation_labels, standardize_dataset  # noqa: E402
 from crispyx.preprocessing.qc import quality_control_summary  # noqa: E402
 
@@ -188,3 +190,20 @@ def test_a_gene_without_a_symbol_is_named_by_its_var_name(tmp_path):
     )
     assert list(ad.read_h5ad(result.result_path).var_names[:3]) == ["G0", "g1", "G2"]
 
+
+def test_dendrogram_from_x_pca_uses_scanpys_current_argument(tmp_path):
+    """Scanpy 1.13 renamed ``use_rep`` to ``use`` and warns on the old name."""
+    rng = np.random.default_rng(1)
+    n, g = 300, 80
+    X = np.log1p(rng.poisson(rng.gamma(0.5, 1.0, g), (n, g)))
+    obs = pd.DataFrame({"cluster": pd.Categorical(rng.choice(list("abcde"), n))}, index=[f"c{i}" for i in range(n)])
+    adata = ad.AnnData(sp.csr_matrix(X), obs=obs, var=pd.DataFrame(index=[f"g{j}" for j in range(g)]))
+    sc.pp.pca(adata, n_comps=10)
+    path = tmp_path / "wide.h5ad"
+    adata.write_h5ad(path)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*use_rep.*", category=FutureWarning)
+        got = _plot_adata(path, ["g1"], ["cluster"], use_raw=None, layer=None, gene_symbols=None,
+                          dendrogram=["cluster"], name="pl.test")
+    sc.tl.dendrogram(adata, "cluster")  # on X_pca, as Scanpy picks above 50 genes
+    np.testing.assert_allclose(got.uns["dendrogram_cluster"]["linkage"], adata.uns["dendrogram_cluster"]["linkage"])
