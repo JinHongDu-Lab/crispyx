@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import anndata as ad
+import h5py
 import matplotlib
 import numpy as np
 import pandas as pd
@@ -98,6 +99,23 @@ def test_de_plotting_functions(small_dataset, tmp_path):
         show=False,
     )
     assert ax.collections[0].get_offsets().shape == (25, 2)
+
+
+def test_rank_genes_groups_df_gives_float32_statistics_as_float64(small_dataset, tmp_path):
+    """A result stores its z-scores as float32; the table gives them as float64,
+    so a rounded table holds (and prints) the rounded values."""
+    result = t_test(
+        small_dataset,
+        perturbation_column="perturbation",
+        control_label="control",
+        n_jobs=1,
+        output_path=tmp_path / "toy.h5ad",
+    )
+    with h5py.File(result.result_path, "r") as handle:
+        assert handle["layers/z_score"].dtype == np.float32
+    df = rank_genes_groups_df(result.result_path, group="pert1")
+    assert (df.drop(columns=["names", "group"]).dtypes == np.float64).all()
+    assert df["scores"].round(3).tolist() == np.round(df["scores"].to_numpy(np.float64), 3).tolist()
 
 
 def test_qc_plotting_functions(small_dataset, tmp_path):
