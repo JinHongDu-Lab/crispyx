@@ -40,12 +40,10 @@ if str(SRC_PATH) not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from crispyx.data import (
-    read_backed,
-    resolve_control_label,
-    calculate_adaptive_qc_thresholds,
-    standardize_dataset,
-)
+from crispyx import read_backed
+from crispyx.io.backed import resolve_control_label
+from crispyx.preprocessing.metadata import standardize_dataset
+from crispyx.preprocessing.qc import calculate_adaptive_qc_thresholds
 
 from .run_benchmarks import (
     BenchmarkConfig,

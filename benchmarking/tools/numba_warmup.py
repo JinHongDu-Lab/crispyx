@@ -1,53 +1,55 @@
-"""Numba JIT warm-up script — executed during Docker image build.
+"""Compile crispyx's numba kernels before a timed benchmark run.
 
-Triggers JIT compilation of all Wilcoxon Numba kernels for both float32
-(native h5ad dtype after O2 dtype alignment) and float64 paths, then
-caches the compiled artifacts inside the image layer.  This eliminates
-the ~25-minute cold-start compilation on the first benchmark run.
+Runs the timed crispyx steps, built by ``create_benchmark_suite`` exactly as
+for a real dataset, on a small synthetic screen in a temporary directory.
+Every kernel those steps use is then compiled and cached beside crispyx's
+source (numba ``cache=True``), so the timed run loads it instead of
+compiling. Run it single-threaded (``NUMBA_NUM_THREADS=1``): compiling then
+needs the least memory.
+
+Usage (inside the benchmark container, from the repo root):
+    NUMBA_NUM_THREADS=1 python -m benchmarking.tools.numba_warmup
 """
 
+from __future__ import annotations
+
 import sys
-import os
+import tempfile
+import time
+from pathlib import Path
 
-# When run from the Dockerfile, crispyx is installed as an editable package
-# under /workspace/src; ensure it is importable.
-sys.path.insert(0, "/workspace/src")
+REPO_ROOT = Path(__file__).resolve().parents[2]
+for path in (REPO_ROOT, REPO_ROOT / "src"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
-import numpy as np
-from crispyx._kernels import (
-    _presort_control_nonzeros,
-    _compute_ctrl_tie_sums,
-    _wilcoxon_batch_perts_presorted_numba,
-    _wilcoxon_single_pert_presorted,
-    _ZERO_PARTITION_THRESHOLD,
+from benchmarking.tools.generate_demo_dataset import write_demo_dataset
+from benchmarking.tools.run_benchmarks import QCParams, create_benchmark_suite
+
+# The crispyx steps slurm_retime_crispyx.sh times, in dependency order.
+TIMED_STEPS = (
+    "crispyx_qc_filtered",
+    "crispyx_preprocess",
+    "crispyx_pb_avg_log",
+    "crispyx_pb_pseudobulk",
+    "crispyx_de_t_test",
+    "crispyx_de_wilcoxon",
+    "crispyx_de_nb_glm",
 )
 
-rng = np.random.default_rng(42)
 
-for dt in (np.float32, np.float64):
-    ctrl = rng.exponential(1.0, (100, 32)).astype(dt)
-    ctrl[ctrl < 0.5] = 0.0
-    flat, off, nnz, nz = _presort_control_nonzeros(ctrl)
-    tie_sums = _compute_ctrl_tie_sums(flat, off, nnz)
-
-    stk = rng.exponential(0.5, (150, 32)).astype(dt)
-    stk[stk < 0.5] = 0.0
-    offsets = np.array([0, 5, 10, 15, 20, 25, 30], dtype=np.int64)
-    vm = np.ones((6, 32), dtype=np.bool_)
-    u = np.zeros((6, 32), dtype=np.float64)
-    z = np.zeros((6, 32), dtype=np.float64)
-    p = np.ones((6, 32), dtype=np.float64)
-    e = np.zeros((6, 32), dtype=np.float64)
-
-    try:
-        _wilcoxon_batch_perts_presorted_numba(
-            ctrl, flat, off, nnz, nz, tie_sums, stk, offsets, vm,
-            True, _ZERO_PARTITION_THRESHOLD, u, z, p, e,
+def main() -> None:
+    t0 = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="cx_numba_warmup_") as tmp:
+        tmp = Path(tmp)
+        data = write_demo_dataset(tmp / "warmup.h5ad", n_cells=2000, n_genes=300, perturbations=4)
+        methods = create_benchmark_suite(
+            data, tmp / "out", control_label="ctrl", qc_params=QCParams(), n_cores=1,
         )
-    except TypeError as exc:
-        # The kernel's arguments changed (crispyx 0.2.6 added one). The warm-up only
-        # saves compile time; the benchmark compiles on first use instead.
-        print(f"Numba warm-up skipped, kernel signature differs in this crispyx: {exc}")
-        sys.exit(0)
+        for name in TIMED_STEPS:
+            methods[name].function(**methods[name].kwargs)
+    print(f"Numba kernels of the timed crispyx steps compiled and cached ({time.perf_counter() - t0:.0f} s).")
 
-print("Numba JIT cache warm-up complete (float32 + float64).")
+
+if __name__ == "__main__":
+    main()

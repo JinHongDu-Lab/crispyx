@@ -102,28 +102,22 @@ if [ -n "$BENCHMARK_ARGS" ]; then
     CMD="$CMD $BENCHMARK_ARGS"
 fi
 
-# Pre-compile Numba kernels before the benchmark.
-# New kernels (v0.7.4+) must be JIT-compiled on first use; doing this with a
-# single thread keeps LLVM memory usage low and avoids OOM on large-CPU nodes.
-# Skip compilation if the index file for the batch-perts kernel already exists
-# in the workspace __pycache__ (i.e. warmup was done on a previous run).
-NUMBA_CACHE_SENTINEL="${CRISPYX_SRC:-$PROJECT_ROOT/src}/crispyx/__pycache__/_kernels._wilcoxon_batch_perts_presorted_numba-1784.py311.nbi"
-if [ -f "$NUMBA_CACHE_SENTINEL" ]; then
-    echo "Numba kernel cache found — skipping warmup."
-else
-    echo "Pre-compiling Numba kernels (single-threaded)..."
-    singularity exec \
-        --bind "$PROJECT_ROOT:/workspace:rw" \
-        $ORIGIN_BIND \
-        --pwd /workspace \
-        --env "PYTHONPATH=/workspace/src:/workspace" \
-        --env "NUMBA_NUM_THREADS=1" \
-        --env "PYTHONUNBUFFERED=1" \
-        --env "R_HOME=/usr/lib/R" \
-        "$SIF_FILE" \
-        python3 /workspace/benchmarking/tools/numba_warmup.py
-    echo "Numba warmup complete."
-fi
+# Compile crispyx's numba kernels before the benchmark (tools/numba_warmup.py
+# runs the timed crispyx steps on a small synthetic screen), so the timed run
+# loads them from the cache beside the source instead of compiling. Kernels
+# already cached for this CPU load in seconds. One thread keeps LLVM's memory
+# low on many-core nodes.
+echo "Compiling numba kernels (single-threaded)..."
+singularity exec \
+    --bind "$PROJECT_ROOT:/workspace:rw" \
+    $ORIGIN_BIND \
+    --pwd /workspace \
+    --env "PYTHONPATH=/workspace/src:/workspace" \
+    --env "NUMBA_NUM_THREADS=1" \
+    --env "PYTHONUNBUFFERED=1" \
+    --env "R_HOME=/usr/lib/R" \
+    "$SIF_FILE" \
+    python -m benchmarking.tools.numba_warmup
 
 echo "Running: $CMD"
 # shellcheck disable=SC2086  # ORIGIN_BIND intentionally unquoted for word splitting

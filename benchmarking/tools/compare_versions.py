@@ -1,4 +1,5 @@
-"""New (results_timing/<D>, crispyx 0.2.3) vs previous (results/<D>) crispyx outputs."""
+"""New (results_timing/<D>) vs previous (results/<D>) crispyx outputs; NB-GLM results also
+report the mean floor each version chose (uns/min_mu), which the PyDESeq2 references copy."""
 import sys, glob, os, numpy as np, anndata as ad, scipy.sparse as sp, json
 B = "benchmarking"
 def dense(m):
@@ -65,6 +66,10 @@ def pair(new, old):
     for k in sorted(set(a.layers) & set(b.layers)):
         out.append(cmp_mat(a.layers[k], b.layers[k], f"layers/{k}"))
     return "; ".join(out)
+def min_mu(path):
+    import h5py
+    with h5py.File(path, "r") as f:
+        return float(f["uns/min_mu"][()]) if "uns/min_mu" in f else None
 ONLY = os.environ.get("CMP_ONLY")  # comma-separated new-file names to compare (default: all)
 for d in sys.argv[1:]:
     print(f"## {d}")
@@ -88,5 +93,8 @@ for d in sys.argv[1:]:
             continue
         try:
             print(f"  {n}  vs  {o}:\n     {pair(f'{new_root}/{n}', f'{old_root}/{o}')}")
+            mu = (min_mu(f"{new_root}/{n}"), min_mu(f"{old_root}/{o}"))
+            if mu != (None, None):
+                print(f"     min_mu {mu[0]} vs {mu[1]}")
         except Exception as e:
             print(f"  {n}: ERROR {type(e).__name__}: {e}")

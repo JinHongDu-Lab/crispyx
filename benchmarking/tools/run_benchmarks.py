@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import inspect
 import json
 import multiprocessing as mp
 import os
@@ -64,17 +63,23 @@ from .profiling import (
     get_current_rss_bytes,
     sample_subprocess_memory,
 )
-from crispyx.data import (
-    read_backed,
-    resolve_control_label,
-    calculate_adaptive_qc_thresholds,
-    standardize_dataset,
+from crispyx import (
+    compute_normalized_effects,
+    convert_to_csc,
+    convert_to_csr,
+    nb_glm_test,
     normalize_total_log1p,
+    quality_control_summary,
+    read_backed,
+    shrink_lfc,
+    t_test,
+    wilcoxon_test,
 )
-from crispyx.de import t_test, wilcoxon_test, nb_glm_test, shrink_lfc
+from crispyx.io.backed import resolve_control_label
+from crispyx.io.h5 import get_matrix_storage_format
+from crispyx.preprocessing.metadata import standardize_dataset
+from crispyx.preprocessing.qc import calculate_adaptive_qc_thresholds
 from .comparison import DE_METRIC_KEYS, compute_de_comparison_metrics
-from crispyx.pseudobulk import compute_normalized_effects
-from crispyx.qc import quality_control_summary
 
 # Import constants from centralized module
 from .constants import CACHE_VERSION, STANDARD_DE_COLUMNS, STATUS_ORDER
@@ -96,46 +101,16 @@ from .cache import (
 
 
 # ============================================================================
-# Numba Warm-up for Fair Benchmarking
-# ============================================================================
-
-def _warmup_numba_jit():
-    """Trigger Numba JIT compilation before timed benchmarking.
-    
-    This ensures fair comparison by excluding one-time compilation overhead
-    from benchmark timings. The warm-up calls a minimal subset of Numba
-    functions used by nb_glm_test with tiny test data.
-    """
-    import numpy as np
-    from crispyx.glm import (
-        _nb_map_grid_search_numba,
-        _nb_ll_for_alpha,
-    )
-    
-    # Create minimal test data (10 cells, 5 genes)
-    Y_test = np.random.randint(0, 10, size=(10, 5)).astype(np.float64)
-    mu_test = np.ones((10, 5), dtype=np.float64) * 2.0
-    log_trend_test = np.zeros(5, dtype=np.float64)
-    log_alpha_grid = np.linspace(-8, 2, 5)  # 5 grid points
-    prior_var = 0.25
-    
-    # Trigger JIT compilation
-    _nb_map_grid_search_numba(Y_test, mu_test, log_trend_test, log_alpha_grid, prior_var)
-
-
-# ============================================================================
 # Reference Method Runners
 # ============================================================================
 
 import importlib
 from scipy.stats import norm, rankdata
 
-from crispyx.data import (
-    ensure_gene_symbol_column,
-    iter_matrix_chunks,
-    normalize_total_block,
-)
-from crispyx.de import _tie_correction
+from crispyx import ensure_gene_symbol_column
+from crispyx.de.statistics import _tie_correction
+from crispyx.io.stream import iter_matrix_chunks
+from crispyx.preprocessing.normalize import normalize_total_block
 
 
 def _normalize_total(matrix: np.ndarray, target_sum: float = 1e4) -> tuple[np.ndarray, np.ndarray]:
@@ -437,8 +412,6 @@ def run_preprocess_csc(
     """
     import time
 
-    from crispyx.data import convert_to_csc, get_matrix_storage_format
-
     t_start = time.perf_counter()
 
     # If source is already CSC, nothing to do.
@@ -481,8 +454,6 @@ def run_preprocess_csr(
     """
     import time
 
-    from crispyx.data import convert_to_csr, get_matrix_storage_format
-
     t_start = time.perf_counter()
 
     if get_matrix_storage_format(input_path) == "csr":
@@ -520,10 +491,8 @@ def run_wilcoxon_with_csc(
     *,
     perturbation_column: str,
     control_label: str,
-    output_dir: Path,
+    output_path: Path,
     gene_name_column: str | None = None,
-    data_name: str = "de_wilcoxon",
-    n_jobs: int | None = None,
     memory_limit_gb: float | None = None,
     csc_chunk_size: int | None = None,
 ) -> Dict[str, Any]:
@@ -572,8 +541,8 @@ def run_wilcoxon_with_csc(
         return _run_wilcoxon_on_csc(
             data_path, csc_seconds, was_already_csc, csc_scratch,
             perturbation_column=perturbation_column, control_label=control_label,
-            output_dir=output_dir, gene_name_column=gene_name_column,
-            data_name=data_name, n_jobs=n_jobs, memory_limit_gb=memory_limit_gb,
+            output_path=output_path, gene_name_column=gene_name_column,
+            memory_limit_gb=memory_limit_gb,
         )
     finally:
         if scratch_dir is not None:
@@ -590,8 +559,6 @@ def _local_csc_scratch(input_path: Path, csc_path: Path):
     import os
     import shutil
     import tempfile
-
-    from crispyx.data import get_matrix_storage_format
 
     if get_matrix_storage_format(input_path) == "csc":
         return None, input_path, csc_path, "already-csc"
@@ -657,10 +624,8 @@ def _run_wilcoxon_on_csc(
     *,
     perturbation_column: str,
     control_label: str,
-    output_dir: Path,
+    output_path: Path,
     gene_name_column: str | None,
-    data_name: str,
-    n_jobs: int | None,
     memory_limit_gb: float | None,
 ) -> Dict[str, Any]:
     """Step 2 of :func:`run_wilcoxon_with_csc`: Wilcoxon on the CSC file."""
@@ -671,23 +636,15 @@ def _run_wilcoxon_on_csc(
     # calculate_optimal_gene_chunk_size (max_chunk=512), independent of the
     # QC cell-chunk size. This avoids the O(n_ctrl * chunk_size) dense
     # allocation exploding for datasets with large control groups like Feng-gwsnf.
-    # crispyx >= 0.1.3 dropped wilcoxon_test's n_jobs (it was never read;
-    # parallelism comes from numba prange), so pass it only where accepted.
-    import inspect
-    extra_kwargs = {}
-    if "n_jobs" in inspect.signature(wilcoxon_test).parameters:
-        extra_kwargs["n_jobs"] = n_jobs
     t_de_start = time.perf_counter()
     de_result = wilcoxon_test(
         data=data_path,
         perturbation_column=perturbation_column,
         control_label=control_label,
         gene_name_column=gene_name_column,
-        output_dir=output_dir,
-        data_name=data_name,
+        output_path=output_path,
         memory_limit_gb=memory_limit_gb,
         chunk_size=None,  # auto-calculated per calculate_optimal_gene_chunk_size
-        **extra_kwargs,
     )
     de_seconds = time.perf_counter() - t_de_start
 
@@ -1367,25 +1324,34 @@ def run_pydeseq2_integrated(
     }
 
 
+def _read_profiling(result_path: Path) -> Dict[str, Any]:
+    """``uns["profiling"]`` of a crispyx result, read on its own: loading the
+    whole result here would count its size in the method's peak memory."""
+    import h5py
+    from anndata.io import read_elem
+
+    with h5py.File(result_path, "r") as handle:
+        if "uns/profiling" not in handle:
+            return {}
+        return read_elem(handle["uns/profiling"])
+
+
 def run_nb_glm_base(
     path: Path,
     *,
     perturbation_column: str,
     control_label: str,
-    output_dir: Path,
+    output_path: Path,
     n_jobs: int | None = None,
     size_factor_method: str = "libsize",
     gene_name_column: str | None = None,
-    data_name: str = "de_nb_glm",
-    profiling: bool = True,
     memory_limit_gb: float | None = None,
-    max_dense_fraction: float = 0.3,
 ) -> Dict[str, Any]:
     """Run NB-GLM fitting only (no shrinkage).
-    
-    This function runs nb_glm_test without LFC shrinkage, saving the base results.
-    Shrinkage is handled by a separate run_lfcshrink step with depends_on.
-    
+
+    Shrinkage is a separate step (:func:`run_lfcshrink`). The fit's own time
+    and peak memory come from crispyx's profiler (``uns["profiling"]``).
+
     Parameters
     ----------
     path
@@ -1394,137 +1360,87 @@ def run_nb_glm_base(
         Column name for perturbation labels
     control_label
         Label for control cells
-    output_dir
-        Directory for output files
+    output_path
+        The result file
     n_jobs
         Number of parallel jobs
     size_factor_method
         crispyx's size factors: "libsize" (default), "geomeans" or "deseq2"
         (median of ratios against the controls; falls back to "geomeans"
         on single cells). Dispersions are estimated per comparison, as
-        DESeq2 does (crispyx 0.2.3).
+        DESeq2 does.
     gene_name_column
         Column name for gene names (passed to nb_glm_test)
-    data_name
-        Base name for output files (e.g., "de_nb_glm" -> crispyx_de_nb_glm.h5ad).
-    profiling
-        If True, enable profiling in nb_glm_test.
     memory_limit_gb
         Optional memory limit in GB (sizes crispyx's workers).
-    max_dense_fraction
-        Passed to nb_glm_test (with covariates only: the share of memory the
-        dense controls may take).
-        
+
     Returns
     -------
     Dict with result_path, timing, and memory metrics
     """
     import time
     from typing import Literal, cast
-    
-    # Cast string parameters to their literal types
+
     size_factor_method_lit = cast(Literal["libsize", "geomeans", "deseq2"], size_factor_method)
-    
-    # Run NB-GLM base fitting with profiling (no shrinkage)
+
     t_base_start = time.perf_counter()
     base_result = nb_glm_test(
         data=path,
         perturbation_column=perturbation_column,
         control_label=control_label,
-        output_path=output_dir / f"crispyx_{data_name}.h5ad",
+        output_path=output_path,
         n_jobs=n_jobs,
         lfc_shrinkage_type="none",  # No shrinkage - handled by separate step
         size_factor_method=size_factor_method_lit,
         gene_name_column=gene_name_column,
-        profiling=profiling,
+        profiling=True,
         memory_limit_gb=memory_limit_gb,
-        # crispyx >= 0.2.4 keeps the controls sparse and dropped this option.
-        **({"max_dense_fraction": max_dense_fraction}
-           if "max_dense_fraction" in inspect.signature(nb_glm_test).parameters else {}),
     )
-    t_base_end = time.perf_counter()
-    base_seconds_wall = t_base_end - t_base_start
-    
-    # Get base result path
-    base_result_path = getattr(base_result, "result_path", None)
-    if base_result_path is None:
-        # Construct expected path
-        base_result_path = output_dir / f"crispyx_{data_name}.h5ad"
-    
-    # Read profiling data from base h5ad
-    base_peak_memory_mb = None
-    if profiling and base_result_path and Path(base_result_path).exists():
-        try:
-            base_adata = ad.read_h5ad(str(base_result_path))
-            prof_data = base_adata.uns.get("profiling")
-            if isinstance(prof_data, dict) and prof_data.get("profiling_enabled"):
-                base_peak_memory_mb = prof_data.get("fit_peak_memory_mb")
-                # Use internal timing if available (more accurate)
-                if "fit_seconds" in prof_data:
-                    base_seconds_wall = prof_data["fit_seconds"]
-        except Exception:
-            pass  # Fall back to wall-clock timing
-    
-    # Get group/gene counts from base result
-    n_groups = len(list(base_result.keys())) if hasattr(base_result, "keys") else 0
-    n_genes = 0
-    if n_groups > 0:
-        first_key = list(base_result.keys())[0]
-        first_group = base_result[first_key]
-        if hasattr(first_group, "genes"):
-            n_genes = len(first_group.genes)
-    
+    base_seconds_wall = time.perf_counter() - t_base_start
+
+    prof_data = _read_profiling(base_result.result_path)
     return {
-        "result_path": str(base_result_path) if base_result_path else None,
-        "groups": n_groups,
-        "genes": n_genes,
-        "elapsed_seconds": base_seconds_wall,
-        "peak_memory_mb": base_peak_memory_mb,
-        "profiling_enabled": profiling,
+        "result_path": str(base_result.result_path),
+        "groups": len(base_result.groups),
+        "genes": len(base_result.genes),
+        # crispyx's own timing of the fit, when it recorded one
+        "elapsed_seconds": prof_data.get("fit_seconds", base_seconds_wall),
+        "peak_memory_mb": prof_data.get("fit_peak_memory_mb"),
+        "profiling_enabled": True,
     }
 
 
 def run_lfcshrink(
     base_result_path: Path,
     *,
-    output_dir: Path,
-    data_name: str = "de_nb_glm_shrunk",
+    output_path: Path,
     prior_scale_mode: str = "global",
-    profiling: bool = True,
     memory_limit_gb: float | None = None,
 ) -> Dict[str, Any]:
-    """Run lfcShrink on existing NB-GLM results.
-    
-    This function applies apeGLM LFC shrinkage to existing NB-GLM results.
-    Memory baseline is measured after loading the base result from disk.
-    
+    """Run apeGLM shrinkage on an existing NB-GLM result.
+
     Parameters
     ----------
     base_result_path
         Path to the base NB-GLM h5ad file (from run_nb_glm_base)
-    output_dir
-        Directory for output files
-    data_name
-        Name for output file (e.g., "de_nb_glm_shrunk" -> crispyx_de_nb_glm_shrunk.h5ad)
+    output_path
+        The shrunk result file
     prior_scale_mode
         Prior scale estimation mode: "global" or "per_comparison"
-    profiling
-        If True, enable profiling in shrink_lfc
     memory_limit_gb
         Optional memory budget in GB passed to shrink_lfc.
-        
+
     Returns
     -------
     Dict with result_path, timing, and memory metrics
     """
     import time
-    
+
     t_start = time.perf_counter()
     shrunk_result = shrink_lfc(
         data=base_result_path,
-        output_dir=output_dir,
-        data_name=data_name,
-        profiling=profiling,
+        output_path=output_path,
+        profiling=True,
         prior_scale_mode=prior_scale_mode,
         memory_limit_gb=memory_limit_gb,
         method="stats",  # Use stats-based shrinkage (Gaussian approx) - more accurate than "full"
@@ -1532,46 +1448,18 @@ def run_lfcshrink(
         # diverge from PyDESeq2 due to different dispersion estimation methods.
         # "stats" uses Gaussian approximation which is robust and matches pertpy well.
     )
-    t_end = time.perf_counter()
-    elapsed_seconds = t_end - t_start
-    
-    # Get shrunk output path from result
-    shrunk_result_path = getattr(shrunk_result, "result_path", None)
-    
-    # Read profiling data from shrunk h5ad
-    shrinkage_peak_memory_mb = None
-    if profiling and shrunk_result_path and Path(shrunk_result_path).exists():
-        try:
-            shrunk_adata = ad.read_h5ad(str(shrunk_result_path))
-            prof_data = shrunk_adata.uns.get("profiling")
-            if isinstance(prof_data, dict) and prof_data.get("profiling_enabled"):
-                shrinkage_peak_memory_mb = prof_data.get("shrinkage_peak_memory_mb")
-                # Use internal timing if available
-                if "shrinkage_seconds" in prof_data:
-                    elapsed_seconds = prof_data["shrinkage_seconds"]
-        except Exception:
-            pass  # Fall back to wall-clock timing
-    
-    # Get group/gene counts from shrunk result
-    n_groups = 0
-    n_genes = 0
-    if shrunk_result_path and Path(shrunk_result_path).exists():
-        try:
-            shrunk_adata = ad.read_h5ad(str(shrunk_result_path))
-            n_groups = shrunk_adata.n_obs
-            n_genes = shrunk_adata.n_vars
-        except Exception:
-            pass
-    
+    elapsed_seconds = time.perf_counter() - t_start
+
+    prof_data = _read_profiling(shrunk_result.result_path)
     return {
-        "result_path": str(shrunk_result_path) if shrunk_result_path else None,
-        "groups": n_groups,
-        "genes": n_genes,
-        "elapsed_seconds": elapsed_seconds,
-        "peak_memory_mb": shrinkage_peak_memory_mb,
+        "result_path": str(shrunk_result.result_path),
+        "groups": len(shrunk_result.groups),
+        "genes": len(shrunk_result.genes),
+        "elapsed_seconds": prof_data.get("shrinkage_seconds", elapsed_seconds),
+        "peak_memory_mb": prof_data.get("shrinkage_peak_memory_mb"),
         "shrinkage_type": "apeglm",
         "prior_scale_mode": prior_scale_mode,
-        "profiling_enabled": profiling,
+        "profiling_enabled": True,
     }
 
 
@@ -5056,8 +4944,7 @@ def create_benchmark_suite(
     # crispyx_standardize_csr.  Used by crispyx_de_nb_glm for fast row access.
     # If the input is already CSR (e.g. from early conversion in
     # _run_single_benchmark), point directly at it.
-    from crispyx.data import get_matrix_storage_format as _get_fmt
-    if _get_fmt(dataset_path) == "csr":
+    if get_matrix_storage_format(dataset_path) == "csr":
         standardized_csr_path = dataset_path
     else:
         standardized_csr_path = preprocessing_dir / f"standardized_csr_{dataset_path.name}"
@@ -5122,8 +5009,7 @@ def create_benchmark_suite(
                 "data": dataset_path,
                 **shared_kwargs,
                 "method": "mean_log1p",
-                "output_dir": preprocessing_dir,
-                "data_name": "pb_avg_log",
+                "output_path": preprocessing_dir / "pb_avg_log_cx_normalized_effects.h5ad",
             },
             summary=_summarise_dataframe,
         ),
@@ -5135,8 +5021,7 @@ def create_benchmark_suite(
                 "data": dataset_path,
                 **shared_kwargs,
                 "method": "log_mean",
-                "output_dir": preprocessing_dir,
-                "data_name": "pb_pseudobulk",
+                "output_path": preprocessing_dir / "pb_pseudobulk_cx_normalized_effects.h5ad",
             },
             summary=_summarise_dataframe,
         ),
@@ -5147,8 +5032,7 @@ def create_benchmark_suite(
             kwargs={
                 "data": preprocessed_path,
                 **shared_kwargs,
-                "output_dir": de_dir,
-                "data_name": "de_t_test",
+                "output_path": de_dir / "de_cx_t_test.h5ad",
                 "n_jobs": n_cores,
                 "memory_limit_gb": memory_limit_gb,
             },
@@ -5163,9 +5047,7 @@ def create_benchmark_suite(
                 "input_path": preprocessed_path,
                 "csc_path": preprocessed_csc_path,
                 **shared_kwargs,
-                "output_dir": de_dir,
-                "data_name": "de_wilcoxon",
-                "n_jobs": n_cores,
+                "output_path": de_dir / "de_cx_wilcoxon.h5ad",
                 "memory_limit_gb": memory_limit_gb,
                 # csc_chunk_size: cell-row chunk size for CSC conversion (from QC)
                 # wilcoxon gene_chunk_size is calculated independently by wilcoxon_test
@@ -5181,10 +5063,9 @@ def create_benchmark_suite(
             kwargs={
                 "path": qc_filtered_path,
                 **shared_kwargs,
-                "output_dir": de_dir,
+                "output_path": de_dir / "crispyx_de_nb_glm.h5ad",
                 "n_jobs": n_cores,
                 "size_factor_method": "libsize",
-                "data_name": "de_nb_glm",
                 "memory_limit_gb": memory_limit_gb,
             },
             summary=_summarise_runner_result,
@@ -5198,10 +5079,9 @@ def create_benchmark_suite(
             kwargs={
                 "path": qc_filtered_path,
                 **shared_kwargs,
-                "output_dir": de_dir,
+                "output_path": de_dir / "crispyx_de_nb_glm_pydeseq2_nb_glm.h5ad",
                 "n_jobs": n_cores,
                 "size_factor_method": "deseq2",
-                "data_name": "de_nb_glm_pydeseq2_nb_glm",  # End with _nb_glm to prevent suffix duplication
                 "memory_limit_gb": memory_limit_gb,
             },
             summary=_summarise_runner_result,
@@ -5214,8 +5094,7 @@ def create_benchmark_suite(
             function=run_lfcshrink,
             kwargs={
                 "base_result_path": de_dir / "crispyx_de_nb_glm.h5ad",
-                "output_dir": de_dir,
-                "data_name": "de_nb_glm_shrunk",
+                "output_path": de_dir / "crispyx_de_nb_glm_shrunk.h5ad",
                 "prior_scale_mode": "global",
                 "memory_limit_gb": memory_limit_gb,
             },
@@ -5229,8 +5108,7 @@ def create_benchmark_suite(
             function=run_lfcshrink,
             kwargs={
                 "base_result_path": de_dir / "crispyx_de_nb_glm_pydeseq2_nb_glm.h5ad",
-                "output_dir": de_dir,
-                "data_name": "de_nb_glm_shrunk_pydeseq2",
+                "output_path": de_dir / "crispyx_de_nb_glm_shrunk_pydeseq2.h5ad",
                 "prior_scale_mode": "per_comparison",
                 "memory_limit_gb": memory_limit_gb,
             },
@@ -5392,8 +5270,8 @@ def run_on_accuracy_subset(
         source, perturbation_column, control_label, max_perturbations, subset_seed,
         max_control_cells=max_control_cells,
     )
-    out_dir = Path(function_kwargs["output_dir"])
-    scratch = out_dir / f".accuracy_subset{output_suffix}"
+    out_path = Path(function_kwargs["output_path"])
+    scratch = out_path.parent / f".accuracy_subset{output_suffix}"
     scratch.mkdir(parents=True, exist_ok=True)
     try:
         subset_path = scratch / source.name
@@ -5402,7 +5280,7 @@ def run_on_accuracy_subset(
         kwargs = dict(function_kwargs, **{path_key: subset_path})
         if "csc_path" in kwargs:
             kwargs["csc_path"] = scratch / f"csc_{source.name}"
-        kwargs["data_name"] = kwargs.get("data_name", "") + output_suffix
+        kwargs["output_path"] = out_path.with_name(f"{out_path.stem}{output_suffix}{out_path.suffix}")
         return function(**kwargs)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -5884,8 +5762,6 @@ def _run_single_benchmark(
     # Ensure a CSR copy exists for efficient row-wise access (adaptive QC,
     # NB-GLM, size factors).  On CSC or dense standardized files this avoids
     # the O(total_nnz)-per-row-slice pathology that caused multi-hour hangs.
-    from crispyx.data import get_matrix_storage_format
-
     standardized_csr_path = standardized_path  # default: already CSR
     if get_matrix_storage_format(standardized_path) != "csr":
         preprocessing_dir = config.output_dir / "preprocessing"

@@ -11,7 +11,7 @@ Usage:
 Input JSON format:
     {
         "method_name": "crispyx_de_nb_glm",
-        "function_module": "crispyx.de",
+        "function_module": "crispyx.de.nb_glm",
         "function_name": "nb_glm_test",
         "kwargs": {...},
         "context": {...}
