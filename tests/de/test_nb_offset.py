@@ -317,6 +317,30 @@ def test_a_used_cell_without_a_value_raises_and_an_unused_one_is_ignored(tmp_pat
     assert got.uns["n_strata"] == want.uns["n_strata"]  # no stratum of its own
 
 
+def test_only_a_tested_cell_needs_a_cluster(tmp_path):
+    """A cell no comparison reads -- of a perturbation left out of
+    ``perturbations``, or without a label -- may lack a cluster, and the
+    result is as if it had one; a tested cell may not."""
+    path = tmp_path / "u.h5ad"
+    _units(path)
+    obs = cx.load_obs(path)
+    cell = obs.index[obs["perturbation"] == "p0"][0]
+    obs.loc[cell, "stratum"] = np.nan
+    cx.write_obs(path, obs)
+    kwargs = dict(cluster="stratum", dispersion=0.3, **NO_FILTERS)
+    with pytest.raises(ValueError, match=r"obs\['stratum'\] is missing for 1 tested cells"):
+        _run(path, tmp_path / "x.h5ad", **kwargs)
+    assert list(_run(path, tmp_path / "untested.h5ad", perturbations=["p1"], **kwargs).obs_names) == ["p1"]
+    obs.loc[cell, "perturbation"] = np.nan  # in no group
+    cx.write_obs(path, obs)
+    got = _run(path, tmp_path / "got.h5ad", **kwargs)
+    obs.loc[cell, "stratum"] = "s0"
+    cx.write_obs(path, obs)
+    want = _run(path, tmp_path / "want.h5ad", **kwargs)
+    np.testing.assert_allclose(got.X, want.X, rtol=1e-10, atol=1e-12, equal_nan=True)
+    assert got.obs["n_clusters"].tolist() == want.obs["n_clusters"].tolist()
+
+
 def test_nb_glm_covariate_path_reports_its_fits_and_timing(tmp_path, capsys):
     _units(tmp_path / "u.h5ad", n_ctrl=300, n_pert=4, units_per=10, n_genes=20)
     cx.nb_glm_test(
