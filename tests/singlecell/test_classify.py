@@ -1025,6 +1025,29 @@ def test_logreg_markers_are_scikit_learns(reference_path, tmp_path):
     np.testing.assert_allclose(table["scores"].iloc[0], scores[0].max())
 
 
+@pytest.mark.parametrize("kwargs, groups, fitted", [
+    (dict(reference="b"), ["a", "c", "d"], "abcd"),
+    (dict(perturbations=["d", "a", "c"]), ["d", "a", "c"], "acd"),
+    (dict(reference="b", perturbations=["c", "b", "a"]), ["c", "a"], "abc"),
+], ids=["control sorts among the groups", "groups out of label order", "control among the perturbations"])
+def test_logreg_scores_a_group_by_its_own_coefficients(reference_path, tmp_path, kwargs, groups, fitted):
+    """The model orders its classes by label: each group's scores are its own
+    class's coefficients, whatever the order of the groups and wherever the
+    control sorts; a control named in ``perturbations`` is not a group."""
+    adata = ad.read_h5ad(reference_path)
+    labels = adata.obs["cell_type"].astype(str)
+    keep = labels.isin(list(fitted)).to_numpy()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        sk = LogisticRegression(C=1.0, solver="newton-cg", tol=1e-12, max_iter=10000).fit(
+            adata.X[keep].toarray().astype(np.float64), labels[keep])
+    result = cx.tl.rank_genes_groups(reference_path, groupby="cell_type", method="logreg", **kwargs,
+                                     output_path=tmp_path / "logreg.h5ad", tol=1e-10, max_iter=10000, verbose=False)
+    assert list(result.obs_names) == groups
+    coef = dict(zip(sk.classes_, sk.coef_))
+    np.testing.assert_allclose(np.asarray(result.X), np.stack([coef[g] for g in groups]), atol=1e-4)
+
+
 def test_celltypist_pkl_is_read_without_running_it(reference_path, tmp_path):
     import pickle
 
