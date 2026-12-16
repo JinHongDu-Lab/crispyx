@@ -240,6 +240,16 @@ def test_a_missing_covariate_in_perturbed_cells_raises_rather_than_dropping_them
         cx.residual_effects(path, "perturbation", "ctrl", covariates=["lane"], min_cells=1, verbose=False)
 
 
+def test_a_missing_covariate_in_a_control_raises_on_any_pandas(tmp_path):
+    """pandas 3's ``astype(str)`` keeps NaN, which no longer sorts among the
+    levels: the missing metadata is still what is reported."""
+    path, counts, obs = _screen(tmp_path)
+    obs.loc[obs.index[0], "lane"] = np.nan  # a control
+    ad.AnnData(sp.csr_matrix(counts), obs=obs, var=pd.DataFrame(index=GENES)).write(path)
+    with pytest.raises(ValueError, match="'lane' has missing values"):
+        cx.residual_effects(path, "perturbation", "ctrl", covariates=["lane"], min_cells=1, verbose=False)
+
+
 def test_infinite_covariate_raises(tmp_path):
     path, counts, obs = _screen(tmp_path)
     obs.loc[obs.index[0], "score"] = np.inf

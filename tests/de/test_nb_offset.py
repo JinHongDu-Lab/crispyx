@@ -3,6 +3,7 @@ fixed per-stratum baseline."""
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import anndata as ad
@@ -286,6 +287,33 @@ def test_covariate_levels_without_controls_drop_their_cells_and_both_designs_rai
     with pytest.raises(ValueError, match="not both"):
         cx.tl.nb_offset_test(tmp_path / "u.h5ad", perturbation_column="perturbation", control_label="control",
                              strata="stratum", covariates=["logn"], output_path=tmp_path / "x.h5ad", verbose=False)
+
+
+@pytest.mark.parametrize("column, kwargs", [
+    ("stratum", dict(strata="stratum")),
+    ("stratum", dict(covariates=["stratum", "logn"], dispersion=0.2)),
+    ("logn", dict(covariates=["stratum", "logn"], dispersion=0.2)),
+], ids=["strata", "categorical covariate", "numeric covariate"])
+def test_a_used_cell_without_a_value_raises_and_an_unused_one_is_ignored(tmp_path, column, kwargs):
+    """The same error on pandas 2 and 3 (whose ``astype(str)`` keeps NaN) for a
+    control without a stratum or covariate; a cell the test does not use may
+    lack one, and the result is as if it had one."""
+    path = tmp_path / "u.h5ad"
+    _units(path)
+    obs = cx.load_obs(path)
+    obs.loc[obs.index[0], column] = np.nan  # a control
+    cx.write_obs(path, obs)
+    with pytest.raises(ValueError, match=rf"obs\['{column}'\] is missing for 1 cells used as controls or tested"):
+        _run(path, tmp_path / "x.h5ad", **kwargs, **NO_FILTERS)
+    obs.loc[obs.index[0], "perturbation"] = np.nan  # the same cell, now in no group
+    cx.write_obs(path, obs)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # nor is it a perturbed cell without a baseline
+        got = _run(path, tmp_path / "off.h5ad", **kwargs, **NO_FILTERS)
+    obs.loc[obs.index[0], column] = obs.loc[obs.index[1], column]
+    cx.write_obs(path, obs)
+    want = _run(path, tmp_path / "want.h5ad", **kwargs, **NO_FILTERS)
+    np.testing.assert_allclose(got.X, want.X, rtol=1e-10, atol=1e-12, equal_nan=True)
 
 
 def test_nb_glm_covariate_path_reports_its_fits_and_timing(tmp_path, capsys):
