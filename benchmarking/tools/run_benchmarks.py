@@ -495,6 +495,7 @@ def run_wilcoxon_with_csc(
     gene_name_column: str | None = None,
     memory_limit_gb: float | None = None,
     csc_chunk_size: int | None = None,
+    n_jobs: int | None = None,
 ) -> Dict[str, Any]:
     """Ensure CSC format then run Wilcoxon DE, combining both in one timed step.
 
@@ -513,6 +514,11 @@ def run_wilcoxon_with_csc(
     Gene chunk size for Wilcoxon is computed independently by ``wilcoxon_test``
     via ``calculate_optimal_gene_chunk_size``, which applies a tighter cap
     (max 512) appropriate for column-oriented operations with large control groups.
+
+    ``n_jobs`` is not passed on, since ``wilcoxon_test`` takes no thread
+    count. :func:`_run_method` reads it to size the worker's thread pools,
+    numba's included, and ``wilcoxon_test``'s rank kernel runs on numba's
+    pool: without ``n_jobs`` the step runs on one thread.
 
     Returns a dict so that :func:`_summarise_wilcoxon_csc` can expose the
     timing breakdown (``csc_conversion_seconds``, ``wilcoxon_seconds``,
@@ -5048,6 +5054,7 @@ def create_benchmark_suite(
                 "csc_path": preprocessed_csc_path,
                 **shared_kwargs,
                 "output_path": de_dir / "de_cx_wilcoxon.h5ad",
+                "n_jobs": n_cores,  # the worker's numba threads (_run_method)
                 "memory_limit_gb": memory_limit_gb,
                 # csc_chunk_size: cell-row chunk size for CSC conversion (from QC)
                 # wilcoxon gene_chunk_size is calculated independently by wilcoxon_test
