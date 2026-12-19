@@ -1,6 +1,8 @@
 """New (results_timing/<D>) vs previous (results/<D>) crispyx outputs; NB-GLM results also
-report the mean floor each version chose (uns/min_mu), which the PyDESeq2 references copy."""
-import sys, glob, os, numpy as np, anndata as ad, scipy.sparse as sp, json
+report the mean floor each version chose (uns/min_mu), which the PyDESeq2 references copy.
+Each step's two files are the ones its two records (.benchmark_cache/<method>.json) name: a
+results folder can hold older outputs that a file-name pattern would also match."""
+import sys, os, numpy as np, anndata as ad, scipy.sparse as sp, json
 B = "benchmarking"
 def dense(m):
     return m.toarray() if sp.issparse(m) else np.asarray(m)
@@ -70,24 +72,20 @@ def min_mu(path):
     import h5py
     with h5py.File(path, "r") as f:
         return float(f["uns/min_mu"][()]) if "uns/min_mu" in f else None
+STEPS = ("crispyx_qc_filtered", "crispyx_preprocess", "crispyx_pb_avg_log", "crispyx_pb_pseudobulk",
+         "crispyx_de_t_test", "crispyx_de_wilcoxon", "crispyx_de_nb_glm")
+def result_path(root, method):
+    try: return json.load(open(f"{root}/.benchmark_cache/{method}.json"))["result_path"]
+    except (OSError, ValueError, KeyError): return None
 ONLY = os.environ.get("CMP_ONLY")  # comma-separated new-file names to compare (default: all)
 for d in sys.argv[1:]:
     print(f"## {d}")
     new_root, old_root = f"{B}/results_timing/{d}", f"{B}/results/{d}"
-    def old_de(m):
-        try: return json.load(open(f"{old_root}/.benchmark_cache/{m}.json"))["result_path"]
-        except Exception: return None
-    pairs = [("preprocessing/crispyx_qc_filtered.h5ad", "preprocessing/crispyx_qc_filtered.h5ad")]
-    for m, n in (("crispyx_de_t_test", "de/de_cx_t_test.h5ad"), ("crispyx_de_wilcoxon", "de/de_cx_wilcoxon.h5ad"),
-                 ("crispyx_de_nb_glm", "de/crispyx_de_nb_glm.h5ad")):
-        if old_de(m): pairs.append((n, old_de(m)))
-    pre_new = glob.glob(f"{new_root}/preprocessing/preprocessed_standardized*.h5ad"); pre_old = glob.glob(f"{old_root}/preprocessing/preprocessed_standardized*.h5ad")
-    pre_new = [p for p in pre_new if "_csc_" not in p]; pre_old = [p for p in pre_old if "_csc_" not in p and "_csr_" not in p] or [p for p in pre_old if "_csc_" not in p]
-    if pre_new and pre_old: pairs.append((os.path.relpath(pre_new[0], new_root), os.path.relpath(pre_old[0], old_root)))
-    for pat in ("pb_avg_log", "pb_pseudobulk"):
-        n = glob.glob(f"{new_root}/preprocessing/*{pat}*.h5ad"); o = glob.glob(f"{old_root}/preprocessing/*{pat}*.h5ad")
-        o = [x for x in o if "crispyx_pb_avg_log_avg_log" not in x or pat == "pb_avg_log"]
-        if n and o: pairs.append((os.path.relpath(n[0], new_root), os.path.relpath(sorted(o)[0], old_root)))
+    pairs = []
+    for m in STEPS:
+        n, o = result_path(new_root, m), result_path(old_root, m)
+        if n and o: pairs.append((n, o))
+        else: print(f"  {m}: no record in {old_root if n else new_root}, skipped")
     for n, o in pairs:
         if ONLY and n not in ONLY.split(","):
             continue
