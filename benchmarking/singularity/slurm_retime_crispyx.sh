@@ -35,20 +35,27 @@ echo "Re-timing crispyx on $D (job $SLURM_JOB_ID on $SLURMD_NODENAME, exclusive)
 lscpu | grep -E "Model name|^CPU\(s\)"
 
 mkdir -p "$T/.cache" "$T/preprocessing" "$BENCH/config/timing"
-INPUTS=()
-for f in "$SRC_DIR"/.cache/standardized_"$D".h5ad "$SRC_DIR"/.cache/standardized_"$D"_sorted.h5ad \
-         "$SRC_DIR"/preprocessing/standardized_csr_"$D".h5ad "$SRC_DIR"/preprocessing/standardized_csr_"$D"_sorted.h5ad; do
-    # Relative links: the container mounts the project at /workspace, so
-    # absolute /lustre1 targets would dangle in there.
-    [ -e "$f" ] && ln -sfnr "$f" "$T/${f#"$SRC_DIR"/}" && INPUTS+=("$(readlink -f "$f")")
-done
-# NB-GLM reads the QC-filtered counts (and their sorted copy, made by
-# NBGLM_INPUT=qc slurm_presort.sh). Linked only when QC itself is not re-timed:
+# Relative links: the container mounts the project at /workspace, so
+# absolute /lustre1 targets would dangle in there.
+link() { ln -sfnr "$1" "$T/${1#"$SRC_DIR"/}"; }
+# The standardized file and its CSR copy are linked so the runner reuses them.
+STD="$SRC_DIR/.cache/standardized_$D.h5ad"
+CSR="$SRC_DIR/preprocessing/standardized_csr_$D.h5ad"
+for f in "$STD" "$CSR"; do [ -e "$f" ] && link "$f"; done
+# INPUTS: the files the timed methods read, which STAGE_LOCAL=1 copies to the
+# node. QC reads the CSR copy when there is one, else the standardized file;
+# the other steps read QC's and each other's outputs. NB-GLM reads the
+# QC-filtered counts and their sorted copy (made by NBGLM_INPUT=qc
+# slurm_presort.sh), linked only when QC itself is not re-timed:
 # crispyx_qc_filtered would otherwise write through the link into results/.
+INPUTS=()
+QC_READS_STD=0
 case " $METHODS " in
-    *" crispyx_qc_filtered "*) ;;
+    *" crispyx_qc_filtered "*)
+        if [ -e "$CSR" ]; then INPUTS+=("$(readlink -f "$CSR")")
+        else INPUTS+=("$(readlink -f "$STD")"); QC_READS_STD=1; fi ;;
     *) for f in "$SRC_DIR"/preprocessing/crispyx_qc_filtered.h5ad "$SRC_DIR"/preprocessing/crispyx_qc_filtered_sorted.h5ad; do
-           [ -e "$f" ] && ln -sfnr "$f" "$T/${f#"$SRC_DIR"/}" && INPUTS+=("$(readlink -f "$f")")
+           [ -e "$f" ] && link "$f" && INPUTS+=("$(readlink -f "$f")")
        done ;;
 esac
 # Same config, results redirected to the timing directory.
@@ -65,15 +72,29 @@ sed "s#^output_dir: .*#output_dir: \"benchmarking/results_timing/$D\"#" \
 LAYOUT=lustre
 if [ "${STAGE_LOCAL:-0}" = 1 ]; then
     # crispyx >= 0.2 standardized files link the raw matrix (a repo-relative
-    # config dataset_path, e.g. Huang) instead of copying it; stage that file
-    # too. Absolute /data/origin paths are older full-copy standardizations.
+    # config dataset_path, e.g. Huang) instead of copying it; when QC reads
+    # the standardized file, stage that file too. Absolute /data/origin paths
+    # are older full-copy standardizations.
     RAW="$(sed -n 's/^dataset_path: *"\{0,1\}\([^"# ]*\).*/\1/p' "$BENCH/config/$D.yaml")"
-    case "$RAW" in /*) ;; *) INPUTS+=("$(readlink -f "$PROJECT_ROOT/$RAW")") ;; esac
+    if [ "$QC_READS_STD" = 1 ]; then
+        case "$RAW" in /*) ;; *) INPUTS+=("$(readlink -f "$PROJECT_ROOT/$RAW")") ;; esac
+    fi
     IN_BYTES=0; for f in "${INPUTS[@]}"; do IN_BYTES=$(( IN_BYTES + $(stat -c %s "$f") )); done
-    # Outputs: the sizes of the same crispyx outputs in the real results.
-    OUT_GLOB=(\( -name 'crispyx_*.h5ad' -o -name 'preprocessed_*.h5ad' -o -name 'pb_*.h5ad' -o -name 'de_cx_*' \))
-    [ "$METHODS" = crispyx_de_nb_glm ] && OUT_GLOB=(-name 'crispyx_de_nb_glm.h5ad')
-    OUT_BYTES=$(find -L "$SRC_DIR/preprocessing" "$SRC_DIR/de" -maxdepth 1 -type f "${OUT_GLOB[@]}" \
+    # Outputs: the sizes of the timed methods' outputs in the real results;
+    # the Wilcoxon step also writes the CSC copy of the preprocessed file.
+    NAMES=()
+    for m in $METHODS; do
+        case "$m" in
+            crispyx_qc_filtered)   NAMES+=(-o -name crispyx_qc_filtered.h5ad) ;;
+            crispyx_preprocess)    NAMES+=(-o -name 'preprocessed_standardized*.h5ad') ;;
+            crispyx_pb_avg_log)    NAMES+=(-o -name pb_avg_log_cx_normalized_effects.h5ad) ;;
+            crispyx_pb_pseudobulk) NAMES+=(-o -name pb_pseudobulk_cx_normalized_effects.h5ad) ;;
+            crispyx_de_t_test)     NAMES+=(-o -name de_cx_t_test.h5ad) ;;
+            crispyx_de_wilcoxon)   NAMES+=(-o -name de_cx_wilcoxon.h5ad -o -name 'preprocessed_csc_*.h5ad') ;;
+            crispyx_de_nb_glm)     NAMES+=(-o -name crispyx_de_nb_glm.h5ad) ;;
+        esac
+    done
+    OUT_BYTES=$(find -L "$SRC_DIR/preprocessing" "$SRC_DIR/de" -maxdepth 1 -type f \( -false "${NAMES[@]}" \) \
         -printf '%s\n' 2>/dev/null | awk '{s+=$1} END {print s+0}')
     NEED=$(( IN_BYTES + OUT_BYTES * 12 / 10 + 10 * 1024**3 ))
     AVAIL=$(df --output=avail -B1 "${TMPDIR:-/tmp}" | tail -1)
