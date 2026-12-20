@@ -19,7 +19,8 @@
 #     sbatch --export=ALL,DATASET=VCC --job-name=retime-slot1 \
 #            --dependency=singleton slurm_retime_crispyx.sh
 # METHODS=<space-separated list> re-times a subset (default: all crispyx steps).
-# STAGE_LOCAL=1 runs on the node-local SSD where the dataset fits (see below).
+# STAGE_LOCAL=1 runs on the node-local SSD where the dataset fits (see below);
+# STAGE_LOCAL=steps runs the steps there one at a time.
 # KEEP_OUTPUTS=1 keeps the method outputs in results_timing/<dataset>.
 
 set -euo pipefail
@@ -38,26 +39,61 @@ mkdir -p "$T/.cache" "$T/preprocessing" "$BENCH/config/timing"
 # Relative links: the container mounts the project at /workspace, so
 # absolute /lustre1 targets would dangle in there.
 link() { ln -sfnr "$1" "$T/${1#"$SRC_DIR"/}"; }
+has() { case " $METHODS " in *" $1 "*) return 0 ;; esac; return 1; }
 # The standardized file and its CSR copy are linked so the runner reuses them.
 STD="$SRC_DIR/.cache/standardized_$D.h5ad"
 CSR="$SRC_DIR/preprocessing/standardized_csr_$D.h5ad"
 for f in "$STD" "$CSR"; do [ -e "$f" ] && link "$f"; done
-# INPUTS: the files the timed methods read, which STAGE_LOCAL=1 copies to the
-# node. QC reads the CSR copy when there is one, else the standardized file;
-# the other steps read QC's and each other's outputs. NB-GLM reads the
-# QC-filtered counts and their sorted copy (made by NBGLM_INPUT=qc
-# slurm_presort.sh), linked only when QC itself is not re-timed:
+# QC and the pseudo-bulk steps read the CSR copy when there is one, else the
+# standardized file, and preprocessing names its output after that file.
+# crispyx >= 0.2 standardized files link the raw matrix (a repo-relative
+# config dataset_path, e.g. Huang) instead of copying it, which is then read
+# too. Absolute /data/origin paths are older full-copy standardizations.
+if [ -e "$CSR" ]; then
+    DATA=("$(readlink -f "$CSR")"); NAME="standardized_csr_$D.h5ad"
+else
+    DATA=("$(readlink -f "$STD")"); NAME="standardized_$D.h5ad"
+    RAW="$(sed -n 's/^dataset_path: *"\{0,1\}\([^"# ]*\).*/\1/p' "$BENCH/config/$D.yaml")"
+    case "$RAW" in /*) ;; *) DATA+=("$(readlink -f "$PROJECT_ROOT/$RAW")") ;; esac
+fi
+QC=preprocessing/crispyx_qc_filtered.h5ad
+SORTED=preprocessing/crispyx_qc_filtered_sorted.h5ad
+PRE=preprocessing/preprocessed_$NAME
+# When QC itself is not re-timed, its output and the sorted copy NB-GLM reads
+# (made by NBGLM_INPUT=qc slurm_presort.sh) are linked in from the results;
 # crispyx_qc_filtered would otherwise write through the link into results/.
-INPUTS=()
-QC_READS_STD=0
-case " $METHODS " in
-    *" crispyx_qc_filtered "*)
-        if [ -e "$CSR" ]; then INPUTS+=("$(readlink -f "$CSR")")
-        else INPUTS+=("$(readlink -f "$STD")"); QC_READS_STD=1; fi ;;
-    *) for f in "$SRC_DIR"/preprocessing/crispyx_qc_filtered.h5ad "$SRC_DIR"/preprocessing/crispyx_qc_filtered_sorted.h5ad; do
-           [ -e "$f" ] && link "$f" && INPUTS+=("$(readlink -f "$f")")
-       done ;;
-esac
+if ! has crispyx_qc_filtered; then
+    for f in "$SRC_DIR/$QC" "$SRC_DIR/$SORTED"; do [ -e "$f" ] && link "$f"; done
+fi
+# reads <step>: the files the step reads in full, as real paths (inputs from
+# the results) or as ./<path> (an earlier step's output in this run, under the
+# timing directory). From the QC-filtered counts NB-GLM reads only the labels
+# and a small sample; the rest comes from their sorted copy.
+reads() {
+    case "$1" in
+        crispyx_qc_filtered|crispyx_pb_avg_log|crispyx_pb_pseudobulk) printf '%s\n' "${DATA[@]}" ;;
+        crispyx_preprocess)
+            if has crispyx_qc_filtered; then echo "./$QC"
+            elif [ -e "$SRC_DIR/$QC" ]; then readlink -f "$SRC_DIR/$QC"; fi ;;
+        crispyx_de_t_test|crispyx_de_wilcoxon) if has crispyx_preprocess; then echo "./$PRE"; fi ;;
+        crispyx_de_nb_glm)
+            if ! has crispyx_qc_filtered && [ -e "$SRC_DIR/$SORTED" ]; then readlink -f "$SRC_DIR/$SORTED"; fi ;;
+    esac
+}
+# writes <step>: the step's outputs, which are sized by their counterparts in
+# the results. The Wilcoxon step also writes a CSC copy of the preprocessed
+# counts, about the size of the QC-filtered counts.
+writes() {
+    case "$1" in
+        crispyx_qc_filtered)   echo "$QC" ;;
+        crispyx_preprocess)    echo "$PRE" ;;
+        crispyx_pb_avg_log)    echo preprocessing/pb_avg_log_cx_normalized_effects.h5ad ;;
+        crispyx_pb_pseudobulk) echo preprocessing/pb_pseudobulk_cx_normalized_effects.h5ad ;;
+        crispyx_de_t_test)     echo de/de_cx_t_test.h5ad ;;
+        crispyx_de_wilcoxon)   echo de/de_cx_wilcoxon.h5ad; echo "$QC" ;;
+        crispyx_de_nb_glm)     echo de/crispyx_de_nb_glm.h5ad ;;
+    esac
+}
 # Same config, results redirected to the timing directory.
 sed "s#^output_dir: .*#output_dir: \"benchmarking/results_timing/$D\"#" \
     "$BENCH/config/$D.yaml" > "$BENCH/config/timing/$D.yaml"
@@ -69,73 +105,137 @@ sed "s#^output_dir: .*#output_dir: \"benchmarking/results_timing/$D\"#" \
 # provenance checks (e.g. NB-GLM's sorted copy) still match. The timing
 # directory itself is a local directory bind-mounted over $T; only the small
 # files are copied back. Datasets that do not fit run on Lustre as before.
+# STAGE_LOCAL=steps: the same, one step at a time, for datasets whose steps
+# fit only one by one. Each step has on the disk only the files it reads and
+# writes; an output goes back to $T once the next step does not read it, and
+# is copied in again for a later step that does.
 LAYOUT=lustre
-if [ "${STAGE_LOCAL:-0}" = 1 ]; then
-    # crispyx >= 0.2 standardized files link the raw matrix (a repo-relative
-    # config dataset_path, e.g. Huang) instead of copying it; when QC reads
-    # the standardized file, stage that file too. Absolute /data/origin paths
-    # are older full-copy standardizations.
-    RAW="$(sed -n 's/^dataset_path: *"\{0,1\}\([^"# ]*\).*/\1/p' "$BENCH/config/$D.yaml")"
-    if [ "$QC_READS_STD" = 1 ]; then
-        case "$RAW" in /*) ;; *) INPUTS+=("$(readlink -f "$PROJECT_ROOT/$RAW")") ;; esac
+declare -A STAGED=()  # staged input -> its local copy
+copy() {  # copy $1 to $2 with direct I/O, keeping size and mtime
+    rm -f "$2"
+    mkdir -p "$(dirname "$2")"
+    dd if="$1" of="$2" bs=64M iflag=direct oflag=direct status=none
+    touch -r "$1" "$2"
+    if [ "$(stat -L -c '%s %Y' "$1")" != "$(stat -L -c '%s %Y' "$2")" ]; then
+        echo "ERROR: the copy of $1 differs in size or mtime"; exit 1
     fi
-    IN_BYTES=0; for f in "${INPUTS[@]}"; do IN_BYTES=$(( IN_BYTES + $(stat -c %s "$f") )); done
-    # Outputs: the sizes of the timed methods' outputs in the real results;
-    # the Wilcoxon step also writes the CSC copy of the preprocessed file.
-    NAMES=()
-    for m in $METHODS; do
-        case "$m" in
-            crispyx_qc_filtered)   NAMES+=(-o -name crispyx_qc_filtered.h5ad) ;;
-            crispyx_preprocess)    NAMES+=(-o -name 'preprocessed_standardized*.h5ad') ;;
-            crispyx_pb_avg_log)    NAMES+=(-o -name pb_avg_log_cx_normalized_effects.h5ad) ;;
-            crispyx_pb_pseudobulk) NAMES+=(-o -name pb_pseudobulk_cx_normalized_effects.h5ad) ;;
-            crispyx_de_t_test)     NAMES+=(-o -name de_cx_t_test.h5ad) ;;
-            crispyx_de_wilcoxon)   NAMES+=(-o -name de_cx_wilcoxon.h5ad -o -name 'preprocessed_csc_*.h5ad') ;;
-            crispyx_de_nb_glm)     NAMES+=(-o -name crispyx_de_nb_glm.h5ad) ;;
-        esac
+}
+stage() { STAGED[$1]="$L/in/$(basename "$1")"; copy "$1" "${STAGED[$1]}"; }
+binds() {  # each staged input at its real path, read-only; the local timing directory over $T
+    local f b=""
+    for f in "${!STAGED[@]}"; do b="$b --bind ${STAGED[$f]}:/workspace/${f#"$PROJECT_ROOT"/}:ro"; done
+    echo "$b --bind $L/out:/workspace/benchmarking/results_timing/$D"
+}
+gb() { echo $(( $1 / 1024**3 )); }
+bytes() {  # the total size of files given as real paths, or as paths in the results
+    local s=0 f
+    for f in "$@"; do
+        case "$f" in /*) ;; *) f="$SRC_DIR/${f#./}" ;; esac
+        s=$(( s + $(stat -L -c %s "$f" 2>/dev/null || echo 0) ))
     done
-    OUT_BYTES=$(find -L "$SRC_DIR/preprocessing" "$SRC_DIR/de" -maxdepth 1 -type f \( -false "${NAMES[@]}" \) \
-        -printf '%s\n' 2>/dev/null | awk '{s+=$1} END {print s+0}')
-    NEED=$(( IN_BYTES + OUT_BYTES * 12 / 10 + 10 * 1024**3 ))
+    echo "$s"
+}
+if [ "${STAGE_LOCAL:-0}" != 0 ]; then
     AVAIL=$(df --output=avail -B1 "${TMPDIR:-/tmp}" | tail -1)
-    echo "Local staging: inputs $((IN_BYTES/1024**3)) GB + outputs ~$((OUT_BYTES/1024**3)) GB; need $((NEED/1024**3)) GB, $((AVAIL/1024**3)) GB free"
+    # Outputs may differ a little from their counterparts in the results.
+    need() { echo $(( $1 + $2 * 105 / 100 + 10 * 1024**3 )); }
+    if [ "$STAGE_LOCAL" = steps ]; then
+        NEED=0
+        for m in $METHODS; do
+            mapfile -t R < <(reads "$m")
+            IN_BYTES=$(bytes "${R[@]}")
+            OUT_BYTES=$(bytes $(writes "$m"))
+            n=$(need "$IN_BYTES" "$OUT_BYTES")
+            echo "Local staging of $m: inputs $(gb "$IN_BYTES") GB + outputs ~$(gb "$OUT_BYTES") GB; need $(gb "$n") GB"
+            if [ "$n" -gt "$NEED" ]; then NEED=$n; fi
+        done
+        echo "Local staging one step at a time: need $(gb "$NEED") GB, $(gb "$AVAIL") GB free"
+    else
+        INPUTS=()
+        for m in $METHODS; do
+            while read -r f; do
+                case "$f" in ""|./*) continue ;; esac
+                case " ${INPUTS[*]:-} " in *" $f "*) ;; *) INPUTS+=("$f") ;; esac
+            done < <(reads "$m")
+        done
+        IN_BYTES=$(bytes "${INPUTS[@]}")
+        OUT_BYTES=$(bytes $(for m in $METHODS; do writes "$m"; done))
+        NEED=$(need "$IN_BYTES" "$OUT_BYTES")
+        echo "Local staging: inputs $(gb "$IN_BYTES") GB + outputs ~$(gb "$OUT_BYTES") GB; need $(gb "$NEED") GB, $(gb "$AVAIL") GB free"
+    fi
     if [ "$NEED" -le "$AVAIL" ]; then
         LAYOUT=local
+        if [ "$STAGE_LOCAL" = steps ]; then LAYOUT=local-steps; fi
         L="${TMPDIR:-/tmp}/retime_$D"
         trap 'rm -rf "$L"' EXIT
         mkdir -p "$L/in" "$L/out"
-        EXTRA_BINDS=""
-        T0=$(date +%s)
-        for f in "${INPUTS[@]}"; do
-            c="$L/in/$(basename "$f")"
-            dd if="$f" of="$c" bs=64M iflag=direct oflag=direct status=none
-            touch -r "$f" "$c"
-            if [ "$(stat -c '%s %Y' "$f")" != "$(stat -c '%s %Y' "$c")" ]; then
-                echo "ERROR: staged copy of $f differs in size or mtime"; exit 1
-            fi
-            EXTRA_BINDS="$EXTRA_BINDS --bind $c:/workspace/${f#"$PROJECT_ROOT"/}:ro"
-        done
-        echo "Staged ${#INPUTS[@]} input(s) in $(( $(date +%s) - T0 )) s"
         # The same links, in the local timing directory.
         (cd "$T" && find . -type l) | while read -r rel; do
             mkdir -p "$L/out/$(dirname "$rel")"
             ln -sfn "$(readlink "$T/$rel")" "$L/out/$rel"
         done
-        export EXTRA_BINDS="$EXTRA_BINDS --bind $L/out:/workspace/benchmarking/results_timing/$D"
+        if [ "$LAYOUT" = local ]; then
+            T0=$(date +%s)
+            for f in "${INPUTS[@]}"; do stage "$f"; done
+            echo "Staged ${#INPUTS[@]} input(s) in $(( $(date +%s) - T0 )) s"
+        fi
     else
         echo "Does not fit on local disk; running on Lustre"
     fi
 fi
 echo "layout=$LAYOUT" > "$T/staging.txt"
 
-bash "$BENCH/singularity/slurm_benchmark.sh" "timing/$D.yaml" 128 "--methods $METHODS"
+run() { bash "$BENCH/singularity/slurm_benchmark.sh" "timing/$D.yaml" 128 "--methods $1"; }
+if [ "$LAYOUT" = local-steps ]; then
+    for m in $METHODS; do
+        mapfile -t R < <(reads "$m")
+        T0=$(date +%s)
+        # Free the disk. This run's outputs that the step does not read go to
+        # $T, leaving a link to their counterpart in the results, so the runner
+        # still finds a later step's dependency done; staged inputs it does not
+        # read are dropped. Copies use direct I/O both ways, as staging does.
+        for f in $(cd "$L/out" && find . -name '*.h5ad' -type f); do
+            case " ${R[*]:-} " in *" $f "*) continue ;; esac
+            copy "$L/out/${f#./}" "$T/${f#./}"
+            rm "$L/out/${f#./}"
+            if [ -e "$SRC_DIR/${f#./}" ]; then
+                ln -s "/workspace/${SRC_DIR#"$PROJECT_ROOT"/}/${f#./}" "$L/out/${f#./}"
+            fi
+        done
+        for f in "${!STAGED[@]}"; do
+            case " ${R[*]:-} " in *" $f "*) continue ;; esac
+            rm "${STAGED[$f]}"
+            unset "STAGED[$f]"
+        done
+        # Stage what it reads: inputs from the results, earlier outputs from $T.
+        for f in "${R[@]}"; do
+            case "$f" in
+                ./*) if [ -f "$L/out/${f#./}" ] && [ ! -L "$L/out/${f#./}" ]; then continue; fi
+                     copy "$T/${f#./}" "$L/out/${f#./}" ;;
+                *)   if [ -n "${STAGED[$f]:-}" ]; then continue; fi
+                     stage "$f" ;;
+            esac
+        done
+        echo "Staged for $m in $(( $(date +%s) - T0 )) s:" \
+            "$(cd "$L" && find . -name '*.h5ad' -type f | sort | tr '\n' ' ')($(gb "$(df --output=avail -B1 "$L" | tail -1)") GB free)"
+        export EXTRA_BINDS="$(binds)"
+        run "$m"
+        if ! grep -q '"status": "success"' "$L/out/.benchmark_cache/$m.json"; then
+            echo "ERROR: $m did not succeed"; exit 1
+        fi
+        rsync -rt --exclude '*.h5ad' "$L/out/" "$T/"
+    done
+else
+    if [ "$LAYOUT" = local ]; then export EXTRA_BINDS="$(binds)"; fi
+    run "$METHODS"
+fi
 
 if [ "${KEEP_OUTPUTS:-0}" = 1 ]; then
     # Keep the outputs too (to check them against earlier results); the
     # input links are kept as well.
-    [ "$LAYOUT" = local ] && rsync -rt "$L/out/" "$T/"
+    if [ "$LAYOUT" != lustre ]; then rsync -rt "$L/out/" "$T/"; fi
 else
-    if [ "$LAYOUT" = local ]; then
+    if [ "$LAYOUT" != lustre ]; then
         # Bring back the timings (regular files only; outputs stay behind).
         rsync -rt --exclude '*.h5ad' --exclude 'de/*.csv' "$L/out/" "$T/"
     fi
