@@ -80,12 +80,14 @@ reads() {
             if ! has crispyx_qc_filtered && [ -e "$SRC_DIR/$SORTED" ]; then readlink -f "$SRC_DIR/$SORTED"; fi ;;
     esac
 }
-# writes <step>: the step's outputs, which are sized by their counterparts in
-# the results. The Wilcoxon step also writes a CSC copy of the preprocessed
-# counts, about the size of the QC-filtered counts.
+# writes <step>: what the step writes on the local disk, sized by counterparts
+# in the results: its outputs and its large scratch files. QC caches the kept
+# cells' counts under $TMPDIR while it filters them, and the Wilcoxon step
+# writes a CSC copy of the preprocessed counts; both are about the size of the
+# QC-filtered counts.
 writes() {
     case "$1" in
-        crispyx_qc_filtered)   echo "$QC" ;;
+        crispyx_qc_filtered)   echo "$QC"; echo "$QC" ;;
         crispyx_preprocess)    echo "$PRE" ;;
         crispyx_pb_avg_log)    echo preprocessing/pb_avg_log_cx_normalized_effects.h5ad ;;
         crispyx_pb_pseudobulk) echo preprocessing/pb_pseudobulk_cx_normalized_effects.h5ad ;;
@@ -220,10 +222,11 @@ if [ "$LAYOUT" = local-steps ]; then
             "$(cd "$L" && find . -name '*.h5ad' -type f | sort | tr '\n' ' ')($(gb "$(df --output=avail -B1 "$L" | tail -1)") GB free)"
         export EXTRA_BINDS="$(binds)"
         run "$m"
+        # The records first, so a failed step's record (and its error) is kept.
+        rsync -rt --exclude '*.h5ad' "$L/out/" "$T/"
         if ! grep -q '"status": "success"' "$L/out/.benchmark_cache/$m.json"; then
             echo "ERROR: $m did not succeed"; exit 1
         fi
-        rsync -rt --exclude '*.h5ad' "$L/out/" "$T/"
     done
 else
     if [ "$LAYOUT" = local ]; then export EXTRA_BINDS="$(binds)"; fi
