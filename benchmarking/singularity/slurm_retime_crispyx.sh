@@ -4,7 +4,8 @@
 #SBATCH --cpus-per-task=32
 #SBATCH --mem=140G
 #
-# Re-time the crispyx methods of one dataset on an exclusive node.
+# Re-time the crispyx methods of one dataset, or its reference methods
+# (Scanpy, PyDESeq2, edgeR), on an exclusive node.
 #
 # Shared-node contention changed runtimes by up to ~4x (Feng-gwsf NB-GLM:
 # 19,274 s shared vs ~4,500 s exclusive), so the runtime figures use these
@@ -18,7 +19,9 @@
 #   CRISPYX_SRC=$PROJECT_ROOT/crispyx-0.1.8/src \
 #     sbatch --export=ALL,DATASET=VCC --job-name=retime-slot1 \
 #            --dependency=singleton slurm_retime_crispyx.sh
-# METHODS=<space-separated list> re-times a subset (default: all crispyx steps).
+# METHODS=<space-separated list> re-times a subset (default: all crispyx steps)
+# or reference methods. These read crispyx's outputs from the results, and
+# one that times out or runs out of memory is a result, not an error.
 # STAGE_LOCAL=1 runs on the node-local SSD where the dataset fits (see below);
 # STAGE_LOCAL=steps runs the steps there one at a time.
 # KEEP_OUTPUTS=1 keeps the method outputs in results_timing/<dataset>.
@@ -32,7 +35,7 @@ SRC_DIR="$(readlink -f "$BENCH/results/$D")"
 T="$BENCH/results_timing/$D"
 METHODS="${METHODS:-crispyx_qc_filtered crispyx_preprocess crispyx_pb_avg_log crispyx_pb_pseudobulk crispyx_de_t_test crispyx_de_wilcoxon crispyx_de_nb_glm}"
 
-echo "Re-timing crispyx on $D (job $SLURM_JOB_ID on $SLURMD_NODENAME, exclusive)"
+echo "Re-timing $METHODS on $D (job $SLURM_JOB_ID on $SLURMD_NODENAME, exclusive)"
 lscpu | grep -E "Model name|^CPU\(s\)"
 
 mkdir -p "$T/.cache" "$T/preprocessing" "$BENCH/config/timing"
@@ -65,17 +68,39 @@ PRE=preprocessing/preprocessed_$NAME
 if ! has crispyx_qc_filtered; then
     for f in "$SRC_DIR/$QC" "$SRC_DIR/$SORTED"; do [ -e "$f" ] && link "$f"; done
 fi
+# The Scanpy tests read crispyx's preprocessed file (PyDESeq2 reads the
+# QC-filtered counts linked above).
+if ! has crispyx_preprocess && { has scanpy_de_t_test || has scanpy_de_wilcoxon; }; then
+    if [ -e "$SRC_DIR/$PRE" ]; then link "$SRC_DIR/$PRE"; fi
+fi
+# The runner reruns a dependency that has no record and whose output it does
+# not look for (crispyx_preprocess, which the Scanpy tests depend on), so the
+# timing directory gets the results' records of QC and preprocessing when
+# they are not re-timed and it has none.
+mkdir -p "$T/.benchmark_cache"
+for m in crispyx_qc_filtered crispyx_preprocess; do
+    if ! has "$m" && [ ! -e "$T/.benchmark_cache/$m.json" ] && [ -e "$SRC_DIR/.benchmark_cache/$m.json" ]; then
+        cp -p "$SRC_DIR/.benchmark_cache/$m.json" "$T/.benchmark_cache/"
+        echo "Record of $m copied from the results"
+    fi
+done
 # reads <step>: the files the step reads in full, as real paths (inputs from
 # the results) or as ./<path> (an earlier step's output in this run, under the
 # timing directory). From the QC-filtered counts NB-GLM reads only the labels
-# and a small sample; the rest comes from their sorted copy.
+# and a small sample; the rest comes from their sorted copy. The reference
+# methods read what crispyx's steps read: Scanpy's QC and edgeR the data,
+# Scanpy's tests the preprocessed file, PyDESeq2 the QC-filtered counts.
 reads() {
     case "$1" in
-        crispyx_qc_filtered|crispyx_pb_avg_log|crispyx_pb_pseudobulk) printf '%s\n' "${DATA[@]}" ;;
-        crispyx_preprocess)
+        crispyx_qc_filtered|crispyx_pb_avg_log|crispyx_pb_pseudobulk|scanpy_qc_filtered|edger_de_glm)
+            printf '%s\n' "${DATA[@]}" ;;
+        crispyx_preprocess|pertpy_de_pydeseq2)
             if has crispyx_qc_filtered; then echo "./$QC"
             elif [ -e "$SRC_DIR/$QC" ]; then readlink -f "$SRC_DIR/$QC"; fi ;;
         crispyx_de_t_test|crispyx_de_wilcoxon) if has crispyx_preprocess; then echo "./$PRE"; fi ;;
+        scanpy_de_t_test|scanpy_de_wilcoxon)
+            if has crispyx_preprocess; then echo "./$PRE"
+            elif [ -e "$SRC_DIR/$PRE" ]; then readlink -f "$SRC_DIR/$PRE"; fi ;;
         crispyx_de_nb_glm)
             if ! has crispyx_qc_filtered && [ -e "$SRC_DIR/$SORTED" ]; then readlink -f "$SRC_DIR/$SORTED"; fi ;;
     esac
@@ -94,6 +119,11 @@ writes() {
         crispyx_de_t_test)     echo de/de_cx_t_test.h5ad ;;
         crispyx_de_wilcoxon)   echo de/de_cx_wilcoxon.h5ad; echo "$QC" ;;
         crispyx_de_nb_glm)     echo de/crispyx_de_nb_glm.h5ad ;;
+        scanpy_qc_filtered)    echo preprocessing/scanpy_qc_filtered.h5ad ;;
+        # Both tests' tables: a test that failed before has none to size by.
+        scanpy_de_t_test|scanpy_de_wilcoxon) echo de/scanpy_de_t_test.csv; echo de/scanpy_de_wilcoxon.csv ;;
+        pertpy_de_pydeseq2)    echo de/pertpy_de_pydeseq2.csv ;;
+        edger_de_glm)          echo de/edger_de_glm.csv ;;
     esac
 }
 # Same config, results redirected to the timing directory.
@@ -176,6 +206,12 @@ if [ "${STAGE_LOCAL:-0}" != 0 ]; then
             mkdir -p "$L/out/$(dirname "$rel")"
             ln -sfn "$(readlink "$T/$rel")" "$L/out/$rel"
         done
+        # And the records of the crispyx steps not re-timed here, so the runner
+        # takes them as done.
+        mkdir -p "$L/out/.benchmark_cache"
+        for f in "$T"/.benchmark_cache/crispyx_*.json; do
+            if [ -e "$f" ] && ! has "$(basename "$f" .json)"; then cp -p "$f" "$L/out/.benchmark_cache/"; fi
+        done
         if [ "$LAYOUT" = local ]; then
             T0=$(date +%s)
             for f in "${INPUTS[@]}"; do stage "$f"; done
@@ -187,7 +223,8 @@ if [ "${STAGE_LOCAL:-0}" != 0 ]; then
 fi
 echo "layout=$LAYOUT" > "$T/staging.txt"
 
-run() { bash "$BENCH/singularity/slurm_benchmark.sh" "timing/$D.yaml" 128 "--methods $1"; }
+# No report: the timing directory has records, not the outputs a report compares.
+run() { bash "$BENCH/singularity/slurm_benchmark.sh" "timing/$D.yaml" 128 "--methods $1 --no-report"; }
 if [ "$LAYOUT" = local-steps ]; then
     for m in $METHODS; do
         mapfile -t R < <(reads "$m")
@@ -196,7 +233,7 @@ if [ "$LAYOUT" = local-steps ]; then
         # $T, leaving a link to their counterpart in the results, so the runner
         # still finds a later step's dependency done; staged inputs it does not
         # read are dropped. Copies use direct I/O both ways, as staging does.
-        for f in $(cd "$L/out" && find . -name '*.h5ad' -type f); do
+        for f in $(cd "$L/out" && find . \( -name '*.h5ad' -o -path './de/*.csv' \) -type f); do
             case " ${R[*]:-} " in *" $f "*) continue ;; esac
             copy "$L/out/${f#./}" "$T/${f#./}"
             rm "$L/out/${f#./}"
@@ -223,10 +260,13 @@ if [ "$LAYOUT" = local-steps ]; then
         export EXTRA_BINDS="$(binds)"
         run "$m"
         # The records first, so a failed step's record (and its error) is kept.
-        rsync -rt --exclude '*.h5ad' "$L/out/" "$T/"
-        if ! grep -q '"status": "success"' "$L/out/.benchmark_cache/$m.json"; then
-            echo "ERROR: $m did not succeed"; exit 1
-        fi
+        rsync -rt --exclude '*.h5ad' --exclude 'de/*.csv' "$L/out/" "$T/"
+        status=$(sed -n 's/.*"status": "\([a-z_]*\)".*/\1/p' "$L/out/.benchmark_cache/$m.json" 2>/dev/null || true)
+        echo "$m: ${status:-no record}"
+        case "$m:$status" in
+            *:success|scanpy_*:?*|pertpy_*:?*|edger_*:?*) ;;
+            *) echo "ERROR: $m did not succeed"; exit 1 ;;
+        esac
     done
 else
     if [ "$LAYOUT" = local ]; then export EXTRA_BINDS="$(binds)"; fi
