@@ -302,8 +302,15 @@ def run_scanpy_qc(
     perturbation_column: str,
     control_label: str,
     output_dir: Path,
+    n_jobs: int | None = None,
 ) -> Dict[str, Any]:
-    """Run Scanpy QC pipeline and save filtered dataset."""
+    """Run Scanpy QC pipeline and save filtered dataset.
+
+    ``n_jobs`` is not passed on: :func:`_run_method` reads it to size the
+    worker's thread pools, numba's included, and Scanpy computes its QC
+    metrics in numba kernels on that pool. Without ``n_jobs`` the step runs
+    on one thread.
+    """
     import gc
     import time
     
@@ -675,6 +682,7 @@ def run_scanpy_de(
     subset_seed: int = 0,
     max_control_cells: int | None = None,
     output_name: str | None = None,
+    n_jobs: int | None = None,
 ) -> Dict[str, Any]:
     """Run Scanpy DE on filtered dataset.
 
@@ -682,6 +690,11 @@ def run_scanpy_de(
     of perturbations are read and tested (each against the full control).
     With ``preprocess=False`` the input is already normalized over all
     cells, so each tested perturbation's result equals the full run's.
+
+    ``n_jobs`` is not passed on: :func:`_run_method` reads it to size the
+    worker's thread pools, numba's included, and Scanpy ranks (Wilcoxon) and
+    takes means and variances (t-test) in numba kernels on that pool.
+    Without ``n_jobs`` the step runs on one thread.
     """
     import gc
     import time
@@ -5134,6 +5147,7 @@ def create_benchmark_suite(
                 "min_cells_per_perturbation": min_cells_per_perturbation,
                 "min_cells_per_gene": min_cells_per_gene,
                 "output_dir": preprocessing_dir,
+                "n_jobs": n_cores,  # the worker's numba threads (_run_method)
             },
             summary=_summarise_runner_result,
         ),
@@ -5150,6 +5164,7 @@ def create_benchmark_suite(
                 "preprocess": False,
                 "max_perturbations": (scanpy_max_perturbations or {}).get("t-test"),
                 "subset_seed": scanpy_subset_seed,
+                "n_jobs": n_cores,  # the worker's numba threads (_run_method)
             },
             summary=_summarise_runner_result,
             depends_on="crispyx_preprocess",
@@ -5167,6 +5182,7 @@ def create_benchmark_suite(
                 "preprocess": False,
                 "max_perturbations": (scanpy_max_perturbations or {}).get("wilcoxon"),
                 "subset_seed": scanpy_subset_seed,
+                "n_jobs": n_cores,  # the worker's numba threads (_run_method)
             },
             summary=_summarise_runner_result,
             depends_on="crispyx_preprocess",
