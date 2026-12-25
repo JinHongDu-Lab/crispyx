@@ -11,7 +11,9 @@ Key features:
 - Outputs to same de/ and preprocessing/ directories
 - Automatically regenerates benchmark reports with new accuracy comparisons
 - Tracks extraction status via .reference_extracted marker file
-- Can be run before or after normal benchmarks
+- Runs the benchmark suite's own Scanpy methods (create_benchmark_suite), on
+  the inputs the timed runner gives them: the cached standardized file, its CSR
+  copy and crispyx's preprocessed file. Run the benchmark first: it makes them.
 
 Usage:
     python -m benchmarking.tools.rerun_scanpy --config config/Adamson.yaml
@@ -40,16 +42,12 @@ if str(SRC_PATH) not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from crispyx import read_backed
-from crispyx.io.backed import resolve_control_label
-from crispyx.preprocessing.metadata import standardize_dataset
-from crispyx.preprocessing.qc import calculate_adaptive_qc_thresholds
+from crispyx.io.h5 import get_matrix_storage_format
 
 from .run_benchmarks import (
     BenchmarkConfig,
-    QCParams,
-    run_scanpy_qc,
-    run_scanpy_de,
+    BenchmarkMethod,
+    create_benchmark_suite,
     REPO_ROOT,
 )
 from .profiling import get_peak_memory_mb
@@ -108,46 +106,44 @@ def _check_output_exists(method_name: str, output_dir: Path) -> bool:
     return expected_path.exists() and expected_path.stat().st_size > 0
 
 
-def extract_scanpy_qc(
-    dataset_path: Path,
-    output_dir: Path,
-    perturbation_column: str,
-    control_label: str,
-    qc_params: Dict[str, int],
-    verbose: bool = True,
-) -> Dict[str, Any]:
-    """Extract Scanpy QC results without resource limits."""
-    preprocessing_dir = output_dir / "preprocessing"
-    preprocessing_dir.mkdir(parents=True, exist_ok=True)
-    
+def _suite_input(config: BenchmarkConfig) -> Path:
+    """Return the CSR standardized file the timed runner builds its suite on.
+
+    The same files as ``_run_single_benchmark``: the cached standardized file,
+    or its CSR copy when that file is not CSR. Both are made by the benchmark.
+    """
+    standardized_path = (
+        config.output_dir / ".cache" / f"standardized_{config.dataset_path.stem}.h5ad"
+    )
+    if not standardized_path.exists():
+        raise FileNotFoundError(
+            f"Standardized dataset not found: {standardized_path}\n"
+            "Run the benchmark first so that it standardizes the dataset."
+        )
+    if get_matrix_storage_format(standardized_path) == "csr":
+        return standardized_path
+    csr_path = (
+        config.output_dir
+        / "preprocessing"
+        / f"standardized_csr_{standardized_path.stem.removeprefix('standardized_')}.h5ad"
+    )
+    if not csr_path.exists():
+        raise FileNotFoundError(
+            f"CSR copy of the standardized dataset not found: {csr_path}\n"
+            "Run the benchmark first so that it makes this file."
+        )
+    return csr_path
+
+
+def run_unlimited(method: BenchmarkMethod, verbose: bool = True) -> Dict[str, Any]:
+    """Run a benchmark method in this process, without time or memory limits."""
     if verbose:
-        print(f"  Running scanpy_qc_filtered...")
-    
+        print(f"  Running {method.name}...")
+
     mem_before = get_peak_memory_mb()
     start_time = time.perf_counter()
     try:
-        result = run_scanpy_qc(
-            dataset_path=dataset_path,
-            min_genes=qc_params["min_genes"],
-            min_cells_per_perturbation=qc_params["min_cells_per_perturbation"],
-            min_cells_per_gene=qc_params["min_cells_per_gene"],
-            perturbation_column=perturbation_column,
-            control_label=control_label,
-            output_dir=preprocessing_dir,
-        )
-        elapsed = time.perf_counter() - start_time
-        peak_memory_mb = get_peak_memory_mb() - mem_before
-        
-        if verbose:
-            print(f"    ✓ Completed in {elapsed:.1f}s (peak mem delta: {peak_memory_mb:.1f} MB)")
-            print(f"      Cells: {result.get('cells_kept', 'N/A')}, Genes: {result.get('genes_kept', 'N/A')}")
-        
-        return {
-            "status": "success",
-            "elapsed_seconds": elapsed,
-            "peak_memory_mb": peak_memory_mb,
-            "result": result,
-        }
+        result = method.function(**method.kwargs)
     except Exception as e:
         elapsed = time.perf_counter() - start_time
         if verbose:
@@ -158,59 +154,21 @@ def extract_scanpy_qc(
             "error": str(e),
             "traceback": traceback.format_exc(),
         }
+    elapsed = time.perf_counter() - start_time
+    peak_memory_mb = get_peak_memory_mb() - mem_before
 
-
-def extract_scanpy_de(
-    dataset_path: Path,
-    output_dir: Path,
-    perturbation_column: str,
-    control_label: str,
-    method: str,
-    preprocess: bool = True,
-    verbose: bool = True,
-) -> Dict[str, Any]:
-    """Extract Scanpy DE results without resource limits."""
-    de_dir = output_dir / "de"
-    de_dir.mkdir(parents=True, exist_ok=True)
-    
-    method_name = f"scanpy_de_{method.replace('-', '_')}"
     if verbose:
-        print(f"  Running {method_name}...")
-    
-    mem_before = get_peak_memory_mb()
-    start_time = time.perf_counter()
-    try:
-        result = run_scanpy_de(
-            dataset_path=dataset_path,
-            perturbation_column=perturbation_column,
-            control_label=control_label,
-            method=method,
-            output_dir=de_dir,
-            preprocess=preprocess,
-        )
-        elapsed = time.perf_counter() - start_time
-        peak_memory_mb = get_peak_memory_mb() - mem_before
-        
-        if verbose:
-            print(f"    ✓ Completed in {elapsed:.1f}s (peak mem delta: {peak_memory_mb:.1f} MB)")
-            print(f"      Groups: {result.get('groups', 'N/A')}")
-        
-        return {
-            "status": "success",
-            "elapsed_seconds": elapsed,
-            "peak_memory_mb": peak_memory_mb,
-            "result": result,
-        }
-    except Exception as e:
-        elapsed = time.perf_counter() - start_time
-        if verbose:
-            print(f"    ✗ Failed after {elapsed:.1f}s: {e}")
-        return {
-            "status": "error",
-            "elapsed_seconds": elapsed,
-            "error": str(e),
-            "traceback": traceback.format_exc(),
-        }
+        print(f"    ✓ Completed in {elapsed:.1f}s (peak mem delta: {peak_memory_mb:.1f} MB)")
+        counts = {k: result[k] for k in ("cells_kept", "genes_kept", "groups") if k in result} if isinstance(result, dict) else {}
+        if counts:
+            print("      " + ", ".join(f"{k}: {v}" for k, v in counts.items()))
+
+    return {
+        "status": "success",
+        "elapsed_seconds": elapsed,
+        "peak_memory_mb": peak_memory_mb,
+        "result": result,
+    }
 
 
 def run_reference_extraction(
@@ -249,77 +207,41 @@ def run_reference_extraction(
         print(f"Methods: {', '.join(methods_to_run)}")
         print()
     
-    # Ensure output directory exists
-    config.output_dir.mkdir(parents=True, exist_ok=True)
-    
-    # Standardize dataset (uses cache if available)
+    # The suite's own methods, on the timed runner's inputs (_run_single_benchmark)
+    dataset_path = _suite_input(config)
     if verbose:
-        print("Standardizing dataset...")
-    
-    standardized_path = standardize_dataset(
-        dataset_path=config.dataset_path,
-        perturbation_column=config.perturbation_column,
-        control_label=config.control_label,
-        gene_name_column=config.gene_name_column,
+        print(f"Building the benchmark suite on {dataset_path.name}...")
+    suite = create_benchmark_suite(
+        dataset_path=dataset_path,
         output_dir=config.output_dir,
-        force=config.force_restandardize,
+        perturbation_column="perturbation",  # Always 'perturbation' after standardization
+        control_label="control",  # Always 'control' after standardization
+        gene_name_column=config.gene_name_column,
+        qc_params=config.qc_params,  # Will use adaptive if None
+        n_cores=config.n_cores,
+        chunk_size=config.chunk_size,
+        memory_limit_gb=config.resource_limits.memory_limit if config.resource_limits.memory_limit > 0 else None,
+        pydeseq2_max_perturbations=config.pydeseq2_max_perturbations,
+        pydeseq2_max_control_cells=config.pydeseq2_max_control_cells,
+        accuracy_subset=config.accuracy_subset,
+        pydeseq2_subset_seed=config.pydeseq2_subset_seed,
+        scanpy_max_perturbations=config.scanpy_max_perturbations,
+        scanpy_subset_seed=config.scanpy_subset_seed,
     )
-    
-    if verbose:
-        print(f"  ✓ Standardized: {standardized_path.name}")
-    
-    # Calculate or use provided QC params
-    if config.qc_params is None:
-        import anndata as ad
-        if verbose:
-            print(f"\nCalculating adaptive QC parameters...")
-        
-        adata_temp = ad.read_h5ad(standardized_path, backed='r')
-        try:
-            qc_params = calculate_adaptive_qc_thresholds(
-                adata_temp, "perturbation", mode=config.adaptive_qc_mode,
-                chunk_size=config.chunk_size
-            )
-        finally:
-            adata_temp.file.close()
-        
-        if verbose:
-            print(f"  ✓ min_genes: {qc_params['min_genes']}")
-            print(f"  ✓ min_cells_per_perturbation: {qc_params['min_cells_per_perturbation']}")
-            print(f"  ✓ min_cells_per_gene: {qc_params['min_cells_per_gene']}")
-    else:
-        qc_params = {
-            "min_genes": config.qc_params.min_genes,
-            "min_cells_per_perturbation": config.qc_params.min_cells_per_perturbation,
-            "min_cells_per_gene": config.qc_params.min_cells_per_gene,
-            "chunk_size": config.chunk_size if config.chunk_size else config.qc_params.chunk_size,
-        }
-    
-    # Resolve control label
-    backed = read_backed(standardized_path)
-    try:
-        labels = backed.obs["perturbation"].astype(str).to_numpy().tolist()
-        control_label = resolve_control_label(labels, "control", verbose=False)
-    finally:
-        backed.file.close()
-    
-    # Use the preprocessed file produced by crispyx during the main benchmark
-    # (crispyx_qc_filtered -> crispyx_preprocess). It is already QC-filtered and
-    # log-normalized, matching exactly what scanpy DE methods receive in the benchmark.
-    preprocessing_dir = config.output_dir / "preprocessing"
-    preprocessing_dir.mkdir(parents=True, exist_ok=True)
-    preprocessed_path = preprocessing_dir / f"preprocessed_{standardized_path.name}"
 
-    needs_preprocessed = any(
-        m in methods_to_run for m in ("scanpy_de_t_test", "scanpy_de_wilcoxon")
-    )
-    if needs_preprocessed and not preprocessed_path.exists():
-        raise FileNotFoundError(
-            f"Crispyx preprocessed dataset not found: {preprocessed_path}\n"
-            "Run the crispyx benchmark first so that crispyx_qc_filtered and "
-            "crispyx_preprocess produce this file."
-        )
-    
+    # The DE methods read the preprocessed file produced by crispyx during the
+    # main benchmark (crispyx_qc_filtered -> crispyx_preprocess).
+    for method_name in methods_to_run:
+        method = suite.get(method_name) if method_name in DEFAULT_REFERENCE_METHODS else None
+        if method is not None and method.depends_on == "crispyx_preprocess":
+            preprocessed_path = Path(method.kwargs["dataset_path"])
+            if not preprocessed_path.exists():
+                raise FileNotFoundError(
+                    f"Crispyx preprocessed dataset not found: {preprocessed_path}\n"
+                    "Run the crispyx benchmark first so that crispyx_qc_filtered and "
+                    "crispyx_preprocess produce this file."
+                )
+
     # Load existing marker data
     marker_data = _load_marker(config.output_dir)
     extracted_methods = marker_data.get("extracted_methods", {})
@@ -340,35 +262,8 @@ def run_reference_extraction(
             continue
         
         # Run the method
-        if method_name == "scanpy_qc_filtered":
-            result = extract_scanpy_qc(
-                dataset_path=standardized_path,
-                output_dir=config.output_dir,
-                perturbation_column="perturbation",
-                control_label=control_label,
-                qc_params=qc_params,
-                verbose=verbose,
-            )
-        elif method_name == "scanpy_de_t_test":
-            result = extract_scanpy_de(
-                dataset_path=preprocessed_path,
-                output_dir=config.output_dir,
-                perturbation_column="perturbation",
-                control_label=control_label,
-                method="t-test",
-                preprocess=False,  # Already preprocessed
-                verbose=verbose,
-            )
-        elif method_name == "scanpy_de_wilcoxon":
-            result = extract_scanpy_de(
-                dataset_path=preprocessed_path,
-                output_dir=config.output_dir,
-                perturbation_column="perturbation",
-                control_label=control_label,
-                method="wilcoxon",
-                preprocess=False,  # preprocessed_path is already normalized
-                verbose=verbose,
-            )
+        if method_name in DEFAULT_REFERENCE_METHODS:
+            result = run_unlimited(suite[method_name], verbose=verbose)
         else:
             if verbose:
                 print(f"  ⚠️  Unknown method: {method_name}")
