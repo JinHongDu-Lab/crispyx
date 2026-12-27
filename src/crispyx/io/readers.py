@@ -555,13 +555,20 @@ def _mtx_header(handle, name: str, path: Path) -> tuple[int, int, int, str]:
     raise ValueError(f"{name}: {path} has no 'rows columns entries' line")
 
 
+# pandas 3.1 parses every float correctly rounded and deprecates choosing a
+# converter (float_precision, which pandas 4 removes); before 3.1 the
+# correctly rounded one is "round_trip". Drop once crispyx requires pandas 3.1.
+_EXACT_FLOATS = {"float_precision": "round_trip"} if tuple(map(int, pd.__version__.split(".")[:2])) < (3, 1) else {}
+
+
 def _mtx_blocks(handle, name: str, path: Path, dtype: np.dtype, block_entries: int, exact: bool):
     """``(rows, columns, values)`` of the entries left in ``handle``, a block
     at a time: one-based int64 indices as written, values as ``dtype``.
     Raises on a line that is not three numbers and on a value ``dtype``
     cannot hold. ``exact`` parses decimal values with correct rounding, as
-    ``scipy.io.mmread`` does; pandas' default converter is a third faster and
-    can be one unit in the last place off, which integers never are."""
+    ``scipy.io.mmread`` does; before pandas 3.1, whose one converter rounds
+    correctly, the default converter is a third faster and can be one unit in
+    the last place off, which integers never are."""
     # pandas casts to a narrower integer by wrapping around, so integers are
     # parsed as int64 and checked. A fourth name with index_col=False keeps a
     # line's fields in place: without them, pandas takes the first field of a
@@ -573,7 +580,7 @@ def _mtx_blocks(handle, name: str, path: Path, dtype: np.dtype, block_entries: i
     reader = pd.read_csv(
         handle, sep=r"\s+", header=None, names=names, index_col=False,
         dtype={"row": np.int64, "col": np.int64, "value": np.int64 if integer else dtype}, chunksize=block_entries,
-        float_precision="round_trip" if exact else None, keep_default_na=False, na_values={name: [""] for name in names},
+        keep_default_na=False, na_values={name: [""] for name in names}, **(_EXACT_FLOATS if exact else {}),
     )
     while True:
         try:

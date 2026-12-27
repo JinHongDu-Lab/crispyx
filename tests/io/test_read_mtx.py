@@ -245,8 +245,8 @@ def test_integer_dtype_is_stored_or_refused_never_wrapped(tmp_path):
 
 
 def test_real_values_are_parsed_as_scipy_parses_them(tmp_path):
-    """pandas' default float converter can be one unit in the last place
-    off; a 'real' matrix is read with the correctly rounded one."""
+    """Before pandas 3.1 the default float converter can be one unit in the
+    last place off; a 'real' matrix is read with the correctly rounded one."""
     rng = np.random.default_rng(7)
     values = rng.lognormal(0, 3, 4000)
     lines = ["%%MatrixMarket matrix coordinate real general", f"4000 1 {values.size}"]
