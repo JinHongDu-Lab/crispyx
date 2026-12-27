@@ -1,4 +1,4 @@
-"""Write the cells an accuracy rerun reads, so it can run elsewhere (e.g. hydra).
+"""Write the cells an accuracy rerun reads, so it can run elsewhere (e.g. a Linux server).
 
 For a dataset config, writes benchmarking/accuracy_inputs/<D>/<kind>_<control>.h5ad:
 kind "qc" (crispyx_qc_filtered counts) or "pre" (the preprocessed file), control

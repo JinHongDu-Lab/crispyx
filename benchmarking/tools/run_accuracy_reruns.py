@@ -1,5 +1,5 @@
 """Run accuracy-only methods on extracted inputs (see extract_accuracy_inputs.py),
-anywhere the benchmark container runs (e.g. hydra), writing the same cache entries
+anywhere the benchmark container runs (e.g. a Linux server), writing the same cache entries
 and outputs as run_benchmarks would, into --out/<D>/ for syncing back to results/<D>/.
 
 The methods are the benchmark's own definitions (create_benchmark_suite with the
@@ -72,7 +72,7 @@ def main() -> None:
         row = {"method": name, "description": m.description, "status": result.get("status"),
                "elapsed_seconds": result.get("elapsed_seconds"), "spawn_overhead_seconds": result.get("spawn_overhead_seconds"),
                "peak_memory_mb": result.get("peak_memory_mb"), "avg_memory_mb": result.get("avg_memory_mb"),
-               "host": "hydra (accuracy_inputs extract)"}
+               "host": "Linux server (accuracy_inputs extract)"}
         row.update(result.get("summary", {}) or {})
         if result.get("error"):
             row["error"] = result["error"]

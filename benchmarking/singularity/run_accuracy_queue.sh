@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run accuracy-only reruns on this machine (e.g. hydra) in the benchmark container.
+# Run accuracy-only reruns on this machine (e.g. a Linux server) in the benchmark container.
 # Reads lines "<dataset> <method> [<method> ...]" from a queue file; lines run one after
 # another (PARALLEL, default 1: large datasets and edgeR need it to stay clear of OOM),
 # a dataset's methods one after another. Optional MEMORY_MAX (e.g. 240G) runs the queue in
@@ -7,7 +7,7 @@
 # method's own limit and memory budget to fit under it.
 #   MEMORY_MAX=240G bash benchmarking/singularity/run_accuracy_queue.sh queue.txt
 # Inputs: benchmarking/accuracy_inputs/<D>/ (tools/extract_accuracy_inputs.py on HPC).
-# Outputs: $OUT/<D>/ (default /data/projects/Streamlining-CRISPR-Screen-Analysis/accuracy_hydra),
+# Outputs: $OUT/<D>/ (OUT's default is set below),
 # synced back into HPC results/<D>/ afterwards.
 set -u
 if [ -n "${MEMORY_MAX:-}" ] && [ -z "${IN_MEMORY_SCOPE:-}" ]; then

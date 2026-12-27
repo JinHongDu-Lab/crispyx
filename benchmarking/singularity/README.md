@@ -99,7 +99,7 @@ benchmarking/singularity/
 |----------|---------|-------------|
 | `CRISPYX_SIF` | `./crispyx-benchmark.sif` | Path to Singularity image |
 | `DATA_DIR` | `../data` | Path to local data directory (small datasets) |
-| `ORIGIN_DATA_DIR` | `$PROJECT_ROOT/data/origin` | Path to large-dataset `.h5ad` files; override when data lives elsewhere (e.g. `export ORIGIN_DATA_DIR=/lustre1/g/ids_du/data/origin`) |
+| `ORIGIN_DATA_DIR` | `$PROJECT_ROOT/data/origin` | Path to large-dataset `.h5ad` files; override when data lives elsewhere (e.g. `export ORIGIN_DATA_DIR=/path/to/data/origin`) |
 | `RESULTS_DIR` | `./results` | Path to results directory |
 | `N_CORES` | `8` | Number of CPU cores |
 

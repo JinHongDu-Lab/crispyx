@@ -40,7 +40,7 @@ lscpu | grep -E "Model name|^CPU\(s\)"
 
 mkdir -p "$T/.cache" "$T/preprocessing" "$BENCH/config/timing"
 # Relative links: the container mounts the project at /workspace, so
-# absolute /lustre1 targets would dangle in there.
+# absolute targets on the cluster's file system would dangle in there.
 link() { ln -sfnr "$1" "$T/${1#"$SRC_DIR"/}"; }
 has() { case " $METHODS " in *" $1 "*) return 0 ;; esac; return 1; }
 # The standardized file and its CSR copy are linked so the runner reuses them.
