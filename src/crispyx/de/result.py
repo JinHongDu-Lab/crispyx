@@ -409,6 +409,27 @@ def _uns_value(uns: h5py.Group, key: str, default=None):
     return value.decode() if isinstance(value, bytes) else value
 
 
+def _scanpy_fields(method: str) -> dict[str, str]:
+    """The matrices of a ``method`` result that Scanpy's ``rank_genes_groups``
+    copies, by key, under its name for each."""
+    keys = _keys_of(method)
+    fields = {
+        "scores": keys["statistics"], "pvals": keys["pvalues"], "pvals_adj": keys["pvalues_adj"],
+        "logfoldchanges": keys["logfoldchanges"], "pts": keys["pts"],
+        "u_stat": keys["u_statistics"], "auc": keys["auc"],
+    }
+    return {name: key for name, key in fields.items() if key is not None}
+
+
+def _scanpy_itemsize(method: str, matrices: Mapping[str, "np.typing.DTypeLike"]) -> int:
+    """Bytes per perturbation and gene that :func:`_write_scanpy_rank_genes_groups`
+    adds to a ``method`` result with these ``matrices`` (by key, with their
+    dtypes): a copy of each of :func:`_scanpy_fields`, ``pts_rest`` (a layer,
+    or else the float32 column of ``var``) and the rank order."""
+    copied = sum(np.dtype(matrices[key]).itemsize for key in _scanpy_fields(method).values())
+    return copied + np.dtype(matrices.get("layers/pts_rest", np.float32)).itemsize + np.dtype(np.intp).itemsize
+
+
 def _write_scanpy_rank_genes_groups(path: Path, *, method: str) -> None:
     """Write Scanpy's ``uns/rank_genes_groups`` into the DE result at
     ``path`` from its own layers, a block of groups at a time, so it is
@@ -419,12 +440,7 @@ def _write_scanpy_rank_genes_groups(path: Path, *, method: str) -> None:
     avoids the recarray format, which hits HDF5 header size limits at ~2000+
     groups.
     """
-    keys = _keys_of(method)
-    fields = {
-        "scores": keys["statistics"], "pvals": keys["pvalues"], "pvals_adj": keys["pvalues_adj"],
-        "logfoldchanges": keys["logfoldchanges"], "pts": keys["pts"],
-        "u_stat": keys["u_statistics"], "auc": keys["auc"],
-    }
+    fields = _scanpy_fields(method)
     with h5py.File(path, "r+") as handle:
         groups = [str(g) for g in _h5_index(handle["obs"])]
         uns = handle["uns"]
@@ -445,7 +461,7 @@ def _write_scanpy_rank_genes_groups(path: Path, *, method: str) -> None:
         rgg = uns.create_group("rank_genes_groups")
         full = rgg.create_group("full")
         for sl in _row_blocks(n_groups, n_genes, _chunk_rows(handle["X"])):
-            block = {name: handle[key][sl] for name, key in fields.items() if key is not None}
+            block = {name: handle[key][sl] for name, key in fields.items()}
             if "pts_rest" not in block:
                 block["pts_rest"] = np.broadcast_to(pts_rest, block["pts"].shape)
             block["order"] = _rank_order(block["scores"], reference=params["reference"])

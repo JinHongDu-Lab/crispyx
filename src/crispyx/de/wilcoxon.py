@@ -16,7 +16,7 @@ import scipy.sparse as sp
 from scipy.stats import norm
 
 from .._core import messages as _messages
-from .._core.budget import Budget, estimate_bytes, release_freed_memory, warn_if_disk_space_low
+from .._core.budget import Budget, release_freed_memory, warn_if_disk_space_low
 from .._core.checkpoint import (
     ResumableRun,
     _column_block_chunks,
@@ -48,6 +48,7 @@ from .driver import (
     _finish_result,
     _group_row_indices,
     _print_de_perturbation_verbose,
+    _result_disk_bytes,
     _result_obs,
     _resumable_result,
     _start,
@@ -66,15 +67,16 @@ from .statistics import _low_expr_in_both_mask
 logger = logging.getLogger(__name__)
 
 
-def _wilcoxon_disk_bytes(n_groups: int, n_genes: int, rest: bool = False) -> float:
-    """Disk the run needs beside its output: the resumable partial arrays and the
-    final h5ad, which coexist until it finishes. Its low-disk warning and
-    ``estimate_disk_usage`` both use this."""
-    # partial: pvalue/pvalue_adj (8 B) + effect/u/z/lfc/pts (4 B); the output
-    # holds the same seven matrices, + with the rest as reference the pts_rest
-    # layer in each (4 B). The streaming path writes only the output-sized
-    # file, so this bounds every path.
-    return estimate_bytes(n_groups, n_genes, itemsize=8) * 4 + estimate_bytes(n_groups, n_genes, itemsize=4) * (10 + 2 * rest)
+def _wilcoxon_matrices(rest: bool) -> dict[str, "np.typing.DTypeLike"]:
+    """A Wilcoxon result's matrices, by key: the AUC in ``X``, then the
+    layers, with the rest as reference ``pts_rest`` too. The statistics are
+    computed in float64 and stored as float32."""
+    return {
+        "X": np.float32,
+        "layers/z_score": np.float32, "layers/pvalue": np.float64, "layers/pvalue_adj": np.float64,
+        "layers/logfoldchanges": np.float32, "layers/u_statistic": np.float32, "layers/pts": np.float32,
+        **({"layers/pts_rest": np.float32} if rest else {}),
+    }
 
 
 class _PhaseTimer:
@@ -153,12 +155,7 @@ def _wilcoxon_resumable_result(
             control_label=control_label, perturbation_column=perturbation_column,
             tie_correct=tie_correct, corr_method=corr_method, batch_column=batch_column, distribution=distribution,
         ),
-        x_dtype=np.float32,  # the AUC; the statistics are computed in float64 and stored as float32
-        layers={
-            "z_score": np.float32, "pvalue": np.float64, "pvalue_adj": np.float64,
-            "logfoldchanges": np.float32, "u_statistic": np.float32, "pts": np.float32,
-            **({"pts_rest": np.float32} if rest else {}),
-        },
+        matrices=_wilcoxon_matrices(rest),
         chunks=_column_block_chunks(len(candidates), len(gene_symbols), chunk_size),
     )
 
@@ -241,12 +238,6 @@ def _wilcoxon_test_stratified(
     n_gene_chunks = (n_genes + chunk_size - 1) // chunk_size
     eff_checkpoint_interval = _get_checkpoint_interval(n_gene_chunks, checkpoint_interval)
 
-    _wilcoxon_disk_estimate = warn_if_disk_space_low(
-        _wilcoxon_disk_bytes(n_groups, n_genes),
-        output_path,
-        context="wilcoxon_test",
-    )
-    _messages.print_disk_estimate(verbose, "wilcoxon_test", _wilcoxon_disk_estimate)
     run = _wilcoxon_resumable_result(
         output_path, checkpoint_path, candidates=candidates, gene_symbols=gene_symbols,
         perturbation_column=perturbation_column, control_label=control_label,
@@ -1011,6 +1002,13 @@ def wilcoxon_test(
         memory_limit_gb=memory_limit_gb, verbose=verbose, resumable=resume and checkpoint_path.exists(),
     ) as (stream_path, by_gene):
         budget.report(verbose)
+        _messages.print_disk_estimate(verbose, "wilcoxon_test", warn_if_disk_space_low(
+            _result_disk_bytes(
+                n_groups, n_genes, _wilcoxon_matrices(control_label == REST), method="wilcoxon",
+                scanpy_format=scanpy_format,
+            ),
+            output_path, context="wilcoxon_test",
+        ))
         common = dict(
             gene_symbols=gene_symbols, perturbation_column=perturbation_column, labels=labels,
             candidates=candidates, n_genes=n_genes, chunk_size=chunk_size,
@@ -1076,10 +1074,6 @@ def _wilcoxon_test_rest(
     groups = group_indicator(codes, n_groups)
     n_gene_chunks = -(-n_genes // chunk_size)
     interval = _get_checkpoint_interval(n_gene_chunks, checkpoint_interval)
-    _messages.print_disk_estimate(verbose, "wilcoxon_test", warn_if_disk_space_low(
-        _wilcoxon_disk_bytes(n_groups, n_genes, rest=True),
-        output_path, context="wilcoxon_test",
-    ))
     run = _wilcoxon_resumable_result(
         output_path, checkpoint_path, candidates=candidates, gene_symbols=gene_symbols,
         perturbation_column=perturbation_column, control_label=REST, tie_correct=tie_correct,
@@ -1201,12 +1195,6 @@ def _wilcoxon_test_standard(
     n_gene_chunks = (n_genes + chunk_size - 1) // chunk_size
     eff_checkpoint_interval = _get_checkpoint_interval(n_gene_chunks, checkpoint_interval)
 
-    _wilcoxon_disk_estimate = warn_if_disk_space_low(
-        _wilcoxon_disk_bytes(n_groups, n_genes),
-        output_path,
-        context="wilcoxon_test",
-    )
-    _messages.print_disk_estimate(verbose, "wilcoxon_test", _wilcoxon_disk_estimate)
     run = _wilcoxon_resumable_result(
         output_path, checkpoint_path, candidates=candidates, gene_symbols=gene_symbols,
         perturbation_column=perturbation_column, control_label=control_label,
@@ -1497,6 +1485,7 @@ def _estimate_shape_for_wilcoxon_test(
     format_mismatch_policy: str = "auto",
     chunk_size: int | None = None,
     memory_limit_gb: float | None = None,
+    scanpy_format: bool = False,
     **_ignored,
 ) -> dict[str, float]:
     """``estimate_disk_usage``'s resolver: the obs-only preamble the call runs
@@ -1526,8 +1515,10 @@ def _estimate_shape_for_wilcoxon_test(
         )
     finally:
         backed.file.close()
-    n_groups = len(candidates)
-    estimate = {"output": _wilcoxon_disk_bytes(n_groups, n_genes, rest=control_label == REST)}
+    estimate = {"output": _result_disk_bytes(
+        len(candidates), n_genes, _wilcoxon_matrices(control_label == REST), method="wilcoxon",
+        scanpy_format=scanpy_format,
+    )}
     # A CSR source may first be converted to a CSC copy, beside the output
     # unless it fits the budget; scratch_copy_bytes decides as the run does.
     scratch = scratch_copy_bytes(

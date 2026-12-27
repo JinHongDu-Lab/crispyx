@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import anndata as ad
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
@@ -197,14 +198,59 @@ class TestEstimateDiskUsage:
             k: (e.required_bytes, e.path) for k, e in via_tl.items()
         }
 
-    def test_estimate_matches_scale_of_real_run(self, tmp_path):
-        """The estimate should be the right order of magnitude, not just nonzero."""
-        path = _make_normalised_h5ad(tmp_path, n_cells=200, n_genes=500, n_perts=5)
-        result = estimate_disk_usage(
-            "t_test", path, perturbation_column="perturbation", control_label="control",
-        )
-        # Partial arrays + final h5ad: 5 groups x 500 genes x (6 x 8-byte + 7 x 4-byte).
-        assert result["output"].required_bytes == pytest.approx(5 * 500 * (6 * 8 + 7 * 4))
+
+def _make_screen_h5ad(tmp_path: Path, *, counts: bool) -> Path:
+    """60 controls and three perturbations of 40 cells, two guides each,
+    over 50 genes: Poisson counts, or their log-normalised values."""
+    rng = np.random.default_rng(2)
+    labels = ["control"] * 60 + [f"pert_{i}" for i in range(3) for _ in range(40)]
+    guides = ["ntc"] * 60 + [f"pert_{i}_g{j % 2}" for i in range(3) for j in range(40)]
+    obs = pd.DataFrame({"perturbation": labels, "guide": guides}, index=[f"c{i}" for i in range(len(labels))])
+    adata = ad.AnnData(
+        sp.csr_matrix(rng.poisson(2, size=(len(labels), 50)).astype(np.float32)),
+        obs=obs, var=pd.DataFrame(index=[f"gene{j}" for j in range(50)]),
+    )
+    if not counts:
+        sc.pp.normalize_total(adata, target_sum=1e4)
+        sc.pp.log1p(adata)
+    path = tmp_path / ("counts.h5ad" if counts else "normalised.h5ad")
+    adata.write(path)
+    return path
+
+
+@pytest.mark.parametrize(
+    "name, kwargs",
+    [
+        ("t_test", {}),
+        ("t_test", {"control_label": "rest", "scanpy_format": True}),
+        ("wilcoxon_test", {}),
+        ("wilcoxon_test", {"control_label": "rest", "scanpy_format": True}),
+        ("nb_glm_test", {}),
+        ("nb_glm_test", {"lfc_shrinkage_type": "apeglm", "scanpy_format": True}),
+        ("nb_offset_test", {}),
+        ("nb_offset_test", {"cluster": "guide", "scanpy_format": True}),
+        # the controls and pert_0 and pert_1, on 30 of the 50 genes
+        ("nb_offset_test", {"cell_mask": [f"c{i}" for i in range(140)], "gene_mask": [f"gene{j}" for j in range(30)]}),
+    ],
+)
+def test_de_estimate_is_the_matrices_the_run_writes(tmp_path, name, kwargs):
+    """A DE estimate counts the result's matrices once, as the run fills its
+    result file in place, and Scanpy's copy of them with ``scanpy_format``:
+    all of a large result's file but its names and metadata."""
+    path = _make_screen_h5ad(tmp_path, counts=name in ("nb_glm_test", "nb_offset_test"))
+    kwargs = {"perturbation_column": "perturbation", "control_label": "control", **kwargs}
+    estimate = estimate_disk_usage(name, path, **kwargs)["output"].required_bytes
+    getattr(cx, name)(path, output_path=tmp_path / "result.h5ad", verbose=False, **kwargs)
+    written = []
+    with h5py.File(tmp_path / "result.h5ad", "r") as handle:
+        shape = handle["X"].shape
+
+        def add_matrix(key: str, item) -> None:
+            if isinstance(item, h5py.Dataset) and item.shape == shape:
+                written.append(item.nbytes)
+
+        handle.visititems(add_matrix)
+    assert estimate == sum(written)
 
 
 def test_scratch_follows_output_path_like_the_real_call(tmp_path, monkeypatch):
@@ -239,9 +285,7 @@ _COVERED_BY = {
     "t_test": ["t_test"],
     "nb_glm_test": ["nb_glm_test"],
     "nb_offset_test": ["nb_offset_test"],
-    "_wilcoxon_test_standard": ["wilcoxon_test"],
-    "_wilcoxon_test_stratified": ["wilcoxon_test"],
-    "_wilcoxon_test_rest": ["wilcoxon_test"],
+    "wilcoxon_test": ["wilcoxon_test"],
     "shrink_lfc": ["shrink_lfc"],
     "batch_process": ["batch_process"],
     "compute_normalized_effects": ["compute_normalized_effects"],

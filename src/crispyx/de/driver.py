@@ -4,7 +4,7 @@ result file it fills, and the finish (adjusted p-values, Scanpy's format, the su
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Mapping
 
 import anndata as ad
 import h5py
@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 from anndata.io import write_elem
 
+from .._core.budget import estimate_bytes
 from .._core.checkpoint import (
     SCHEMAS,
     ResumableRun,
@@ -27,7 +28,7 @@ from .._core.grouping import REST, UNLABELLED, canonical_call_args
 from .._version import __version__
 from ..io.backed import resolve_data_path, resolve_output_path
 from ..io.h5 import write_obs
-from .result import RankGenesGroupsResult, _write_scanpy_rank_genes_groups
+from .result import RankGenesGroupsResult, _scanpy_itemsize, _write_scanpy_rank_genes_groups
 from .statistics import _adjust_pvalue_matrix
 
 
@@ -112,16 +113,16 @@ def _resumable_result(
     obs: pd.DataFrame,
     var: pd.DataFrame,
     uns: dict,
-    x_dtype,
-    layers: dict[str, "np.typing.DTypeLike"],
+    matrices: Mapping[str, "np.typing.DTypeLike"],
     chunks: tuple[int, int] | None = None,
 ) -> ResumableRun:
     """The :class:`ResumableRun` of a DE result: an h5ad with ``obs``,
-    ``var`` and ``uns`` and an unfilled ``X`` plus ``layers``, one row per
-    ``obs`` row and one column per ``var`` row, filled in place as the run
-    computes them; contiguous, or in HDF5 ``chunks``."""
+    ``var`` and ``uns`` and its unfilled ``matrices`` (``X`` and the layers,
+    by key, with their dtypes), one row per ``obs`` row and one column per
+    ``var`` row, filled in place as the run computes them; contiguous, or in
+    HDF5 ``chunks``."""
     shape = (len(obs), len(var))
-    datasets = {"X": (shape, x_dtype), **{f"layers/{name}": (shape, dtype) for name, dtype in layers.items()}}
+    datasets = {key: (shape, dtype) for key, dtype in matrices.items()}
 
     def scaffold(path: Path) -> None:
         ad.AnnData(obs=obs, var=var, uns=uns).write(path)
@@ -133,6 +134,20 @@ def _resumable_result(
         output_path, checkpoint_path, fingerprint=fingerprint, resume=resume,
         scaffold=scaffold, datasets=datasets,
     )
+
+
+def _result_disk_bytes(
+    n_groups: int, n_genes: int, matrices: Mapping[str, "np.typing.DTypeLike"], *, method: str, scanpy_format: bool,
+) -> float:
+    """Disk a DE run needs: its result file, filled in place and renamed to
+    the output when the run finishes. Its ``matrices``, one row per
+    perturbation and one column per gene, are nearly all of it, as is
+    Scanpy's copy of them with ``scanpy_format``. The run's low-disk warning
+    and ``estimate_disk_usage`` both use this."""
+    itemsize = sum(np.dtype(dtype).itemsize for dtype in matrices.values())
+    if scanpy_format:
+        itemsize += _scanpy_itemsize(method, matrices)
+    return estimate_bytes(n_groups, n_genes, itemsize=itemsize)
 
 
 def _adjust_pvalues_in_file(handle: h5py.File, corr_method: str) -> None:

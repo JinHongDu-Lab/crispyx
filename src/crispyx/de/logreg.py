@@ -146,9 +146,9 @@ def logreg_test(
         resume=False, obs=result_obs, var=result_var,
         uns={"method": "logreg", "control_label": control_label, "perturbation_column": perturbation_column,
              "pvalue_correction": "benjamini-hochberg"},
-        x_dtype=np.float32,
-        layers={"pvalue": np.float64, "pvalue_adj": np.float64, "logfoldchanges": np.float32, "pts": np.float32,
-                **({"pts_rest": np.float32} if rest else {})},
+        matrices={"X": np.float32, "layers/pvalue": np.float64, "layers/pvalue_adj": np.float64,
+                  "layers/logfoldchanges": np.float32, "layers/pts": np.float32,
+                  **({"layers/pts_rest": np.float32} if rest else {})},
     )
     run.file["X"][...] = scores[rows]
     run.file["layers/pvalue"][...] = np.full((len(groups), n_vars), np.nan)

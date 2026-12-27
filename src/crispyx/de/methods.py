@@ -14,7 +14,7 @@ from .._core.grouping import REST, resolve_group_reference_aliases
 from ..io.backed import AnnData
 from .logreg import logreg_test
 from .nb_glm import _estimate_shape_for_nb_glm_test, nb_glm_test
-from .nb_offset import nb_offset_test
+from .nb_offset import _estimate_shape_for_nb_offset_test, nb_offset_test
 from .result import RankGenesGroupsResult, _result_keys
 from .t_test import _estimate_shape_for_t_test, t_test
 from .wilcoxon import _estimate_shape_for_wilcoxon_test, wilcoxon_test
@@ -53,8 +53,7 @@ METHODS: dict[str, Method] = {
         nb_glm_test, _result_keys(effect="logfoldchanges"), _estimate_shape_for_nb_glm_test,
         names=("nb_glm", "nb_glm_test"),
     ),
-    # nb_glm_test's result layers, one row per perturbation, so its estimate too
-    "nb_offset": Method(nb_offset_test, _result_keys(effect="logfoldchanges"), _estimate_shape_for_nb_glm_test),
+    "nb_offset": Method(nb_offset_test, _result_keys(effect="logfoldchanges"), _estimate_shape_for_nb_offset_test),
     # the coefficients are the scores; no p-values (NaN layers)
     "logreg": Method(logreg_test, _result_keys(effect="statistics"), names=("logreg",), rest=True),
 }

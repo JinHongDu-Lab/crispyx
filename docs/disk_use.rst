@@ -74,7 +74,8 @@ The steps that write most:
      - Perturbations × genes for each statistic they report: about 32
        bytes per perturbation and gene for ``t_test``, 36 for
        ``wilcoxon_test`` and 65 for ``nb_glm_test`` (81 with apeGLM), so
-       13 GB for 10,000 perturbations × 20,000 genes.
+       13 GB for 10,000 perturbations × 20,000 genes. ``scanpy_format=True``
+       adds 40-48 bytes for Scanpy's copy.
 
 Swap
 ----

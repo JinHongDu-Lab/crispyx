@@ -15,7 +15,7 @@ import scipy.sparse as sp
 from scipy.stats import t as t_dist
 
 from .._core import messages as _messages
-from .._core.budget import _resolve_n_jobs, estimate_bytes, warn_if_disk_space_low
+from .._core.budget import _resolve_n_jobs, warn_if_disk_space_low
 from .._core.checkpoint import _create_progress_context, _get_checkpoint_interval
 from .._core.grouping import (
     REST,
@@ -39,6 +39,7 @@ from .driver import (
     _finish_result,
     _print_de_perturbation_verbose,
     _print_de_summary,
+    _result_disk_bytes,
     _result_obs,
     _resumable_result,
     _start,
@@ -49,14 +50,18 @@ from .statistics import _low_expr_in_both_mask
 logger = logging.getLogger(__name__)
 
 
-def _t_test_disk_bytes(n_groups: int, n_genes: int, rest: bool = False) -> float:
-    """Disk the run needs beside its output: the resumable partial arrays and the
-    final h5ad, which coexist until it finishes. Its low-disk warning and
-    ``estimate_disk_usage`` both use this."""
-    # partial: statistics/pvalues/pvalues_adj/order (8 B) + lfc/effect/pts (4 B)
-    # output: pvalue/pvalue_adj (8 B) + X/z/logfoldchanges/pts (4 B)
-    # + with the rest as reference, the pts_rest layer in each (4 B)
-    return estimate_bytes(n_groups, n_genes, itemsize=8) * 6 + estimate_bytes(n_groups, n_genes, itemsize=4) * (7 + 2 * rest)
+def _t_test_matrices(rest: bool) -> dict[str, "np.typing.DTypeLike"]:
+    """A t-test result's matrices, by key: the difference of means in ``X``,
+    then the layers, with the rest as reference ``pts_rest`` too."""
+    return {
+        "X": np.float32,
+        "layers/z_score": np.float32,  # t-statistic (converges to z for large n)
+        "layers/pvalue": np.float64,
+        "layers/pvalue_adj": np.float64,
+        "layers/logfoldchanges": np.float32,
+        "layers/pts": np.float32,
+        **({"layers/pts_rest": np.float32} if rest else {}),
+    }
 
 
 @accepts_in_memory
@@ -371,8 +376,9 @@ def t_test(
         {} if rest else {"pts_rest": (control[3] / control[2]).astype(np.float32)}, index=gene_symbols,
     )
 
+    matrices = _t_test_matrices(rest)
     _t_test_disk_estimate = warn_if_disk_space_low(
-        _t_test_disk_bytes(*shape, rest=rest),
+        _result_disk_bytes(*shape, matrices, method="t_test", scanpy_format=scanpy_format),
         output_path,
         context="t_test",
     )
@@ -393,15 +399,7 @@ def t_test(
             "perturbation_column": perturbation_column,
             "pvalue_correction": corr_method,
         },
-        x_dtype=np.float32,  # the difference of means
-        layers={
-            "z_score": np.float32,  # t-statistic (converges to z for large n)
-            "pvalue": np.float64,
-            "pvalue_adj": np.float64,
-            "logfoldchanges": np.float32,
-            "pts": np.float32,
-            **({"pts_rest": np.float32} if rest else {}),
-        },
+        matrices=matrices,
     )
     # Earlier failures are retried, so only completions carry over.
     completed_labels: list[str] = run.progress.get("completed", [])
@@ -611,6 +609,7 @@ def _estimate_shape_for_t_test(
     control_label: str | None = None,
     reference: str | None = None,
     perturbations: Iterable[str] | None = None,
+    scanpy_format: bool = False,
     **_ignored,
 ) -> dict[str, float]:
     """``estimate_disk_usage``'s resolver: the obs-only preamble the call runs
@@ -630,4 +629,6 @@ def _estimate_shape_for_t_test(
     finally:
         backed.file.close()
     n_groups = len(candidates)
-    return {"output": _t_test_disk_bytes(n_groups, n_genes, rest=control_label == REST)}
+    return {"output": _result_disk_bytes(
+        n_groups, n_genes, _t_test_matrices(control_label == REST), method="t_test", scanpy_format=scanpy_format,
+    )}

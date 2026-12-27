@@ -50,6 +50,7 @@ from .driver import (
     _finish_result,
     _print_de_perturbation_verbose,
     _print_de_summary,
+    _result_disk_bytes,
     _result_obs,
     _resumable_result,
     _start,
@@ -70,7 +71,7 @@ from .nb_glm import (
     _default_min_mu,
     _global_size_factors,
     _group_rows,
-    _nb_glm_disk_bytes,
+    _nb_glm_matrices,
     _nb_glm_testable_genes,
     _sorted_input,
     _storage_format_warning_csc,
@@ -606,6 +607,16 @@ def _require_values(obs: pd.DataFrame, column: str, used: np.ndarray, name: str)
         raise ValueError(f"{name}: obs[{column!r}] is missing for {n_missing} cells used as controls or tested")
 
 
+def _nb_offset_matrices(cluster: bool) -> dict[str, "np.typing.DTypeLike"]:
+    """An ``nb_offset_test`` result's matrices, by key: an unshrunk
+    ``nb_glm_test`` result's, and with ``cluster`` the model standard error
+    and the effective number of clusters."""
+    return {
+        **_nb_glm_matrices(shrunk=False),
+        **({"layers/standard_error_model": np.float64, "layers/clusters_effective": np.float32} if cluster else {}),
+    }
+
+
 @accepts_in_memory
 def nb_offset_test(
     data: str | Path | AnnData | ad.AnnData,
@@ -1123,9 +1134,11 @@ def nb_offset_test(
 
     n_groups = len(candidates)
     shape = (n_groups, n_genes)
-    _messages.print_disk_estimate(
-        verbose, name, warn_if_disk_space_low(_nb_glm_disk_bytes(*shape), output_path, context=name),
-    )
+    matrices = _nb_offset_matrices(cluster is not None)
+    _messages.print_disk_estimate(verbose, name, warn_if_disk_space_low(
+        _result_disk_bytes(*shape, matrices, method="nb_offset", scanpy_format=scanpy_format),
+        output_path, context=name,
+    ))
     obs = _result_obs(candidates, perturbation_column)
     if cluster is not None:
         obs["n_clusters"] = [
@@ -1133,15 +1146,6 @@ def nb_offset_test(
             for rows in (group_rows[label] for label in candidates)
         ]
     var = pd.DataFrame({"pts_rest": pts_rest}, index=pd.Index(gene_symbols).astype(str))
-    # As nb_glm_test's: what a later step computes from is float64, what is
-    # only read float32.
-    layers = {"z_score": np.float32, "pvalue": np.float64, "pvalue_adj": np.float64, "intercept": np.float64,
-              "standard_error": np.float64}
-    layers.update(dispersion=np.float64, dispersion_raw=np.float32, dispersion_trend=np.float32)
-    layers["converged"] = np.bool_
-    layers["pts"] = np.float32
-    if cluster is not None:
-        layers.update(standard_error_model=np.float64, clusters_effective=np.float32)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     run = _resumable_result(
         output_path, output_path.with_suffix(".progress.json"),
@@ -1170,9 +1174,9 @@ def nb_offset_test(
                 "min_mean_pert": float(min_mean_pert),
             },
         },
-        x_dtype=np.float64, layers=layers,
+        matrices=matrices,
     )
-    out = {key: run.file[key] for key in ["X", *(f"layers/{layer}" for layer in layers)]}
+    out = {key: run.file[key] for key in matrices}
     lfc_scale = np.log(2) if lfc_base == "log2" else 1.0
     candidate_to_idx = {label: idx for idx, label in enumerate(candidates)}
     completed: list[str] = list(run.progress.get("completed", []))
@@ -1380,3 +1384,40 @@ def _apply_cluster_variance(handle: h5py.File, tau2: np.ndarray, *, lfc_scale: f
         handle["layers/standard_error"][sl] = se_ln / lfc_scale
         handle["layers/z_score"][sl] = z
         handle["layers/pvalue"][sl] = np.where(np.isfinite(z), 2.0 * norm.sf(np.abs(z)), np.nan)
+
+
+def _estimate_shape_for_nb_offset_test(
+    path: Path,
+    *,
+    perturbation_column: str | None = None,
+    groupby: str | None = None,
+    control_label: str | None = None,
+    reference: str | None = None,
+    perturbations: Iterable[str] | None = None,
+    cell_mask: "ArrayLike | Sequence[str] | None" = None,
+    gene_mask: "ArrayLike | Sequence[str] | None" = None,
+    cluster: str | None = None,
+    scanpy_format: bool = False,
+    **_ignored,
+) -> dict[str, float]:
+    """``estimate_disk_usage``'s resolver: the obs-only preamble the call runs
+    before allocating, then the same counts as its own disk warning, so the
+    two never disagree."""
+    perturbation_column, control_label = resolve_group_reference_aliases(
+        perturbation_column=perturbation_column, groupby=groupby, control_label=control_label,
+        reference=reference, fn_name="estimate_disk_usage",
+    )
+    cell_mask = _resolve_axis_mask(cell_mask, path, "obs", name="cell_mask")
+    gene_mask = _resolve_axis_mask(gene_mask, path, "var", name="gene_mask")
+    backed = read_backed(path)
+    try:
+        labels = label_strings(backed.obs[perturbation_column])
+        n_genes = backed.n_vars if gene_mask is None else int(gene_mask.sum())
+    finally:
+        backed.file.close()
+    kept_labels = labels if cell_mask is None else labels[cell_mask]
+    control_label = resolve_control_label(list(kept_labels), control_label)
+    return {"output": _result_disk_bytes(
+        len(perturbation_candidates(kept_labels, control_label, perturbations)), n_genes,
+        _nb_offset_matrices(cluster is not None), method="nb_offset", scanpy_format=scanpy_format,
+    )}

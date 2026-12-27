@@ -24,7 +24,6 @@ from .._core.budget import (
     _resolve_n_jobs,
     _worker_base_mb,
     drop_file_cache,
-    estimate_bytes,
     warn_if_disk_space_low,
 )
 from .._core.checkpoint import _create_progress_context, _get_checkpoint_interval
@@ -50,6 +49,7 @@ from .driver import (
     _group_row_indices,
     _print_de_perturbation_verbose,
     _print_de_summary,
+    _result_disk_bytes,
     _result_obs,
     _resumable_result,
     _start,
@@ -169,19 +169,26 @@ def _format_duration(seconds: float) -> str:
     return f"{seconds / 3600:.1f} h"
 
 
-def _nb_glm_disk_bytes(n_groups: int, n_genes: int) -> float:
-    """Disk the run needs beside its output: the resumable partial arrays and the
-    final h5ad, which coexist until it finishes. Its low-disk warning and
-    ``estimate_disk_usage`` both use this."""
-    # partial and output alike (upper bound): X, p, padj, intercept, se,
-    # dispersion, and the MLE's LFC and SE of a shrunk result or
-    # nb_offset_test's model SE (8 B); z, the raw and trend dispersions, pts
-    # and nb_offset_test's effective clusters (4 B); converged (1 B)
-    return (
-        estimate_bytes(n_groups, n_genes, itemsize=8) * 16
-        + estimate_bytes(n_groups, n_genes, itemsize=4) * 10
-        + estimate_bytes(n_groups, n_genes, itemsize=1) * 2
-    )
+def _nb_glm_matrices(shrunk: bool) -> dict[str, "np.typing.DTypeLike"]:
+    """An NB-GLM result's matrices, by key. ``X`` holds the LFC (shrunk or
+    not), in ``lfc_base``; a shrunk result keeps the MLE's LFC and SE, which
+    ``shrink_lfc`` starts from. What a later step computes from stays
+    float64 (``shrink_lfc`` reads the LFCs, SEs, intercept and dispersion);
+    what is only read is float32."""
+    return {
+        "X": np.float64,
+        "layers/z_score": np.float32,
+        "layers/pvalue": np.float64,
+        "layers/pvalue_adj": np.float64,
+        **({"layers/logfoldchange_raw": np.float64, "layers/standard_error_raw": np.float64} if shrunk else {}),
+        "layers/intercept": np.float64,  # the MLE intercept (ln scale), for shrink_lfc
+        "layers/standard_error": np.float64,
+        "layers/dispersion": np.float64,
+        "layers/dispersion_raw": np.float32,
+        "layers/dispersion_trend": np.float32,
+        "layers/converged": np.bool_,
+        "layers/pts": np.float32,
+    }
 
 
 def _storage_format_warning_csc(path: Path, fn_name: str) -> str:
@@ -943,8 +950,10 @@ def nb_glm_test(
     ).astype(np.float32)
 
     shape = (n_groups, n_genes)
+    shrunk = lfc_shrinkage_type == "apeglm"
+    matrices = _nb_glm_matrices(shrunk)
     _nb_glm_disk_estimate = warn_if_disk_space_low(
-        _nb_glm_disk_bytes(*shape),
+        _result_disk_bytes(*shape, matrices, method="nb_glm", scanpy_format=scanpy_format),
         output_path,
         context="nb_glm_test",
     )
@@ -953,22 +962,8 @@ def nb_glm_test(
     # =====================================================================
     # The result file: one row per perturbation, written as each is fitted
     # =====================================================================
-    shrunk = lfc_shrinkage_type == "apeglm"
     obs = _result_obs(candidates, perturbation_column)
     var = pd.DataFrame({"pts_rest": pts_rest}, index=pd.Index(gene_symbols).astype(str))
-    # X holds the LFC (shrunk or not), in lfc_base; a shrunk result keeps the
-    # MLE's LFC and SE, which shrink_lfc starts from. What a later step
-    # computes from stays float64 (shrink_lfc reads the LFCs, SEs, intercept
-    # and dispersion); what is only read is float32.
-    layers = {"z_score": np.float32, "pvalue": np.float64, "pvalue_adj": np.float64}
-    if shrunk:
-        layers["logfoldchange_raw"] = np.float64  # the MLE LFC
-        layers["standard_error_raw"] = np.float64  # the MLE SE
-    layers["intercept"] = np.float64  # MLE intercept (ln-scale) for shrink_lfc
-    layers["standard_error"] = np.float64
-    layers.update(dispersion=np.float64, dispersion_raw=np.float32, dispersion_trend=np.float32)
-    layers["converged"] = np.bool_
-    layers["pts"] = np.float32
     run = _resumable_result(
         output_path,
         checkpoint_path,
@@ -997,8 +992,7 @@ def nb_glm_test(
                 "min_mean_pert": float(min_mean_pert),
             },
         },
-        x_dtype=np.float64,
-        layers=layers,
+        matrices=matrices,
     )
     # Earlier failures are retried, so only completions carry over.
     completed_labels: list[str] = run.progress.get("completed", [])
@@ -1173,7 +1167,7 @@ def nb_glm_test(
     newly_failed: list[str] = []
         
     # A fitted row goes straight into the result file, in its final units.
-    out = {key: run.file[key] for key in ["X", *(f"layers/{name}" for name in layers)]}
+    out = {key: run.file[key] for key in matrices}
     lfc_scale = np.log(2) if lfc_base == "log2" else 1.0
 
     def _write_result_row(res: dict, label: str) -> None:
@@ -1365,12 +1359,13 @@ def _estimate_shape_for_nb_glm_test(
     control_label: str | None = None,
     reference: str | None = None,
     perturbations: Iterable[str] | None = None,
+    lfc_shrinkage_type: str = "none",
+    scanpy_format: bool = False,
     **_ignored,
 ) -> dict[str, float]:
-    """``estimate_disk_usage``'s resolver, also ``nb_offset_test``'s (the same
-    result layers, one row per perturbation): the obs-only preamble the call
-    runs before allocating, then the same counts as its own disk warning, so
-    the two never disagree."""
+    """``estimate_disk_usage``'s resolver: the obs-only preamble the call runs
+    before allocating, then the same counts as its own disk warning, so the
+    two never disagree."""
     perturbation_column, control_label = resolve_group_reference_aliases(
         perturbation_column=perturbation_column, groupby=groupby, control_label=control_label,
         reference=reference, fn_name="estimate_disk_usage",
@@ -1383,5 +1378,7 @@ def _estimate_shape_for_nb_glm_test(
         n_genes = backed.n_vars
     finally:
         backed.file.close()
-    n_groups = len(candidates)
-    return {"output": _nb_glm_disk_bytes(n_groups, n_genes)}
+    return {"output": _result_disk_bytes(
+        len(candidates), n_genes, _nb_glm_matrices(lfc_shrinkage_type == "apeglm"), method="nb_glm",
+        scanpy_format=scanpy_format,
+    )}
