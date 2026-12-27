@@ -5248,6 +5248,20 @@ def _write_accuracy_subset_spec(config: "BenchmarkConfig") -> None:
         path.unlink()
 
 
+def _write_results(config: BenchmarkConfig, df: pd.DataFrame, metadata: Dict[str, Any]) -> tuple[Path, Path, Path]:
+    """Write results.csv, results.md and summary.json (the aggregate statistics
+    of ``df`` plus ``metadata``) into the dataset's output directory."""
+    summary = _compute_aggregate_statistics(df)
+    summary.update(metadata)
+    csv_path = config.output_dir / "results.csv"
+    md_path = config.output_dir / "results.md"
+    summary_json_path = config.output_dir / "summary.json"
+    df.to_csv(csv_path, index=False)
+    md_path.write_text(_dataframe_to_markdown(df, summary))
+    summary_json_path.write_text(json.dumps(summary, indent=2, sort_keys=True))
+    return csv_path, md_path, summary_json_path
+
+
 # Reference methods that get accuracy-rerun variants, and the suffixes of
 # those variants (plan 2026-10-25 §3.2): "_subset" = seeded perturbation
 # subset against the full control; "_subset_ctrl" = the same perturbations
@@ -5490,7 +5504,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--regenerate-report",
         action="store_true",
-        help="Skip benchmark execution and only regenerate reports from existing cache",
+        help="Skip benchmark execution and only regenerate results.csv, results.md, summary.json and the report from existing cache",
     )
     parser.add_argument(
         "--skip-existing",
@@ -6444,6 +6458,19 @@ def main() -> None:
                 continue
             
             print(f"Regenerating reports from cache: {config.output_dir}")
+            # The results files from the cached records (sorted by method, so the
+            # columns come in the same order every time), with the run metadata
+            # the last run saved in the cache's config.json.
+            rows = sorted(load_cached_results(config.output_dir), key=lambda row: row["method"])
+            cached_config = load_cache_config(config.output_dir) or {}
+            adaptive_qc = config.qc_params is None
+            _write_results(config, _postprocess_results(pd.DataFrame(rows)), {
+                "qc_params_used": cached_config.get("qc_params"),
+                "adaptive_qc": adaptive_qc,
+                "adaptive_qc_mode": config.adaptive_qc_mode if adaptive_qc else None,
+                "standardized_dataset_path": cached_config.get("standardized_dataset_path"),
+                "original_dataset_path": str(config.dataset_path),
+            })
             _write_accuracy_subset_spec(config)
             evaluate_benchmarks(config.output_dir)
             print(f"  Report: {config.output_dir / 'benchmark_report.md'}")
@@ -6462,21 +6489,9 @@ def main() -> None:
         # Run benchmarks with standardization and adaptive QC
         df, metadata = _run_single_benchmark(config)
         
-        # Save results
-        summary = _compute_aggregate_statistics(df)
-        
-        # Add metadata to summary
-        summary.update(metadata)
-        
-        csv_path = config.output_dir / "results.csv"
-        md_path = config.output_dir / "results.md"
-        summary_json_path = config.output_dir / "summary.json"
+        csv_path, md_path, summary_json_path = _write_results(config, df, metadata)
 
-        df.to_csv(csv_path, index=False)
-        md_path.write_text(_dataframe_to_markdown(df, summary))
-        summary_json_path.write_text(json.dumps(summary, indent=2, sort_keys=True))
-        
-       # Run evaluation (generate comparison tables and visualizations)
+        # Run evaluation (generate comparison tables and visualizations)
         if not args.no_report:
             evaluate_benchmarks(config.output_dir)
 
