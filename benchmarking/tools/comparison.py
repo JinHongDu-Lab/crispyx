@@ -166,24 +166,26 @@ def _top_k_indices_fast(
     genes: Optional[np.ndarray] = None,
     tiebreak_values: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Get indices of top-k values using fast numpy operations.
+    """Get indices of the top-k values, in rank order.
     
-    Uses np.argpartition for O(n) selection instead of O(n log n) full sort,
-    with optional tie-breaking by *tiebreak_values* (e.g. |effect_size|,
-    descending) then by gene name when ties exist.
+    Values that tie are ordered by *tiebreak_values* (larger absolute value
+    first), then by *genes* (name order), so which of the values tied at
+    rank k are selected depends on neither the input order nor numpy's
+    partition and sort kernels, which order equal values differently on
+    different CPUs.
     
     Parameters
     ----------
     values : np.ndarray
         1D array of values to rank
     k : int
-        Number of top entries to select (must be <= len(values))
+        Number of top entries to select
     use_absolute : bool
         If True, rank by absolute values
     ascending : bool
         If True, smaller values are "top" (for p-values)
     genes : np.ndarray, optional
-        Gene names for tertiary tie-breaking.
+        Gene names (or other unique labels) for tertiary tie-breaking.
     tiebreak_values : np.ndarray, optional
         Secondary tie-breaking values (ranked by descending absolute value).
         Typically |effect_size| so that, among genes with equal p-values,
@@ -194,56 +196,30 @@ def _top_k_indices_fast(
     np.ndarray
         Indices of top-k elements
     """
-    n = len(values)
-    if k >= n:
-        # Return all indices sorted
-        if use_absolute:
-            sort_vals = np.abs(values)
-            order = np.argsort(sort_vals) if ascending else np.argsort(-sort_vals)
-        else:
-            order = np.argsort(values) if ascending else np.argsort(-values)
-        return order
-    
-    # Prepare values for ranking
+    rank_vals = np.asarray(values, dtype=np.float64)
     if use_absolute:
-        rank_vals = np.abs(values)
-    else:
-        rank_vals = values.copy()
-    
-    # For descending order, negate values
+        rank_vals = np.abs(rank_vals)
     if not ascending:
         rank_vals = -rank_vals
     
-    # Use argpartition for O(n) top-k selection
-    # argpartition puts the k smallest elements in the first k positions (unordered)
-    part_idx = np.argpartition(rank_vals, k)[:k]
+    n = len(rank_vals)
+    if k < n:
+        # The k best values plus every value tied with the k-th: an O(n)
+        # selection whose result is a set, whatever the order of the input.
+        kth = np.partition(rank_vals, k - 1)[k - 1]
+        candidates = np.flatnonzero(rank_vals <= kth)
+    else:
+        candidates = np.arange(n)
     
-    # Sort the k candidates to get proper order
-    top_k_vals = rank_vals[part_idx]
-    sorted_order = np.argsort(top_k_vals)
-    top_k_idx = part_idx[sorted_order]
-    
-    # Apply tie-breaking only if needed (ties exist in top-k values)
-    if tiebreak_values is not None or genes is not None:
-        final_vals = rank_vals[top_k_idx]
-        if len(final_vals) > 1:
-            diffs = np.diff(final_vals)
-            has_ties = np.any(np.abs(diffs) < 1e-15)
-            
-            if has_ties:
-                # Build lexsort keys: last key is primary (ascending rank_vals),
-                # second-to-last is secondary (|effect_size| descending), etc.
-                keys: list[np.ndarray] = []
-                if genes is not None:
-                    keys.append(genes[top_k_idx])
-                if tiebreak_values is not None:
-                    # Negate so larger |effect_size| comes first
-                    keys.append(-np.abs(tiebreak_values[top_k_idx]))
-                keys.append(final_vals)
-                sort_keys = np.lexsort(tuple(keys))
-                top_k_idx = top_k_idx[sort_keys]
-    
-    return top_k_idx
+    # np.lexsort: the last key is the primary one (rank), then |tiebreak|
+    # descending, then the label.
+    keys: list[np.ndarray] = []
+    if genes is not None:
+        keys.append(np.asarray(genes[candidates]).astype(str))
+    if tiebreak_values is not None:
+        keys.append(-np.abs(np.asarray(tiebreak_values[candidates], dtype=np.float64)))
+    keys.append(rank_vals[candidates])
+    return candidates[np.lexsort(tuple(keys))][:k]
 
 
 def _compute_overlap_vectorized(
@@ -337,8 +313,10 @@ def _top_k_overlap(
     values_a = series_a.loc[common_idx].to_numpy()
     values_b = series_b.loc[common_idx].to_numpy()
     
+    # The index labels break ties, so that the overlap does not depend on the
+    # order of the rows.
     return _compute_overlap_vectorized(
-        values_a, values_b, top_k, use_absolute, ascending
+        values_a, values_b, top_k, use_absolute, ascending, common_idx.to_numpy()
     )
 
 
