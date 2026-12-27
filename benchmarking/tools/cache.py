@@ -314,6 +314,17 @@ def validate_and_recover_cache_result(
     if method_name is None:
         return result
     
+    # An output that an untimed rerun wrote (the method is listed in the
+    # dataset's .reference_extracted marker) says nothing about the timed run,
+    # which keeps its own status; the report annotates it as rerun without limits.
+    marker = output_dir / ".reference_extracted"
+    if marker.exists():
+        try:
+            if method_name in json.loads(marker.read_text()).get("extracted_methods", {}):
+                return result
+        except (json.JSONDecodeError, OSError):
+            pass
+    
     # Check if output file exists
     expected_path = get_expected_output_path(method_name, output_dir)
     if expected_path is None or not expected_path.exists():
