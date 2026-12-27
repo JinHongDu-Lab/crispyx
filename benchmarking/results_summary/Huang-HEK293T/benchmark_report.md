@@ -6,40 +6,40 @@
 
 | Package | Method | Status | Total (s) | Memory (MB) | Cells | Genes |
 | --- | --- | --- | --- | --- | --- | --- |
-| crispyx | QC filter | success | 10017.43 | 4727.1 | 4498965.0 | 37465.0 |
-| scanpy | QC filter | memory_limit | 914.45 | 112443.93 |  |  |
-| crispyx | pseudobulk (avg log) | success | 6410.82 | 35584.04 |  |  |
-| crispyx | pseudobulk | success | 3933.78 | 18669.15 |  |  |
+| crispyx | QC filter | success | 8328.64 | 3988.55 | 4498965.0 | 37465.0 |
+| scanpy | QC filter | memory_limit | 232.75 | 112512.55 |  |  |
+| crispyx | pseudobulk (avg log) | success | 6857.84 | 35446.57 |  |  |
+| crispyx | pseudobulk | success | 3478.72 | 18522.21 |  |  |
 
 
 ### DE: t-test
 
 | Package | Method | Status | Total (s) | Memory (MB) | Groups |
 | --- | --- | --- | --- | --- | --- |
-| scanpy | t-test | memory_limit | 2740.34 | 111039.2 |  |
-| crispyx | t-test | success | 7627.78 | 14210.63 | 17094.0 |
+| scanpy | t-test | memory_limit | 229.92 | 111042.78 |  |
+| crispyx | t-test | success | 4211.39 | 14301.62 | 17094.0 |
 
 
 ### DE: Wilcoxon
 
 | Package | Method | Status | Total (s) | Memory (MB) | Groups |
 | --- | --- | --- | --- | --- | --- |
-| crispyx | Wilcoxon | success | 27868.47 | 75227.0 | 17094.0 |
-| scanpy | Wilcoxon | memory_limit | 2394.9 | 111026.39 |  |
+| crispyx | Wilcoxon | success | 16609.88 | 66549.58 | 17094.0 |
+| scanpy | Wilcoxon | memory_limit | 225.76 | 111043.83 |  |
 
 
 ### DE: NB GLM
 
 | Package | Method | Status | Total (s) | Memory (MB) | Groups |
 | --- | --- | --- | --- | --- | --- |
-| crispyx | NB-GLM | success | 24149.44 | 2463.04 | 17094 |
+| crispyx | NB-GLM | success | 22286.44 | 2243.56 | 17094 |
 
 
 ### Other
 
 | Package | Method | Status | Total (s) | Memory (MB) | Groups |
 | --- | --- | --- | --- | --- | --- |
-| crispyx | preprocess | success | 4605.76 | 2805.08 |  |
+| crispyx | preprocess | success | 3784.07 | 2869.42 |  |
 | crispyx | standardize csr | success | 1.43 | 1271.83 |  |
 
 
@@ -53,24 +53,24 @@ _crispyx as baseline. Negative values = crispyx is faster/uses less memory._
 
 | crispyx method | compared to | Time Δ | Time % |  | Mem Δ | Mem % |   |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| t-test | scanpy t-test (subset) | +4142.2s | 218.8% | ❌ | -21395.3 MB | 39.9% | ✅ |
-| t-test (subset, capped control) | scanpy t-test (subset, capped control) | -12.7s | 46.2% | ✅ | -143.4 MB | 96.7% | ⚠️ |
+| t-test | scanpy t-test (subset) | +725.9s | 120.8% | ❌ | -21304.3 MB | 40.2% | ✅ |
+| t-test (subset, capped control) | scanpy t-test (subset, capped control) | +1844.5s | 7886.2% | ❌ | +1908.9 MB | 143.9% | ❌ |
 
 
 #### DE: Wilcoxon
 
 | crispyx method | compared to | Time Δ | Time % |  | Mem Δ | Mem % |   |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Wilcoxon | scanpy Wilcoxon (subset) | -228101.7s | 10.9% | ✅ | +39671.9 MB | 211.6% | ❌ |
-| Wilcoxon (subset, capped control) | scanpy Wilcoxon (subset, capped control) | -5939.2s | 1.1% | ✅ | +67.3 MB | 101.6% | ⚠️ |
+| Wilcoxon | scanpy Wilcoxon (subset) | -239360.3s | 6.5% | ✅ | +30994.5 MB | 187.2% | ❌ |
+| Wilcoxon (subset, capped control) | scanpy Wilcoxon (subset, capped control) | -3507.8s | 41.6% | ✅ | +1960.8 MB | 146.1% | ❌ |
 
 
 #### DE: NB GLM
 
 | crispyx method | compared to | Time Δ | Time % |  | Mem Δ | Mem % |   |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| NB-GLM (subset, capped control) | edgeR NB-GLM (subset, capped control) | -51841.8s | 0.8% | ✅ | +135.1 MB | 109.2% | ⚠️ |
-| NB-GLM (subset, capped control) | pertpy NB-GLM (subset, capped control) | -13986.9s | 3.0% | ✅ | -152816.0 MB | 1.0% | ✅ |
+| NB-GLM (subset, capped control) | edgeR NB-GLM (subset, capped control) | -51962.9s | 0.6% | ✅ | -128.7 MB | 91.3% | ⚠️ |
+| NB-GLM (subset, capped control) | pertpy NB-GLM (subset, capped control) | -14107.9s | 2.2% | ✅ | -153079.8 MB | 0.9% | ✅ |
 
 
 ### Tool Comparisons

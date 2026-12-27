@@ -1,13 +1,13 @@
 {
   "adaptive_qc": true,
   "adaptive_qc_mode": "conservative",
-  "average_runtime_seconds": 4319.240680908835,
+  "average_runtime_seconds": 4144.456506487221,
   "categories": [],
   "dependency_errors": [],
   "error_count": 1,
   "error_details": [
     {
-      "error": "Worker process crashed (exitcode=2)",
+      "error": "Worker process crashed (exitcode=-6)",
       "method": "edger_de_glm"
     },
     {
@@ -25,7 +25,7 @@
   "other_errors": [
     "Exceeded time limit of 21600 seconds",
     "MemoryError: Unable to allocate 753. MiB for an array with shape (197395868,) and data type float32",
-    "Worker process crashed (exitcode=2)"
+    "Worker process crashed (exitcode=-6)"
   ],
   "qc_params_used": {
     "chunk_size": 4096,
@@ -33,13 +33,12 @@
     "min_cells_per_perturbation": 50,
     "min_genes": 50
   },
-  "recovered_count": 1,
+  "recovered_count": 0,
   "standardized_dataset_path": "/workspace/benchmarking/results/Frangieh/.cache/standardized_Frangieh.h5ad",
   "status_counts": {
     "error": 1,
     "memory_limit": 1,
-    "recovered": 1,
-    "success": 18,
+    "success": 19,
     "timeout": 1
   },
   "success_count": 19,

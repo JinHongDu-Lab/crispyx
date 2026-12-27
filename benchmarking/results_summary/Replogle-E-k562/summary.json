@@ -1,13 +1,13 @@
 {
   "adaptive_qc": true,
   "adaptive_qc_mode": "conservative",
-  "average_runtime_seconds": 5405.044849805322,
+  "average_runtime_seconds": 2007.131500444976,
   "categories": [],
   "dependency_errors": [],
-  "error_count": 0,
+  "error_count": 1,
   "error_details": [
     {
-      "error": "Exceeded time limit of 21600 seconds",
+      "error": "Error: cannot allocate vector of size 4.8 Gb\n",
       "method": "edger_de_glm"
     },
     {
@@ -19,6 +19,7 @@
   "non_success_count": 2,
   "original_dataset_path": "/data/origin/Replogle-E-k562.h5ad",
   "other_errors": [
+    "Error: cannot allocate vector of size 4.8 Gb\n",
     "Exceeded time limit of 21600 seconds"
   ],
   "qc_params_used": {
@@ -27,15 +28,15 @@
     "min_cells_per_perturbation": 47,
     "min_genes": 50
   },
-  "recovered_count": 1,
+  "recovered_count": 0,
   "standardized_dataset_path": "/workspace/benchmarking/results/Replogle-E-k562/.cache/standardized_Replogle-E-k562.h5ad",
   "status_counts": {
-    "recovered": 1,
-    "success": 12,
-    "timeout": 2
+    "error": 1,
+    "success": 14,
+    "timeout": 1
   },
-  "success_count": 13,
-  "success_rate": 0.8666666666666667,
-  "timeout_count": 2,
-  "total_methods": 15
+  "success_count": 14,
+  "success_rate": 0.875,
+  "timeout_count": 1,
+  "total_methods": 16
 }

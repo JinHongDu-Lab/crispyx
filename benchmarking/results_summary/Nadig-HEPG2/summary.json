@@ -1,7 +1,7 @@
 {
   "adaptive_qc": true,
   "adaptive_qc_mode": "conservative",
-  "average_runtime_seconds": 4742.861214330192,
+  "average_runtime_seconds": 3181.0562945160204,
   "categories": [],
   "dependency_errors": [],
   "error_count": 0,
@@ -9,10 +9,14 @@
     {
       "error": "Exceeded time limit of 21600 seconds",
       "method": "edger_de_glm"
+    },
+    {
+      "error": "Exceeded time limit of 21600 seconds",
+      "method": "pertpy_de_pydeseq2"
     }
   ],
   "memory_limit_count": 0,
-  "non_success_count": 1,
+  "non_success_count": 2,
   "original_dataset_path": "/data/origin/Nadig-HEPG2.h5ad",
   "other_errors": [
     "Exceeded time limit of 21600 seconds"
@@ -27,10 +31,10 @@
   "standardized_dataset_path": "/workspace/benchmarking/results/Nadig-HEPG2/.cache/standardized_Nadig-HEPG2.h5ad",
   "status_counts": {
     "success": 13,
-    "timeout": 1
+    "timeout": 2
   },
   "success_count": 13,
-  "success_rate": 0.9285714285714286,
-  "timeout_count": 1,
-  "total_methods": 14
+  "success_rate": 0.8666666666666667,
+  "timeout_count": 2,
+  "total_methods": 15
 }

@@ -1,13 +1,13 @@
 {
   "adaptive_qc": true,
   "adaptive_qc_mode": "conservative",
-  "average_runtime_seconds": 4504.374567972854,
+  "average_runtime_seconds": 4495.557602599489,
   "categories": [],
   "dependency_errors": [],
   "error_count": 2,
   "error_details": [
     {
-      "error": "Worker process crashed (exitcode=2)",
+      "error": "Worker process crashed (exitcode=-6)",
       "method": "edger_de_glm"
     },
     {
@@ -30,7 +30,7 @@
     "Error: cannot allocate vector of size 52.4 Gb\n",
     "Exceeded time limit of 32400 seconds",
     "MemoryError: Unable to allocate 4.90 GiB for an array with shape (1315451992,) and data type int32",
-    "Worker process crashed (exitcode=2)"
+    "Worker process crashed (exitcode=-6)"
   ],
   "qc_params_used": {
     "chunk_size": 4096,
@@ -38,13 +38,12 @@
     "min_cells_per_perturbation": 15,
     "min_genes": 50
   },
-  "recovered_count": 1,
+  "recovered_count": 0,
   "standardized_dataset_path": "/workspace/benchmarking/results/Feng-gwsf/.cache/standardized_Feng-gwsf.h5ad",
   "status_counts": {
     "error": 2,
     "memory_limit": 1,
-    "recovered": 1,
-    "success": 16,
+    "success": 17,
     "timeout": 1
   },
   "success_count": 17,

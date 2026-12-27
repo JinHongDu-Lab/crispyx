@@ -6,7 +6,7 @@
   - Timeouts: 1
   - Memory limit exceeded: 2
   - Errors: 2
-- **Average runtime:** 12432.761s
+- **Average runtime:** 10381.689s
 - **Notable issues:**
   - Other errors recorded:
     - Exceeded time limit of 86400 seconds
@@ -21,16 +21,16 @@
 
 | method | description | status | runtime_seconds | peak_memory_mb | cells_kept | genes_kept | result_path |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| crispyx_pb_avg_log | Average log-normalised expression per perturbation | success | 272.081 | 2528.492 |  |  | preprocessing/pb_avg_log_cx_normalized_effects.h5ad |
-| crispyx_pb_pseudobulk | Pseudo-bulk log fold-change per perturbation | success | 152.81 | 1881.551 |  |  | preprocessing/pb_pseudobulk_cx_normalized_effects.h5ad |
-| crispyx_qc_filtered | Streaming quality control filters | success | 616.471 | 1976.777 | 490966.0 | 18055.0 | preprocessing/crispyx_qc_filtered.h5ad |
+| crispyx_pb_avg_log | Average log-normalised expression per perturbation | success | 275.835 | 2547.156 |  |  | preprocessing/pb_avg_log_cx_normalized_effects.h5ad |
+| crispyx_pb_pseudobulk | Pseudo-bulk log fold-change per perturbation | success | 152.558 | 1913.559 |  |  | preprocessing/pb_pseudobulk_cx_normalized_effects.h5ad |
+| crispyx_qc_filtered | Streaming quality control filters | success | 616.247 | 1933.93 | 490966.0 | 18055.0 | preprocessing/crispyx_qc_filtered.h5ad |
 
 
 ### Reference Comparisons
 
 | method | status | runtime_seconds | peak_memory_mb |
 | --- | --- | --- | --- |
-| scanpy_qc_filtered | memory_limit | 58.953 | 119308.574 |
+| scanpy_qc_filtered | memory_limit | 162.216 | 119281.742 |
 
 
 ## Differential Expression
@@ -39,26 +39,26 @@
 
 | method | description | status | runtime_seconds | peak_memory_mb | groups | genes | result_path |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| crispyx_de_nb_glm | NB-GLM base fitting (no shrinkage) | success | 1103.04 | 663.25 | 298.0 | 18055.0 | de/crispyx_de_nb_glm.h5ad |
-| crispyx_de_nb_glm_subset_ctrl | NB-GLM base fitting (no shrinkage) [accuracy rerun: 50 seeded perturbations, 20,000 control cells] | success | 574.599 | 3297.23 | 50.0 | 18055.0 | de/crispyx_de_nb_glm_subset_ctrl.h5ad |
-| crispyx_de_t_test | t-test differential expression test | success | 146.011 | 1378.996 | 298.0 | 18055.0 | de/de_cx_t_test.h5ad |
-| crispyx_de_t_test_subset_ctrl | t-test differential expression test [accuracy rerun: 50 seeded perturbations, 20,000 control cells] | success | 25.428 | 14037.66 | 50.0 | 18055.0 | de/de_t_test_subset_ctrl_cx_t_test.h5ad |
-| crispyx_de_wilcoxon | Wilcoxon DE with CSR→CSC conversion (conversion + DE timed together) | success | 631.062 | 34283.73 | 298.0 | 18055.0 | de/de_cx_wilcoxon.h5ad |
-| crispyx_de_wilcoxon_subset_ctrl | Wilcoxon DE with CSR→CSC conversion (conversion + DE timed together) [accuracy rerun: 50 seeded perturbations, 20,000 control cells] | success | 218.783 | 14251.109 | 50.0 | 18055.0 | de/de_wilcoxon_subset_ctrl_cx_wilcoxon.h5ad |
+| crispyx_de_nb_glm | NB-GLM base fitting (no shrinkage) | success | 1111.033 | 634.86 | 298.0 | 18055.0 | de/crispyx_de_nb_glm.h5ad |
+| crispyx_de_nb_glm_subset_ctrl | NB-GLM base fitting (no shrinkage) [accuracy rerun: 50 seeded perturbations, 20,000 control cells] | success | 496.666 | 3107.16 | 50.0 | 18055.0 | de/crispyx_de_nb_glm_subset_ctrl.h5ad |
+| crispyx_de_t_test | t-test differential expression test | success | 109.726 | 1396.066 | 298.0 | 18055.0 | de/de_cx_t_test.h5ad |
+| crispyx_de_t_test_subset_ctrl | t-test differential expression test [accuracy rerun: 50 seeded perturbations, 20,000 control cells] | success | 737.368 | 16950.082 | 50.0 | 18055.0 | de/de_cx_t_test_subset_ctrl.h5ad |
+| crispyx_de_wilcoxon | Wilcoxon DE with CSR→CSC conversion (conversion + DE timed together) | success | 631.367 | 34231.055 | 298.0 | 18055.0 | de/de_cx_wilcoxon.h5ad |
+| crispyx_de_wilcoxon_subset_ctrl | Wilcoxon DE with CSR→CSC conversion (conversion + DE timed together) [accuracy rerun: 50 seeded perturbations, 20,000 control cells] | success | 890.288 | 17144.34 | 50.0 | 18055.0 | de/de_cx_wilcoxon_subset_ctrl.h5ad |
 
 
 ### Reference Comparisons
 
 | method | status | runtime_seconds | peak_memory_mb |
 | --- | --- | --- | --- |
-| edger_de_glm | error | 54.274 | 83733.77 |
+| edger_de_glm | error | 50.583 | 83731.469 |
 | edger_de_glm_subset_ctrl | success | 21980.253 | 346.93 |
-| pertpy_de_pydeseq2 | error | 80862.469 | 123122.023 |
+| pertpy_de_pydeseq2 | error | 37964.463 | 123127.715 |
 | pertpy_de_pydeseq2_subset | memory_limit | 3214.889 | 240061.871 |
 | pertpy_de_pydeseq2_subset_ctrl | success | 8034.406 | 93705.582 |
-| scanpy_de_t_test | success | 1777.934 | 70040.902 |
+| scanpy_de_t_test | success | 222.486 | 70165.684 |
 | scanpy_de_t_test_subset_ctrl | success | 39.678 | 14187.695 |
-| scanpy_de_wilcoxon | timeout | 86405.222 |  |
+| scanpy_de_wilcoxon | timeout | 86405.105 |  |
 | scanpy_de_wilcoxon_subset | success | 50274.969 | 36026.426 |
 | scanpy_de_wilcoxon_subset_ctrl | success | 4302.996 | 14015.98 |
 

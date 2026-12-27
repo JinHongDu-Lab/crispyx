@@ -6,42 +6,42 @@
 
 | Package | Method | Status | Total (s) | Memory (MB) | Cells | Genes |
 | --- | --- | --- | --- | --- | --- | --- |
-| crispyx | QC filter | success | 17.49 | 20137.82 | 244412.0 | 8749.0 |
-| scanpy | QC filter | success | 85.56 | 33264.03 | 244412.0 | 8749.0 |
-| crispyx | pseudobulk (avg log) | success | 64.63 | 3004.43 |  |  |
-| crispyx | pseudobulk | success | 32.31 | 1972.13 |  |  |
+| crispyx | QC filter | success | 17.1 | 20134.84 | 244412.0 | 8749.0 |
+| scanpy | QC filter | success | 27.05 | 26050.22 | 244412.0 | 8749.0 |
+| crispyx | pseudobulk (avg log) | success | 65.72 | 2964.81 |  |  |
+| crispyx | pseudobulk | success | 32.72 | 1931.93 |  |  |
 
 
 ### DE: t-test
 
 | Package | Method | Status | Total (s) | Memory (MB) | Groups |
 | --- | --- | --- | --- | --- | --- |
-| scanpy | t-test | success | 148.82 | 11475.08 | 2155 |
-| crispyx | t-test | success | 57.64 | 1017.87 | 2155 |
+| scanpy | t-test | success | 163.81 | 11536.73 | 2155 |
+| crispyx | t-test | success | 29.48 | 1030.42 | 2155 |
 
 
 ### DE: Wilcoxon
 
 | Package | Method | Status | Total (s) | Memory (MB) | Groups |
 | --- | --- | --- | --- | --- | --- |
-| crispyx | Wilcoxon | success | 135.69 | 15501.25 | 2155.0 |
-| scanpy | Wilcoxon | recovered | 21605.1 |  |  |
+| crispyx | Wilcoxon | success | 136.25 | 15534.14 | 2155 |
+| scanpy | Wilcoxon | success | 4588.34 | 11367.76 | 2155 |
 
 
 ### DE: NB GLM
 
 | Package | Method | Status | Total (s) | Memory (MB) | Groups |
 | --- | --- | --- | --- | --- | --- |
-| crispyx | NB-GLM | success | 698.43 | 811.12 | 2155.0 |
-| edgeR | NB-GLM | timeout | 21605.11 |  |  |
-| pertpy | NB-GLM | timeout | 21605.86 |  |  |
+| crispyx | NB-GLM | success | 685.93 | 770.0 | 2155.0 |
+| edgeR | NB-GLM | timeout | 21605.1 |  |  |
+| pertpy | NB-GLM | timeout | 21605.1 |  |  |
 
 
 ### Other
 
 | Package | Method | Status | Total (s) | Memory (MB) | Groups |
 | --- | --- | --- | --- | --- | --- |
-| crispyx | preprocess | success | 74.07 | 747.97 |  |
+| crispyx | preprocess | success | 73.36 | 748.24 |  |
 | crispyx | standardize csr | success | 1.03 | 380.36 |  |
 
 
@@ -55,30 +55,30 @@ _crispyx as baseline. Negative values = crispyx is faster/uses less memory._
 
 | crispyx method | compared to | Time Δ | Time % |  | Mem Δ | Mem % |   |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| QC filter | scanpy QC filter | -68.1s | 20.4% | ✅ | -13126.2 MB | 60.5% | ✅ |
+| QC filter | scanpy QC filter | -10.0s | 63.2% | ✅ | -5915.4 MB | 77.3% | ✅ |
 
 
 #### DE: t-test
 
 | crispyx method | compared to | Time Δ | Time % |  | Mem Δ | Mem % |   |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| t-test | scanpy t-test | -91.2s | 38.7% | ✅ | -10457.2 MB | 8.9% | ✅ |
+| t-test | scanpy t-test | -134.3s | 18.0% | ✅ | -10506.3 MB | 8.9% | ✅ |
 
 
 #### DE: Wilcoxon
 
 | crispyx method | compared to | Time Δ | Time % |  | Mem Δ | Mem % |   |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Wilcoxon | scanpy Wilcoxon | -21469.4s | 0.6% | ✅ | - | - |  |
-| Wilcoxon | scanpy Wilcoxon (subset) | -599.8s | 18.4% | ✅ | +13987.3 MB | 1023.9% | ❌ |
+| Wilcoxon | scanpy Wilcoxon | -4452.1s | 3.0% | ✅ | +4166.4 MB | 136.7% | ❌ |
+| Wilcoxon | scanpy Wilcoxon (subset) | -599.3s | 18.5% | ✅ | +14020.1 MB | 1026.0% | ❌ |
 
 
 #### DE: NB GLM
 
 | crispyx method | compared to | Time Δ | Time % |  | Mem Δ | Mem % |   |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| NB-GLM | edgeR NB-GLM (subset) | -408.7s | 63.1% | ✅ | +401.3 MB | 197.9% | ❌ |
-| NB-GLM | pertpy NB-GLM (subset) | -970.3s | 41.9% | ✅ | -23501.4 MB | 3.3% | ✅ |
+| NB-GLM | edgeR NB-GLM (subset) | -421.2s | 62.0% | ✅ | +360.1 MB | 187.9% | ❌ |
+| NB-GLM | pertpy NB-GLM (subset) | -982.8s | 41.1% | ✅ | -23542.6 MB | 3.2% | ✅ |
 
 
 ### Tool Comparisons
@@ -105,15 +105,15 @@ _Correlation metrics between crispyx and reference methods. ✅ >0.95, ⚠️ 0.
 
 | crispyx method | compared to | Eff ρ |  | Eff ρₛ |   | Stat ρ |    | Stat ρₛ |     | log-Pval ρ |      | log-Pval ρₛ |       |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| t-test | scanpy t-test | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ |
+| t-test | scanpy t-test | 1.000<br><small>±0.000</small> | ✅ | 1.000 | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ |
 
 
 ### DE: Wilcoxon
 
 | crispyx method | compared to | Eff ρ |  | Eff ρₛ |   | Stat ρ |    | Stat ρₛ |     | log-Pval ρ |      | log-Pval ρₛ |       |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Wilcoxon | scanpy Wilcoxon | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ |
-| Wilcoxon | scanpy Wilcoxon (subset) | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000 | ✅ |
+| Wilcoxon | scanpy Wilcoxon | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000 | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000 | ✅ |
+| Wilcoxon | scanpy Wilcoxon (subset) | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000 | ✅ | 1.000<br><small>±0.000</small> | ✅ | 1.000 | ✅ |
 
 
 ### DE: NB GLM
@@ -140,7 +140,7 @@ _Overlap ratio of top-k DE genes between methods. ✅ >0.7, ⚠️ 0.5-0.7, ❌ 
 | crispyx method | compared to | Top-50 |  | Top-100 |   | Top-500 |    |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | t-test | scanpy t-test | 1.000 | ✅ | 1.000 | ✅ | 1.000 | ✅ |
-| Wilcoxon | scanpy Wilcoxon | 0.986 | ✅ | 0.989 | ✅ | 0.989 | ✅ |
+| Wilcoxon | scanpy Wilcoxon | 1.000 | ✅ | 1.000 | ✅ | 1.000 | ✅ |
 | Wilcoxon | scanpy Wilcoxon (subset) | 1.000 | ✅ | 1.000 | ✅ | 1.000 | ✅ |
 | NB-GLM | edgeR NB-GLM (subset) | 0.405 | ❌ | 0.479 | ❌ | 0.678 | ⚠️ |
 | NB-GLM | pertpy NB-GLM (subset) | 0.982 | ✅ | 0.991 | ✅ | 0.997 | ✅ |

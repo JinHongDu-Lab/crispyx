@@ -1,7 +1,7 @@
 {
   "adaptive_qc": true,
   "adaptive_qc_mode": "conservative",
-  "average_runtime_seconds": 2224.9822921336017,
+  "average_runtime_seconds": 2017.255288589567,
   "categories": [],
   "dependency_errors": [],
   "error_count": 0,
@@ -26,11 +26,11 @@
   "recovered_count": 0,
   "standardized_dataset_path": "/workspace/benchmarking/results/Adamson/.cache/standardized_Adamson.h5ad",
   "status_counts": {
-    "success": 13,
+    "success": 14,
     "timeout": 1
   },
-  "success_count": 13,
-  "success_rate": 0.9285714285714286,
+  "success_count": 14,
+  "success_rate": 0.9333333333333333,
   "timeout_count": 1,
-  "total_methods": 14
+  "total_methods": 15
 }

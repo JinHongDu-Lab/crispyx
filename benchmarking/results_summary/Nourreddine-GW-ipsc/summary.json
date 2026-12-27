@@ -1,7 +1,7 @@
 {
   "adaptive_qc": true,
   "adaptive_qc_mode": "conservative",
-  "average_runtime_seconds": 6803.702956502593,
+  "average_runtime_seconds": 6321.463011521836,
   "categories": [],
   "dependency_errors": [],
   "error_count": 0,
