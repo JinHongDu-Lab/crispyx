@@ -424,8 +424,10 @@ used the fitted mean itself, which gives a floored gene a larger standard
 error. On simulated counts with a floor of 0.5, a quarter of the genes were
 floored; between the two conventions their standard errors differed by 0.8%
 at the median and at most 22% (z by up to 2.2), the calls at p < 0.05 were the
-same, and the other genes agreed as above. At 1e-6 nothing is floored and the
-conventions coincide.
+same, and the other genes agreed as above. At 1e-6 the floor holds only
+shallow cells, for genes all but absent from their group: on 17 screens, at
+most 0.06% of the tested entries, whose p-values differed by at most 1e-4
+between the conventions, with the same calls at p < 0.05.
 
 Gene-wise dispersions can still differ on sparse genes, most often in
 pseudo-bulk: where the likelihood has a second mode at the lower bound

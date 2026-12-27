@@ -68,6 +68,7 @@ Version 0.3.0
 * ``tl.rank_genes_groups(method="logreg")`` scores each group by its own coefficients. When the control did not sort last among the labels, or ``perturbations`` was not in sorted order, a group could take another class's; a control named in ``perturbations`` is left out, as the other tests do, instead of raising.
 * ``tl.rank_genes_groups(method="logreg", reference="rest")`` raises on a group named "rest", as the Wilcoxon and t-tests do; it left that group's cells out of the model and the result.
 * ``estimate_disk_usage`` and the disk warnings of ``t_test``, ``wilcoxon_test``, ``nb_glm_test`` and ``nb_offset_test`` count the result once, as the run fills its file in place, and Scanpy's copy with ``scanpy_format``. They counted the result twice, as when partial results were kept beside the output, and left Scanpy's copy out: without ``scanpy_format`` the estimates were 2.0-2.6 times the file, so a call could warn of too little space, or of a write over 20 GB, for a result that fit or was smaller. ``nb_glm_test``'s estimate follows its ``lfc_shrinkage_type``, and ``nb_offset_test``'s its ``cluster``, ``cell_mask`` and ``gene_mask``.
+* At the default floor of 1e-6, ``nb_glm_test`` floors some cells, contrary to the NB-GLM guide and the 0.2.10 entry: shallow cells, for genes all but absent from their group. On 17 screens, building the standard error from the floored mean (0.2.10) changed at most 0.06% of the tested entries, their p-values by at most 1e-4, and no call at p < 0.05. The guide says so now.
 
 Version 0.2.18
 --------------

@@ -1449,7 +1449,9 @@ class NBGLMBatchFitter:
         floor is far above the counts: at 0.05 counts per cell and a floor of
         0.5 the standard errors come out a quarter smaller than from the
         fitted mean.  That is why sparse counts get a floor of 1e-6 by
-        default (``nb_glm_test``), where no cell is floored.
+        default (``nb_glm_test``), which holds only cells whose fitted mean
+        falls below it: shallow cells, for genes all but absent from their
+        group.
 
         Parameters
         ----------
