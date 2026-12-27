@@ -1216,27 +1216,38 @@ def _graph_without_self(distances, n_neighbors: int) -> sparse.csr_matrix:
 
 
 def _ingest_class():
-    """Scanpy's :class:`~scanpy.tl.Ingest`, its neighbour index built as Scanpy
-    1.12 builds it. Scanpy 1.11 (the newest for Python 3.11) then rebuilds
-    pynndescent's search forest with a call pynndescent 0.7 changed, and
-    fails; the index needs no such rebuild. Scanpy 1.13, whose method takes
-    an ``rng``, builds it so itself. Drop with Python 3.11."""
+    """Scanpy's :class:`~scanpy.tl.Ingest`, adapted where it lags its
+    dependencies.
+
+    - Its UMAP model gets the reference's graph (``graph_``, as umap-learn's
+      own fit keeps it), which ``transform`` reads from umap-learn 0.6.1 on
+      and Scanpy (to 1.13.1) does not set. Drop once Scanpy sets it.
+    - On Scanpy 1.11 (the newest for Python 3.11) its neighbour index is
+      built as Scanpy 1.12 builds it: 1.11 rebuilds pynndescent's search
+      forest with a call pynndescent 0.7 changed, and fails; the index needs
+      no such rebuild. Scanpy 1.13, whose method takes an ``rng``, builds it
+      so itself. Drop with Python 3.11."""
     import inspect
 
     import scanpy as sc
 
-    if "rng" in inspect.signature(sc.tl.Ingest._init_pynndescent).parameters:
-        return sc.tl.Ingest
-
     class Ingest(sc.tl.Ingest):
-        def _init_pynndescent(self, distances):
-            from pynndescent import NNDescent
+        def __init__(self, adata, neighbors_key=None, **kwargs):
+            super().__init__(adata, neighbors_key, **kwargs)
+            umap = getattr(self, "_umap", None)
+            if umap is not None and not hasattr(umap, "graph_"):
+                umap.graph_ = adata.obsp[adata.uns[neighbors_key or "neighbors"]["connectivities_key"]]
 
-            init_indices = np.hstack((np.arange(distances.shape[0])[:, None], np.stack(distances.tolil().rows)))
-            self._nnd_idx = NNDescent(
-                data=self._rep, metric=self._metric, metric_kwds=self._metric_kwds,
-                n_neighbors=self._n_neighbors, init_graph=init_indices, random_state=self._neigh_random_state,
-            )
+        if "rng" not in inspect.signature(sc.tl.Ingest._init_pynndescent).parameters:
+
+            def _init_pynndescent(self, distances):
+                from pynndescent import NNDescent
+
+                init_indices = np.hstack((np.arange(distances.shape[0])[:, None], np.stack(distances.tolil().rows)))
+                self._nnd_idx = NNDescent(
+                    data=self._rep, metric=self._metric, metric_kwds=self._metric_kwds,
+                    n_neighbors=self._n_neighbors, init_graph=init_indices, random_state=self._neigh_random_state,
+                )
 
     return Ingest
 
@@ -1346,7 +1357,9 @@ def ingest(
                 obs=ref.obs[labels].copy(),
                 obsm={"X_pca": np.asarray(ref.obsm["X_pca"])[:, :n_pcs],
                       **({"X_umap": np.asarray(ref.obsm["X_umap"])} if "umap" in methods else {})},
-                obsp={"distances": _graph_without_self(distances, int(params["n_neighbors"]))},
+                obsp={"distances": _graph_without_self(distances, int(params["n_neighbors"])),
+                      **({"connectivities": ref.obsp[graph.get("connectivities_key", "connectivities")]}
+                         if "umap" in methods else {})},
                 uns={neighbors_key: {"distances_key": "distances", "connectivities_key": "connectivities",
                                      "params": {"n_neighbors": int(params["n_neighbors"]), "metric": params["metric"],
                                                 "use_rep": "X_pca", "random_state": params.get("random_state", 0)}},
