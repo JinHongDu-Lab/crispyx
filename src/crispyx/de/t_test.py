@@ -287,7 +287,7 @@ def t_test(
         # With the rest as reference, every other labelled cell goes in a last group.
         groups = candidates + [REST] if rest else [control_label] + candidates
         group_index = {label: idx for idx, label in enumerate(groups)}
-        label_codes = pd.Categorical(labels, categories=groups).codes
+        label_codes = pd.Index(groups).get_indexer(labels)  # -1: a cell in no group
         if rest:
             label_codes = np.where((label_codes < 0) & (labels != UNLABELLED), len(candidates), label_codes)
 

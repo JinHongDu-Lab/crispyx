@@ -121,4 +121,7 @@ filterwarnings = [
     "ignore:.*was written without encoding metadata:anndata.OldFormatWarning",
     # Ignore matplotlib layout warnings in plotting tests
     "ignore:Tight layout not applied:UserWarning",
+    # pandas 3 deprecates, and pandas 4 will reject, a Categorical whose values fall outside its categories:
+    # fail where crispyx builds one (pandas attributes the warning to the calling module)
+    "error:Constructing a Categorical with a dtype and values containing non-null entries:DeprecationWarning:crispyx",
 ]

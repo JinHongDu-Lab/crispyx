@@ -1067,7 +1067,7 @@ def _wilcoxon_test_rest(
     """
     n_groups = len(candidates)
     labelled = labels != UNLABELLED
-    codes = pd.Categorical(labels[labelled], categories=candidates).codes.astype(np.int64)
+    codes = pd.Index(candidates).get_indexer(labels[labelled]).astype(np.int64, copy=False)  # -1: in no tested group
     n_cells = codes.size
     group_n = np.bincount(codes[codes >= 0], minlength=n_groups).astype(np.float64)[:, None]
     rest_n = n_cells - group_n
