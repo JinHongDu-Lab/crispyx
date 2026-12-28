@@ -982,6 +982,20 @@ def test_shrinking_an_apeglm_result_again_starts_from_its_mle(tmp_path, lfc_base
                                equal_nan=True)
 
 
+def test_shrink_lfc_refuses_a_result_crispyx_0_2_shrank(tmp_path):
+    """0.2 kept the MLE's standard errors of a shrunk result as
+    ``standard_error_ln``; reading its ``standard_error``, the posterior's,
+    for them would shrink the fold changes twice."""
+    path, _ = _dense_screen(tmp_path / "s.h5ad", ["ctrl"] * 60 + ["P1"] * 30 + ["P2"] * 30)
+    mle = nb_glm_test(path, output_path=tmp_path / "mle.h5ad", **_NB_KW)
+    shrunk = shrink_lfc(mle.result_path, output_path=tmp_path / "shrunk.h5ad", verbose=False).result_path
+    with h5py.File(shrunk, "r+") as f:
+        f.move("layers/standard_error_raw", "layers/standard_error_ln")
+    with pytest.raises(ValueError, match="shrunk by crispyx before 0.3.0"):
+        shrink_lfc(shrunk, output_path=tmp_path / "again.h5ad", verbose=False)
+    assert not (tmp_path / "again.h5ad").exists()
+
+
 @pytest.mark.parametrize("lam, given, expected", [
     (0.3, None, 1e-6),   # mostly zeros: single cells
     (20.0, None, 0.5),   # mostly non-zero: pseudo-bulk / bulk

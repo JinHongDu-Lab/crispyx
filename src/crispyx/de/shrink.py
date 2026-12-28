@@ -241,6 +241,12 @@ def shrink_lfc(
                 f"Input file '{path}' is not an nb_glm_test or nb_offset_test result (expected uns['method'] of "
                 f"'nb_glm' or 'nb_offset' and the layers {sorted(required)})."
             )
+        if "logfoldchange_raw" in layer_names and "standard_error_raw" not in layer_names:
+            # Its standard_error is the posterior's, which would shrink the MLE's fold changes twice.
+            raise ValueError(
+                f"shrink_lfc: '{path}' was shrunk by crispyx before 0.3.0, which kept the unshrunk standard errors "
+                "under another name. Run nb_glm_test or nb_offset_test again, then shrink_lfc."
+            )
         if result_method == "nb_offset" and method == "full":
             raise ValueError(
                 "method='full' refits the NB-GLM on its design; an nb_offset_test result has none. "
