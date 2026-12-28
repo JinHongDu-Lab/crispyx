@@ -129,8 +129,15 @@ happens to have no count among a stratum's controls stays near the pooled
 mean, so a single count among the perturbed cells does not send ``beta``
 toward its upper bound (the joint fit's stratum coefficient diverges there),
 while a gene that the controls' depth shows is absent from a stratum keeps a
-small baseline there. Cells of a stratum without any control
-carry no baseline and are left out, with a warning.
+small baseline there. With ``covariates``, each level of a categorical
+covariate has the same prior in the controls' fit. Cells of a stratum or
+level without any control carry no baseline and are left out, with a
+warning. One whose controls are too few to tell most genes' level there (a
+standard error above 0.4 in the log mean) is warned about when it holds 5% of
+the perturbed cells or more: if it differs strongly from the others, part of
+that difference passes for an effect. Leave its cells out, or use
+``nb_glm_test`` with ``covariates``, whose joint fit takes the perturbed
+cells into the batch effects.
 
 The baseline is itself estimated, and its error moves every perturbation's
 ``beta`` alike. Its variance is about ``1/I_ctrl`` against the fit's
@@ -142,7 +149,8 @@ therefore ``sqrt(1/I + V_base)``, ``V_base`` the delta-method variance of
 the baseline as the perturbation's cells weigh it: with ``strata``, each
 stratum's control total enters through its own mean and, through the pooled
 mean in the prior, every other stratum's, the derivatives taken at the
-fitted totals; with ``covariates``, ``xbar' (X0' W0 X0)^-1 xbar``, ``xbar``
+fitted totals, and the prior's one count as uncertain as an observed one;
+with ``covariates``, ``xbar' (X0' W0 X0)^-1 xbar``, ``xbar``
 the perturbation's information-weighted mean design row. Neither needs a
 further pass over the controls. With 50-200 controls against 20-200 cells
 per perturbation, the standard error is within a few percent of
@@ -534,7 +542,7 @@ without a threshold on the standard error.
    shrunk = cx.tl.shrink_lfc_arrays(ln_lfc, ln_se, exclude=own_target,
                                     centre="pooled", n_cells=cells)
    shrunk.centre                                            # per gene
-   estimable = np.isfinite(ln_lfc) & (result.result.layers["pts"] > 0)
+   estimable = np.isfinite(ln_lfc) & (result.result.layers["pts"][:] > 0)
 
 :func:`crispyx.tl.shrink_lfc` takes the same ``exclude``, ``floor``,
 ``centre`` and ``n_cells`` on a result file (with the default

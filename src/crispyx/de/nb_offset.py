@@ -27,7 +27,13 @@ from .._core.budget import (
     drop_file_cache,
     warn_if_disk_space_low,
 )
-from .._core.checkpoint import _chunk_rows, _create_progress_context, _get_checkpoint_interval, _row_blocks
+from .._core.checkpoint import (
+    _chunk_rows,
+    _create_progress_context,
+    _get_checkpoint_interval,
+    _row_blocks,
+    raise_if_interrupt,
+)
 from .._core.grouping import (
     group_indicator,
     label_strings,
@@ -242,7 +248,8 @@ def _offset_baseline(
 class _DesignBaseline:
     """The controls fitted once on a covariate design: per gene the
     coefficients (NaN where the fit did not converge), their Fisher
-    information ``X0' W0 X0`` (the inverse of their covariance), the
+    information ``X0' W0 X0``, the levels' prior included (the inverse of
+    their covariance), the
     dispersion to test at, and the controls' per-gene counts for the
     filters."""
 
@@ -258,14 +265,20 @@ class _DesignBaseline:
 
 
 def _design_baseline(
-    control_counts: sp.csc_matrix, size_factors: np.ndarray, design: np.ndarray,
+    control_counts: sp.csc_matrix, size_factors: np.ndarray, design: np.ndarray, levels: np.ndarray,
     *, dispersion: "float | np.ndarray | None", shrink: bool, min_mu: float, block_genes: int, threads: int,
     spare_bytes: float,
 ) -> _DesignBaseline:
     """The controls' GLM on ``design`` (intercept first), with DESeq2's
     dispersion steps on the controls alone unless ``dispersion`` is given
     (the MAP step only with ``shrink``):
-    :func:`~crispyx.de.glm.fit_glm_deseq2` with no coefficient under test. Its
+    :func:`~crispyx.de.glm.fit_glm_deseq2` with no coefficient under test.
+    ``levels`` holds a row for each level of the categorical covariates, the
+    mean design row of its controls, and each level has the prior
+    :func:`_offset_baseline` gives a stratum, one count at the pooled control
+    mean (:func:`_with_level_prior`): without it a level whose controls have
+    no count of a gene has a baseline of zero, against which a count or two
+    among the perturbed cells is a large effect. The
     fitted means are the baseline of any cell with the same covariates. The
     coefficients' information ``X0' W0 X0`` takes the weights
     ``mu / (1 + alpha mu)`` from the fitted means alone (held at ``min_mu``
@@ -286,12 +299,16 @@ def _design_baseline(
         block_genes=block_genes,
     )
     coef = np.where(fit.coef_converged[:, None], fit.coef, np.nan)
-    n_genes, k = coef.shape
-    information = np.empty((n_genes, k, k))
     share = min(256e6, spare_bytes / 4)
-    step = max(1, min(block_genes, int(share // (8 * design.shape[0])), int(share // (16 * k * k))))
     buffer_mb = min(64.0, spare_bytes / 4e6)
     workers = max(1, min(threads, 8))
+    if len(levels):
+        coef = _with_level_prior(coef, control_counts, size_factors, design, levels, fit.dispersion,
+                                 share=share, buffer_mb=buffer_mb, workers=workers)
+    pooled = np.asarray(control_counts.sum(axis=0), dtype=np.float64).ravel() / size_factors.sum()
+    n_genes, k = coef.shape
+    information = np.empty((n_genes, k, k))
+    step = max(1, min(block_genes, int(share // (8 * design.shape[0])), int(share // (16 * k * k))))
 
     def to_weights(rows: np.ndarray, alpha: np.ndarray) -> None:
         # mu = s exp(eta) held at min_mu, then mu / (1 + alpha mu) as 1 / (1/mu + alpha)
@@ -314,12 +331,102 @@ def _design_baseline(
             list(pool.map(to_weights, [weights[r] for r in rows], [alpha[r] for r in rows]))
             information[cols] = gram_batched(design, weights.T, target_mb=buffer_mb)
             del weights
+            if len(levels):
+                information[cols] += gram_batched(levels, _level_counts(coef[cols], levels, pooled[cols]).T,
+                                                  target_mb=buffer_mb)
     return _DesignBaseline(
         coef=coef, information=information, dispersion=fit.dispersion, dispersion_raw=fit.genewise_dispersion,
         dispersion_trend=fit.trend,
         prior_var=float(fit.prior_var), nnz=np.asarray(control_counts.getnnz(axis=0)).ravel(),
         total=np.asarray(control_counts.sum(axis=0), dtype=np.float64).ravel(), n_cells=control_counts.shape[0],
     )
+
+
+def _level_counts(coef: np.ndarray, levels: np.ndarray, pooled: np.ndarray) -> np.ndarray:
+    """The expectation (genes x levels) of each level's prior count, which is
+    1 where the level's fitted mean is the ``pooled`` one."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.exp(np.clip(coef @ levels.T, ETA_MIN, ETA_MAX)) / pooled[:, None]
+
+
+def _with_level_prior(
+    coef: np.ndarray, counts: sp.csc_matrix, size_factors: np.ndarray, design: np.ndarray, levels: np.ndarray,
+    dispersion: np.ndarray, *, share: float, buffer_mb: float, workers: int, tol: float = 1e-4, max_iter: int = 1000,
+) -> np.ndarray:
+    """The controls' coefficients with a prior worth one count per level.
+
+    The fit's maximum likelihood ``coef`` maximises the controls' NB
+    likelihood; here each row ``x_l`` of ``levels`` adds one Poisson
+    observation, a count of 1 with the exposure ``1 / m`` that expects 1 at
+    the pooled control mean ``m``: for one covariate and Poisson counts,
+    exactly the stratum baseline ``m (sum y + 1) / (m sum s + 1)``. A level
+    with many counts keeps its estimate, one with none stays near ``m``
+    unless many were expected, and the maximum is finite for every gene the
+    controls express, so genes whose own fit did not converge have a
+    baseline too. Fisher scoring at the dispersions given, from ``coef``, or
+    from the pooled mean where that did not converge or puts a level more
+    than ``exp(5)`` from it; a step moves no fitted log mean by more than 2,
+    a gene whose steps turn back by as much halves them from then on, and one
+    below ``tol`` is a gene's last. ``workers`` threads form the weights, a
+    gene's alike on any split. The genes are taken as many at a time as keep
+    three genes x cells arrays, and the information's two, within ``share``
+    bytes (``buffer_mb`` as in :func:`gram_batched`). NaN where the controls
+    have no count or ``tol`` is not reached."""
+    pooled = np.asarray(counts.sum(axis=0), dtype=np.float64).ravel() / size_factors.sum()
+    expressed = np.flatnonzero(pooled > 0)
+    out = np.full_like(coef, np.nan)
+    step = max(1, int(share // (8 * max(3 * design.shape[0], 2 * design.shape[1] ** 2))))
+
+    def score_and_weights(y: np.ndarray, residual: np.ndarray, weights: np.ndarray, alpha: np.ndarray) -> None:
+        # from eta in weights: (y - mu) / (1 + alpha mu), mu / (1 + alpha mu)
+        np.clip(weights, ETA_MIN, ETA_MAX, out=weights)
+        np.exp(weights, out=weights)
+        weights *= size_factors
+        np.subtract(y, weights, out=residual)
+        shrunk = alpha * weights
+        shrunk += 1.0
+        residual /= shrunk
+        weights /= shrunk
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for start in range(0, expressed.size, step):
+            genes = expressed[start:start + step]
+            log_pooled = np.log(pooled[genes])
+            b = coef[genes]
+            with np.errstate(invalid="ignore"):
+                far = ~(np.abs(b @ levels.T - log_pooled[:, None]) <= 5).all(axis=1)  # NaN is far too
+            b[far] = 0.0
+            b[far, 0] = log_pooled[far]
+            moving, damping, last = np.arange(genes.size), np.ones(genes.size), np.zeros_like(b)
+            y = counts[:, genes].toarray(order="F").T.astype(np.float64)
+            for _ in range(max_iter):
+                cols = genes[moving]
+                residual, weights = np.empty_like(y), b[moving] @ design.T
+                bounds = np.linspace(0, cols.size, min(workers, cols.size) + 1).astype(int)
+                parts = [slice(first, last) for first, last in zip(bounds[:-1], bounds[1:])]
+                list(pool.map(score_and_weights, [y[r] for r in parts], [residual[r] for r in parts],
+                              [weights[r] for r in parts], [dispersion[cols[r], None] for r in parts]))
+                prior = _level_counts(b[moving], levels, pooled[cols])
+                information = gram_batched(design, weights.T, target_mb=buffer_mb)
+                information += gram_batched(levels, prior.T, target_mb=buffer_mb)
+                score = residual @ design + (1.0 - prior) @ levels
+                del residual, weights
+                change = _cholesky_solve_stack(information, np.arange(cols.size), score[:, :, None])[:, :, 0]
+                largest = np.maximum(np.abs(change @ design.T).max(axis=1), np.abs(change @ levels.T).max(axis=1))
+                # Past the maximum and back by as much: with a large dispersion the expected information can
+                # be so far below the observed that full steps never settle.
+                bouncing = (change * last[moving]).sum(axis=1) < -0.5 * (last[moving] ** 2).sum(axis=1)
+                damping[moving[bouncing]] *= 0.5
+                last[moving] = change
+                b[moving] += change * (damping[moving] * 2.0 / np.maximum(largest, 2.0))[:, None]
+                settled = largest < tol
+                out[cols[settled]] = b[moving[settled]]
+                going = ~settled & np.isfinite(largest)
+                if not going.any():
+                    break
+                if not going.all():
+                    moving, y = moving[going], y[going]
+    return out
 
 
 class _StrataVariance:
@@ -333,8 +440,12 @@ class _StrataVariance:
     + shrink[b]`` (:class:`_OffsetBaseline`): ``sum_b' (q_b' inv_y[b'] +
     sum_b q_b shrink[b])^2 v[b']``, the
     outer sum over every stratum with controls, since the pooled mean ties
-    them all. :meth:`form` is the bilinear form ``a' C b`` of two sums by
-    unit (units x genes); :meth:`grouped_form` is ``sum_c A_c' C A_c`` over
+    them all. With several strata the prior's one count is as uncertain as
+    an observed one, the stratum's own mean being anywhere around the pooled
+    one: ``q_b^2 inv_y[b]^2`` more, so that a stratum whose controls hold no
+    information has a variance near 1, not near 0. :meth:`form` is the
+    bilinear form ``a' C b`` of two sums by unit (units x genes);
+    :meth:`grouped_form` is ``sum_c A_c' C A_c`` over
     several such sums, one per cluster, given by (cluster, unit) pair."""
 
     def __init__(self, baseline: _OffsetBaseline, codes: np.ndarray):
@@ -358,9 +469,9 @@ class _StrataVariance:
         return sp.csr_matrix((np.ones(units.size), units, np.arange(units.size + 1)), shape=(units.size, self.n_units))
 
     def _pieces(self, cols: np.ndarray) -> tuple[np.ndarray, ...]:
-        """``inv_y^2 v``, ``inv_y v`` and ``shrink`` for the perturbation's
-        strata and the genes ``cols`` (every stratum here has controls), and
-        ``v`` summed over all strata."""
+        """``inv_y^2 v`` (with the prior's variance), ``inv_y v`` and
+        ``shrink`` for the perturbation's strata and the genes ``cols`` (every
+        stratum here has controls), and ``v`` summed over all strata."""
         if self._cols is not cols:
             base = self._baseline
             s1, s2 = base.s1[self._strata, None], base.s2[self._strata, None]
@@ -371,8 +482,9 @@ class _StrataVariance:
             pooled = base.pooled_fit[cols]
             with np.errstate(divide="ignore"):
                 shrink = np.where(pooled > 0, 1.0 / ((pooled * s1 + 1.0) * (base.s1.sum() * pooled)), 0.0)
+            prior = inv_y * inv_y if base.s1.size > 1 else 0.0
             self._cols = cols
-            self._cache = (inv_y * var_cross, var_cross, shrink, base.var_sum[cols])
+            self._cache = (inv_y * var_cross + prior, var_cross, shrink, base.var_sum[cols])
         return self._cache
 
     def form(self, a: np.ndarray, b: np.ndarray, cols: np.ndarray) -> np.ndarray:
@@ -599,6 +711,35 @@ def _cluster_variance(excess: np.ndarray, b: np.ndarray, n_informative: np.ndarr
     return np.where(n_informative >= min_perturbations, own, pooled), pooled
 
 
+def _sparse_levels(
+    factors: "list[tuple[str, np.ndarray, np.ndarray]]", control_rows: np.ndarray, perturbed_rows: np.ndarray,
+    size_factors: np.ndarray, pooled: np.ndarray, dispersion: np.ndarray,
+) -> list[str]:
+    """The levels, described, whose controls tell little of their own
+    baselines: for half of the genes (their ``pooled`` control means and
+    ``dispersion``) the level's log mean has a standard error above 0.4 from
+    its controls alone, and at least a twentieth of the perturbed cells are
+    compared with it. There the prior, near the pooled mean, weighs in, the
+    estimate's errors are far from normal, and a gene that differs between
+    levels can pass for an effect. ``factors`` lists each categorical
+    column's name, level names and codes by cell."""
+    found = []
+    if not pooled.size or not perturbed_rows.size:
+        return found
+    for column, names, codes in factors:
+        if len(names) < 2:  # one level: its baseline is the pooled mean
+            continue
+        exposure = np.bincount(codes[control_rows], weights=size_factors[control_rows], minlength=len(names))
+        n_controls = np.bincount(codes[control_rows], minlength=len(names))
+        share = np.bincount(codes[perturbed_rows], minlength=len(names)) / perturbed_rows.size
+        for level in np.flatnonzero((n_controls > 0) & (share >= 0.05)):
+            information = n_controls[level] / (n_controls[level] / (exposure[level] * pooled) + dispersion)
+            if np.median(information) >= 1 / 0.4 ** 2:
+                continue
+            found.append(f"{column}={names[level]!s} ({n_controls[level]} controls, {share[level]:.0%} of the perturbed cells)")
+    return found
+
+
 def _nb_offset_matrices(cluster: bool) -> dict[str, "np.typing.DTypeLike"]:
     """An ``nb_offset_test`` result's matrices, by key: an unshrunk
     ``nb_glm_test`` result's, and with ``cluster`` the model standard error
@@ -711,7 +852,10 @@ def nb_offset_test(
     ``~ covariates`` is fitted once with DESeq2's dispersion steps on the
     controls alone (:func:`~crispyx.de.glm.fit_glm_deseq2`, its MAP step with
     ``shrink_dispersion``), and each cell's
-    baseline is its fitted control mean, floored at ``min_mu``. This is the
+    baseline is its fitted control mean, floored at ``min_mu``. Each level
+    of a categorical covariate has the stratum's prior, one count at the
+    pooled control mean, so a gene that none of a level's controls express
+    keeps a baseline there. This is the
     pseudo-bulk analogue of the stratum baseline: ``nb_glm_test`` with the
     same covariates refits the whole control set in every fit of
     ``targets_per_fit`` perturbations, here it is fitted once. Cells whose
@@ -725,7 +869,10 @@ def nb_offset_test(
     perturbation's information-weighted mean design row ``xbar``). Its
     share is about ``N_pert / N_ctrl``: negligible with many controls, as
     large as the Wald variance when the controls are as few as a
-    perturbation's cells.
+    perturbation's cells. A stratum or level whose controls are too few to
+    tell most genes' level there (a standard error above 0.4 in the log
+    mean) is warned about when it holds 5% of the perturbed cells or more:
+    where it differs strongly from the others, some false hits remain.
 
     The result has the layout of :func:`~crispyx.nb_glm_test`'s (``X`` the fold
     change in ``lfc_base``, ``standard_error``, ``z_score``, ``pvalue``,
@@ -759,9 +906,6 @@ def nb_offset_test(
         obs columns of the controls' design instead of ``strata`` (not
         both): string or categorical columns are one-hot encoded, numeric
         ones enter as they are. The controls' design must have full rank.
-        A level with few control cells (tens) can give false hits for genes
-        none of them express, whose fitted baseline there is 0; ``strata``
-        holds such a baseline up with a prior.
     cluster
         obs column of the unit a perturbation's cells share beyond the
         model: the guide (guides knock down unequally), the donor or the
@@ -894,6 +1038,8 @@ def nb_offset_test(
         raise ValueError(f"min_mu must be >= 0, got {min_mu}")
     if size_factors is None and size_factor_method not in _SIZE_FACTOR_METHODS:
         raise ValueError(f"size_factor_method must be 'libsize', 'geomeans' or 'deseq2', not {size_factor_method!r}")
+    if lfc_base not in ("log2", "ln"):
+        raise ValueError(f"lfc_base must be 'log2' or 'ln', got {lfc_base!r}")
     if dispersion is not None:
         dispersion = np.asarray(dispersion, dtype=np.float64)
         if not np.isfinite(dispersion).all() or (dispersion <= 0).any():
@@ -990,6 +1136,7 @@ def nb_offset_test(
             # The strata of the cells used, so none is empty; the others' code is never read.
             stratum_codes = np.zeros(labels.size, dtype=np.int64)
             stratum_codes[used], stratum_names = pd.factorize(label_strings(backed.obs[strata])[used])
+        factors = [(strata, stratum_names, stratum_codes)]  # each categorical column's levels, coded by cell
         cluster_codes = None
         if cluster is not None:
             values = backed.obs[cluster]
@@ -1006,7 +1153,7 @@ def nb_offset_test(
             # is replaced by one with controls before the one-hot encoding
             # (their rows are never fitted), so the reference level and
             # every column have controls and the design keeps full rank.
-            frame = backed.obs[covariates].copy()
+            frame, factors = backed.obs[covariates].copy(), []
             unsupported_cell = np.zeros(labels.size, dtype=bool)
             for column in covariates:
                 _require_values(frame, column, used, name)
@@ -1022,6 +1169,8 @@ def nb_offset_test(
                         values = values.copy()
                         values[missing] = values[control_rows[0]]
                     frame[column] = values
+                    codes, names = pd.factorize(values)
+                    factors.append((column, names, codes))
             design_all, columns = build_design_matrix(
                 frame, covariate_columns=covariates, perturbation_indicator=np.zeros(labels.size), intercept=True,
             )
@@ -1029,6 +1178,12 @@ def nb_offset_test(
             design_all = np.ascontiguousarray(design_all[:, keep_column])
             columns = [c for c, k in zip(columns, keep_column) if k]
             check_full_rank(design_all[control_rows], columns, f"{name}, the controls' design")
+            # Each level's mean design row among its controls, for its prior (_design_baseline).
+            level_rows = np.zeros((0, design_all.shape[1]))
+            for _, names, codes in factors:
+                sums = group_indicator(codes[control_rows], len(names)) @ design_all[control_rows]
+                n_controls = np.bincount(codes[control_rows], minlength=len(names))
+                level_rows = np.vstack([level_rows, sums[n_controls > 0] / n_controls[n_controls > 0, None]])
         # The dispersion comes from the controls' residuals, which a saturated
         # design (a column per control) or strata of single controls leave none of.
         if dispersion is None:
@@ -1110,7 +1265,7 @@ def nb_offset_test(
         per_gene = "the controls' fit's per-gene arrays"
         budget.take(8 * n_genes * (3 * design_all.shape[1] + 16), per_gene)
         baseline = _design_baseline(
-            control_counts, size_factors[control_rows], control_design, dispersion=dispersion,
+            control_counts, size_factors[control_rows], control_design, level_rows, dispersion=dispersion,
             shrink=shrink_dispersion, min_mu=min_mu, block_genes=block_genes, threads=max(1, _resolve_n_jobs(n_jobs)),
             spare_bytes=budget.share(1.0, "the information's waves", floor=0.05),
         )
@@ -1127,6 +1282,19 @@ def nb_offset_test(
             name, f"{no_baseline}; their {orphan_cells} perturbed cells carry no baseline and are left out of the fits.",
         )
     n_control = baseline.n_cells
+    expressed = (baseline.nnz >= max(1.0, min_pct_ctrl * n_control)) & (baseline.total >= min_mean_ctrl * n_control)
+    sparse_levels = _sparse_levels(
+        factors, control_rows, np.flatnonzero(used & ~control_mask & has_baseline_cell), size_factors,
+        baseline.total[expressed] / size_factors[control_rows].sum(), baseline.dispersion[expressed],
+    )
+    if sparse_levels:
+        _messages.warn(
+            name, f"too few controls in {', '.join(sparse_levels[:3])}"
+            f"{f' and {len(sparse_levels) - 3} more levels' if len(sparse_levels) > 3 else ''} to tell most genes' "
+            "level there, so a strong batch difference can pass for a perturbation's effect. Leave those cells out "
+            "(cell_mask=), or use nb_glm_test with covariates=, whose fit takes the perturbed cells into the batch "
+            "effects.",
+        )
     pts_rest = (baseline.nnz / max(n_control, 1)).astype(np.float32)
 
     group_rows = _group_rows(labels, candidates)
@@ -1296,6 +1464,7 @@ def nb_offset_test(
         try:
             return label, fit(label, y, rows)
         except Exception as exc:  # reported per perturbation; the run goes on
+            raise_if_interrupt(exc)
             return label, exc
 
     failed: list[str] = []

@@ -1442,3 +1442,18 @@ def test_reused_worker_processes_reach_a_relative_input_from_another_directory(t
         pvalues.append(ad.read_h5ad(result.result_path).layers["pvalue"])
     assert np.isfinite(pvalues[0]).any()
     np.testing.assert_array_equal(pvalues[1], pvalues[0])
+
+
+@pytest.mark.parametrize("test, option, value", [
+    ("nb_glm_test", "lfc_shrinkage_type", "apeGLM"), ("nb_glm_test", "lfc_base", "LN"),
+    ("nb_offset_test", "lfc_base", "LN"),
+])
+def test_an_unknown_choice_is_refused(tmp_path, test, option, value):
+    """Not taken for another choice."""
+    import crispyx as cx
+
+    path = tmp_path / "s.h5ad"
+    ad.AnnData(np.ones((4, 2), dtype=np.float32), obs=pd.DataFrame({"g": ["control", "control", "p", "p"]},
+               index=list("abcd"))).write_h5ad(path)
+    with pytest.raises(ValueError, match=f"{option} must be .*{value}"):
+        getattr(cx, test)(path, perturbation_column="g", **{option: value})

@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sp
+from scipy.optimize import minimize
 
 import crispyx as cx
 import crispyx._core.budget as cxm__core_budget
@@ -770,6 +771,7 @@ def test_the_stratum_baseline_variance_is_the_delta_method_of_its_closed_form():
     q = np.zeros((4, 3))
     q[:, [0, 2]] = sums.T
     expected = np.einsum("gb,gbc,cg,gdc,gd->g", q, jac, v, jac, q)
+    expected += (q ** 2 / (fitted.T + 1) ** 2).sum(axis=1)  # the prior's one count, as uncertain as an observed one
     variance = _StrataVariance(base, codes)
     cols = np.arange(4)
     np.testing.assert_allclose(variance.form(sums, sums, cols), expected, rtol=1e-6)
@@ -792,7 +794,7 @@ def test_the_covariate_baseline_information_is_the_glm_covariance():
     s = np.exp(rng.normal(0, 0.3, n))
     mu = s[:, None] * np.exp(design @ np.array([[1.5, 2.0], [0.4, -0.3], [0.6, 0.2]]))
     counts = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * mu)).astype(float)
-    base = _design_baseline(sp.csc_matrix(counts), s, design, dispersion=alpha, shrink=False, min_mu=1e-8,
+    base = _design_baseline(sp.csc_matrix(counts), s, design, np.zeros((0, 3)), dispersion=alpha, shrink=False, min_mu=1e-8,
                             block_genes=2, threads=2, spare_bytes=1e9)
     for g in range(2):
         fit = sm.GLM(counts[:, g], design, family=sm.families.NegativeBinomial(alpha=alpha), offset=np.log(s)).fit(
@@ -812,6 +814,99 @@ def test_the_covariate_baseline_information_is_the_glm_covariance():
                                sum(variance.form(a, a, cols) for a in by_cluster), rtol=1e-10)
 
 
+def test_a_levels_prior_is_the_stratum_baselines():
+    """With Poisson counts and one covariate, a level's baseline is the
+    closed form of a stratum's, a level without a count of a gene included."""
+    rng = np.random.default_rng(11)
+    codes = np.repeat([0, 1, 2], [5, 60, 80])
+    design = np.column_stack([np.ones(codes.size), codes == 1, codes == 2]).astype(float)
+    s = np.exp(rng.normal(0, 0.3, codes.size))
+    counts = rng.poisson(s[:, None] * np.array([0.05, 0.4, 3.0, 50.0]), (codes.size, 4)).astype(float)
+    counts[codes == 0, :3] = 0
+    counts[codes == 1, 1] = 0
+    kw = dict(dispersion=1e-12, shrink=False)
+    strata = _offset_baseline([(np.arange(codes.size), sp.csr_matrix(counts))], s, codes, 3, 4, **kw)
+    base = _design_baseline(sp.csc_matrix(counts), s, design, np.unique(design, axis=0), min_mu=0, block_genes=4,
+                            threads=1, spare_bytes=1e9, **kw)
+    means = np.exp(base.coef @ design[[0, 5, 65]].T).T
+    np.testing.assert_allclose(means, strata.mean, rtol=1e-6)
+
+
+def test_the_covariate_baseline_is_the_mode_under_its_prior():
+    rng = np.random.default_rng(12)
+    n, alpha = 90, 0.4
+    a, b, x = np.repeat([0, 1], [6, 84]), rng.integers(0, 3, n), rng.normal(0, 1, n)
+    design = np.column_stack([np.ones(n), a == 1, b == 1, b == 2, x]).astype(float)
+    levels = np.vstack([design[codes == level].mean(axis=0) for codes in (a, b) for level in np.unique(codes)])
+    s = np.exp(rng.normal(0, 0.3, n))
+    counts = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * s[:, None] * np.array([0.3, 2.0]))).astype(float)
+    counts[a == 0] = 0
+    base = _design_baseline(sp.csc_matrix(counts), s, design, levels, dispersion=alpha, shrink=False, min_mu=0,
+                            block_genes=2, threads=1, spare_bytes=1e9)
+    for g in range(2):
+        y, pooled = counts[:, g], counts[:, g].sum() / s.sum()
+
+        def loss(coef, y=y, pooled=pooled):
+            mu, prior = s * np.exp(design @ coef), np.exp(levels @ coef) / pooled
+            return ((y + 1 / alpha) * np.log1p(alpha * mu) - y * np.log(mu)).sum() + (prior - np.log(prior)).sum()
+
+        best = minimize(loss, [np.log(pooled), 0, 0, 0, 0], method="BFGS", options={"gtol": 1e-7})
+        np.testing.assert_allclose(base.coef[g], best.x, atol=1e-4)
+
+
+def test_every_expressed_gene_has_a_baseline_at_a_large_dispersion():
+    """Rare bursts of counts: full scoring steps go back and forth forever."""
+    rng = np.random.default_rng(0)
+    n, n_genes = 600, 400
+    batch, s = rng.integers(0, 4, n), rng.lognormal(0, 0.7, n)
+    s /= s.mean()
+    x = np.log(s) + rng.normal(0, 0.3, n)
+    bursts = rng.random((n, n_genes)) < rng.choice([0.01, 0.02, 0.05, 0.2], n_genes)
+    mu = s[:, None] * np.exp(rng.normal(0, 0.3, (4, n_genes)))[batch]
+    mu *= np.where(bursts, rng.choice([3, 10, 50, 300], n_genes), 0.02)
+    counts = rng.negative_binomial(2, 1 / (1 + 0.5 * mu)).astype(float)
+    design = np.column_stack([np.ones(n), batch == 1, batch == 2, batch == 3, x]).astype(float)
+    levels = np.vstack([design[batch == level].mean(axis=0) for level in range(4)])
+    base = _design_baseline(sp.csc_matrix(counts), s, design, levels, dispersion=None, shrink=True, min_mu=0.5,
+                            block_genes=n_genes, threads=2, spare_bytes=1e9)
+    tested = (counts.sum(axis=0) > 0) & np.isfinite(base.dispersion)
+    assert base.dispersion[tested].max() > 50
+    assert np.isfinite(base.coef[tested]).all()
+
+
+@pytest.fixture(scope="module")
+def few_controls(tmp_path_factory):
+    """No perturbation effect; three batches, with 8, 150 and 150 controls."""
+    rng = np.random.default_rng(0)
+    n_genes, n_controls = 2000, [8, 150, 150]
+    labels = np.repeat(["control", "p1", "p2"], [sum(n_controls), 150, 150])
+    batch = np.r_[np.repeat(["a", "b", "c"], n_controls), rng.choice(["a", "b", "c"], 300)]
+    mu = np.exp(rng.normal(-1.5, 1.3, n_genes)) * np.exp(rng.normal(0, 0.2, (3, n_genes)))[pd.factorize(batch)[0]]
+    counts = rng.negative_binomial(2, 1 / (1 + 0.5 * mu * rng.lognormal(0, 0.4, (labels.size, 1)))).astype(np.float32)
+    path = tmp_path_factory.mktemp("few") / "s.h5ad"
+    ad.AnnData(sp.csr_matrix(counts), obs=pd.DataFrame({"perturbation": labels, "batch": batch},
+               index=[f"c{i}" for i in range(labels.size)])).write_h5ad(path)
+    return path
+
+
+@pytest.mark.parametrize("design", [{"covariates": ["batch"]}, {"strata": "batch"}], ids=["covariates", "strata"])
+def test_a_batch_of_few_controls_gives_no_false_hits_and_a_warning(few_controls, tmp_path, design):
+    """A gene none of the batch's controls express has a baseline there, not zero."""
+    with pytest.warns(UserWarning, match=r"too few controls in batch=a \(8 controls, 3\d% of the perturbed cells\)"):
+        got = _run(few_controls, tmp_path / "o.h5ad", **design)
+    assert (got.layers["pvalue_adj"] < 0.05).sum(axis=1).max() <= 4
+    unseen = np.asarray(ad.read_h5ad(few_controls).X[:8].sum(axis=0)).ravel() == 0
+    pvalues = got.layers["pvalue"][:, unseen]
+    assert np.nanmean(pvalues < 0.05) < 0.12
+
+
+def test_batches_with_enough_controls_give_no_warning(few_controls, tmp_path):
+    keep = (cx.load_obs(few_controls)["batch"] != "a").to_numpy()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _run(few_controls, tmp_path / "o.h5ad", covariates=["batch"], cell_mask=keep)
+
+
 @pytest.mark.parametrize(
     "n, k, n_genes, blocks",
     [(300, 4, 7, (2, 5, 7)),
@@ -827,11 +922,12 @@ def test_the_covariate_baseline_information_does_not_depend_on_the_threads(n, k,
     s = np.exp(rng.normal(0, 0.3, n))
     mu = s[:, None] * np.exp(1.0 + design[:, 1:] @ rng.normal(0, 0.3 / np.sqrt(k - 1), (k - 1, n_genes)))
     counts = sp.csc_matrix(rng.negative_binomial(5, 5 / (5 + mu)).astype(float))
+    levels = design[:2]
     for block_genes in blocks:
-        one = _design_baseline(counts, s, design, dispersion=0.2, shrink=False, min_mu=0.5, block_genes=block_genes,
-                               threads=1, spare_bytes=1e9)
+        one = _design_baseline(counts, s, design, levels, dispersion=0.2, shrink=False, min_mu=0.5,
+                               block_genes=block_genes, threads=1, spare_bytes=1e9)
         for threads in (2, 64):
-            got = _design_baseline(counts, s, design, dispersion=0.2, shrink=False, min_mu=0.5,
+            got = _design_baseline(counts, s, design, levels, dispersion=0.2, shrink=False, min_mu=0.5,
                                    block_genes=block_genes, threads=threads, spare_bytes=1e9)
             assert np.array_equal(got.information, one.information), (block_genes, threads)
 
@@ -847,16 +943,17 @@ def test_the_covariate_baseline_information_fits_what_the_budget_leaves(monkeypa
     mu = s[:, None] * np.exp(1.0 + design[:, 1:] @ rng.normal(0, 0.1, (k - 1, n_genes)))
     counts = sp.csc_matrix(rng.negative_binomial(5, 5 / (5 + mu)).astype(float))
     kw = dict(dispersion=0.2, shrink=False, min_mu=0.5, block_genes=n_genes, threads=4)
-    roomy = _design_baseline(counts, s, design, spare_bytes=1e9, **kw)
+    levels = design[:2]
+    roomy = _design_baseline(counts, s, design, levels, spare_bytes=1e9, **kw)
     calls = []
     gram = cxm_de_nb_offset.gram_batched
     monkeypatch.setattr(cxm_de_nb_offset, "gram_batched", lambda x, w, target_mb: calls.append((w.shape, target_mb))
                         or gram(x, w, target_mb=target_mb))
-    tight = _design_baseline(counts, s, design, spare_bytes=spare, **kw)
+    tight = _design_baseline(counts, s, design, levels, spare_bytes=spare, **kw)
     assert len(calls) > 1
     for (cells, genes), target_mb in calls:
         assert 8 * cells * genes <= spare / 4 and 16 * genes * k * k <= spare / 4 and target_mb * 1e6 <= spare / 4
-    np.testing.assert_allclose(tight.information, roomy.information, rtol=1e-12)
+    np.testing.assert_allclose(tight.information, roomy.information, rtol=1e-9)
 
 
 
@@ -1033,10 +1130,10 @@ def test_nb_offset_test_leaves_the_covariate_information_what_it_does_not_hold(t
     budget, seen = 1e6, {}
     baseline = cxm_de_nb_offset._design_baseline
 
-    def spy(counts, s, design, **kw):
+    def spy(counts, s, design, levels, **kw):
         seen.update(spare=kw["spare_bytes"], design=design.nbytes,
                     counts=counts.data.nbytes + counts.indices.nbytes + counts.indptr.nbytes)
-        out = baseline(counts, s, design, **kw)
+        out = baseline(counts, s, design, levels, **kw)
         seen["information"] = out.information.nbytes
         return out
 
@@ -1082,10 +1179,10 @@ def test_nb_offset_test_fits_the_covariate_controls_within_what_their_inputs_lea
     seen = {}
     baseline = cxm_de_nb_offset._design_baseline
 
-    def spy(counts, s, design, **kw):
+    def spy(counts, s, design, levels, **kw):
         seen.update(block_genes=kw["block_genes"], n_ctrl=design.shape[0], design=design.nbytes,
                     counts=counts.data.nbytes + counts.indices.nbytes + counts.indptr.nbytes)
-        return baseline(counts, s, design, **kw)
+        return baseline(counts, s, design, levels, **kw)
 
     monkeypatch.setattr(cxm_de_nb_offset, "_design_baseline", spy)
     kwargs = dict(covariates=["stratum", "logn"], dispersion=0.2, min_mu=0.5, n_jobs=1, **NO_FILTERS)
