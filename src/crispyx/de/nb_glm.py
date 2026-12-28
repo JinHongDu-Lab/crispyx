@@ -1012,6 +1012,9 @@ def nb_glm_test(
     # =====================================================================
     obs = _result_obs(candidates, perturbation_column)
     var = pd.DataFrame({"pts_rest": pts_rest}, index=pd.Index(gene_symbols).astype(str))
+    # The counts as this call opened them, for shrink_lfc(method="full"): written
+    # on finishing, as a resumed run may read a sorted copy made again since.
+    counts_uns = _counts_path_uns(path, output_path)
     run = _resumable_result(
         output_path,
         checkpoint_path,
@@ -1028,7 +1031,6 @@ def nb_glm_test(
             "pvalue_correction": corr_method,
             "covariates": covariates,
             "size_factors": size_factors,
-            **_counts_path_uns(path, output_path),  # for shrink_lfc(method="full") to reload the counts
             "size_factor_method": size_factor_method,
             "min_mu": float(min_mu),
             "targets_per_fit": targets_per_fit,
@@ -1385,7 +1387,7 @@ def nb_glm_test(
     _messages.print_saving(verbose, "nb_glm_test", output_path)
     return _finish_result(
         run, output_path, obs=obs, method="nb_glm", corr_method=corr_method,
-        scanpy_format=scanpy_format, fingerprint=fingerprint, uns={"profiling": profiling_uns},
+        scanpy_format=scanpy_format, fingerprint=fingerprint, uns={"profiling": profiling_uns, **counts_uns},
     )
 
 

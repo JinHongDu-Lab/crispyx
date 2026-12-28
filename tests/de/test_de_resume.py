@@ -181,6 +181,32 @@ def test_interrupted_run_resumes_to_the_uninterrupted_result(screen, reference_o
     assert not checkpoint.exists() and not _resume_dir(out).exists()
 
 
+@pytest.mark.parametrize("method", ["nb_glm", "nb_offset"])
+def test_a_resumed_result_records_the_sorted_copy_it_read_last(screen, tmp_path, monkeypatch, method):
+    """The copy of a scattered input may be deleted and made again before the
+    resume: ``shrink_lfc(method="full")`` finds the counts by the last one's
+    size and modification time, and refused the first one's."""
+    counts = tmp_path / "counts.h5ad"
+    source = ad.read_h5ad(screen / "counts.h5ad")
+    source[np.random.default_rng(1).permutation(source.n_obs)].write_h5ad(counts)
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *args, **kwargs: True)
+    out = tmp_path / "result.h5ad"
+    with monkeypatch.context() as m:
+        _interrupt_after(m, 2)
+        with pytest.raises(Interrupted):
+            _run(method, tmp_path, out)
+    (first,) = tmp_path.glob("*sorted*.h5ad")
+    first.unlink()
+
+    runs = _record_runs(monkeypatch)
+    _run(method, tmp_path, out)
+    assert runs[-1].resumed
+    (copy,) = tmp_path.glob("*sorted*.h5ad")
+    with h5py.File(out, "r") as f:
+        assert cxm_de_result._recorded_counts_identity(f["uns"]) == cxm_de_result._size_and_mtime(copy)
+        assert cxm_de_result._recorded_counts_path(f["uns"], out).samefile(copy)
+
+
 @pytest.mark.parametrize("method", CASES)
 def test_killed_while_finishing_leaves_no_output_and_resumes(screen, reference_of, tmp_path, monkeypatch, method):
     reference = reference_of(method)

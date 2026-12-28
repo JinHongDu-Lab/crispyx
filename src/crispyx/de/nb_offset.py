@@ -1155,6 +1155,9 @@ def nb_offset_test(
         ]
     var = pd.DataFrame({"pts_rest": pts_rest}, index=pd.Index(gene_symbols).astype(str))
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    # The counts as this call opened them, for shrink_lfc(method="full"): written
+    # on finishing, as a resumed run may read a sorted copy made again since.
+    counts_uns = _counts_path_uns(path, output_path)
     run = _resumable_result(
         output_path, output_path.with_suffix(".progress.json"),
         fingerprint=_checkpoint_fingerprint(fingerprint), resume=resume, obs=obs, var=var,
@@ -1170,7 +1173,6 @@ def nb_offset_test(
             "pvalue_correction": corr_method,
             "size_factors": size_factors,
             "size_factor_method": size_factor_method,
-            **_counts_path_uns(path, output_path),
             "min_mu": float(min_mu),
             "dispersion_source": "given" if dispersion is not None else "controls",
             "dispersion_prior_var": baseline.prior_var,
@@ -1337,7 +1339,7 @@ def nb_offset_test(
             f"{len(failed)} perturbation(s) failed and are NaN in the result (each error is logged): "
             f"{failed[:5]}{'...' if len(failed) > 5 else ''}",
         )
-    late_uns = None
+    late_uns = counts_uns
     if cluster_sums is not None:
         tau2, pooled = _cluster_variance(
             cluster_sums["excess"], cluster_sums["b"], cluster_sums["n"], min_perturbations=_MIN_CLUSTER_PERTURBATIONS,
@@ -1355,7 +1357,7 @@ def nb_offset_test(
             )
         _apply_cluster_variance(run.file, tau2, lfc_scale=lfc_scale)
         _write_columns(run.file, run.file["var"], {"cluster_variance": tau2}, unit="genes")
-        late_uns = {"cluster_variance_pooled": pooled}
+        late_uns = {**counts_uns, "cluster_variance_pooled": pooled}
     _messages.print_saving(verbose, name, output_path)
     return _finish_result(
         run, output_path, obs=obs, method="nb_offset", corr_method=corr_method, scanpy_format=scanpy_format,
