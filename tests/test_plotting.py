@@ -490,6 +490,14 @@ def test_ma_plot_leaves_out_a_repeated_symbol(small_dataset, tmp_path):
         plot_ma(data=path, de_result=result.result_path, group="pert1", gene_name_column="symbol", show=False)
 
 
+def test_two_genes_of_one_name_are_two_bars():
+    table = pd.DataFrame({"names": ["A", "SAME", "SAME"], "scores": [3.0, 2.0, 1.0], "group": "p"})
+    ax = plot_top_genes_bar(de_df=table, group="p", show=False)
+    assert sorted((bar.get_y() + bar.get_height() / 2, bar.get_width()) for bar in ax.patches) == [(0, 1), (1, 2), (2, 3)]
+    assert [label.get_text() for label in ax.get_yticklabels()] == ["SAME", "SAME", "A"]
+    plt.close("all")
+
+
 def test_volcano_of_a_table_filtered_to_nothing_is_empty(small_dataset, tmp_path):
     result = t_test(small_dataset, perturbation_column="perturbation", control_label="control",
                     output_path=tmp_path / "t.h5ad")

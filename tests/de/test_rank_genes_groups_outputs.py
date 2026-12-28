@@ -183,3 +183,14 @@ def test_scanpy_format_takes_a_name_outside_ascii(screen, tmp_path):
     np.testing.assert_array_equal(table.loc[list(result["TGFβ"].genes), "logfoldchanges"], result["TGFβ"].logfoldchanges)
     names = cx.pl.materialize_rank_genes_groups(tmp_path / "de.h5ad", n_genes=5).uns["rank_genes_groups"]["names"]
     assert set(names.dtype.names) == {"TGFβ", "B"}
+
+
+def test_rankings_of_other_genes_than_the_files_raise(screen, tmp_path):
+    """Subsetting a result's genes leaves uns as it was: its columns would be read under other genes' names."""
+    cxm_de_t_test.t_test(screen / "norm.h5ad", perturbation_column="perturbation", control_label="control",
+                         scanpy_format=True, output_path=tmp_path / "de.h5ad", verbose=False)
+    ad.read_h5ad(tmp_path / "de.h5ad")[:, 5:].copy().write_h5ad(tmp_path / "part.h5ad")
+    for read in (lambda: cx.pl.rank_genes_groups_df(tmp_path / "part.h5ad", "A", n_genes=3),
+                 lambda: cx.pl.materialize_rank_genes_groups(tmp_path / "part.h5ad", n_genes=3)):
+        with pytest.raises(ValueError, match="genes were subset after the test"):
+            read()

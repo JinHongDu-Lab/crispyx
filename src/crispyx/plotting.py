@@ -61,7 +61,10 @@ def _decode_scalar(value):
 
 
 def _resolve_path(data: PlotInput) -> Path:
-    return data.path if isinstance(data, RankGenesGroupsResult) else resolve_data_path(data)
+    if isinstance(data, RankGenesGroupsResult):
+        data.check_file()
+        return data.path
+    return resolve_data_path(data)
 
 
 @contextmanager
@@ -166,6 +169,17 @@ def _to_recarray(arrays: list[np.ndarray], names: Sequence[str]) -> np.recarray:
     return np.rec.fromarrays(arrays, names=[str(name) for name in names])
 
 
+def _check_ranked_genes(full: h5py.Group, genes: np.ndarray) -> None:
+    """Raise where the rankings are of other genes than the file's, as in a
+    copy of a result whose genes were subset: ``uns`` is not."""
+    for metric in full:
+        if full[metric].shape[1] != len(genes):
+            raise ValueError(
+                f"uns['rank_genes_groups'] ranks {full[metric].shape[1]:,} genes and the file has {len(genes):,}: its "
+                "genes were subset after the test. Delete that entry to read the layers, which were subset with them."
+            )
+
+
 def _build_rgg_from_full(
     rgg: h5py.Group,
     groups: list[str],
@@ -176,6 +190,7 @@ def _build_rgg_from_full(
     full = rgg["full"]
     if "scores" not in full:
         raise KeyError("rank_genes_groups/full is missing required 'scores' dataset")
+    _check_ranked_genes(full, genes)
 
     order_ds = rgg.get("order")
     metrics = [
@@ -577,6 +592,7 @@ def rank_genes_groups_df(
         rgg = handle[rgg_path]
         if "full" in rgg:
             full = rgg["full"]
+            _check_ranked_genes(full, genes)
             order_ds = rgg.get("order")
             for group_name in groups:
                 if group_name not in group_names:
@@ -811,7 +827,9 @@ def plot_top_genes_bar(
     if ax is None:
         _, ax = plt.subplots(figsize=(7, 5))
 
-    ax.barh(df["names"], df["scores"], color=colors)
+    rows = np.arange(len(df))  # not the names: two genes of one name are two bars
+    ax.barh(rows, df["scores"], color=colors)
+    ax.set_yticks(rows, df["names"])
     ax.set_title(f"Top {topn} genes: {group}")
     ax.set_xlabel("score")
 

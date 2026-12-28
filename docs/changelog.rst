@@ -139,7 +139,12 @@ Version 0.3.0
 * ``nb_offset_test(covariates=...)`` no longer reports false effects for the genes that none of a batch's few controls express, whose baseline there the controls' fit took to zero: each level of a categorical covariate has the prior of a ``strata`` baseline, one count at the pooled control mean. In simulations with no real effect and 8 controls in one of three batches, 0.1 of 2,000 genes pass FDR 0.05 per perturbation, where 26 did; with real effects, as many are found. Genes whose controls' own fit did not converge are tested too. With ``strata``, the standard error counts the prior's own uncertainty, which matters only for a stratum with almost no counts.
 * ``nb_offset_test`` warns of a stratum or a level of a covariate whose controls are too few to tell most genes' level there, naming it, its controls and its share of the perturbed cells: a strong batch difference can still pass for an effect there.
 * ``nb_glm_test`` refuses an ``lfc_shrinkage_type`` it does not know (``"apeGLM"`` returned unshrunk fold changes), and ``nb_glm_test`` and ``nb_offset_test`` an ``lfc_base`` (any but ``"log2"`` was the natural logarithm).
+* ``cx.pl.top_genes_bar`` draws two genes of one name as two bars, not one over the other.
+* A DE result object raises when another call has since written its file, as two calls on one input without ``output_path`` do: it, and the plots given it, read the later call's numbers under its own groups. It still follows a rerun of the same call on the same file.
+* A result, or a ``cx.AnnData``, given by a relative path keeps reading its own file after the working directory changes, not one of the same name in the new folder.
+* Writing what ``cx.read_backed`` returns (``write_h5ad``, ``copy(filename)``) reads its layers first. Into its own file, anndata deleted them and then failed; it does the same to ``raw``, so writing a file that has one into itself is refused.
 * Ctrl-C during ``nb_glm_test`` with covariates always stops the run. One that arrived in compiled code was taken for a failed perturbation, and the finished result kept its row of NaN.
+* ``cx.pl.rank_genes_groups_df`` and ``cx.pl.materialize_rank_genes_groups`` raise for a ``scanpy_format`` result whose genes were subset afterwards; they gave statistics under other genes' names.
 
 Version 0.2.18
 --------------

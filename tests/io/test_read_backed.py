@@ -3,12 +3,16 @@ anndata's backed mode reads them."""
 
 from __future__ import annotations
 
+import gc
+import weakref
+
 import anndata as ad
 import h5py
 import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sp
+from anndata.io import write_elem
 
 import crispyx as cx
 from crispyx.io.backed import read_backed
@@ -166,3 +170,58 @@ def test_read_rows_csc_of_no_rows_is_in_the_files_dtype(tmp_path, fmt):
     ad.AnnData({"csr": counts, "csc": counts.tocsc(), "dense": counts.toarray()}[fmt]).write_h5ad(path)
     got = read_rows_csc(path, np.array([], dtype=np.int64))
     assert sp.isspmatrix_csc(got) and got.shape == (0, 4) and got.dtype == np.float32
+
+
+@pytest.mark.parametrize("mode", ["r", "r+"])
+def test_a_backed_object_is_written_with_its_layers(tmp_path, mode):
+    """Into its own file, whose layers anndata deletes first, and another."""
+    path, X = tmp_path / "a.h5ad", np.arange(12, dtype=np.float32).reshape(4, 3)
+    layers = {"csr": sp.csr_matrix(X), "csc": sp.csc_matrix(X), "dense": X}
+    ad.AnnData(X, layers=layers).write_h5ad(path)
+    for write in (lambda a: a.write_h5ad(), lambda a: a.write_h5ad(path), lambda a: a.write_h5ad(tmp_path / "b.h5ad"),
+                  lambda a: a.copy(tmp_path / "c.h5ad")):
+        backed = read_backed(path, mode)
+        backed.obs["z"] = 1.0
+        write(backed)
+        backed.file.close()
+    for name in "abc":
+        written = ad.read_h5ad(tmp_path / f"{name}.h5ad")
+        assert written.obs["z"].tolist() == [1.0] * 4
+        for key in layers:
+            np.testing.assert_array_equal(sp.csr_matrix(written.layers[key]).toarray(), X)
+
+
+def test_a_backed_object_with_raw_is_not_written_into_its_own_file(tmp_path):
+    """anndata deletes raw there, then looks for it."""
+    path, X = tmp_path / "a.h5ad", np.eye(3, dtype=np.float32)
+    adata = ad.AnnData(X, layers={"counts": X})
+    adata.raw = adata.copy()
+    adata.write_h5ad(path)
+    backed = read_backed(path, "r+")
+    for write in (backed.write_h5ad, lambda: backed.write_h5ad(path), lambda: backed.copy(path)):
+        with pytest.raises(ValueError, match="holds raw"):
+            write()
+    backed.write_h5ad(tmp_path / "b.h5ad")
+    backed.file.close()
+    for name in "ab":
+        written = ad.read_h5ad(tmp_path / f"{name}.h5ad")
+        np.testing.assert_array_equal(written.raw.X, X)
+        np.testing.assert_array_equal(written.layers["counts"], X)
+
+
+def test_a_backed_object_is_a_plain_anndata_freed_when_dropped(tmp_path):
+    """anndata looks up its writers by the exact class (zarr, an element of
+    another file), and an object dropped unclosed closes its file at once."""
+    path, X = tmp_path / "a.h5ad", np.eye(3, dtype=np.float32)
+    ad.AnnData(X, layers={"counts": sp.csr_matrix(X)}).write_h5ad(path)
+    backed = read_backed(path)
+    assert type(backed) is ad.AnnData
+    with h5py.File(tmp_path / "other.h5", "w") as handle:
+        write_elem(handle, "mod", backed)
+    held = weakref.ref(backed)
+    gc.disable()
+    try:
+        del backed
+        assert held() is None
+    finally:
+        gc.enable()

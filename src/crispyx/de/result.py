@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import Mapping
@@ -17,7 +18,7 @@ from anndata.io import write_elem
 
 from .._core.budget import _resolve_memory_limit_bytes
 from .._core.checkpoint import KEY, _chunk_rows, _row_blocks
-from ..io.backed import AnnData
+from ..io.backed import AnnData, _FileAt
 from ..io.h5 import _read_h5_1d
 from .statistics import _rank_order
 
@@ -64,12 +65,13 @@ def _is_row_key(key) -> bool:
 _IN_MEMORY_LAYER_FRACTION = 0.01
 
 
-class _ResultLayer(np.lib.mixins.NDArrayOperatorsMixin):
+class _ResultLayer(_FileAt, np.lib.mixins.NDArrayOperatorsMixin):
     """One ``(n_groups, n_genes)`` matrix of a DE result file.
 
     A matrix within :data:`_IN_MEMORY_LAYER_FRACTION` of the memory budget
     -- any result on a personal machine, short of a genome-wide screen --
-    is read whole on first use and kept, re-read if the file is replaced.
+    is read whole on first use and kept, re-read if the same call has
+    written the file again; the result of another call there raises.
     A larger one is read on access: indexing by rows or slices reads only
     what it selects, so ``result.pvalues[i]`` costs one row however large
     the result is; any other use (``np.asarray``, arithmetic, fancy
@@ -77,9 +79,10 @@ class _ResultLayer(np.lib.mixins.NDArrayOperatorsMixin):
     """
 
     def __init__(self, path: Path, key: str) -> None:
-        self.path = Path(path)
+        self._name_file(path)
         self.key = key
         with h5py.File(self.path, "r") as handle:
+            self._call = _uns_value(handle["uns"], f"{KEY}/fingerprint")
             self.shape = tuple(handle[key].shape)
             self.dtype = handle[key].dtype
         nbytes = int(np.prod(self.shape)) * self.dtype.itemsize
@@ -93,6 +96,18 @@ class _ResultLayer(np.lib.mixins.NDArrayOperatorsMixin):
     def __len__(self) -> int:
         return self.shape[0]
 
+    @contextmanager
+    def _open(self):
+        """The file, if it still holds the result this object is of: its
+        groups and genes were read when it was made."""
+        with h5py.File(self.path, "r") as handle:
+            if _uns_value(handle["uns"], f"{KEY}/fingerprint") != self._call:
+                raise RuntimeError(
+                    f"{self.path} now holds the result of another call, which replaced the one this object was "
+                    "returned for: give each call its own output_path to keep both"
+                )
+            yield handle
+
     def _loaded(self) -> np.ndarray | None:
         """The whole matrix, when it is small enough to keep: read once and
         again only if the file has been replaced or rewritten since."""
@@ -101,7 +116,7 @@ class _ResultLayer(np.lib.mixins.NDArrayOperatorsMixin):
         stat = os.stat(self.path)
         identity = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
         if self._values is None or identity != self._identity:
-            with h5py.File(self.path, "r") as handle:
+            with self._open() as handle:
                 self._values = handle[self.key][()]
             self._identity = identity
         return self._values
@@ -110,7 +125,7 @@ class _ResultLayer(np.lib.mixins.NDArrayOperatorsMixin):
         values = self._loaded()
         if values is not None:
             return values[key].copy() if isinstance(values[key], np.ndarray) else values[key]
-        with h5py.File(self.path, "r") as handle:
+        with self._open() as handle:
             dataset = handle[self.key]
             if _is_row_key(key):
                 return dataset[key]
@@ -121,7 +136,7 @@ class _ResultLayer(np.lib.mixins.NDArrayOperatorsMixin):
         if values is not None:
             values = values.copy()
         else:
-            with h5py.File(self.path, "r") as handle:
+            with self._open() as handle:
                 values = handle[self.key][()]
         return values if dtype is None else values.astype(dtype, copy=False)
 
@@ -147,7 +162,8 @@ class _RankOrder(_ResultLayer):
     rows asked for rather than stored."""
 
     def __init__(self, statistics: _ResultLayer, reference: str | None) -> None:
-        self.path, self.key = statistics.path, statistics.key
+        self._name_file(statistics.path)
+        self.key = statistics.key
         self.shape, self.dtype = statistics.shape, np.dtype(np.intp)
         self._statistics = statistics
         self._reference = reference
@@ -218,7 +234,7 @@ class DifferentialExpressionResult:
         object.__setattr__(self, "result", None)
 
 
-class RankGenesGroupsResult(Mapping[str, DifferentialExpressionResult]):
+class RankGenesGroupsResult(_FileAt, Mapping[str, DifferentialExpressionResult]):
     """Per-perturbation x per-gene DE results, backed by the result file.
 
     Rows follow ``groups``. The matrices are read from the file on access
@@ -247,7 +263,7 @@ class RankGenesGroupsResult(Mapping[str, DifferentialExpressionResult]):
     """
 
     def __init__(self, path: Path) -> None:
-        self.path = Path(path)
+        self._name_file(path)
         with h5py.File(self.path, "r") as handle:
             self.groups = [str(g) for g in _h5_index(handle["obs"])]
             self.genes = pd.Index([str(g) for g in _h5_index(handle["var"])])
@@ -273,13 +289,18 @@ class RankGenesGroupsResult(Mapping[str, DifferentialExpressionResult]):
     def result_path(self) -> Path:
         return self.path
 
+    def check_file(self) -> None:
+        """Raise if another call's result has replaced this one's file."""
+        with self.statistics._open():
+            pass
+
     def __getstate__(self) -> dict:
         """Exclude the AnnData file handle from the pickle payload."""
-        return {k: v for k, v in self.__dict__.items() if k != "result"}
+        return {k: v for k, v in super().__getstate__().items() if k != "result"}
 
     def __setstate__(self, state: dict) -> None:
         """Restore from pickle; ``result`` is ``None`` (no open file handle)."""
-        self.__dict__.update(state)
+        super().__setstate__(state)
         self.result = None
 
     def __getitem__(self, key: str) -> DifferentialExpressionResult:
