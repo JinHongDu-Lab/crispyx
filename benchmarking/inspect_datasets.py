@@ -17,7 +17,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from crispyx.io.backed import resolve_control_label
 from crispyx.io.stream import calculate_optimal_chunk_size
-from crispyx.preprocessing.qc import calculate_adaptive_qc_thresholds
+from tools.adaptive_qc import calculate_adaptive_qc_thresholds
 
 
 def inspect_dataset(dataset_path: Path, memory_limit_gb: float | None = None) -> dict:

@@ -78,7 +78,7 @@ from crispyx import (
 from crispyx.io.backed import resolve_control_label
 from crispyx.io.h5 import get_matrix_storage_format
 from crispyx.preprocessing.metadata import standardize_dataset
-from crispyx.preprocessing.qc import calculate_adaptive_qc_thresholds
+from .adaptive_qc import calculate_adaptive_qc_thresholds
 from .comparison import DE_METRIC_KEYS, compute_de_comparison_metrics
 
 # Import constants from centralized module
