@@ -144,6 +144,44 @@ def test_sorted_copy_of_an_older_layout_is_rewritten(tmp_path):
     assert read_stamp(out)["schema"] == "0.3.0"
 
 
+@pytest.mark.parametrize("derive", [
+    "write_filtered_subset", "subsample", "qc_summary in memory", "qc_summary streamed", "collapse_genes",
+    "normalize_total_log1p", "normalize_total_log1p in memory", "downsample_counts", "recover_counts",
+])
+def test_a_file_derived_from_a_sorted_copy_does_not_pass_for_it(tmp_path, derive):
+    """Its provenance stamp is the copy's, not the derived file's."""
+    path, _, _ = _screen(tmp_path, "csr")
+    copy = sort_by_perturbation(path, "perturbation", "ctrl", output_path=tmp_path / "sorted.h5ad", verbose=False)
+    assert read_stamp(copy)["kind"] == "sorted"
+    out = tmp_path / "derived.h5ad"
+    if derive == "write_filtered_subset":
+        cxm_io_subset.write_filtered_subset(copy, cell_mask=np.arange(500) % 2 == 0, gene_mask=np.ones(40, dtype=bool),
+                                            output_path=out)
+    elif derive == "subsample":
+        cxm_pp_sample.subsample(copy, n=50, output_path=out, verbose=False)
+    elif derive.startswith("qc_summary"):
+        cxm_pp_qc.quality_control_summary(
+            copy, perturbation_column="perturbation", control_label="ctrl", min_genes=1, min_cells_per_perturbation=1,
+            min_cells_per_gene=1, output_path=out, force_streaming=derive.endswith("streamed"), verbose=False,
+        )
+    elif derive == "collapse_genes":
+        cxm_pp_normalize.collapse_genes(copy, out, by=[f"G{i // 2}" for i in range(40)], verbose=False)
+    elif derive.startswith("normalize_total_log1p"):
+        source = ad.read_h5ad(copy) if derive.endswith("in memory") else copy
+        cxm_pp_normalize.normalize_total_log1p(source, out, verbose=False)
+    elif derive == "downsample_counts":
+        cxm_pp_normalize.downsample_counts(copy, out, counts_per_cell=5, verbose=False)
+    else:  # from normalised counts that carry the copy's stamp
+        normalised = tmp_path / "normalised.h5ad"
+        cxm_pp_normalize.normalize_total_log1p(copy, normalised, verbose=False)
+        adata, counts = ad.read_h5ad(normalised), ad.read_h5ad(copy)
+        adata.obs["n_counts"] = np.asarray(counts.X.sum(axis=1)).ravel()
+        adata.uns["crispyx"] = counts.uns["crispyx"]
+        adata.write_h5ad(normalised)
+        cxm_pp_normalize.recover_counts(normalised, out, n_counts_column="n_counts", verbose=False)
+    assert out.exists() and read_stamp(out) is None
+
+
 def test_a_copy_is_known_by_the_control_label_that_orders_it(tmp_path, monkeypatch, capsys):
     """A copy sorted with the control label left to be found is reused by a
     call that names that label, and the other way round, reading obs alone,

@@ -46,9 +46,10 @@ def standardize_dataset(
     standardized file's ``X``, layers and ``raw.X`` are HDF5 external links
     into ``dataset_path`` (named relative to the cache directory), which
     anndata and crispyx read transparently. It therefore costs megabytes, not
-    a copy of the counts, and needs ``dataset_path`` to stay where it is;
-    a changed source is detected by the cache's fingerprint and
-    re-standardized.
+    a copy of the counts, and needs ``dataset_path`` (the file it points to,
+    if it is a symlink) to stay where it is relative to the cache directory:
+    after a move that separates them, pass ``force=True``. A changed source
+    is detected by the cache's fingerprint and re-standardized.
     
     Standardized files are cached in {output_dir}/.cache/ and reused
     unless force=True.

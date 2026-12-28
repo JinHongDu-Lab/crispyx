@@ -390,6 +390,26 @@ def test_write_filtered_subset_skips_unselected_chunks(tmp_path, all_genes):
     assert all(np.all(np.diff(row) > 0) for row in rows)  # anndata expects sorted rows
 
 
+def test_write_filtered_subset_disk_warning_counts_values_at_their_width(tmp_path, monkeypatch):
+    """The space checked for bounds what is written: float64 values take 8
+    bytes each, not the 4 of float32. ``estimate_disk_usage`` counts them
+    so for every call that writes through it."""
+    import h5py
+
+    path = tmp_path / "f64.h5ad"
+    ad.AnnData(sp.random(300, 40, density=0.3, format="csr", dtype=np.float64, random_state=0)).write(path)
+    asked = []
+    monkeypatch.setattr(cxm_io_subset, "warn_if_disk_space_low", lambda required, *args, **kwargs: asked.append(required))
+    out = tmp_path / "out.h5ad"
+    write_filtered_subset(path, cell_mask=np.ones(300, bool), gene_mask=np.ones(40, bool), output_path=out)
+    with h5py.File(out, "r") as f:
+        assert f["X/data"].dtype == np.float64
+        written = f["X/data"].nbytes + f["X/indices"].nbytes
+    assert len(asked) == 1 and written <= asked[0]
+    for name in ("write_filtered_subset", "subsample", "qc_summary"):
+        assert cx.estimate_disk_usage(name, path)["output"].required_bytes == asked[0], name
+
+
 def test_write_filtered_subset_subsets_varp_by_gene_mask(tmp_path):
     """varp is gene-by-gene, so it must be subset along gene_mask, not cell_mask."""
     path = _make_h5ad(

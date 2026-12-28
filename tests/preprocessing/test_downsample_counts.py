@@ -244,3 +244,5 @@ def test_large_values_with_a_fractional_part_are_not_counts(tmp_path, dtype):
 
     with pytest.raises(ValueError, match="non-integer"):
         cx.pp.downsample_counts(path, counts_per_cell=10, output_path=tmp_path / "out.h5ad", verbose=False)
+
+

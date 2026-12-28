@@ -86,6 +86,13 @@ def test_the_reference_itself_keeps_its_components(reference):
     assert reference.read_bytes() == before
 
 
+def test_the_query_and_the_reference_are_named_data_and_reference(reference):
+    """As every crispyx function names its input, and as ``cx.tl.ingest`` did."""
+    query = _cells(5, seed=5)
+    cx.tl.ingest(data=query, reference=reference, embedding_method="pca", show_progress=False)
+    assert query.obsm["X_pca"].shape == (15, 10)
+
+
 def test_a_missing_gene_or_an_old_pca_is_an_error(reference, tmp_path):
     query = _cells(5, seed=2, genes=[f"g{i}" for i in range(1, N_GENES)])
     with pytest.raises(ValueError, match=r"lacks 1 of the reference's 60 PCA genes \(\['g0'\]\)"):

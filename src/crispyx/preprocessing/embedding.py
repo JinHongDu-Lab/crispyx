@@ -36,7 +36,7 @@ from ..io.backed import (
     read_backed,
     resolve_path_to_update,
 )
-from ..io.files import _sweep_stale_scratch_copies, partial_name
+from ..io.files import _kept_fresh, _sweep_stale_scratch_copies, partial_name
 from ..io.h5 import (
     _close_wrappers_on,
     _h5_index_length,
@@ -265,23 +265,50 @@ def _leading_eigenpairs(upper: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarr
     LAPACK's ``eigh`` reduces the whole matrix to tridiagonal form, O(g³)
     however few pairs are wanted. Lanczos (ARPACK's ``eigsh``) needs only
     products with the matrix, here BLAS ``dsymv`` on the upper triangle,
-    O(g²) each: the top 50 of 19,568 genes in 1.6 s rather than 95, and
-    2-3x faster even for pure noise, whose eigenvalues crowd the cut-off.
-    Both are exact to rounding. The fixed start vector makes a result the
-    same on every run; ``eigh`` remains for small matrices and in case
-    ARPACK fails: it does not converge, or the matrix is zero (every gene
-    constant) and its start vector is lost.
+    O(g²) each: the top 50 of 19,568 genes in 1.6 s rather than 95.
+
+    From one start vector, Lanczos finds a repeated eigenvalue only as many
+    times as rounding seeds its copies, and returns a smaller eigenvalue in
+    place of a copy it misses, without an error. So its result is checked:
+    the largest eigenvalue of the matrix deflated by the vectors found,
+    ``(I - VVᵀ) A (I - VVᵀ)`` (Lanczos for one eigenvalue), must not exceed
+    the smallest found beyond rounding. The check adds 40-60% to the solve
+    (2,000 to 19,568 genes of Adamson's screen); with it, Lanczos is 3.3x
+    as fast as ``eigh`` on that screen's 2,000 most variable genes and 5.4x
+    on 5,000, and on pure noise, whose eigenvalues crowd the cut-off, 0.7x
+    at 2,000 genes, 1.5x at 5,000 and 3.5x at 10,000. ``eigh`` gives the
+    result when the check fails, for small matrices, and when ARPACK fails:
+    it does not converge, or the matrix is zero (every gene constant) and
+    its start vector is lost. Either way the eigenvalues are exact to
+    rounding. The start vectors are fixed, but threaded BLAS can round a
+    product differently from run to run, so two runs agree to rounding, not
+    to the bit (a repeated eigenvalue's vectors only in the space they span).
     """
     n = upper.shape[0]
     if n > _LANCZOS_MIN_GENES_PER_COMPONENT * k:
-        product = LinearOperator((n, n), matvec=lambda x: dsymv(1.0, upper, x.ravel(), lower=0), dtype=np.float64)
+
+        def product(x):
+            return dsymv(1.0, upper, x.ravel(), lower=0)
+
+        def deflated(x):
+            x = x.ravel() - vectors @ (vectors.T @ x.ravel())
+            y = product(x)
+            return y - vectors @ (vectors.T @ y)
+
         try:
-            values, vectors = eigsh(product, k=k, which="LA", tol=0, v0=np.random.default_rng(0).standard_normal(n))
+            values, vectors = eigsh(LinearOperator((n, n), matvec=product, dtype=np.float64), k=k, which="LA",
+                                    tol=0, v0=np.random.default_rng(0).standard_normal(n))
+            # A start vector of its own: the first one's part in a repeated
+            # eigenvalue's space is among the vectors found, so it would have
+            # none in the copies missed.
+            rest = eigsh(LinearOperator((n, n), matvec=deflated, dtype=np.float64), k=1, which="LA", tol=0,
+                         v0=np.random.default_rng(1).standard_normal(n), return_eigenvectors=False)[0]
         except ArpackError:  # ArpackNoConvergence included
             pass
         else:
-            order = np.argsort(values)[::-1]
-            return values[order], vectors[:, order]
+            if rest <= values.min() + n * np.finfo(np.float64).eps * np.abs(values).max():
+                order = np.argsort(values)[::-1]
+                return values[order], vectors[:, order]
     values, vectors = eigh(upper, lower=False, overwrite_a=True, check_finite=False, subset_by_index=[n - k, n - 1])
     return values[::-1], vectors[:, ::-1]
 
@@ -460,10 +487,10 @@ def _opens_a_path(func):
     refusing the next write to it."""
 
     @functools.wraps(func)
-    def call(adata, *args, **kwargs):
-        if not isinstance(adata, (str, Path)):
-            return func(adata, *args, **kwargs)
-        opened = CrispyxAnnData(adata)
+    def call(data, *args, **kwargs):
+        if not isinstance(data, (str, Path)):
+            return func(data, *args, **kwargs)
+        opened = CrispyxAnnData(data)
         try:
             return func(opened, *args, **kwargs)
         finally:
@@ -474,7 +501,7 @@ def _opens_a_path(func):
 
 @_opens_a_path
 def pca(
-    adata: "str | Path | AnnData",
+    data: "str | Path | AnnData",
     n_comps: int = 50,
     method: str = "auto",
     use_highly_variable: bool = True,
@@ -494,7 +521,7 @@ def pca(
 
     Parameters
     ----------
-    adata
+    data
         A path to an h5ad file or a crispyx :class:`~crispyx.AnnData`, whose
         file the results are written to, or an in-memory AnnData.
     n_comps
@@ -526,17 +553,17 @@ def pca(
         Not used: neither method is randomized. Kept for Scanpy's signature.
     copy
         If True, load the data into memory and return a copy with the PCA
-        results; otherwise modify ``adata`` (or its file) in place.
+        results; otherwise modify ``data`` (or its file) in place.
     show_progress
         Show progress bars during computation. Default True.
 
     Returns
     -------
-    adata : AnnData | None
+    AnnData | None
         If copy=True, returns modified AnnData. Otherwise modifies in place.
 
-    Modifies adata
-    --------------
+    Modifies data
+    -------------
     obsm['X_pca']
         PCA-transformed data (n_obs × n_comps).
     varm['PCs']
@@ -556,12 +583,12 @@ def pca(
     >>> cx.pp.normalize_total_log1p("screen.h5ad", output_path="normalized.h5ad")
     >>> cx.pp.pca("normalized.h5ad", n_comps=50)  # writes obsm["X_pca"] and varm["PCs"] to the file
     """
-    stream = isinstance(adata, CrispyxAnnData) and not copy
+    stream = isinstance(data, CrispyxAnnData) and not copy
     if copy:
-        is_backed = isinstance(adata, CrispyxAnnData) or getattr(adata, "isbacked", False)
-        adata = adata.to_memory() if is_backed else adata.copy()
+        is_backed = isinstance(data, CrispyxAnnData) or getattr(data, "isbacked", False)
+        data = data.to_memory() if is_backed else data.copy()
 
-    var = adata.var
+    var = data.var
     gene_indices = _pca_gene_indices(var, use_highly_variable)
     n_vars_total = len(var)
     n_vars = n_vars_total if gene_indices is None else gene_indices.size
@@ -570,14 +597,14 @@ def pca(
         # Read-only for the passes (other readers may share the file, and a
         # standardized file's X is an external link to its source); opened
         # for writing only to store the results.
-        path = adata.path
-        adata.close()
+        path = data.path
+        data.close()
         _check_writable(path)
         f = h5py.File(path, "r")
         matrix = _open_x(f)
     else:
         f = None
-        matrix = adata.X
+        matrix = data.X
     try:
         n_obs = matrix.shape[0]
         n_comps = min(n_comps, n_vars, n_obs)
@@ -600,30 +627,33 @@ def pca(
             _sweep_stale_scratch_copies(Path(path).parent, fn_name="PCA")
             scratch = _pca_scratch_path(path)
             try:
-                with h5py.File(scratch, "w") as tmp:
-                    out = tmp.create_dataset(
-                        "X_pca", shape=(n_obs, n_comps), dtype=np.float32,
-                        chunks=(min(chunk_size, n_obs), n_comps), compression="gzip", compression_opts=4,
-                    )
-                    _project(matrix, fit, chunk_size, gene_indices, out, show_progress)
-                    out.attrs["encoding-type"] = "array"
-                    out.attrs["encoding-version"] = "0.2.0"
-                f.close()
-                var_table = load_var(path)
-                var_table["pca_mean"] = _pca_mean(fit, gene_indices, n_vars_total)
-                # One write session, after every pass: X_pca, PCs, the means and uns together.
-                try:
-                    dst = h5py.File(path, "r+")
-                except OSError as err:
-                    raise _open_elsewhere(path, err) from err
-                with dst, h5py.File(scratch, "r") as tmp:
-                    obsm = dst.require_group("obsm")
-                    if "X_pca" in obsm:
-                        del obsm["X_pca"]
-                    obsm.copy(tmp["X_pca"], "X_pca")
-                    write_varm_to_h5ad(dst, "PCs", _full_pcs(fit, gene_indices, n_vars_total))
-                    _swap_dataframe(dst, "var", var_table, unit="genes")
-                    write_uns_dict_to_h5ad(dst, "pca", _pca_uns(fit, use_highly_variable, selected_method, fit_chunk))
+                with _kept_fresh(scratch):
+                    with h5py.File(scratch, "w") as tmp:
+                        out = tmp.create_dataset(
+                            "X_pca", shape=(n_obs, n_comps), dtype=np.float32,
+                            chunks=(min(chunk_size, n_obs), n_comps), compression="gzip", compression_opts=4,
+                        )
+                        _project(matrix, fit, chunk_size, gene_indices, out, show_progress)
+                        out.attrs["encoding-type"] = "array"
+                        out.attrs["encoding-version"] = "0.2.0"
+                    f.close()
+                    var_table = load_var(path)
+                    var_table["pca_mean"] = _pca_mean(fit, gene_indices, n_vars_total)
+                    # One write session, after every pass: X_pca, PCs, the means and uns together.
+                    try:
+                        dst = h5py.File(path, "r+")
+                    except OSError as err:
+                        raise _open_elsewhere(path, err) from err
+                    with dst, h5py.File(scratch, "r") as tmp:
+                        obsm = dst.require_group("obsm")
+                        if "X_pca" in obsm:
+                            del obsm["X_pca"]
+                        obsm.copy(tmp["X_pca"], "X_pca")
+                        write_varm_to_h5ad(dst, "PCs", _full_pcs(fit, gene_indices, n_vars_total))
+                        _swap_dataframe(dst, "var", var_table, unit="genes")
+                        write_uns_dict_to_h5ad(
+                            dst, "pca", _pca_uns(fit, use_highly_variable, selected_method, fit_chunk),
+                        )
             finally:
                 scratch.unlink(missing_ok=True)
         else:
@@ -637,12 +667,12 @@ def pca(
     if stream:
         logger.info(f"PCA complete: {n_comps} components, variance explained: {explained} (written to {path})")
         return None
-    adata.obsm["X_pca"] = X_pca
-    adata.varm["PCs"] = _full_pcs(fit, gene_indices, n_vars_total)
-    adata.var["pca_mean"] = _pca_mean(fit, gene_indices, n_vars_total)
-    adata.uns["pca"] = _pca_uns(fit, use_highly_variable, selected_method, fit_chunk)
+    data.obsm["X_pca"] = X_pca
+    data.varm["PCs"] = _full_pcs(fit, gene_indices, n_vars_total)
+    data.var["pca_mean"] = _pca_mean(fit, gene_indices, n_vars_total)
+    data.uns["pca"] = _pca_uns(fit, use_highly_variable, selected_method, fit_chunk)
     logger.info(f"PCA complete: {n_comps} components, variance explained: {explained}")
-    return adata if copy else None
+    return data if copy else None
 
 
 def _compute_connectivities_umap(knn_indices: np.ndarray, knn_distances: np.ndarray) -> sparse.csr_matrix:
@@ -678,7 +708,7 @@ def _compute_distances_sparse(
 
 @_opens_a_path
 def neighbors(
-    adata: "str | Path | AnnData",
+    data: "str | Path | AnnData",
     n_neighbors: int = 15,
     n_pcs: int | None = None,
     use_rep: str = "X_pca",
@@ -699,7 +729,7 @@ def neighbors(
     
     Parameters
     ----------
-    adata
+    data
         A path, a crispyx :class:`~crispyx.AnnData` or an in-memory AnnData,
         with the embedding in ``obsm``.
     n_neighbors
@@ -730,11 +760,11 @@ def neighbors(
     
     Returns
     -------
-    adata : AnnData | None
+    AnnData | None
         If copy=True, returns modified AnnData. Otherwise modifies in place.
     
-    Modifies adata
-    --------------
+    Modifies data
+    -------------
     obsp['distances']
         Sparse distance matrix (n_obs × n_obs).
     obsp['connectivities']
@@ -751,32 +781,32 @@ def neighbors(
     >>> cx.pp.neighbors("normalized.h5ad", n_neighbors=15)  # writes obsp["connectivities"], obsp["distances"]
     """
     # Detect if this is a crispyx.AnnData wrapper (backed, with .path)
-    is_crispyx_wrapper = isinstance(adata, CrispyxAnnData)
+    is_crispyx_wrapper = isinstance(data, CrispyxAnnData)
     
     if copy:
         if is_crispyx_wrapper:
-            adata = adata.to_memory()
-        elif hasattr(adata, 'file') and adata.file is not None:
-            adata = adata.to_memory()
+            data = data.to_memory()
+        elif hasattr(data, 'file') and data.file is not None:
+            data = data.to_memory()
         else:
-            adata = adata.copy()
+            data = data.copy()
     
     # Get embeddings
-    if use_rep not in adata.obsm:
+    if use_rep not in data.obsm:
         raise ValueError(
             f"'{use_rep}' not found in adata.obsm. "
             f"Run cx.pp.pca() first or specify a valid use_rep. "
-            f"Available keys: {list(adata.obsm.keys())}"
+            f"Available keys: {list(data.obsm.keys())}"
         )
     
     if key_added == "neighbors":  # the default key, whose obsp entries have no prefix (as Scanpy reads them)
         key_added = None
-    if key_added is not None and key_added in adata.uns and not _is_graph(adata.uns[key_added]):
+    if key_added is not None and key_added in data.uns and not _is_graph(data.uns[key_added]):
         raise ValueError(
             f"key_added={key_added!r} is taken in uns by something that is not a neighbour graph, which the "
             "graph's record would replace. Give the graph its own key."
         )
-    X = adata.obsm[use_rep]
+    X = data.obsm[use_rep]
     
     # Load to memory if needed (backed obsm)
     if hasattr(X, 'to_memory'):
@@ -785,8 +815,8 @@ def neighbors(
     if is_crispyx_wrapper and not copy:
         # Before the search, not after it: every crispyx AnnData on the file
         # closed (each reopens on its next access), and the file writable.
-        _close_wrappers_on(adata.path)
-        _check_results_writable(adata.path, None, "pp.neighbors", "pass copy=True to get them in memory")
+        _close_wrappers_on(data.path)
+        _check_results_writable(data.path, None, "pp.neighbors", "pass copy=True to get them in memory")
     
     # Subset PCs if requested
     if n_pcs is not None and n_pcs < X.shape[1]:
@@ -855,7 +885,7 @@ def neighbors(
     
     # Store results: use close-write-reopen for crispyx wrapper, direct for in-memory
     if is_crispyx_wrapper and not copy:
-        path = adata.path
+        path = data.path
         _close_wrappers_on(path)
         
         # Write results to h5ad file
@@ -870,9 +900,9 @@ def neighbors(
         )
     else:
         # In-memory AnnData: store directly
-        adata.obsp[distances_key] = distances
-        adata.obsp[connectivities_key] = connectivities
-        adata.uns[uns_key] = neighbors_uns
+        data.obsp[distances_key] = distances
+        data.obsp[connectivities_key] = connectivities
+        data.uns[uns_key] = neighbors_uns
         
         logger.info(
             f"Neighbors complete: {n_neighbors} neighbors, "
@@ -880,13 +910,13 @@ def neighbors(
         )
     
     if copy:
-        return adata
+        return data
     return None
 
 
 @_opens_a_path
 def umap(
-    adata: "str | Path | AnnData",
+    data: "str | Path | AnnData",
     min_dist: float = 0.5,
     spread: float = 1.0,
     n_components: int = 2,
@@ -908,7 +938,7 @@ def umap(
     
     Parameters
     ----------
-    adata
+    data
         A path, a crispyx :class:`~crispyx.AnnData` or an in-memory AnnData,
         with a neighbour graph from :func:`~crispyx.pp.neighbors`.
     min_dist
@@ -941,11 +971,11 @@ def umap(
 
     Returns
     -------
-    adata : AnnData | None
+    AnnData | None
         If copy=True, returns modified AnnData. Otherwise modifies in place.
     
-    Modifies adata
-    --------------
+    Modifies data
+    -------------
     obsm['X_umap']
         UMAP embedding (n_obs × n_components).
     uns['umap']
@@ -982,22 +1012,22 @@ def umap(
     >>> cx.tl.umap("normalized.h5ad")  # writes obsm["X_umap"]
     """
     # Detect if this is a crispyx.AnnData wrapper (backed, with .path)
-    is_crispyx_wrapper = isinstance(adata, CrispyxAnnData)
+    is_crispyx_wrapper = isinstance(data, CrispyxAnnData)
     
     parameters_key = "umap" if key_added is None else key_added
-    if parameters_key == neighbors_key or (parameters_key in adata.uns and _is_graph(adata.uns[parameters_key])):
+    if parameters_key == neighbors_key or (parameters_key in data.uns and _is_graph(data.uns[parameters_key])):
         raise ValueError(
             f"{parameters_key!r} is the key of a neighbour graph: the embedding's parameters, stored under "
             f"key_added ('umap' by default), would replace the graph's in uns. Give the embedding its own key "
             f"(e.g. key_added='X_umap_{parameters_key}')."
         )
     # Check for neighbor graph
-    if neighbors_key not in adata.uns:
+    if neighbors_key not in data.uns:
         raise ValueError(
             f"'{neighbors_key}' not found in adata.uns. "
             f"Run cx.pp.neighbors() first."
         )
-    graph = dict(adata.uns[neighbors_key])
+    graph = dict(data.uns[neighbors_key])
     params = dict(graph.get("params", {}))
     if key_added is not None and key_added == params.get("use_rep"):
         raise ValueError(
@@ -1008,18 +1038,18 @@ def umap(
     stream = is_crispyx_wrapper and not copy
     if copy:
         if is_crispyx_wrapper:
-            adata = adata.to_memory()
-        elif hasattr(adata, 'file') and adata.file is not None:
-            adata = adata.to_memory()
+            data = data.to_memory()
+        elif hasattr(data, 'file') and data.file is not None:
+            data = data.to_memory()
         else:
-            adata = adata.copy()
+            data = data.copy()
     
     # The graph and the representation it was built on, for the spectral start
-    connectivities = adata.obsp[graph.get("connectivities_key", "connectivities")]
+    connectivities = data.obsp[graph.get("connectivities_key", "connectivities")]
     connectivities = connectivities.tocsr() if sparse.issparse(connectivities) else sparse.csr_matrix(connectivities)
-    representation = _graph_representation(adata, params, read_x=not stream)
+    representation = _graph_representation(data, params, read_x=not stream)
     if stream:
-        path = adata.path
+        path = data.path
         # Before the embedding, not after it: every crispyx AnnData on the
         # file closed (each reopens on its next access), and the file writable.
         _close_wrappers_on(path)
@@ -1042,10 +1072,10 @@ def umap(
         logger.info(f"UMAP complete: {n_components} components (written to {path})")
         return None
     
-    adata.obsm[obsm_key] = embedding
-    adata.uns[uns_key] = record
+    data.obsm[obsm_key] = embedding
+    data.uns[uns_key] = record
     logger.info(f"UMAP complete: {n_components} components")
-    return adata if copy else None
+    return data if copy else None
 
 
 def _graph_representation(adata, params: dict, read_x: bool):
@@ -1253,8 +1283,8 @@ def _ingest_class():
 
 
 def ingest(
-    adata: "str | Path | AnnData",
-    adata_ref: "str | Path | AnnData",
+    data: "str | Path | AnnData",
+    reference: "str | Path | AnnData",
     *,
     obs: str | Sequence[str] | None = None,
     embedding_method: str | Sequence[str] = ("umap", "pca"),
@@ -1263,8 +1293,8 @@ def ingest(
     memory_limit_gb: float | None = None,
     show_progress: bool = True,
 ) -> None:
-    """Place the cells of ``adata`` on the embedding of ``adata_ref`` without
-    recomputing it, as Scanpy's ``sc.tl.ingest``, reading ``adata``'s matrix
+    """Place the cells of ``data`` on the embedding of ``reference`` without
+    recomputing it, as Scanpy's ``sc.tl.ingest``, reading ``data``'s matrix
     from disk.
 
     For a query that should not move the reference's axes: cells mapped onto
@@ -1272,7 +1302,7 @@ def ingest(
     a new screen beside an earlier one. The reference needs :func:`~crispyx.pp.pca`
     (which stores each gene's mean); for
     ``"umap"`` or ``obs`` also :func:`~crispyx.pp.neighbors` on ``X_pca``, and for
-    ``"umap"`` :func:`umap`. It is not changed. ``adata`` must be normalised as the reference was.
+    ``"umap"`` :func:`umap`. It is not changed. ``data`` must be normalised as the reference was.
 
     1. ``X_pca``: ``(x - mean) @ PCs`` over the reference's PCA genes, a
        chunk of cells at a time. The query's genes are matched by name, in
@@ -1288,11 +1318,11 @@ def ingest(
 
     Parameters
     ----------
-    adata
+    data
         The query: a path or a crispyx :class:`~crispyx.AnnData`, whose file
         the results are written to, or an in-memory AnnData, changed in
         place.
-    adata_ref
+    reference
         The reference: a path or an AnnData, read but never changed.
     obs
         ``obs`` column(s) of the reference to transfer to the query.
@@ -1322,7 +1352,7 @@ def ingest(
     labels = [obs] if isinstance(obs, str) else list(obs or [])
     neighbors_key = neighbors_key or "neighbors"
 
-    ref_path = adata_ref.path if isinstance(adata_ref, CrispyxAnnData) else adata_ref
+    ref_path = reference.path if isinstance(reference, CrispyxAnnData) else reference
     ref = read_backed(ref_path) if isinstance(ref_path, (str, Path)) else ref_path
     try:
         if "pca_mean" not in ref.var.columns or "PCs" not in ref.varm:
@@ -1369,16 +1399,16 @@ def ingest(
         if ref is not ref_path and ref.isbacked:
             ref.file.close()
 
-    query_path = adata.path if isinstance(adata, CrispyxAnnData) else adata
+    query_path = data.path if isinstance(data, CrispyxAnnData) else data
     stream = isinstance(query_path, (str, Path))
     if stream:
-        if isinstance(adata, CrispyxAnnData):
-            adata.close()
+        if isinstance(data, CrispyxAnnData):
+            data.close()
         _close_wrappers_on(query_path)
         _check_results_writable(query_path, None, "tl.ingest", "pass an in-memory AnnData to get them in memory")
         query_genes, query_cells = load_var(query_path).index, load_obs(query_path).index
     else:
-        query_genes, query_cells = adata.var_names, adata.obs_names
+        query_genes, query_cells = data.var_names, data.obs_names
     if not query_genes.is_unique:
         raise ValueError("the query's var_names repeat: genes are matched by name")
     columns = query_genes.get_indexer(genes)
@@ -1391,7 +1421,7 @@ def ingest(
 
     f = h5py.File(query_path, "r") if stream else None
     try:
-        matrix = _open_x(f) if stream else adata.X
+        matrix = _open_x(f) if stream else data.X
         if chunk_size is None:
             # Held: the scores of every cell, and per cell of a chunk its row as read, its PCA
             # genes (dense at worst) and its scores in float64.
@@ -1431,9 +1461,9 @@ def ingest(
                 _swap_dataframe(dst, "obs", table, unit="cells")
     else:
         for key, value in results.items():
-            adata.obsm[key] = value
+            data.obsm[key] = value
         for label in labels:
-            adata.obs[label] = mapped.obs[label].values
+            data.obs[label] = mapped.obs[label].values
     logger.info(f"Ingest complete: {len(query_cells)} cells placed on the reference ({', '.join(results) or 'labels'})")
 
 
@@ -1567,10 +1597,7 @@ def leiden(
         neighbors = read_elem(f["uns"][neighbors_key])
         graph_key = neighbors.get("connectivities_key", "connectivities")
         graph = read_elem(f["obsp"][graph_key])
-    labels, params = _leiden_on_graph(
-        graph, neighbors, resolution, neighbors_key=neighbors_key, key_added=key_added, n_iterations=n_iterations,
-        random_state=random_state,
-    )
+    labels, params = _leiden_on_graph(graph, resolution, n_iterations=n_iterations, random_state=random_state)
     write_obs_columns(path, {key_added: labels})
     write_uns_dict_to_h5ad(path, key_added, params)
 
@@ -1584,22 +1611,22 @@ def _require_igraph(what: str) -> None:
 
 
 def _leiden_on_graph(
-    graph, neighbors: dict, resolution: float, *, neighbors_key: str = "neighbors", key_added: str = "leiden",
-    n_iterations: int = 2, random_state: int = 0,
+    graph, resolution: float, *, n_iterations: int = 2, random_state: int = 0,
 ) -> tuple[pd.Categorical, dict]:
     """:func:`scanpy.tl.leiden` (``flavor="igraph"``, undirected) of the
-    connectivities ``graph`` described by ``neighbors`` (its ``uns`` entry),
-    without a file: the clusters and their ``uns`` parameters."""
+    connectivities ``graph``, without a file: the clusters and their ``uns``
+    parameters."""
     import anndata as ad
     import scanpy as sc
 
-    graph_key = neighbors.get("connectivities_key", "connectivities")
+    # The graph and the clusters at Scanpy's default places, so that no
+    # version needs neighbors_key or key_added: Scanpy 1.13 deprecates both
+    # for use and out, which 1.11 and 1.12 do not have.
     holder = ad.AnnData(
         obs=pd.DataFrame(index=np.arange(graph.shape[0]).astype(str)),
-        obsp={graph_key: graph}, uns={neighbors_key: neighbors},
+        obsp={"connectivities": graph}, uns={"neighbors": {"connectivities_key": "connectivities"}},
     )
     sc.tl.leiden(
-        holder, resolution, flavor="igraph", directed=False, n_iterations=n_iterations,
-        random_state=random_state, neighbors_key=neighbors_key, key_added=key_added,
+        holder, resolution, flavor="igraph", directed=False, n_iterations=n_iterations, random_state=random_state,
     )
-    return holder.obs[key_added].values, holder.uns[key_added]
+    return holder.obs["leiden"].values, holder.uns["leiden"]

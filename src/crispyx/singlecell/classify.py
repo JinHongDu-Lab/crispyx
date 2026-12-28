@@ -258,7 +258,7 @@ def _over_clustering_resolution(n_cells: int) -> int:
 
 
 def _neighbour_graph(data, path: Path | None, name: str, read: bool = True):
-    """The connectivities and ``uns["neighbors"]`` of the query; with
+    """The query's connectivities, which ``uns["neighbors"]`` names; with
     ``read=False``, only checked to be there."""
     missing = (f"{name}: majority voting needs over_clustering or a neighbour graph in uns['neighbors']; "
                "CellTypist builds one itself, crispyx leaves it to the pipeline. As CellTypist's (but for its "
@@ -271,7 +271,7 @@ def _neighbour_graph(data, path: Path | None, name: str, read: bool = True):
         key = neighbors.get("connectivities_key", "connectivities")
         if key not in data.obsp:
             raise ValueError(f"{name}: uns['neighbors'] names obsp[{key!r}], which is not there")
-        return (data.obsp[key], neighbors) if read else None
+        return data.obsp[key] if read else None
     from anndata.io import read_elem
 
     with h5py.File(path, "r") as f:
@@ -281,7 +281,7 @@ def _neighbour_graph(data, path: Path | None, name: str, read: bool = True):
         key = neighbors.get("connectivities_key", "connectivities")
         if key not in f.get("obsp", {}):
             raise ValueError(f"{name}: uns['neighbors'] names obsp[{key!r}], which is not there")
-        return (read_elem(f["obsp"][key]), neighbors) if read else None
+        return read_elem(f["obsp"][key]) if read else None
 
 
 def _check_query(data, *, majority_voting: bool, over_clustering, name: str) -> pd.Series | None:
@@ -388,8 +388,7 @@ def _annotate(
             if clusters is None:
                 from ..preprocessing.embedding import _leiden_on_graph
 
-                clusters, _ = _leiden_on_graph(*graph, _over_clustering_resolution(len(obs)),
-                                               key_added="over_clustering")
+                clusters, _ = _leiden_on_graph(graph, _over_clustering_resolution(len(obs)))
                 clusters = np.asarray(clusters)
             table["over_clustering"] = clusters
             table["majority_voting"] = _majority_vote(table["predicted_labels"].to_numpy(), clusters, min_prop)

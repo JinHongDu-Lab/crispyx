@@ -51,8 +51,8 @@ def subsample(
     Cells are never loaded to decide the subset — the sampling mask is built
     entirely from ``.obs`` (fast, metadata-only), then handed to
     :func:`crispyx.write_filtered_subset` to stream ``X``, ``layers``,
-    ``obsm``/``obsp``/``varm``, and ``uns`` into the output the same way
-    every other crispyx filtering function does.
+    ``obsm``/``obsp``/``varm``, and ``uns`` (as that function describes) into
+    the output the same way every other crispyx filtering function does.
 
     Parameters
     ----------

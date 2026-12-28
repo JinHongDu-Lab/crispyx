@@ -60,6 +60,99 @@ def test_qc_gene_filter_cache_is_removed_when_filling_it_fails(tmp_path, monkeyp
     assert not list(cache_root.iterdir())
 
 
+def test_qc_gene_filter_leaves_no_cache_whichever_opening_of_the_source_fails(tmp_path, monkeypatch):
+    """The source can fail to open at any of the gene filter's reads of it,
+    the pass's own included: no cache is left behind, though the error is
+    still held (as a notebook holds the last)."""
+    path = _write_counts(tmp_path / "counts.h5ad")
+    cache_root = tmp_path / "tmpdir"
+    cache_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(cache_root))
+    read_backed, opened, failing = qc.read_backed, [], 0
+
+    def opening(source):
+        opened.append(source)
+        if len(opened) == failing:
+            raise OSError(5, "Input/output error")
+        return read_backed(source)
+
+    def run():
+        return qc._filter_genes_with_cache(
+            path, min_cells=1, cell_mask=np.ones(60, dtype=bool), gene_cell_counts=np.full(12, 10),
+            output_path=tmp_path / "out.h5ad", cache_mode="disk", verbose=False,
+        )
+
+    monkeypatch.setattr(qc, "read_backed", opening)
+    run().chunk_cache.cleanup()
+    n_opens = len(opened)
+    for failing in range(1, n_opens + 1):
+        opened.clear()
+        with pytest.raises(OSError, match="Input/output error") as held:
+            run()
+        assert held.value.__traceback__ is not None
+        assert not list(cache_root.iterdir()), f"opening {failing} of {n_opens}"
+
+
+@pytest.mark.parametrize("error", [MemoryError, KeyboardInterrupt])
+def test_qc_summary_leaves_no_cache_when_ordering_the_kept_cells_fails(tmp_path, monkeypatch, error):
+    """Between the gene filter's pass, which fills the disk cache, and the
+    write that reads it, the kept cells are put in perturbation order -- a
+    sort of millions of cells: a failure there removes the cache too, though
+    the error is still held (as a notebook holds the last)."""
+    path = _write_counts(tmp_path / "counts.h5ad")
+    cache_root = tmp_path / "tmpdir"
+    cache_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(cache_root))
+    cached = []
+    filter_genes = qc._filter_genes_with_cache
+
+    def filtering(*args, **kwargs):
+        result = filter_genes(*args, **kwargs)
+        cached.append(result.chunk_cache is not None)
+        return result
+
+    def ordering(*args, **kwargs):
+        raise error()
+
+    monkeypatch.setattr(qc, "_filter_genes_with_cache", filtering)
+    monkeypatch.setattr(qc, "_kept_order", ordering)
+    with pytest.raises(error) as held:
+        qc.quality_control_summary(
+            path, min_genes=1, min_cells_per_perturbation=1, min_cells_per_gene=1,
+            perturbation_column="perturbation", control_label="ctrl", output_path=tmp_path / "out.h5ad",
+            cache_mode="disk", force_streaming=True, sort_by_perturbation=True, verbose=False,
+        )
+    assert held.value.__traceback__ is not None and cached == [True]
+    assert not list(cache_root.iterdir())
+
+
+@pytest.mark.parametrize("failing", ["disk warning", "second file"])
+def test_qc_disk_cache_that_fails_to_open_removes_its_folder(tmp_path, monkeypatch, failing):
+    """A failure while the disk cache opens -- its disk warning, or opening
+    its second file -- closes the file it opened and removes its scratch
+    folder, though the error is still held (as a notebook holds the last)."""
+    cache_root = tmp_path / "tmpdir"
+    cache_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(cache_root))
+    opened = []
+
+    def too_many_files(*args, **kwargs):
+        raise OSError(24, "Too many open files")
+
+    def fail_second_open(path, mode="r"):
+        if opened:
+            too_many_files()
+        opened.append(open(path, mode))
+        return opened[-1]
+
+    if failing == "disk warning":
+        monkeypatch.setattr(qc, "warn_if_disk_space_low", too_many_files)
+    else:
+        monkeypatch.setattr(qc, "open", fail_second_open, raising=False)
+    with pytest.raises(OSError, match="Too many open files") as held:
+        qc._DiskChunkCache(tmp_path / "out.h5ad", 1000)
+    assert held.value.__traceback__ is not None and not list(cache_root.iterdir())
+    assert len(opened) == (1 if failing == "second file" else 0) and all(handle.closed for handle in opened)
 
 
 def test_a_failed_sort_leaves_no_file(tmp_path, monkeypatch):
