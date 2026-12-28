@@ -463,6 +463,8 @@ def resolve_data_path(
     ------
     TypeError
         If data is an in-memory (non-backed) AnnData or unsupported type.
+    ValueError
+        If data is a view of a backed AnnData.
     FileNotFoundError
         If require_exists is True and the path does not exist.
 
@@ -478,6 +480,12 @@ def resolve_data_path(
         result = data.path
     elif isinstance(data, ad.AnnData):
         filename = getattr(data, "filename", None)
+        if filename and data.is_view:
+            raise ValueError(
+                "This AnnData is a view of a backed one, but crispyx streams the whole file: the cells and genes "
+                "left out would be used too. Write the subset first with crispyx.write_filtered_subset, or pass "
+                "view.to_memory() where the function takes an AnnData in memory."
+            )
         if filename:
             result = Path(filename)
         else:

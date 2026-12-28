@@ -194,3 +194,16 @@ def test_scratch_copy_goes_beside_the_output_when_tmp_is_in_memory(tmp_path, scr
     assert seen[0].parent.parent == out_dir
     assert list(scratch_root.iterdir()) == []
     assert [p.name for p in out_dir.iterdir() if p.name.startswith(".cx_")] == []
+
+
+def test_a_view_of_a_backed_object_is_refused(tmp_path):
+    """crispyx streams the file, so a view's result would be the whole file's."""
+    adata = ad.AnnData(np.eye(6, dtype=np.float32), obs=pd.DataFrame({"g": list("aabbcc")}, index=list("uvwxyz")))
+    adata.write_h5ad(tmp_path / "a.h5ad")
+    backed = ad.read_h5ad(tmp_path / "a.h5ad", backed="r")
+    assert cx.resolve_data_path(backed) == tmp_path / "a.h5ad"
+    with pytest.raises(ValueError, match="view of a backed one"):
+        cx.pp.normalize_total_log1p(backed[:4], output_path=tmp_path / "out.h5ad", verbose=False)
+    out = cx.pp.normalize_total_log1p(backed[:4].to_memory(), output_path=tmp_path / "out.h5ad", verbose=False)
+    assert out.shape == (4, 6)
+    backed.file.close()
