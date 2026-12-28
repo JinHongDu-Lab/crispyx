@@ -1119,3 +1119,57 @@ def test_the_final_pass_by_gene_blocks_gives_the_one_block_result(tmp_path, monk
         monkeypatch.setattr(cxm__core_budget, "_resolve_memory_limit_bytes", lambda *args, **kw: 2e4)
         with pytest.raises(MemoryError, match="coefficient information"):
             _run(tmp_path / "s.h5ad", tmp_path / "refused.h5ad", n_jobs=1, **kwargs, **NO_FILTERS)
+
+
+def test_a_gene_whose_controls_lie_below_the_mean_floor_shows_no_false_effect(tmp_path):
+    """At min_mu 0.5 a perturbation's mean was held up to the floor while the
+    controls' was not, so a gene of low mean came out up-regulated with
+    nothing changed, at p 1e-16."""
+    n, means = 600, np.r_[0.1, 0.2, 0.4, np.full(27, 5.0)]
+    obs = pd.DataFrame({"perturbation": ["ctrl"] * 400 + ["P0"] * 200, "stratum": ["a", "b"] * 300},
+                       index=[f"c{i}" for i in range(n)])
+    path = tmp_path / "null.h5ad"
+    ad.AnnData(sp.csr_matrix(np.random.default_rng(0).poisson(means, (n, 30)).astype(np.float32)),
+               obs=obs).write_h5ad(path)
+    kw = dict(perturbation_column="perturbation", control_label="ctrl", size_factors=np.ones(n), min_mu=0.5,
+              verbose=False)
+    for k, baseline in enumerate(({}, {"strata": "stratum"}, {"covariates": ["stratum"]})):
+        result = cx.nb_offset_test(path, output_path=tmp_path / f"{k}.h5ad", **kw, **baseline)
+        assert 0 <= np.asarray(result.logfoldchanges)[0, :3].min() and np.asarray(result.pvalues)[0].min() > 1e-3
+
+
+def test_the_stacked_solve_matches_numpy_and_marks_a_matrix_not_definite():
+    from crispyx.de.kernels import _cholesky_solve_stack
+
+    rng = np.random.default_rng(0)
+    root = rng.normal(size=(5, 7, 12))
+    matrices, rhs = root @ root.transpose(0, 2, 1), rng.normal(size=(3, 7, 4))
+    which = np.array([4, 0, 2])
+    np.testing.assert_allclose(_cholesky_solve_stack(matrices, which, rhs), np.linalg.solve(matrices[which], rhs),
+                               rtol=1e-8)
+    matrices[0] = 0
+    solved = _cholesky_solve_stack(matrices, which, rhs)
+    assert np.isnan(solved[1]).all() and np.isfinite(solved[[0, 2]]).all()
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_neither_the_input_nor_its_sorted_copy_is_written_over(tmp_path, monkeypatch, moved):
+    """A large scattered input is tested through a sorted copy, which the
+    result names as its counts; the input itself is not replaced either."""
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *a, **k: True)
+    folder = tmp_path / "project"
+    folder.mkdir()
+    _screen(folder / "screen.h5ad", n_ctrl=300, n_pert=2)
+    path = folder / "screen.h5ad"
+    kw = dict(perturbation_column="perturbation", control_label="control", verbose=False)
+    for test in (cx.nb_offset_test, cx.nb_glm_test):
+        with pytest.raises(ValueError, match="is the input file"):
+            test(path, output_path=folder / "screen_sorted.h5ad", **kw)
+    cx.nb_offset_test(path, output_path=folder / "de.h5ad", **kw)
+    if moved:
+        folder = folder.rename(tmp_path / "moved")
+    before = (folder / "screen.h5ad").read_bytes()
+    for name in ("screen", "screen_sorted"):
+        with pytest.raises(ValueError, match="is the input file"):
+            cx.shrink_lfc(folder / "de.h5ad", output_path=folder / f"{name}.h5ad", verbose=False)
+    assert (folder / "screen.h5ad").read_bytes() == before

@@ -36,6 +36,7 @@ from .._core.grouping import (
 )
 from ..io.backed import (
     AnnData,
+    _refuse_overwriting_input,
     accepts_in_memory,
     ensure_gene_symbol_column,
     read_backed,
@@ -63,7 +64,7 @@ from .glm import (
     map_moment_dispersion,
     median_scaled_trend,
 )
-from .kernels import ETA_MAX, ETA_MIN, gram_batched
+from .kernels import ETA_MAX, ETA_MIN, _cholesky_solve_stack, gram_batched
 from .nb_glm import (
     _DENSE_ARRAYS_PER_FIT,
     _MIN_BLOCK_GENES,
@@ -405,28 +406,24 @@ class _DesignVariance:
     def __init__(self, baseline: _DesignBaseline, design_rows: np.ndarray):
         self._baseline, self._design = baseline, design_rows
         self.n_units = design_rows.shape[1]
-        self._cols = None
 
     def floats_per_gene(self, n_pairs: int, n_groups: int) -> int:
         """The dense floats the final pass holds at its peak per gene: the
         pair sums with their block's product and B's, the unit sums, the
-        information gathered for the genes and the solve's LU copy of it,
-        the clusters' sums by column and their solve, and the clusters'
-        scores and information."""
+        clusters' sums by column and their solve, and the clusters' scores
+        and information."""
         k = self.n_units
-        return 3 * n_pairs + 4 * k + 2 * k * k + 2 * k * n_groups + 8 * n_groups
+        return 3 * n_pairs + 4 * k + 2 * k * n_groups + 8 * n_groups
 
     def unit_rows(self, cells: "slice | np.ndarray") -> sp.csr_matrix:
         return sp.csr_matrix(self._design[cells])
 
     def _solve(self, rhs: np.ndarray, cols: np.ndarray) -> np.ndarray:
         """``(X0' W0 X0)^-1 rhs`` per gene of ``cols``, ``rhs`` (genes x columns x m)."""
-        if self._cols is not cols:
-            self._cols, self._information = cols, self._baseline.information[cols]
-        return np.linalg.solve(self._information, rhs)
+        return _cholesky_solve_stack(self._baseline.information, cols, rhs)
 
     def form(self, a: np.ndarray, b: np.ndarray, cols: np.ndarray) -> np.ndarray:
-        return np.einsum("kg,gk->g", a, self._solve(b.T[:, :, None], cols)[:, :, 0])
+        return np.einsum("kg,gk->g", a, self._solve(np.ascontiguousarray(b.T)[:, :, None], cols)[:, :, 0])
 
     def grouped_form(self, pairs: np.ndarray, pair_unit: np.ndarray, pair_group: np.ndarray, n_groups: int,
                      cols: np.ndarray) -> np.ndarray:
@@ -445,7 +442,8 @@ def _fit_offset_group(
     scoring, from the Poisson start ``ln(sum y / sum base)``, where
     ``base_of(cells, genes)`` gives the cells' baseline means (size factor
     times the control mean) for those genes as a dense block. ``beta`` is
-    held above ``ln(min_mu) - ln(mean baseline)`` (the fitted-mean floor) and
+    held above ``ln(min_mu) - ln(mean baseline)`` (the fitted-mean floor), or
+    0 where the baseline itself is below the floor, and
     below ``ETA_MAX``; its variance is ``1/I``, ``I`` the Fisher information
     at the optimum, plus the baseline's own, ``variance.form(A, A) / I^2``
     with ``A`` the information summed by ``variance``'s units (the cells'
@@ -490,7 +488,7 @@ def _fit_offset_group(
     lo = np.full(len(genes), ETA_MIN)
     with np.errstate(divide="ignore"):
         if min_mu > 0:
-            lo = np.log(min_mu) - np.log(bsum / n_cells)
+            lo = np.minimum(np.log(min_mu) - np.log(bsum / n_cells), 0.0)
         beta = np.clip(np.log(ysum / bsum), lo, ETA_MAX)
     converged = np.zeros(len(genes), dtype=bool)
     # The genes each iteration computes: narrowed to the unconverged ones
@@ -959,6 +957,7 @@ def nb_offset_test(
         input_labels=input_labels if size_factors is not None or cell_mask is not None else None, fn_name=name,
         verbose=verbose, memory_limit_gb=memory_limit_gb, cell_mask=cell_mask,
     )
+    _refuse_overwriting_input([path], output_path)  # the sorted copy, now the input
     del input_labels
 
     backed = read_backed(path)

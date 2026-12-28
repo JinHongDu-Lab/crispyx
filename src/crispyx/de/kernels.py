@@ -2768,6 +2768,51 @@ def _cholesky_solve_small(A, b, L, x):
     return True
 
 
+@nb.njit(nogil=True, cache=True)
+def _cholesky_solve_stack(matrices, which, rhs):
+    """``matrices[which[g]]^-1 rhs[g]`` for each ``g`` (``rhs`` is genes x k x
+    m), by a Cholesky factor of each symmetric positive definite matrix; NaN
+    where one is not. Called from several threads at once, where OpenBLAS
+    starts threads of its own in each :func:`numpy.linalg.solve` from 100
+    columns on and takes hundreds of times as long."""
+    n, k, m = rhs.shape
+    out = rhs.copy()
+    upper = np.empty((k, k))
+    for g in range(n):
+        upper[:] = matrices[which[g]]
+        x = out[g]
+        definite = True
+        for j in range(k):  # A = U'U, a row of U at a time
+            if not upper[j, j] > 0.0:
+                definite = False
+                break
+            pivot = math.sqrt(upper[j, j])
+            for c in range(j, k):
+                upper[j, c] /= pivot
+            for i in range(j + 1, k):
+                factor = upper[j, i]
+                for c in range(i, k):
+                    upper[i, c] -= factor * upper[j, c]
+        if not definite:
+            x[:] = np.nan
+            continue
+        for i in range(k):  # U'z = rhs
+            for c in range(m):
+                x[i, c] /= upper[i, i]
+            for t in range(i + 1, k):
+                factor = upper[i, t]
+                for c in range(m):
+                    x[t, c] -= factor * x[i, c]
+        for i in range(k - 1, -1, -1):  # Ux = z
+            for t in range(i + 1, k):
+                factor = upper[i, t]
+                for c in range(m):
+                    x[i, c] -= factor * x[t, c]
+            for c in range(m):
+                x[i, c] /= upper[i, i]
+    return out
+
+
 @nb.njit(cache=True)
 def _apeglm_scan_points(X_moved, offset_moved, beta, shrink_index, log_min_mu):
     """The values of the shrunk coefficient that :func:`_apeglm_map` scans,
