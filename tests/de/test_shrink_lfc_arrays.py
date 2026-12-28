@@ -188,6 +188,26 @@ def test_unfloored_apeglm_from_a_floored_mle_reaches_the_mode(prior_scale):
         np.testing.assert_allclose(coef, best.x, atol=1e-5)
 
 
+@pytest.mark.parametrize("control_mean, dispersion", [(0.7, 0.4), (0.9, 0.7), (1.2, 1.0)])
+def test_unfloored_apeglm_of_a_knockout_stops_at_its_mode_before_no_effect(control_mean, dispersion):
+    """Without a count in the perturbed cells the likelihood is flat at its
+    maximum, some -13; the first step from there went the whole way to no
+    effect, over the mode between."""
+    control = np.random.default_rng(0).negative_binomial(1 / dispersion, 1 / (1 + dispersion * control_mean), 300)
+    y, X, _ = _two_groups(control, np.full(15, 1e-6))
+    y[300:] = 0
+    prior_scale = 0.12
+    start = np.array([np.log(control.mean()), np.log(1e-6) - np.log(control.mean())])
+    tight = dict(method="L-BFGS-B", jac=True, bounds=[(-30, 30)] * 2, args=(y, X, dispersion, prior_scale, 1e-300),
+                 options=dict(ftol=1e-15, gtol=1e-10, maxiter=3000))
+    best = min((minimize(_floored_objective, [start[0], b], **tight) for b in (-5.0, -3.0, -2.0, 0.0)),
+               key=lambda res: res.fun)
+    assert best.x[1] < -1
+    coef, _, converged = _refit(y, X, start, dispersion, prior_scale)
+    assert converged
+    np.testing.assert_allclose(coef, best.x, atol=1e-4)
+
+
 def test_floored_apeglm_reaches_a_mode_away_from_both_starts():
     """Under a mean floor the posterior can have its mode away from both the
     MLE and no effect. Here (56 control cells, 16 perturbed cells with one

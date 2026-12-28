@@ -2809,7 +2809,9 @@ def _apeglm_newton(y, X, offset, beta, size, log_size, scale, floored, log_min_m
 
     A backtracking line search keeps each step in the bounds, and where the
     Cauchy prior leaves the Hessian indefinite, the step takes the curvature
-    of the prior's quadratic majorizer instead. It converges when the projected
+    of the prior's quadratic majorizer instead, of at most 0.5 in the shrunk
+    coefficient without a floor (a floored gene's scan finds the modes a
+    longer one passes). It converges when the projected
     gradient is below 1e-8, when a step lowers the objective by less than
     ``ftol`` of it, or when no step lowers it and even the full step's
     predicted decrease is below that."""
@@ -2844,6 +2846,13 @@ def _apeglm_newton(y, X, offset, beta, size, log_size, scale, floored, log_min_m
                 b = beta[shrink_index]
                 hess[shrink_index, shrink_index] += 4.0 * b * b / ((s2 + b * b) * (s2 + b * b))
             if _cholesky_solve_small(hess, descent, factor, step):
+                if attempt == 1 and not floored and abs(step[shrink_index]) > 0.5:
+                    # Where the likelihood is flat (a knockout without a count)
+                    # the majorizer's step is the whole way to no effect, over
+                    # any mode between.
+                    shorten = 0.5 / abs(step[shrink_index])
+                    for k in range(p):
+                        step[k] *= shorten
                 slope = 0.0
                 for k in range(p):
                     slope += grad[k] * step[k]
