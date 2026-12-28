@@ -36,6 +36,7 @@ from .result import (
     _counts_path_entries,
     _counts_path_entry,
     _h5_index,
+    _input_paths,
     _recorded_counts_identity,
     _recorded_counts_path,
     _size_and_mtime,
@@ -269,6 +270,7 @@ def shrink_lfc(
                 f"'{path}' names none (it was computed from an in-memory AnnData). Use method='stats', or write "
                 "the AnnData to an h5ad file and run nb_glm_test on that."
             )
+        inputs = _input_paths(uns, path)
         counts_path = _recorded_counts_path(uns, path)
         counts_identity = _recorded_counts_identity(uns)
         if counts_path is None and method == "full":  # refused before the prior is fitted, as above
@@ -449,6 +451,8 @@ def shrink_lfc(
         # An explicit path may not be the input; the default may (an input
         # already named *_shrunk is shrunk again in place).
         _refuse_overwriting_input([path], output_path)
+    # Nor the counts, sorted for the test or written again since.
+    _refuse_overwriting_input(inputs, output_path)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     _shrink_lfc_disk_estimate = warn_if_disk_space_low(

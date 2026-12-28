@@ -4,6 +4,7 @@ order, and Scanpy's ``rank_genes_groups`` dict."""
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
@@ -14,7 +15,7 @@ import numpy as np
 import pandas as pd
 
 from .._core.budget import _resolve_memory_limit_bytes
-from .._core.checkpoint import _chunk_rows, _row_blocks
+from .._core.checkpoint import KEY, _chunk_rows, _row_blocks
 from ..io.backed import AnnData
 from ..io.h5 import _read_h5_1d
 from .statistics import _rank_order
@@ -491,23 +492,38 @@ def _result_folders(result: Path) -> list[Path]:
     return list(dict.fromkeys(folders))
 
 
+def _named_counts_paths(uns: h5py.Group, result: str | Path) -> list[Path]:
+    """Where ``uns`` of the result at ``result`` says its counts are: their
+    relative path read against each folder of :func:`_result_folders`, then
+    their absolute path."""
+    entry = _uns_value(uns, "original_dataset_path")
+    absolute = _uns_value(uns, "original_dataset_absolute_path")
+    named = [] if entry is None else [folder / entry for folder in _result_folders(Path(result))]
+    return named if absolute is None else [*named, Path(absolute)]
+
+
+def _input_paths(uns: h5py.Group, result: str | Path) -> list[Path]:
+    """Every file the result at ``result`` may have been computed from: the
+    counts it names (:func:`_named_counts_paths`), and the test's own input,
+    which its provenance names, as those are a sorted copy of it when the
+    test made one: beside the input, so looked for there too, for a project
+    moved whole."""
+    named = _named_counts_paths(uns, result)
+    source = json.loads(_uns_value(uns, f"{KEY}/fingerprint", "{}")).get("source")
+    return named if source is None else [*named, Path(source), *(path.parent / Path(source).name for path in named)]
+
+
 def _recorded_counts_path(uns: h5py.Group, result: str | Path) -> Path | None:
     """The counts :func:`_counts_entries` recorded in ``uns`` of the result
-    at ``result``: their relative path read against each folder of
-    :func:`_result_folders`, then their absolute path, the first that holds
+    at ``result``: the first of :func:`_named_counts_paths` that holds
     a file of their size and modification time -- so a project moved whole,
     or a result moved away from counts that stayed, still finds them.
     ``None`` when none does (moved, copied or written again since), or when
     the result records no size and time (written before crispyx 0.3.0)."""
-    entry = _uns_value(uns, "original_dataset_path")
     identity = _recorded_counts_identity(uns)
-    if entry is None or identity is None:
+    if identity is None:
         return None
-    candidates = [folder / entry for folder in _result_folders(Path(result))]
-    absolute = _uns_value(uns, "original_dataset_absolute_path")
-    if absolute is not None:
-        candidates.append(Path(absolute))
-    return next((candidate for candidate in candidates if _size_and_mtime(candidate) == identity), None)
+    return next((path for path in _named_counts_paths(uns, result) if _size_and_mtime(path) == identity), None)
 
 
 def _scanpy_fields(method: str) -> dict[str, str]:

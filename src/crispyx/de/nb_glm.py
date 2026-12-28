@@ -36,6 +36,7 @@ from .._core.grouping import (
 )
 from ..io.backed import (
     AnnData,
+    _refuse_overwriting_input,
     accepts_in_memory,
     ensure_gene_symbol_column,
     read_backed,
@@ -686,6 +687,7 @@ def nb_glm_test(
         input_labels=input_labels if size_factors is not None else None, fn_name="nb_glm_test", verbose=verbose,
         memory_limit_gb=memory_limit_gb,
     )
+    _refuse_overwriting_input([path], output_path)  # the sorted copy, now the input
     del input_labels
 
     backed = read_backed(path)

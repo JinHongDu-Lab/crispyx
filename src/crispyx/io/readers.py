@@ -1001,6 +1001,7 @@ def read_10x_mtx(
     folder = Path(path)
     matrix, barcode_file, feature_file = _10x_mtx_files(folder, prefix, name)
     params = {"var_names": var_names, "make_unique": bool(make_unique), "gex_only": bool(gex_only)}
+    _refuse_overwriting_input([barcode_file, feature_file], output_path)
     fingerprint = run_fingerprint(
         matrix, params=params, inputs=[_file_identity(barcode_file), _file_identity(feature_file)],
     )

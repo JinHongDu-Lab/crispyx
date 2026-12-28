@@ -137,6 +137,15 @@ def test_read_10x_mtx_matches_scanpy(tmp_path, var_names, gex_only):
     assert _no_scratch(tmp_path)
 
 
+def test_read_10x_mtx_refuses_an_output_that_is_one_of_its_files(tmp_path):
+    folder = _write_folder(tmp_path / "mex", _counts(), gz=False)
+    for name in ("matrix.mtx", "barcodes.tsv", "features.tsv"):
+        before = (folder / name).read_bytes()
+        with pytest.raises(ValueError, match="is the input file"):
+            cx.read_10x_mtx(folder, output_path=folder / name, verbose=False)
+        assert (folder / name).read_bytes() == before
+
+
 @pytest.mark.parametrize("order", ["column", "row", "shuffled"])
 @pytest.mark.parametrize("memory_limit_gb", [None, 1e-7])
 def test_any_entry_order_blocks_and_bands_give_the_same_matrix(tmp_path, monkeypatch, order, memory_limit_gb):

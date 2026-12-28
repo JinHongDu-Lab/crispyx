@@ -28,6 +28,7 @@ import crispyx.de.shrink as cxm_de_shrink
 from crispyx.de.glm import NBGLMBatchFitter, build_design_matrix
 from crispyx.de.nb_glm import nb_glm_test
 from crispyx.de.shrink import shrink_lfc, shrink_lfc_arrays
+from crispyx.io.h5 import write_obs_columns
 
 
 def _generate_nb_counts(rng, mu, alpha):
@@ -980,6 +981,19 @@ def test_shrinking_an_apeglm_result_again_starts_from_its_mle(tmp_path, lfc_base
     np.testing.assert_allclose(again.X, once.X, rtol=1e-4, equal_nan=True)
     np.testing.assert_allclose(again.layers["standard_error"], once.layers["standard_error"], rtol=1e-4,
                                equal_nan=True)
+
+
+@pytest.mark.parametrize("rewritten", [False, True], ids=["as tested", "written again since"])
+@pytest.mark.parametrize("name", ["output_path", "data_name"])
+def test_shrink_lfc_never_writes_over_the_counts(tmp_path, name, rewritten):
+    path, _ = _dense_screen(tmp_path / "s.h5ad", ["ctrl"] * 60 + ["P1"] * 30)
+    mle = nb_glm_test(path, output_path=tmp_path / "mle.h5ad", **_NB_KW).result_path
+    if rewritten:
+        write_obs_columns(path, {"added": np.arange(90)})
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="is the input file"):
+        shrink_lfc(mle, verbose=False, **{name: path if name == "output_path" else "s"})
+    assert path.read_bytes() == before
 
 
 def test_shrink_lfc_refuses_a_result_crispyx_0_2_shrank(tmp_path):
