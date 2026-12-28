@@ -1134,7 +1134,7 @@ def _embed(
     with _memory._numba_threads(n_jobs) as threads:
         embedding, _ = simplicial_set_embedding(
             data=representation,
-            graph=connectivities.tocoo(),
+            graph=connectivities.tocoo(copy=True),  # umap-learn zeroes weak edges in place
             n_components=n_components,
             initial_alpha=1.0,
             a=a,
@@ -1177,7 +1177,7 @@ def _spectral_start(connectivities, representation, n_components: int, n_epochs:
     from umap.spectral import spectral_layout
     from umap.umap_ import noisy_scale_coords
 
-    graph = connectivities.tocoo()
+    graph = connectivities.tocoo(copy=True)  # not to zero the caller's weak edges
     graph.sum_duplicates()
     graph.data[graph.data < graph.data.max() / n_epochs] = 0.0
     graph.eliminate_zeros()

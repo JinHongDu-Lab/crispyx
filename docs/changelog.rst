@@ -134,6 +134,8 @@ Version 0.3.0
 * ``write_obs_columns`` and ``write_var_columns`` leave the file readable by anndata when it refuses a column (dates, numbers mixed with ``None``); an empty group they left at the file's root made ``ad.read_h5ad`` raise.
 * ``write_obs`` and ``write_var`` with new names rename the rows of the DataFrames in ``obsm`` and ``varm`` as well, without which anndata 0.12 refuses the file.
 * A subset that drops a category drops its colour from ``uns["<column>_colors"]``, as anndata does, so the others keep theirs. ``sort_by_perturbation`` keeps the unused categories of ``var``, as it does those of ``obs``.
+* ``cx.tl.umap`` leaves the neighbour graph of an AnnData in memory as it is; it set the weakest edges to zero, with ``copy=True`` too.
+* ``detect_perturbation_column`` and ``infer_columns`` recognise a text column stored as plain strings with pandas 3, as with pandas 2.
 
 Version 0.2.18
 --------------

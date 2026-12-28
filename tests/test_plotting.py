@@ -456,6 +456,23 @@ def test_umap_takes_gene_symbols_as_scanpy_does(embedded, tmp_path):
         cx.pl.umap(path, color="S99", gene_symbols="symbol", show=False)
 
 
+@pytest.mark.parametrize("raw", [False, True])
+def test_umap_takes_the_first_gene_of_a_repeated_symbol(embedded, tmp_path, raw):
+    """Though ``color`` names another gene of that symbol before it, or ``raw`` holds it first."""
+    adata = ad.read_h5ad(embedded)
+    if raw:
+        adata.raw = adata[:, ::-1].copy()
+    adata.var["symbol"] = ["S0", "TWICE", "S2", "TWICE", "S4", "S5"]
+    path = tmp_path / "symbols.h5ad"
+    adata.write_h5ad(path)
+    kwargs = {"color": ["3", "TWICE"], "gene_symbols": "symbol", "sort_order": False, "show": False}
+    expected = [ax.collections[0].get_array() for ax in sc.pl.umap(adata.copy(), **kwargs)]
+    for data in (path, adata):
+        for ax, reference in zip(cx.pl.umap(data, **kwargs), expected, strict=True):
+            np.testing.assert_allclose(ax.collections[0].get_array(), reference)
+        plt.close("all")
+
+
 def test_ma_plot_leaves_out_a_repeated_symbol(small_dataset, tmp_path):
     adata = ad.read_h5ad(small_dataset)
     adata.var["symbol"] = ["TWICE", "TWICE", *(f"SYM{i}" for i in range(2, adata.n_vars))]

@@ -759,6 +759,9 @@ def nb_offset_test(
         obs columns of the controls' design instead of ``strata`` (not
         both): string or categorical columns are one-hot encoded, numeric
         ones enter as they are. The controls' design must have full rank.
+        A level with few control cells (tens) can give false hits for genes
+        none of them express, whose fitted baseline there is 0; ``strata``
+        holds such a baseline up with a prior.
     cluster
         obs column of the unit a perturbation's cells share beyond the
         model: the guide (guides knock down unequally), the donor or the

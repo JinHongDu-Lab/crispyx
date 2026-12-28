@@ -488,6 +488,17 @@ def test_umap_on_threads_keeps_the_graphs_neighbours(branches):
     assert np.isfinite(threaded).all() and abs(kept(threaded) - kept(serial)) < 0.03
 
 
+@pytest.mark.parametrize("copy", [False, True])
+def test_umap_leaves_the_graph_as_it_is(branches, copy):
+    """Weak edges too, which umap-learn drops for its layout."""
+    adata = branches.copy()
+    before = adata.obsp["connectivities"].copy()
+    before.data[::50] = 1e-4
+    adata.obsp["connectivities"] = before.copy()
+    umap(adata, n_jobs=1, copy=copy)
+    np.testing.assert_array_equal(adata.obsp["connectivities"].data, before.data)
+
+
 def test_umap_takes_copy_in_scanpys_position():
     """``n_jobs`` came after scanpy's arguments, so ``copy`` keeps its place."""
     adata = _embedded()

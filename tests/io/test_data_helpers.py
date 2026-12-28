@@ -6,6 +6,7 @@ import h5py
 import numpy as np
 import pandas as pd
 import pytest
+from anndata.io import write_elem
 
 from crispyx.de.overlap import OverlapResult, compute_overlap
 from crispyx.effects.pseudobulk import compute_normalized_effects
@@ -373,6 +374,17 @@ class TestAutoDetect:
         adata.write(path)
         col = detect_perturbation_column(path, control_label="ctrl", verbose=False)
         assert col == "pert"
+
+    def test_detect_perturbation_column_takes_plain_text_as_text(self, tmp_path):
+        """pandas 3 reads it as ``str``, not ``object``."""
+        obs = pd.DataFrame({"batch": pd.Categorical(["b1", "b2"] * 3),
+                            "my_label": ["non-targeting", "KO1", "KO2"] * 2}, index=list("abcdef"))
+        path = tmp_path / "text.h5ad"
+        ad.AnnData(np.ones((6, 2), dtype=np.float32), obs=obs[["batch"]]).write(path)
+        with h5py.File(path, "r+") as handle:  # not by anndata, which makes repeated text categorical
+            write_elem(handle["obs"], "my_label", obs["my_label"].to_numpy(dtype=object))
+            handle["obs"].attrs["column-order"] = ["batch", "my_label"]
+        assert detect_perturbation_column(path, control_label="non-targeting", verbose=False) == "my_label"
 
     def test_detect_gene_symbol_column(self, tmp_path):
         path = _create_full_dataset(tmp_path)

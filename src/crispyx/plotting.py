@@ -1600,8 +1600,10 @@ def _embedding_adata(
         else:
             X = _plot_adata(data, genes, [], use_raw=use_raw, layer=layer, gene_symbols=None, dendrogram=None,
                             name=f"pl.{key}").X
-        columns = var.loc[~var.index.duplicated()].reindex(genes)  # a gene only raw has: no annotations
-    return ad.AnnData(X, obs=obs, var=columns, obsm={f"X_{key}": embedding}, uns=uns)
+        named = var.loc[~var.index.duplicated()]
+        order = np.argsort(named.index.get_indexer(genes))  # as in var: Scanpy takes a repeated symbol's first gene
+        columns = named.reindex(genes).iloc[order]  # a gene only raw has: no annotations
+    return ad.AnnData(X[:, order], obs=obs, var=columns, obsm={f"X_{key}": embedding}, uns=uns)
 
 
 def _plot_adata(

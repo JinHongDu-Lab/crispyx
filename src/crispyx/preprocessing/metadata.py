@@ -503,7 +503,7 @@ def detect_perturbation_column(
         if col.lower() in _PERTURBATION_COL_ALIASES:
             score += 3
         dtype = obs[col].dtype
-        if isinstance(dtype, pd.CategoricalDtype) or dtype == object:
+        if isinstance(dtype, (pd.CategoricalDtype, pd.StringDtype)) or dtype == object:
             score += 2
         try:
             n_unique = int(obs[col].nunique())
