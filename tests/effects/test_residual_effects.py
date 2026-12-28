@@ -302,7 +302,7 @@ def test_round_trip_through_anndata(tmp_path):
 def test_disk_usage_estimate(tmp_path):
     path, *_ = _screen(tmp_path)
     estimate = cx.estimate_disk_usage("residual_effects", path, perturbation_column="perturbation",
-                                      control_label="ctrl", min_cells=1)
+                                      control_label="ctrl", covariates=["lane"], min_cells=1)
     assert estimate["output"].required_bytes == pytest.approx(3 * len(GENES) * 4 * 8 * 1.10)
 
 
@@ -418,17 +418,33 @@ def test_refuses_normalised_rows_after_the_first_chunk(tmp_path):
 
 def test_memory_guard_counts_per_thread_arrays(tmp_path):
     """The per-thread cross-products exceed the budget though the
-    perturbations x genes arrays alone would fit."""
+    perturbations x genes arrays alone would fit; the disk estimate refuses
+    the call as the call does."""
     path, *_ = _screen(tmp_path)
     budget_gb = 8 * len(GENES) * 3 * 4 * 1.5 / 1e9
-    with pytest.raises(MemoryError, match="thread"):
-        cx.residual_effects(path, "perturbation", "ctrl", covariates=["lane", "score"], min_cells=1,
-                            n_jobs=1, memory_limit_gb=budget_gb, verbose=False)
+    kwargs = dict(perturbation_column="perturbation", control_label="ctrl", covariates=["lane", "score"],
+                  min_cells=1, n_jobs=1, memory_limit_gb=budget_gb)
+    with pytest.raises(MemoryError, match="thread") as call:
+        cx.residual_effects(path, verbose=False, **kwargs)
+    with pytest.raises(MemoryError) as estimate:
+        cx.estimate_disk_usage("residual_effects", path, **kwargs)
+    assert str(estimate.value) == str(call.value)
+
+
+def test_disk_usage_estimate_refuses_a_covariate_listed_twice(tmp_path):
+    path, *_ = _screen(tmp_path)
+    kwargs = dict(perturbation_column="perturbation", control_label="ctrl", covariates=["lane", "lane"],
+                  min_cells=1)
+    with pytest.raises(ValueError, match="more than once") as call:
+        cx.residual_effects(path, verbose=False, **kwargs)
+    with pytest.raises(ValueError) as estimate:
+        cx.estimate_disk_usage("residual_effects", path, **kwargs)
+    assert str(estimate.value) == str(call.value)
 
 
 def test_disk_usage_estimate_includes_scratch_copy(tmp_path):
     path, *_ = _screen(tmp_path, fmt="csc")
-    kwargs = dict(perturbation_column="perturbation", control_label="ctrl", min_cells=1)
+    kwargs = dict(perturbation_column="perturbation", control_label="ctrl", covariates=["lane"], min_cells=1)
     converting = cx.estimate_disk_usage("residual_effects", path, format_mismatch_policy="convert", **kwargs)
     assert converting["scratch"].required_bytes > 0
     assert "scratch" not in cx.estimate_disk_usage("residual_effects", path, format_mismatch_policy="off", **kwargs)

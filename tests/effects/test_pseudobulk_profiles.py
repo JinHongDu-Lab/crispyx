@@ -277,6 +277,87 @@ def test_unknown_perturbation_still_raises(tmp_path):
         )
 
 
+def test_effects_without_a_group_but_the_control_raise(tmp_path):
+    """``pb.effects`` raises, as ``pb.normalized_effects`` and the DE functions
+    do, when no group but the control is left to contrast -- from cells, from
+    a saved pseudo-bulk, or with ``perturbations`` naming only the control --
+    instead of writing an empty result."""
+    path, _, _ = _write_screen(tmp_path, transformed=True)
+    adata = ad.read_h5ad(path)
+    adata.obs["perturbation"] = "control"
+    adata.write(tmp_path / "controls.h5ad")
+    common = dict(perturbation_column="perturbation", batch_column="batch", control_label="control", min_cells=1)
+    with pytest.raises(ValueError, match="No perturbation groups available: every cell is the control"):
+        cx.pb.effects(tmp_path / "controls.h5ad", output_path=tmp_path / "from_cells.h5ad", **common)
+    cx.pb.aggregate(tmp_path / "controls.h5ad", groupby=["perturbation", "batch"], method="mean_log1p",
+                    min_cells=1, output_path=tmp_path / "bulk.h5ad").close()
+    with pytest.raises(ValueError, match="No perturbation groups available: every cell is the control"):
+        cx.pb.effects(tmp_path / "bulk.h5ad", output_path=tmp_path / "from_bulk.h5ad", **common)
+    with pytest.raises(ValueError, match="only the control label 'control'"):
+        cx.pb.effects(path, perturbations=["control"], output_path=tmp_path / "selected.h5ad", **common)
+    assert not any((tmp_path / name).exists() for name in ("from_cells.h5ad", "from_bulk.h5ad", "selected.h5ad"))
+
+
+@pytest.mark.parametrize("keep_profiles", [False, True])
+@pytest.mark.parametrize(
+    "only_controls, perturbations, message",
+    [
+        (True, None, "every cell is the control 'control'"),
+        (False, ["control"], "only the control label 'control'"),
+        (False, ["A", "A"], r"perturbations names \['A'\] more than once"),
+    ],
+)
+def test_effects_from_cells_raise_before_reading_the_matrix(
+    tmp_path, monkeypatch, only_controls, perturbations, message, keep_profiles,
+):
+    """From cells, what the profiles would raise for (no group but the
+    control, ``perturbations`` naming only it or a group twice) is raised
+    from ``obs``, as the DE functions raise it, before the matrix is read
+    and without leaving a file of profiles at ``bulk_output_path``."""
+    path, _, _ = _write_screen(tmp_path, transformed=True)
+    if only_controls:
+        adata = ad.read_h5ad(path)
+        adata.obs["perturbation"] = "control"
+        adata.write(path)
+    monkeypatch.setattr(cxm_pseudobulk, "read_matrix_rows", lambda *args, **kwargs: pytest.fail("read the matrix"))
+    with pytest.raises(ValueError, match=message):
+        cx.pb.effects(path, perturbation_column="perturbation", batch_column="batch", control_label="control",
+                      perturbations=perturbations, min_cells=1, output_path=tmp_path / "effects.h5ad",
+                      bulk_output_path=tmp_path / "bulk.h5ad" if keep_profiles else None)
+    assert not (tmp_path / "bulk.h5ad").exists() and not (tmp_path / "effects.h5ad").exists()
+
+
+@pytest.mark.parametrize("keep_profiles", [False, True])
+def test_effects_from_cells_without_genes_raise(tmp_path, keep_profiles):
+    """Cells with no genes raise that no gene names were provided, whether
+    the profiles are kept at ``bulk_output_path`` or go to scratch."""
+    path, _, obs = _write_screen(tmp_path, transformed=True)
+    ad.AnnData(sp.csr_matrix((len(obs), 0)), obs=obs, var=pd.DataFrame(index=pd.Index([], dtype=str))).write(path)
+    with pytest.raises(ValueError, match="No gene names were provided"):
+        cx.pb.effects(path, perturbation_column="perturbation", batch_column="batch", control_label="control",
+                      min_cells=1, output_path=tmp_path / "effects.h5ad",
+                      bulk_output_path=tmp_path / "bulk.h5ad" if keep_profiles else None)
+
+
+@pytest.mark.parametrize("perturbation_column, batch_column", [("perturbation", "lane"), ("target", "batch")])
+def test_effects_from_cells_name_a_missing_grouping_column(tmp_path, perturbation_column, batch_column):
+    """A grouping column cell-level input does not have is named, with the
+    columns it has, as ``pb.aggregate`` names it, and so do the disk
+    estimates of both."""
+    path, _, _ = _write_screen(tmp_path, transformed=True)
+    missing = "lane" if batch_column == "lane" else "target"
+    named = rf"Grouping column\(s\) \['{missing}'\] were not found in adata.obs. Available columns: " \
+            r"\['perturbation', 'batch'\]"
+    with pytest.raises(KeyError, match=named):
+        cx.pb.effects(path, perturbation_column=perturbation_column, batch_column=batch_column,
+                      control_label="control", output_path=tmp_path / "effects.h5ad")
+    with pytest.raises(KeyError, match=named):
+        cx.estimate_disk_usage("compute_pseudobulk_effects", path, perturbation_column=perturbation_column,
+                               batch_column=batch_column, control_label="control")
+    with pytest.raises(KeyError, match=named):
+        cx.estimate_disk_usage("aggregate_pseudobulk", path, groupby=[perturbation_column, batch_column])
+
+
 @pytest.mark.parametrize(
     ("fn", "allowed"),
     [

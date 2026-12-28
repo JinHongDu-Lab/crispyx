@@ -52,6 +52,15 @@ _OPERATIONAL_ARGS = frozenset({
 _NAME = "residual_effects"
 
 
+def _covariate_names(covariates: Sequence[str]) -> list[str]:
+    """``covariates`` as the column names the call regresses out, each named
+    once: the call's check, which its estimate shares."""
+    names = [str(c) for c in covariates]
+    if len(set(names)) != len(names):
+        raise ValueError(f"{_NAME}: covariates are listed more than once: {names}")
+    return names
+
+
 @accepts_in_memory
 def residual_effects(
     data: str | Path | AnnData | ad.AnnData,
@@ -225,9 +234,7 @@ def residual_effects(
     if min_control_mean < 0:
         raise ValueError("min_control_mean must be non-negative")
     validate_format_mismatch_policy(format_mismatch_policy)
-    covariates = [str(c) for c in covariates]
-    if len(set(covariates)) != len(covariates):
-        raise ValueError(f"{_NAME}: covariates are listed more than once: {covariates}")
+    covariates = _covariate_names(covariates)
 
     path = resolve_data_path(data)
     resolved_output = resolve_output_path(
@@ -251,20 +258,8 @@ def residual_effects(
         gene_symbols = ensure_gene_symbol_column(backed, gene_name_column).astype(str)
         groups = _drop_cells_without_controls(backed.obs, covariates, groups, verbose)
         design = _Design.build(backed.obs, covariates, groups, gene_symbols)
-        workers = max(1, min(_resolve_n_jobs(n_jobs), numba.config.NUMBA_NUM_THREADS))
         p = len(design.columns)
-        # three perturbations x genes arrays; per thread, the controls' genes x
-        # design columns cross-products and sums of squares plus two edge rows
-        # (and one more cross-product array when the threads' are summed)
-        needed = 8 * n_vars * (3 * (len(targets) + 1) + (workers + 1) * (p + 1) + 2 * workers)
-        budget = _resolve_memory_limit_bytes(memory_limit_gb, "residual_effects")
-        if needed > budget:
-            raise MemoryError(
-                f"{_NAME}: {len(targets):,} perturbations x {n_vars:,} genes with {p} design "
-                f"columns on {workers} thread(s) need {needed / 1e9:.1f} GB; the budget is "
-                f"{budget / 1e9:.1f} GB. Pass fewer perturbations, fewer threads (n_jobs) or "
-                "fewer covariate levels, or raise memory_limit_gb."
-            )
+        workers = _threads_within_budget(len(targets), n_vars, p, n_jobs, memory_limit_gb)
         if chunk_size is None:
             chunk_size = calculate_optimal_chunk_size(
                 n_obs, n_vars, available_memory_gb=memory_limit_gb,
@@ -577,6 +572,27 @@ def _group_codes(
     return groups, targets
 
 
+def _threads_within_budget(
+    n_targets: int, n_vars: int, p: int, n_jobs: int | None, memory_limit_gb: float | None,
+) -> int:
+    """The threads :func:`residual_effects` runs on, having checked that its
+    arrays fit in the memory budget: three perturbations x genes arrays; per
+    thread, the controls' genes x design columns cross-products and sums of
+    squares plus two edge rows (and one more cross-product array when the
+    threads' are summed). Raises :class:`MemoryError` when they do not."""
+    workers = max(1, min(_resolve_n_jobs(n_jobs), numba.config.NUMBA_NUM_THREADS))
+    needed = 8 * n_vars * (3 * (n_targets + 1) + (workers + 1) * (p + 1) + 2 * workers)
+    budget = _resolve_memory_limit_bytes(memory_limit_gb, _NAME)
+    if needed > budget:
+        raise MemoryError(
+            f"{_NAME}: {n_targets:,} perturbations x {n_vars:,} genes with {p} design "
+            f"columns on {workers} thread(s) need {needed / 1e9:.1f} GB; the budget is "
+            f"{budget / 1e9:.1f} GB. Pass fewer perturbations, fewer threads (n_jobs) or "
+            "fewer covariate levels, or raise memory_limit_gb."
+        )
+    return workers
+
+
 def _drop_cells_without_controls(obs: pd.DataFrame, covariates: list[str], groups: np.ndarray,
                                  verbose: int | bool) -> np.ndarray:
     """``groups`` with the perturbed cells in a categorical covariate level
@@ -726,14 +742,22 @@ def _estimate_shape_for_residual_effects(
     *,
     perturbation_column: str | pd.Series,
     control_label: str | None = None,
+    covariates: Sequence[str],
     perturbations: Iterable[str] | None = None,
     min_cells: int = 10,
+    gene_name_column: str | None = None,
     chunk_size: int | None = None,
+    n_jobs: int | None = None,
     memory_limit_gb: float | None = None,
     format_mismatch_policy: str = "auto",
     **_ignored,
 ) -> dict[str, float]:
+    """The result (``"output"``) and a CSR copy of a CSC source
+    (``"scratch"``). Raises the call's :class:`MemoryError` when its arrays
+    do not fit in the memory budget, from the design it would fit, and its
+    :class:`ValueError` for a covariate listed twice."""
     validate_format_mismatch_policy(format_mismatch_policy)
+    covariates = _covariate_names(covariates)
     backed = read_backed(path)
     try:
         n_obs, n_vars = backed.n_obs, backed.n_vars
@@ -741,7 +765,11 @@ def _estimate_shape_for_residual_effects(
         labelled = labels.notna().to_numpy()
         values = label_strings(labels)
         control_label = resolve_control_label(values[labelled], control_label, verbose=False)
-        _, targets = _group_codes(values, labelled, control_label, perturbations, min_cells, False)
+        groups, targets = _group_codes(values, labelled, control_label, perturbations, min_cells, False)
+        gene_symbols = ensure_gene_symbol_column(backed, gene_name_column).astype(str)
+        groups = _drop_cells_without_controls(backed.obs, covariates, groups, False)
+        design = _Design.build(backed.obs, covariates, groups, gene_symbols)
+        _threads_within_budget(len(targets), n_vars, len(design.columns), n_jobs, memory_limit_gb)
     finally:
         backed.file.close()
     # X and three layers, float64

@@ -165,19 +165,21 @@ def test_accumulators_in_memory_or_on_disk_give_the_same_result(tmp_path, monkey
     import crispyx.effects.pseudobulk as pseudobulk
 
     placements = []
-    original = pseudobulk._accumulator
+    original = pseudobulk._accumulators
 
     def recording(*args, on_disk, **kwargs):
         placements.append(on_disk)
         return original(*args, on_disk=on_disk, **kwargs)
 
-    monkeypatch.setattr(pseudobulk, "_accumulator", recording)
+    monkeypatch.setattr(pseudobulk, "_accumulators", recording)
     path, _, _ = _screen(tmp_path, SIZES)
     (tmp_path / "ram").mkdir()
     (tmp_path / "disk").mkdir()
     in_memory = _run(path, tmp_path / "ram", "batch")
-    on_disk = _run(path, tmp_path / "disk", "batch", memory_limit_gb=1e-9, chunk_size=7)
-    assert placements == [False, False, True, True]
+    # 1,800 bytes hold the result (5 matrices of 3 perturbations x 5 genes: 600) and finalising KO_A's 3 pairs
+    # (10 temporaries of 5 genes a pair: 1,200), not the accumulators (480) beside them
+    on_disk = _run(path, tmp_path / "disk", "batch", memory_limit_gb=1800e-9, chunk_size=7)
+    assert placements == [False, True]
     np.testing.assert_allclose(in_memory.X, on_disk.X, rtol=1e-12, atol=1e-15)
     for layer in ("standard_error", "standard_error_robust"):
         np.testing.assert_allclose(in_memory.layers[layer], on_disk.layers[layer], rtol=1e-12, equal_nan=True)

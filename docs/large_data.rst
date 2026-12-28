@@ -325,8 +325,15 @@ B batches or strata, k principal components.
        memory-mapped scratch file.
      - Chunk size, sums in memory or on disk
    * - ``compute_normalized_effects``
-     - Up to five P × g float64 result arrays in memory, written at the end.
-     - Chunk size, pair sums in memory or on disk
+     - Up to five P × g float64 result arrays in memory, written at the end,
+       counted in the budget with the blocks they are finalised in (as many
+       (perturbation, batch) pairs as the budget leaves, 7 float64
+       temporaries per pair and gene, 10 with ``"mean_log1p"``); raises
+       ``MemoryError`` up front when the result and one perturbation's
+       block do not fit. The pair sums stay in memory when they fit in half
+       the budget and, beside those, in all of it.
+     - Chunk size, pair sums in memory or on disk, finalisation block, the
+       check
    * - ``t_test``
      - P × g sums, sums of squares and counts (20 bytes per entry:
        12.6 GB at 18,000 perturbations × 35,000 genes), counted in the

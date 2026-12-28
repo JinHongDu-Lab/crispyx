@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 
 import anndata as ad
@@ -77,33 +78,20 @@ class TestEstimateDiskUsage:
         assert by_name.keys() == by_ref.keys()
         assert by_name["output"].required_bytes == by_ref["output"].required_bytes
 
-    def test_batch_column_adds_tempdir_entry(self, tmp_path):
-        path = _make_normalised_h5ad(tmp_path, with_batch=True)
-        result = estimate_disk_usage(
-            "compute_normalized_effects", path,
-            perturbation_column="perturbation", batch_column="batch",
-        )
-        assert {"tempdir", "output"} <= result.keys()
-
-    def test_no_batch_column_still_counts_the_accumulators(self, tmp_path):
-        """Without batches the data is one batch, streamed the same way."""
-        path = _make_normalised_h5ad(tmp_path)
-        result = estimate_disk_usage(
-            "compute_normalized_effects", path, perturbation_column="perturbation",
-        )
-        assert {"tempdir", "output"} <= result.keys()
-
     def test_normalized_effects_accepts_label_and_batch_series(self, tmp_path):
         """Series labels and batches give the estimate their obs columns give."""
         path = _make_normalised_h5ad(tmp_path, with_batch=True)
         obs = ad.read_h5ad(path).obs
         by_column = estimate_disk_usage(
             "compute_normalized_effects", path, perturbation_column="perturbation", batch_column="batch",
+            memory_limit_gb=7.5e-6,  # the accumulators on disk, a "tempdir" entry to compare too
         )
         by_series = estimate_disk_usage(
             "compute_normalized_effects", path,
             perturbation_column=obs["perturbation"].rename("target"), batch_column=obs["batch"].rename("lane"),
+            memory_limit_gb=7.5e-6,
         )
+        assert by_column.keys() == {"tempdir", "output"}
         for key in ("tempdir", "output"):
             assert by_series[key].required_bytes == by_column[key].required_bytes
 
@@ -174,7 +162,7 @@ class TestEstimateDiskUsage:
         result = estimate_disk_usage(
             "aggregate_pseudobulk", path, groupby=["perturbation", "batch"],
         )
-        assert {"tempdir", "output"} <= result.keys()
+        assert result.keys() == {"output"}  # the profiles fit in half the memory budget, so stay in memory
 
     def test_reachable_via_tl_namespace_and_matches_top_level(self, tmp_path, monkeypatch):
         """cx.tl.estimate_disk_usage is the same function as cx.estimate_disk_usage."""
@@ -251,6 +239,51 @@ def test_de_estimate_is_the_matrices_the_run_writes(tmp_path, name, kwargs):
 
         handle.visititems(add_matrix)
     assert estimate == sum(written)
+@pytest.mark.parametrize("spill", [False, True])
+@pytest.mark.parametrize(
+    "name, kwargs, spill_bytes",
+    [
+        # 12 profiles x 20 genes (1,920 bytes): not in half of 2,500 bytes
+        ("aggregate_pseudobulk", {"groupby": ["perturbation", "batch"], "method": "mean_log1p", "min_cells": 1},
+         2500),
+        # the sums and squares of 9 pairs (2,880): in half of 7,500, not in it beside the result's 5 matrices
+        # (2,400) and finalising a perturbation's 3 pairs (10 temporaries of 20 genes a pair: 4,800)
+        ("compute_normalized_effects", {"perturbation_column": "perturbation", "batch_column": "batch"}, 7500),
+        # the sums of 3 perturbations (480): in half of 2,200, not in it beside the result's 2 matrices (960)
+        # and finalising one perturbation (7 temporaries: 1,120)
+        ("compute_normalized_effects", {"perturbation_column": "perturbation", "method": "log_mean"}, 2200),
+        # their sums and squares (960): in half of 4,000, not in it beside the result's 4 matrices (1,920)
+        # and finalising one perturbation (10 temporaries: 1,600)
+        ("compute_normalized_effects", {"perturbation_column": "perturbation"}, 4000),
+    ],
+)
+def test_pseudobulk_tempdir_entry_is_what_the_run_spills(tmp_path, monkeypatch, name, kwargs, spill_bytes, spill):
+    """The profiles of ``pb.aggregate`` and the accumulators of
+    ``pb.normalized_effects`` are a "tempdir" entry, of their size, exactly
+    when the run puts them in scratch files: when they do not fit in half
+    the memory budget, or ``pb.normalized_effects``' in all of it beside
+    its result and the finalisation's smallest block."""
+    from crispyx._core.budget import estimate_bytes
+    from crispyx.effects import pseudobulk as pb_mod
+
+    spilled = []
+    original = pb_mod._accumulators
+
+    def recording(count, n_rows, n_genes, *, on_disk, **rest):
+        if on_disk:
+            spilled.append(count * estimate_bytes(max(n_rows, 1), n_genes))
+        return original(count, n_rows, n_genes, on_disk=on_disk, **rest)
+
+    monkeypatch.setattr(pb_mod, "_accumulators", recording)
+    path = _make_normalised_h5ad(tmp_path, with_batch=True)
+    memory_limit_gb = spill_bytes / 1e9 if spill else None
+    estimate = estimate_disk_usage(name, path, memory_limit_gb=memory_limit_gb, **kwargs)
+    getattr(cx, name)(path, output_path=tmp_path / "result.h5ad", memory_limit_gb=memory_limit_gb, verbose=False,
+                      **kwargs).close()
+    assert (estimate["tempdir"].required_bytes if "tempdir" in estimate else 0) == sum(spilled)
+    assert len(spilled) == spill
+
+
 
 
 def test_scratch_follows_output_path_like_the_real_call(tmp_path, monkeypatch):
@@ -289,8 +322,8 @@ _COVERED_BY = {
     "shrink_lfc": ["shrink_lfc"],
     "batch_process": ["batch_process"],
     "compute_normalized_effects": ["compute_normalized_effects"],
-    "_accumulator": ["aggregate_pseudobulk", "compute_normalized_effects"],
-    "aggregate_pseudobulk": ["aggregate_pseudobulk"],
+    "_accumulators": ["aggregate_pseudobulk", "compute_normalized_effects"],
+    "_aggregate_pseudobulk": ["aggregate_pseudobulk", "compute_pseudobulk_effects"],
     "_profiles_by_column": ["compute_pseudobulk_effects"],
     "compute_pseudobulk_effects._run_from_bulk": ["compute_pseudobulk_effects"],
     "residual_effects": ["residual_effects"],

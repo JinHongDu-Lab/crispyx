@@ -72,6 +72,38 @@ def test_masks_give_the_result_of_the_subset_file(screen, tmp_path, method):
     np.testing.assert_array_equal(names[0], got[0])
 
 
+@pytest.mark.parametrize("limit_bytes", [1000, 200])
+def test_the_disk_estimate_sizes_the_profiles_of_the_masks(screen, tmp_path, monkeypatch, limit_bytes):
+    """``estimate_disk_usage`` sizes ``pb.aggregate``'s profiles from the
+    cells in ``cell_mask`` and the genes in ``gene_mask``, as the run does:
+    whether they are summed in a scratch file ("tempdir"), and the file of
+    them ("output"). Unmasked, 6 profiles (3 donors x 2 days) of 30 genes
+    would not fit in half of either budget; the 3 of day 0 over 5 genes fit
+    in half of 1,000 bytes but not of 200."""
+    import crispyx.effects.pseudobulk as pb_mod
+    from crispyx._core.budget import estimate_bytes
+
+    path, obs = screen
+    spilled = []
+    original = pb_mod._accumulators
+
+    def recording(count, n_rows, n_genes, *, on_disk, **rest):
+        if on_disk:
+            spilled.append(count * estimate_bytes(max(n_rows, 1), n_genes))
+        return original(count, n_rows, n_genes, on_disk=on_disk, **rest)
+
+    monkeypatch.setattr(pb_mod, "_accumulators", recording)
+    kwargs = dict(groupby=["donor", "day"], min_cells=1, cell_mask=(obs["day"] == "0").to_numpy(),
+                  gene_mask=[f"g{j}" for j in range(5)], memory_limit_gb=limit_bytes / 1e9)
+    estimate = cx.estimate_disk_usage("aggregate_pseudobulk", path, **kwargs)
+    result = cx.pb.aggregate(path, method="sum", output_path=tmp_path / "pb.h5ad", verbose=False, **kwargs)
+    assert result.shape == (3, 5)
+    run = {"output": estimate_bytes(*result.shape, overhead=1.10), **({"tempdir": sum(spilled)} if spilled else {})}
+    result.close()
+    assert {key: e.required_bytes for key, e in estimate.items()} == run
+    assert bool(spilled) == (limit_bytes == 200)
+
+
 def test_a_different_mask_is_not_the_reused_result(screen, tmp_path):
     path, obs = screen
     cells = np.arange(len(obs)) % 2 == 0

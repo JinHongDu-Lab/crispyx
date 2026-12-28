@@ -94,3 +94,92 @@ def test_effects_run_on_the_sparse_pseudobulk(tmp_path, aggregate_batches):
                             **common)
     np.testing.assert_allclose(ad.read_h5ad(on_disk.filename).X, expected, atol=1e-9)
     assert not list(tmp_path.glob("**/profiles_csc.h5ad"))
+
+
+def _summed_profiles(tmp_path, path):
+    """The pseudo-bulk of 40 units of sparse counts as ``path``, written CSR."""
+    _cells(tmp_path / "cells.h5ad", n_cells=240, n_genes=100, n_units=40)
+    cx.pb.aggregate(tmp_path / "cells.h5ad", groupby=["perturbation", "unit"], method="sum", min_cells=1,
+                    output_path=path, verbose=False).close()
+    with h5py.File(path, "r") as f:
+        assert f["X"].attrs["encoding-type"] == b"csr_matrix"
+
+
+def test_effects_csc_copy_falls_back_beside_the_output(tmp_path, monkeypatch):
+    """Without room in the temporary directory, the CSC copy of a CSR
+    pseudo-bulk too large for memory goes beside the output, not beside the
+    input, whose folder may be read-only."""
+    from contextlib import contextmanager
+
+    import crispyx.effects.pseudobulk as pb_mod
+    import crispyx.io.files as files
+
+    _summed_profiles(tmp_path, tmp_path / "inputs" / "pb.h5ad")
+    monkeypatch.setattr(files, "_is_ram_backed", lambda path: True)  # it would hold the copy in memory
+    folders = []
+    original = pb_mod.scratch
+
+    @contextmanager
+    def recording(*args, **kwargs):
+        with original(*args, **kwargs) as path:
+            folders.append(path.parent)
+            yield path
+
+    monkeypatch.setattr(pb_mod, "scratch", recording)
+    with pytest.warns(UserWarning, match="raw counts"):
+        cx.pb.effects(tmp_path / "inputs" / "pb.h5ad", perturbation_column="perturbation", batch_column="unit",
+                      output_path=tmp_path / "results" / "effects.h5ad", memory_limit_gb=1e-6, verbose=False).close()
+    assert folders == [tmp_path / "results"]
+    assert not [p.name for p in (tmp_path / "results").iterdir() if p.name.startswith(".cx_")]
+
+
+def test_effects_from_cells_keep_their_scratch_files_in_one_folder(tmp_path, monkeypatch):
+    """From cells, with profiles too large for memory, ``pb.effects`` sums
+    them in a scratch file, then reads the CSR file of them through a CSC
+    copy: both go into the one scratch folder it reserves for them and that
+    file, which the estimate counts ("tempdir") where the run places it."""
+    from contextlib import contextmanager
+
+    import crispyx.effects.pseudobulk as pb_mod
+
+    _cells(tmp_path / "cells.h5ad", n_cells=240, n_genes=100, n_units=40)
+    calls = []
+    original = pb_mod.scratch
+
+    @contextmanager
+    def recording(name, near, *, nbytes=None, **kwargs):
+        with original(name, near, nbytes=nbytes, **kwargs) as folder:
+            calls.append((name, nbytes, folder))
+            yield folder
+
+    monkeypatch.setattr(pb_mod, "scratch", recording)
+    kwargs = dict(perturbation_column="perturbation", batch_column="unit", method="sum", min_cells=1,
+                  memory_limit_gb=1e-6, output_path=tmp_path / "effects.h5ad")
+    estimate = cx.estimate_disk_usage("compute_pseudobulk_effects", tmp_path / "cells.h5ad", **kwargs)
+    with pytest.warns(UserWarning, match="raw counts"):
+        cx.pb.effects(tmp_path / "cells.h5ad", verbose=False, **kwargs).close()
+    (_, nbytes, folder), *inner = calls
+    assert (nbytes, str(folder.parent)) == (estimate["tempdir"].required_bytes, str(estimate["tempdir"].path))
+    assert [(name, held, folder in inside.parents) for name, held, inside in inner] == [
+        ("pb.aggregate", None, True),  # the profiles while they are summed
+        ("pb.effects", None, True),  # the CSC copy of the file of them
+    ]
+
+
+def test_effects_estimate_from_a_pseudobulk_file_is_where_the_run_writes(tmp_path):
+    """From a pseudo-bulk file, the effects go beside the output ("output"):
+    the matrices the run writes; a CSR file whose non-zeros do not fit in
+    half the memory budget is read through a scratch CSC copy ("tempdir")."""
+    from crispyx.io.stream import _x_copy_bytes
+
+    bulk = tmp_path / "pb.h5ad"
+    _summed_profiles(tmp_path, bulk)
+    kwargs = dict(perturbation_column="perturbation", batch_column="unit", control_label="control")
+    in_memory = cx.estimate_disk_usage("compute_pseudobulk_effects", bulk, **kwargs)
+    copied = cx.estimate_disk_usage("compute_pseudobulk_effects", bulk, memory_limit_gb=1e-6, **kwargs)
+    with pytest.warns(UserWarning, match="raw counts"):
+        cx.pb.effects(bulk, output_path=tmp_path / "effects.h5ad", verbose=False, **kwargs).close()
+    with h5py.File(tmp_path / "effects.h5ad", "r") as f:
+        written = sum(f[key].nbytes for key in ("X", "layers/target_profile", "layers/reference_profile"))
+    assert {key: e.required_bytes for key, e in in_memory.items()} == {"output": written}
+    assert {key: e.required_bytes for key, e in copied.items()} == {"tempdir": _x_copy_bytes(bulk), "output": written}
