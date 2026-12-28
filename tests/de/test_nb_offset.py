@@ -3,10 +3,12 @@ fixed per-stratum baseline."""
 
 from __future__ import annotations
 
+import os
 import warnings
 from pathlib import Path
 
 import anndata as ad
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
@@ -18,6 +20,7 @@ import crispyx.de.nb_glm as cxm_de_nb_glm
 import crispyx.de.nb_offset as cxm_de_nb_offset
 import crispyx.io.backed as cxm_io_backed
 import crispyx.io.subset as cxm_io_subset
+from crispyx._core.checkpoint import reuse_mismatch, run_fingerprint
 from crispyx.de.nb_offset import _design_baseline, _DesignVariance, _offset_baseline, _StrataVariance
 
 NO_FILTERS = dict(min_pct_ctrl=0, min_pct_pert=0, min_mean_ctrl=0, min_mean_pert=0, min_total_count=0)
@@ -173,6 +176,18 @@ def test_log2_layers_and_shrink_lfc_on_the_result(tmp_path):
     assert (np.abs(shrunk.X[finite]) <= np.abs(got.X[finite]) + 1e-9).all()
     with pytest.raises(ValueError, match="method='full'"):
         cx.shrink_lfc(result.result_path, method="full", verbose=False)
+
+
+def test_a_result_of_in_memory_data_names_no_file_of_counts(tmp_path):
+    """The scratch copy an in-memory AnnData is read from is removed when the
+    call returns, so the result does not name it: it shipped an absolute
+    temporary path."""
+    _screen(tmp_path / "s.h5ad", n_pert=2, n_genes=12)
+    from_file = _run(tmp_path / "s.h5ad", tmp_path / "file.h5ad", strata="stratum")
+    assert from_file.uns["original_dataset_path"] == "s.h5ad"
+    from_memory = _run(ad.read_h5ad(tmp_path / "s.h5ad"), tmp_path / "memory.h5ad", strata="stratum")
+    assert "original_dataset_path" not in from_memory.uns
+    np.testing.assert_array_equal(from_memory.X, from_file.X)
 
 
 def test_given_dispersion_per_gene_and_bad_shapes(tmp_path):
@@ -843,6 +858,171 @@ def test_the_covariate_baseline_information_fits_what_the_budget_leaves(monkeypa
         assert 8 * cells * genes <= spare / 4 and 16 * genes * k * k <= spare / 4 and target_mb * 1e6 <= spare / 4
     np.testing.assert_allclose(tight.information, roomy.information, rtol=1e-12)
 
+
+
+def test_nb_offset_test_finds_the_control_among_the_masked_cells_when_it_sorts_first(tmp_path, monkeypatch):
+    """With a cell mask and the control label left to be found, the control
+    is the one among the cells kept, whether or not the input is sorted
+    first: a second control-like label outside the mask is not considered."""
+    path, labels = _masked_screen(tmp_path)
+    fitted = {}
+    for sort in (False, True):
+        monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *args, _sort=sort, **kwargs: _sort)
+        result = cxm_de_nb_offset.nb_offset_test(
+            path, perturbation_column="perturbation", cell_mask=labels != "non-targeting",
+            output_path=tmp_path / f"offset_{sort}.h5ad", verbose=False, n_jobs=1,
+        )
+        fitted[sort] = list(ad.read_h5ad(result.result_path).obs_names)
+    assert fitted[False] == fitted[True] == ["P1", "P2"]
+
+
+def _masked_screen(tmp_path):
+    rng = np.random.default_rng(0)
+    labels = rng.permutation(np.array(["ctrl"] * 60 + ["non-targeting"] * 30 + ["P1"] * 30 + ["P2"] * 30))
+    counts = np.maximum(rng.poisson(20, size=(labels.size, 30)), 1).astype(np.float32)
+    path = tmp_path / "screen.h5ad"
+    ad.AnnData(counts, obs=pd.DataFrame({"perturbation": labels}, index=[f"c{i}" for i in range(labels.size)]),
+               var=pd.DataFrame(index=[f"g{i}" for i in range(30)])).write_h5ad(path)
+    return path, labels
+
+
+def _link_or_skip(link, target):
+    try:
+        link.symlink_to(target)
+    except OSError:  # Windows without the symlink privilege
+        pytest.skip("symlinks cannot be made here")
+
+
+def test_a_control_label_outside_the_mask_is_refused_before_the_sorted_copy_is_touched(tmp_path, monkeypatch):
+    """A given control label that only cells outside the mask carry is
+    refused before the shared sorted copy is ordered by it, so the results
+    computed from that copy keep their counts."""
+    path, labels = _masked_screen(tmp_path)
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *args, **kwargs: True)
+    cxm_de_nb_glm.nb_glm_test(path, perturbation_column="perturbation", control_label="ctrl",
+                              output_path=tmp_path / "glm.h5ad", verbose=False, n_jobs=1)
+    message = "no cell kept by cell_mask in obs column 'perturbation' is labelled 'non-targeting'"
+    with pytest.raises(ValueError, match=message):
+        cxm_de_nb_offset.nb_offset_test(
+            path, perturbation_column="perturbation", control_label="non-targeting",
+            cell_mask=labels != "non-targeting", output_path=tmp_path / "offset.h5ad", verbose=False, n_jobs=1,
+        )
+    with h5py.File(tmp_path / "screen_sorted.h5ad", "r") as handle:
+        assert handle["uns/sorting_metadata/control_label"][()].decode() == "ctrl"
+
+
+@pytest.mark.parametrize("test, mask", [("nb_glm_test", False), ("nb_offset_test", False), ("nb_offset_test", True)])
+def test_a_mistyped_control_label_is_named_before_anything_is_sorted(tmp_path, monkeypatch, test, mask):
+    """Named as a label no cell carries, with a mask too, not as one the
+    mask leaves out."""
+    path, labels = _masked_screen(tmp_path)
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *args, **kwargs: True)
+    fit = getattr(cxm_de_nb_glm if test == "nb_glm_test" else cxm_de_nb_offset, test)
+    keep = {"cell_mask": labels != "non-targeting"} if mask else {}
+    with pytest.raises(ValueError, match="no cell in obs column 'perturbation' is labelled 'ctlr'"):
+        fit(path, perturbation_column="perturbation", control_label="ctlr", output_path=tmp_path / "out.h5ad",
+            verbose=False, n_jobs=1, **keep)
+    assert not (tmp_path / "screen_sorted.h5ad").exists()
+
+
+@pytest.mark.parametrize("what", ["a user's h5ad", "a DE result", "a dangling link"])
+@pytest.mark.parametrize("test", ["nb_glm_test", "nb_offset_test"])
+def test_the_sorted_copy_replaces_nothing_but_a_sorted_copy(tmp_path, monkeypatch, capsys, test, what):
+    """Refused before the sorted-copy notice is printed or anything is written."""
+    path, _ = _masked_screen(tmp_path)
+    there = tmp_path / "screen_sorted.h5ad"  # the copy's name
+    if what == "a user's h5ad":
+        adata = ad.read_h5ad(path)
+        adata.obs["my_annotation"] = "kept"
+        adata.write_h5ad(there)
+    elif what == "a DE result":
+        cxm_de_nb_glm.nb_glm_test(path, perturbation_column="perturbation", control_label="ctrl", output_path=there,
+                                  verbose=False, n_jobs=1)
+    else:  # to a copy on a volume since unmounted
+        _link_or_skip(there, tmp_path / "unmounted" / "screen_sorted.h5ad")
+    state = os.readlink(there) if there.is_symlink() else there.read_bytes()
+    capsys.readouterr()
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *args, **kwargs: True)
+    fit = getattr(cxm_de_nb_glm if test == "nb_glm_test" else cxm_de_nb_offset, test)
+    with pytest.raises(FileExistsError, match="screen_sorted.h5ad, but that path holds something without a crispyx"):
+        fit(path, perturbation_column="perturbation", control_label="ctrl", output_path=tmp_path / "out.h5ad",
+            verbose=True, n_jobs=1)
+    assert "perturbation-sorted copy" not in capsys.readouterr().out
+    assert (os.readlink(there) if there.is_symlink() else there.read_bytes()) == state
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_a_link_to_the_sorted_copy_is_reused_or_replaced(tmp_path, monkeypatch, stale):
+    """A copy kept elsewhere through a link at its name is reused; once the
+    input is written again, the new copy replaces the link, as every crispyx
+    output does, after the free space of the link's folder, where it is
+    written, is checked."""
+    path, _ = _masked_screen(tmp_path)
+    (tmp_path / "big_volume").mkdir()
+    copy = cxm_io_subset.sort_by_perturbation(path, "perturbation", "ctrl", verbose=False,
+                                              output_path=tmp_path / "big_volume" / "screen_sorted.h5ad")
+    there = tmp_path / "screen_sorted.h5ad"
+    _link_or_skip(there, copy)
+    if stale:  # the input written again since
+        os.utime(path, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns + 10**9))
+    before = copy.read_bytes()
+    measured = []
+    real_disk_usage = cxm__core_budget.shutil.disk_usage
+    monkeypatch.setattr(cxm__core_budget.shutil, "disk_usage",
+                        lambda place: (measured.append(Path(place).resolve()), real_disk_usage(place))[1])
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *args, **kwargs: True)
+    cxm_de_nb_glm.nb_glm_test(path, perturbation_column="perturbation", control_label="ctrl",
+                              output_path=tmp_path / "out.h5ad", verbose=False, n_jobs=1)
+    assert copy.read_bytes() == before  # the file the link named, as it was
+    if stale:
+        assert not there.is_symlink()
+    else:
+        assert there.is_symlink() and os.path.samefile(there, copy)
+    big_volume = (tmp_path / "big_volume").resolve()
+    assert not any(big_volume in (place, *place.parents) for place in measured)
+    fingerprint = run_fingerprint(path, params={"perturbation_column": "perturbation", "control_label": "ctrl"})
+    assert reuse_mismatch(there, "sorted", fingerprint) is None
+
+
+@pytest.mark.parametrize("what", ["another control label", "another input", "an older layout"])
+def test_a_sorted_copy_a_call_cannot_reuse_is_written_again(tmp_path, monkeypatch, what):
+    """A sorted copy crispyx wrote of another input, in another order or
+    layout, is crispyx's to write again."""
+    path, _ = _masked_screen(tmp_path)
+    there = tmp_path / "screen_sorted.h5ad"
+    source = path
+    if what == "another input":
+        (tmp_path / "other").mkdir()
+        source, _ = _masked_screen(tmp_path / "other")
+    control = "non-targeting" if what == "another control label" else "ctrl"
+    cxm_io_subset.sort_by_perturbation(source, "perturbation", control, output_path=there, verbose=False)
+    if what == "an older layout":
+        with h5py.File(there, "r+") as handle:
+            stamp = handle["uns/crispyx"]
+            attrs = dict(stamp["schema"].attrs)
+            del stamp["schema"]
+            stamp.create_dataset("schema", data="0.2.0", dtype=h5py.string_dtype())
+            stamp["schema"].attrs.update(attrs)
+    fingerprint = run_fingerprint(path, params={"perturbation_column": "perturbation", "control_label": "ctrl"})
+    assert reuse_mismatch(there, "sorted", fingerprint) is not None
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *args, **kwargs: True)
+    cxm_de_nb_glm.nb_glm_test(path, perturbation_column="perturbation", control_label="ctrl",
+                              output_path=tmp_path / "out.h5ad", verbose=False, n_jobs=1)
+    assert reuse_mismatch(there, "sorted", fingerprint) is None
+
+
+@pytest.mark.parametrize("test", ["nb_glm_test", "nb_offset_test"])
+def test_a_control_label_found_is_announced_once(tmp_path, monkeypatch, capsys, test):
+    """Found once, before the input is sorted, not again by the sort and
+    the fit that follow."""
+    screen, labels = _masked_screen(tmp_path)
+    path = tmp_path / "kept.h5ad"  # one control-like label among the cells
+    ad.read_h5ad(screen)[labels != "non-targeting"].copy().write_h5ad(path)
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *args, **kwargs: True)
+    fit = getattr(cxm_de_nb_glm if test == "nb_glm_test" else cxm_de_nb_offset, test)
+    fit(path, perturbation_column="perturbation", size_factors=np.ones(int((labels != "non-targeting").sum())),
+        output_path=tmp_path / "out.h5ad", verbose=True, n_jobs=1)
+    assert capsys.readouterr().out.count("Inferred control label") == 1
 
 
 def test_nb_offset_test_leaves_the_covariate_information_what_it_does_not_hold(tmp_path, monkeypatch):

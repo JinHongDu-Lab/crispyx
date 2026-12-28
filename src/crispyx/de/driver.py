@@ -138,16 +138,23 @@ def _resumable_result(
 
 def _result_disk_bytes(
     n_groups: int, n_genes: int, matrices: Mapping[str, "np.typing.DTypeLike"], *, method: str, scanpy_format: bool,
+    chunks: tuple[int, int] | None = None,
 ) -> float:
     """Disk a DE run needs: its result file, filled in place and renamed to
     the output when the run finishes. Its ``matrices``, one row per
     perturbation and one column per gene, are nearly all of it, as is
-    Scanpy's copy of them with ``scanpy_format``. The run's low-disk warning
-    and ``estimate_disk_usage`` both use this."""
-    itemsize = sum(np.dtype(dtype).itemsize for dtype in matrices.values())
+    Scanpy's copy of them with ``scanpy_format``. Matrices stored in HDF5
+    ``chunks`` (:func:`_resumable_result`) take every chunk whole, the edge
+    chunks too, so their rows and columns count up to the chunk grid;
+    Scanpy's copy is contiguous. The run's low-disk warning and
+    ``estimate_disk_usage`` both use this."""
+    rows, columns = (n_groups, n_genes) if chunks is None else (
+        -(-n_groups // chunks[0]) * chunks[0], -(-n_genes // chunks[1]) * chunks[1]
+    )
+    nbytes = estimate_bytes(rows, columns, itemsize=sum(np.dtype(dtype).itemsize for dtype in matrices.values()))
     if scanpy_format:
-        itemsize += _scanpy_itemsize(method, matrices)
-    return estimate_bytes(n_groups, n_genes, itemsize=itemsize)
+        nbytes += estimate_bytes(n_groups, n_genes, itemsize=_scanpy_itemsize(method, matrices))
+    return nbytes
 
 
 def _adjust_pvalues_in_file(handle: h5py.File, corr_method: str) -> None:

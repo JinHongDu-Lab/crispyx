@@ -6,7 +6,7 @@ from __future__ import annotations
 import dataclasses
 import os
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Mapping
 
 import h5py
@@ -407,6 +407,107 @@ def _uns_value(uns: h5py.Group, key: str, default=None):
     if hasattr(value, "item"):
         value = value.item()
     return value.decode() if isinstance(value, bytes) else value
+
+
+def _counts_path_entry(counts: str | Path, result: str | Path) -> str:
+    """``uns["original_dataset_path"]`` of the result at ``result``: the
+    counts it was computed from, named relative to the result's folder, so
+    any working directory reaches them (:func:`_recorded_counts_path`), and
+    with ``/`` on every platform; absolute where no relative name exists
+    (across Windows drives). Both have their symlinks resolved: the system
+    climbs ``..`` from where a folder really is, and counts reached through a
+    symlink stay the file it pointed to."""
+    target = os.path.realpath(counts)
+    try:
+        name = os.path.relpath(target, os.path.realpath(Path(result).parent))
+    except ValueError:  # different drives on Windows: no relative name exists
+        name = target
+    return PurePath(name).as_posix()
+
+
+def _counts_path_entries(counts: str | Path, result: str | Path) -> dict[str, str]:
+    """The ``uns`` entries of the result at ``result`` that name the counts
+    it was computed from: their path relative to the result's folder
+    (:func:`_counts_path_entry`) and their absolute path, each tried in turn
+    (:func:`_recorded_counts_path`)."""
+    return {
+        "original_dataset_path": _counts_path_entry(counts, result),
+        "original_dataset_absolute_path": PurePath(os.path.realpath(counts)).as_posix(),
+    }
+
+
+def _counts_entries(counts: str | Path, result: str | Path) -> dict[str, str | int]:
+    """The ``uns`` entries of the result at ``result`` that record the counts
+    it was computed from, for :func:`~crispyx.tl.shrink_lfc`'s refit: their
+    paths (:func:`_counts_path_entries`), and their size and modification
+    time, which identify them as crispyx identifies any input it reuses
+    (:func:`_size_and_mtime`)."""
+    stat = os.stat(counts)
+    return {
+        **_counts_path_entries(counts, result),
+        "original_dataset_size": stat.st_size,
+        "original_dataset_mtime_ns": stat.st_mtime_ns,
+    }
+
+
+def _size_and_mtime(path: str | Path) -> tuple[int, int] | None:
+    """The size and modification time of the file at ``path``, which tell
+    the counts a result was computed from from any other file; ``None`` when
+    there is none."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return stat.st_size, stat.st_mtime_ns
+
+
+def _recorded_counts_identity(uns: h5py.Group) -> tuple[int, int] | None:
+    """The size and modification time ``uns`` of a result records of its
+    counts (:func:`_counts_entries`); ``None`` for a result written before
+    crispyx 0.3.0, which names its counts by path alone."""
+    size = _uns_value(uns, "original_dataset_size")
+    mtime_ns = _uns_value(uns, "original_dataset_mtime_ns")
+    return None if size is None or mtime_ns is None else (size, mtime_ns)
+
+
+#: Symlinks followed from a result to the file it is, as Linux follows them.
+_MAX_LINKS = 40
+
+
+def _result_folders(result: Path) -> list[Path]:
+    """The folders the counts of the result at ``result`` may be named
+    relative to (:func:`_counts_path_entry`): that of the file it is, any
+    symlink to it resolved, then of each link on the way there, from
+    ``result`` on -- where the result was written, if it has since been
+    linked from elsewhere or moved into a store, such as git-annex's, that
+    leaves a link in its place."""
+    folders = [Path(os.path.realpath(result)).parent]
+    link = result
+    for _ in range(_MAX_LINKS):
+        folders.append(Path(os.path.realpath(link.parent)))
+        if not link.is_symlink():
+            break
+        link = link.parent / os.readlink(link)  # an absolute target replaces the folder
+    return list(dict.fromkeys(folders))
+
+
+def _recorded_counts_path(uns: h5py.Group, result: str | Path) -> Path | None:
+    """The counts :func:`_counts_entries` recorded in ``uns`` of the result
+    at ``result``: their relative path read against each folder of
+    :func:`_result_folders`, then their absolute path, the first that holds
+    a file of their size and modification time -- so a project moved whole,
+    or a result moved away from counts that stayed, still finds them.
+    ``None`` when none does (moved, copied or written again since), or when
+    the result records no size and time (written before crispyx 0.3.0)."""
+    entry = _uns_value(uns, "original_dataset_path")
+    identity = _recorded_counts_identity(uns)
+    if entry is None or identity is None:
+        return None
+    candidates = [folder / entry for folder in _result_folders(Path(result))]
+    absolute = _uns_value(uns, "original_dataset_absolute_path")
+    if absolute is not None:
+        candidates.append(Path(absolute))
+    return next((candidate for candidate in candidates if _size_and_mtime(candidate) == identity), None)
 
 
 def _scanpy_fields(method: str) -> dict[str, str]:

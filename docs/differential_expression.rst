@@ -56,7 +56,9 @@ takes Scanpy's arguments: ``method="t-test"``, ``"wilcoxon"`` (the default) or
 writes its results to a file; :func:`crispyx.pl.rank_genes_groups_df` reads a
 group's table from it, and ``scanpy_format=True`` also writes
 ``uns["rank_genes_groups"]`` for Scanpy's own plots. A missing
-``control_label`` is inferred as in QC.
+``control_label`` is inferred as in QC, except by ``method="logreg"``,
+which compares each group with the rest when neither ``control_label`` nor
+``reference`` is given.
 
 Scanpy-compatible parameter aliases
 -----------------------------------
@@ -95,8 +97,8 @@ Markers: each group against the rest
 ------------------------------------
 
 ``reference="rest"`` compares each group with every other labelled cell, as
-Scanpy does for cluster markers. It works with ``method="wilcoxon"`` and
-``method="t-test"``:
+Scanpy does for cluster markers. It works with ``method="wilcoxon"``,
+``method="t-test"`` and ``method="logreg"`` (its default there):
 
 .. code-block:: python
 

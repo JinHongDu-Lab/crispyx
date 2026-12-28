@@ -1,5 +1,5 @@
 """Differential-expression edge cases common in real screens: one-cell
-groups and cells with no perturbation label."""
+groups, cells with no perturbation label, and a group named twice."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
+from crispyx._core.grouping import perturbation_candidates
 
 _NO_FILTER = dict(min_pct_ctrl=0.0, min_pct_pert=0.0, min_mean_ctrl=0.0, min_mean_pert=0.0)
 
@@ -57,6 +58,22 @@ def test_cells_without_a_label_are_in_no_comparison(tmp_path, method):
     assert list(with_nan.groups) == ["A"]
     if method != "nb_glm_test":  # its global size factors use every cell in the file
         np.testing.assert_allclose(with_nan["A"].pvalue, without["A"].pvalue, rtol=1e-6)
+
+
+@pytest.mark.parametrize("reference", ["ctrl", "rest"])
+@pytest.mark.parametrize("method", ["t-test", "wilcoxon", "logreg"])
+def test_a_perturbation_named_twice_raises(tmp_path, screen, method, reference):
+    """A result has a row per group: a group named twice in ``perturbations``
+    raises, naming it, before X is read, where pandas (an index that is not
+    unique) or anndata (repeated obs names) raised. A control named there is
+    left out, however often."""
+    with pytest.raises(ValueError, match=r"perturbations names \['A'\] more than once"):
+        cx.tl.rank_genes_groups(
+            screen, groupby="perturbation", reference=reference, method=method,
+            perturbations=["A", "single", "A"], output_path=tmp_path / "r.h5ad", verbose=False,
+        )
+    labels = np.array(["ctrl", "A", "single"])
+    assert perturbation_candidates(labels, "ctrl", ["ctrl", "A", "ctrl"]) == ["A"]
 
 
 def test_de_refuses_to_write_over_its_input(screen):

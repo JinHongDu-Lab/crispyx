@@ -114,7 +114,11 @@ scattered (under half of a perturbation's cells contiguous), write a copy
 sorted by perturbation next to the input (``<name>_sorted.h5ad``, the
 controls first) in one streaming pass, and run on that. The step is printed
 when ``verbose`` is on; the copy is reused by later runs on the same input,
-and passing it as the input skips the check. Sort once up front with
+and passing it as the input skips the check. The copy is crispyx's: it is
+written again when the input or the sort changes, so keep any edits in a
+file of another name. Anything else at that name, without crispyx's mark of
+a sorted copy (``uns["crispyx"]``), is not replaced: the test raises a
+``FileExistsError`` naming it, to be moved or renamed. Sort once up front with
 ``crispyx.io.subset.sort_by_perturbation`` for a file under those thresholds that is
 still slow (a smaller screen on a network filesystem), or for a script of
 your own that reads the cells of each perturbation. When the file goes
@@ -200,11 +204,14 @@ What the limit covers:
   as the allocation.
 * **Sizes that identify a result take the limit as given**: PCA's method and
   chunk, and a resumable run's chunks, so the same limit gives the same
-  result on any machine. PCA's are capped by the job's whole allocation; when
-  data the job holds leaves less free, they are chosen again with the same
+  result on any machine. Both are capped by the job's whole allocation. When
+  data the job holds leaves less free, PCA's are chosen again with the same
   headroom (a lower chunk, or IncrementalPCA for ``method="auto"``, which
   warns that its result changes), and a method whose smallest chunk does not
-  fit in what is free raises ``MemoryError`` before the passes.
+  fit in what is free raises ``MemoryError`` before the passes;
+  ``wilcoxon_test``'s gene chunk is chosen again from what is free only when
+  it no longer fits there, and a checkpoint written in the other chunk is
+  then discarded.
 
 Peak memory by function
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -322,8 +329,9 @@ B batches or strata, k principal components.
      - Chunk size, pair sums in memory or on disk
    * - ``t_test``
      - P × g sums, sums of squares and counts (20 bytes per entry:
-       12.6 GB at 18,000 perturbations × 35,000 genes).
-     - Cell chunk size
+       12.6 GB at 18,000 perturbations × 35,000 genes), counted in the
+       budget; raises ``MemoryError`` up front when they do not fit.
+     - Cell chunk size, the check
    * - ``wilcoxon_test``
      - A dense n × c block of genes and two copies; c is at least 32, so at
        least 32 × n × 12 bytes whatever the budget. On a CSR file, also a
@@ -338,7 +346,9 @@ B batches or strata, k principal components.
      - Worker count, gene block
    * - ``nb_offset_test``
      - Without covariates: B × g baselines. With covariates: the control
-       cells, sparse, and an n × covariates design.
+       cells, sparse, an n × covariates design and the controls'
+       information, g × columns² float64, held for the run (raises
+       ``MemoryError`` up front when it alone would pass 90% of the budget).
      - Gene and cell blocks
    * - ``residual_effects``
      - Three P × g float64 arrays; raises ``MemoryError`` up front when they

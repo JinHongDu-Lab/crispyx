@@ -16,7 +16,7 @@ import scipy.sparse as sp
 from scipy.stats import norm
 
 from .._core import messages as _messages
-from .._core.budget import Budget, release_freed_memory, warn_if_disk_space_low
+from .._core.budget import Budget, _given_limit_bytes, release_freed_memory, warn_if_disk_space_low
 from .._core.checkpoint import (
     ResumableRun,
     _column_block_chunks,
@@ -634,19 +634,34 @@ def _wilcoxon_budget(
 ) -> tuple[Budget, int]:
     """The call's memory budget, holding its gene chunk, and the chunk:
     ``chunk_size``, or the widest whose cells (dense) and every group's
-    results fit its share (:func:`calculate_wilcoxon_chunk_size`). What X's
-    layout adds is booked as it is read (:func:`read_on_fast_axis`)."""
+    results fit its share (:func:`calculate_wilcoxon_chunk_size`) of the
+    limit as given (:func:`_given_limit_bytes`): the chunk is part of a
+    checkpoint's identity, so it moves neither with crispyx's footprint nor
+    with what the job holds when a run is resumed. Only when what the job
+    holds leaves less free than that chunk is it chosen again, by the same
+    share of what is free, down to the smallest chunk (a checkpoint written
+    in the other chunk is then discarded). What X's layout adds is booked
+    as it is read (:func:`read_on_fast_axis`)."""
     budget = Budget(memory_limit_gb, name)
+    gene_bytes = wilcoxon_gene_bytes(n_obs, n_groups)
     if chunk_size is None:
         chunk_size = calculate_wilcoxon_chunk_size(
-            n_obs, n_vars, n_groups=n_groups, available_memory_gb=budget.left / 1e9,
+            n_obs, n_vars, n_groups=n_groups, available_memory_gb=_given_limit_bytes(memory_limit_gb) / 1e9,
         )
+        if min(chunk_size, n_vars) * gene_bytes > budget.left:
+            given = chunk_size
+            chunk_size = calculate_wilcoxon_chunk_size(
+                n_obs, n_vars, n_groups=n_groups, available_memory_gb=max(budget.left, 0.0) / 1e9,
+            )
+            _messages.vprint(
+                verbose, name,
+                f"chunk_size={chunk_size} rather than the {given} memory_limit_gb gives, as only "
+                f"{_messages.format_bytes(budget.left)} of it is free (a checkpoint in chunks of {given} "
+                "genes is not resumed)",
+            )
         _messages.vprint(verbose, name, f"chunk_size={chunk_size} (auto)")
     chunk_genes = min(chunk_size, n_vars)
-    budget.take(
-        chunk_genes * wilcoxon_gene_bytes(n_obs, n_groups),
-        f"a chunk of {chunk_genes} genes, its cells dense and every group's results",
-    )
+    budget.take(chunk_genes * gene_bytes, f"a chunk of {chunk_genes} genes, its cells dense and every group's results")
     return budget, chunk_size
 
 
@@ -682,12 +697,13 @@ def wilcoxon_test(
 ) -> RankGenesGroupsResult:
     """Perform a Wilcoxon rank-sum (Mann-Whitney U) test for each gene.
 
-    Input data **must already be library-size normalised and log-transformed**.
+    Input data **must already be library-size normalised and log-transformed**
+    (e.g. by :func:`crispyx.pp.normalize_total_log1p`), in a sparse matrix.
     The function operates directly on the provided matrix without additional
-    preprocessing. As a safeguard, the first sparse chunk is inspected and a
-    warning is emitted if the data appear to be raw counts (integer or
-    count-like floats), encouraging explicit preprocessing upstream.
-    
+    preprocessing. As a safeguard, the first gene chunk read is inspected, and
+    a dense matrix or values that look like raw counts (integers, or floats
+    that are all whole numbers) raise :class:`ValueError`.
+
     Parameters
     ----------
     data
@@ -789,14 +805,15 @@ def wilcoxon_test(
         If True, show a progress bar for gene chunk processing. Requires tqdm.
     resume
         If True (default), continue an interrupted run from its last
-        checkpoint, at the first unfinished gene chunk (or perturbation
-        batch, on the streaming path). Only a checkpoint from this crispyx
-        version and a call with the same input and result-affecting
-        parameters is used; any other is discarded with a warning. The
-        resolved ``chunk_size`` is part of the call's identity, so pass the
-        same value (or leave both on auto with the same memory). Partial
-        results live in a hidden ``.<output name>.resume`` directory until
-        the output is written. False, or ``force=True``, starts over.
+        checkpoint, at the first unfinished gene chunk. Only a checkpoint
+        from this crispyx version and a call with the same input and
+        result-affecting parameters is used; any other is discarded with a
+        warning. The resolved ``chunk_size`` is part of the call's identity,
+        so pass the same value (or leave both on auto with the same
+        ``memory_limit_gb``; without one, the automatic chunk follows the
+        memory available). Partial results live in a hidden
+        ``.<output name>.resume`` directory until the output is written.
+        False, or ``force=True``, starts over.
     checkpoint_interval
         Number of gene chunks between checkpoint saves. If None, auto-determined
         based on dataset size.
@@ -806,8 +823,11 @@ def wilcoxon_test(
         for large datasets. Default False for performance.
     memory_limit_gb
         The memory the whole process may use, in GB, as a job's ``--mem``
-        (:ref:`choose-memory-limit`); a gene chunk takes at most 15% of what
-        it leaves. ``None`` (default): the memory available, less a reserve.
+        (:ref:`choose-memory-limit`); the automatic gene chunk takes at most
+        15% of it, the limit as given within the job's allocation, so that a
+        resumed run gets the same chunk, unless what the job holds leaves
+        less free than that chunk: it then takes 15% of what is free.
+        ``None`` (default): the memory available, less a reserve.
     force
         If True, rerun the analysis even when the output h5ad file already
         exists. If False (default), an existing result is loaded instead of
@@ -1005,7 +1025,7 @@ def wilcoxon_test(
         _messages.print_disk_estimate(verbose, "wilcoxon_test", warn_if_disk_space_low(
             _result_disk_bytes(
                 n_groups, n_genes, _wilcoxon_matrices(control_label == REST), method="wilcoxon",
-                scanpy_format=scanpy_format,
+                scanpy_format=scanpy_format, chunks=_column_block_chunks(n_groups, n_genes, chunk_size),
             ),
             output_path, context="wilcoxon_test",
         ))
@@ -1517,7 +1537,7 @@ def _estimate_shape_for_wilcoxon_test(
         backed.file.close()
     estimate = {"output": _result_disk_bytes(
         len(candidates), n_genes, _wilcoxon_matrices(control_label == REST), method="wilcoxon",
-        scanpy_format=scanpy_format,
+        scanpy_format=scanpy_format, chunks=_column_block_chunks(len(candidates), n_genes, chunk_size),
     )}
     # A CSR source may first be converted to a CSC copy, beside the output
     # unless it fits the budget; scratch_copy_bytes decides as the run does.

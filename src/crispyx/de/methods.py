@@ -97,9 +97,11 @@ def rank_genes_groups(
         (``logreg_test``). Case, ``_`` and ``-`` do not matter; ``wilcox``
         and ``ttest`` are accepted too.
     control_label, reference
-        The control's label; ``reference`` is Scanpy's name for it. Inferred
-        when neither is given. ``"rest"`` tests each perturbation against all
-        other cells (``wilcoxon``, ``t-test`` and ``logreg`` only).
+        The control's label; ``reference`` is Scanpy's name for it. When
+        neither is given, the control is inferred from the labels; ``logreg``
+        takes ``"rest"`` instead, Scanpy's default. ``"rest"`` tests each
+        perturbation against every other labelled cell (``wilcoxon``,
+        ``t-test`` and ``logreg`` only).
     gene_name_column, perturbations, output_path, data_name, corr_method, verbose, memory_limit_gb, force
         As in the method's function (``logreg`` takes no ``corr_method``).
     **kwargs

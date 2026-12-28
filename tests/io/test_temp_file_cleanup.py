@@ -293,6 +293,22 @@ def test_a_scratch_path_keeps_the_folder_as_the_caller_gave_it(tmp_path, monkeyp
     assert not path.exists()
 
 
+def test_a_folder_of_ones_own_named_like_scratch_is_not_scratch(tmp_path):
+    """Only a name as scratch() gives it, ".cx_{name}_{pid}-{host}_…", marks
+    a scratch file: a user's own ".cx_runs" folder keeps its path in messages
+    and in a result's record of its counts."""
+    from crispyx._core.messages import in_scratch
+    from crispyx.de.nb_glm import _counts_path_uns
+
+    copy = Path(tempfile.gettempdir()) / f".cx_t_test_12-{_HOST_TAG}_ab" / "input.h5ad"
+    assert in_scratch(copy) and in_scratch(f"outputs/.cx_qc_1-{_HOST_TAG}_x.dat")
+    assert _counts_path_uns(copy, Path("outputs/de.h5ad")) == {}
+    own = tmp_path / ".cx_runs" / "screen.h5ad"
+    own.parent.mkdir()
+    own.write_bytes(b"counts")
+    assert not in_scratch(own)
+    assert shown_path(own) == str(own)
+    assert _counts_path_uns(own, tmp_path / "de.h5ad")["original_dataset_path"] == ".cx_runs/screen.h5ad"
 
 
 def test_a_scratch_output_is_not_announced_by_its_path(tmp_path, monkeypatch, capsys):

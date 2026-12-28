@@ -15,7 +15,7 @@ import scipy.sparse as sp
 from scipy.stats import t as t_dist
 
 from .._core import messages as _messages
-from .._core.budget import _resolve_n_jobs, warn_if_disk_space_low
+from .._core.budget import Budget, _resolve_n_jobs, warn_if_disk_space_low
 from .._core.checkpoint import _create_progress_context, _get_checkpoint_interval
 from .._core.grouping import (
     REST,
@@ -100,11 +100,11 @@ def t_test(
     like a dict: `result[perturbation_label]` returns a DifferentialExpressionResult
     for that perturbation.
 
-    Input data **should already be normalized and log-transformed** (for example
-    using `scanpy.pp.normalize_total` followed by `scanpy.pp.log1p`). To maintain
-    backward compatibility with Scanpy-style workflows, count-like inputs are
-    automatically normalized and log-transformed in streaming fashion, with a
-    warning to encourage explicit preprocessing upstream.
+    Input data **must already be normalised and log-transformed** (for example
+    by :func:`crispyx.pp.normalize_total_log1p`), in a sparse matrix. The first
+    chunk of cells is inspected, and a dense matrix or values that look like
+    raw counts (integers, or floats that are all whole numbers) raise
+    :class:`ValueError`.
 
     A perturbation (or control) with a single cell has no variance estimate,
     so its comparison is left untested (``NaN``), as in scanpy.
@@ -192,10 +192,12 @@ def t_test(
         in addition to the layer-based storage. Adds ~2-6 seconds of I/O overhead
         for large datasets. Default False for performance.
     memory_limit_gb
-        Maximum memory budget in GB. Used for automatic chunk size calculation.
-        When ``None`` (default), detects available system memory via ``psutil``.
-        For HPC environments, set this to your SLURM ``--mem`` value
-        (e.g., ``memory_limit_gb=128``).
+        The memory the whole process may use, in GB, as a job's ``--mem``
+        (:ref:`choose-memory-limit`). Each group's per-gene sums, held for
+        the run (20 bytes per group and gene), are counted against it, and
+        the automatic cell chunk is sized from what they leave; when they
+        alone exceed it, :class:`MemoryError` is raised before the pass.
+        ``None`` (default): the memory available, less a reserve.
     force
         If True, rerun the analysis even when the output h5ad file already
         exists. If False (default), an existing result is loaded instead of
@@ -264,13 +266,6 @@ def t_test(
 
     backed = read_backed(path)
     try:
-        # Calculate adaptive chunk_size if not provided
-        if cell_chunk_size is None:
-            cell_chunk_size = calculate_optimal_chunk_size(
-                backed.n_obs, backed.n_vars,
-                available_memory_gb=memory_limit_gb,
-            )
-            _messages.vprint(verbose, "t_test", f"cell_chunk_size={cell_chunk_size} (auto)")
         gene_symbols = ensure_gene_symbol_column(backed, gene_name_column)
         if perturbation_column not in backed.obs.columns:
             raise KeyError(
@@ -314,6 +309,25 @@ def t_test(
             break  # Only check the first chunk
 
         n_groups_total = len(groups)
+        # The per-group sums and squares (float64) and expressing cells
+        # (int32) are held for the run; the cell chunk is sized from what
+        # they leave of the budget.
+        budget = Budget(memory_limit_gb, "t_test")
+        accumulators = 20.0 * n_groups_total * n_genes
+        if accumulators > budget.total:
+            raise MemoryError(
+                f"t_test: the sums of {n_groups_total:,} groups x {n_genes:,} genes, held for the run, need "
+                f"{_messages.format_bytes(accumulators)}, more than the memory budget of "
+                f"{_messages.format_bytes(budget.total)}: raise memory_limit_gb, or test fewer perturbations "
+                "at a time (perturbations=)"
+            )
+        budget.take(accumulators, f"the sums of {n_groups_total} groups x {n_genes} genes, held for the run")
+        if cell_chunk_size is None:
+            cell_chunk_size = calculate_optimal_chunk_size(
+                backed.n_obs, backed.n_vars, available_memory_gb=budget.left / 1e9,
+            )
+            _messages.vprint(verbose, "t_test", f"cell_chunk_size={cell_chunk_size} (auto)")
+        budget.report(verbose)
         # Use float64 for accumulation to maintain numerical precision
         sums = np.zeros((n_groups_total, n_genes), dtype=np.float64)
         sumsq = np.zeros((n_groups_total, n_genes), dtype=np.float64)

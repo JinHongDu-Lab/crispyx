@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,7 +31,16 @@ from ..io.convert import _replace_on_success
 from ..io.stream import read_matrix_rows
 from .driver import _group_row_indices
 from .glm import _apeglm_prior_scale_from_blocks, _estimate_apeglm_prior_scale, cauchy_map, shrink_lfc_apeglm
-from .result import RankGenesGroupsResult, _h5_index, _uns_value
+from .result import (
+    RankGenesGroupsResult,
+    _counts_path_entries,
+    _counts_path_entry,
+    _h5_index,
+    _recorded_counts_identity,
+    _recorded_counts_path,
+    _size_and_mtime,
+    _uns_value,
+)
 from .size_factors import _library_size_factors
 
 logger = logging.getLogger(__name__)
@@ -73,11 +83,13 @@ def shrink_lfc(
     coefficient. Two methods are available:
     
     - **stats** (default, recommended): Uses pre-computed MLE LFC and SE from
-      the h5ad file, with each posterior mode in closed form. ~35× faster
-      than full and maintains consistency with stored MLE coefficients.
-    - **full**: Re-loads original count data and runs per-gene L-BFGS-B
-      optimization. May produce different results from stored MLE for lowly
-      expressed genes due to min_mu clamping differences in the likelihood.
+      the h5ad file, with each posterior mode in closed form. Reads no
+      counts, and maintains consistency with stored MLE coefficients.
+    - **full**: Re-loads the original counts and refits each gene's NB-GLM
+      under the prior: a Newton fit from the MLE, in one numba kernel, a
+      gene per thread (``crispyx.de.kernels._apeglm_map``). May produce
+      different results from stored MLE for lowly expressed genes due to
+      min_mu clamping differences in the likelihood.
     
     .. note::
         The "stats" method is recommended because the NB-GLM fit floors its
@@ -110,15 +122,24 @@ def shrink_lfc(
         
         - ``"stats"`` (default): Fast vectorized shrinkage using pre-computed
           MLE statistics: each entry's posterior mode in closed form, as
-          :func:`~crispyx.tl.shrink_lfc_arrays`. ~35× faster than "full" and maintains
-          consistency with stored MLE coefficients.
-        - ``"full"``: Full model re-fitting with L-BFGS-B per gene. Re-loads
-          original count data. Note: May produce different results for lowly
-          expressed genes due to min_mu clamping differences. Use "stats" for
-          consistent shrinkage behavior. The refit's design is
-          ``~ perturbation``, so a result fitted with ``covariates`` is
-          refused (``nb_glm_test(..., lfc_shrinkage_type="apeglm")`` shrinks
-          on the design with them).
+          :func:`~crispyx.tl.shrink_lfc_arrays`. Reads no counts, and
+          maintains consistency with stored MLE coefficients.
+        - ``"full"``: Re-loads the original counts (the controls once, then
+          each perturbation's cells) and refits every gene's NB-GLM under the
+          prior: a Newton fit from the MLE, in one numba kernel, a gene per
+          thread (``crispyx.de.kernels._apeglm_map``). Note: May produce
+          different results for lowly expressed genes due to min_mu clamping
+          differences. Use "stats" for consistent shrinkage behavior. The
+          refit's design is ``~ perturbation``, so a result fitted with
+          ``covariates`` is refused
+          (``nb_glm_test(..., lfc_shrinkage_type="apeglm")`` shrinks on the
+          design with them), as is one computed from an in-memory AnnData,
+          which names no file of counts. The counts are found by the path
+          the result records relative to its folder, or else by their
+          absolute path, and must have the size and modification time it
+          records: counts moved, copied or written again since raise a
+          :class:`FileNotFoundError`, and a result written before crispyx
+          0.3.0, which records neither, a :class:`ValueError`.
     prior_scale_mode
         How to estimate the Cauchy prior scale parameter:
         
@@ -169,7 +190,9 @@ def shrink_lfc(
 
         - `X`: the shrunken LFC
         - `logfoldchange_raw`: the MLE LFC (preserved)
-        - `standard_error`: posterior SE reflecting shrinkage uncertainty
+        - `standard_error`: posterior SE reflecting shrinkage uncertainty;
+          with ``method="full"``, NaN where the posterior's Hessian at the
+          mode is not positive definite (the fold change is still the mode)
         - `standard_error_raw`: the MLE SE (preserved), so the result can be
           shrunk again
 
@@ -188,6 +211,10 @@ def shrink_lfc(
     # Validate min_mu parameter
     if min_mu < 0:
         raise ValueError(f"min_mu must be >= 0, got {min_mu}")
+    if method not in ("stats", "full"):
+        raise ValueError(f"shrink_lfc: method must be 'stats' or 'full', got {method!r}")
+    if prior_scale_mode not in ("global", "per_comparison"):
+        raise ValueError(f"shrink_lfc: prior_scale_mode must be 'global' or 'per_comparison', got {prior_scale_mode!r}")
     if centre not in ("zero", "pooled"):
         raise ValueError(f"shrink_lfc: centre must be 'zero' or 'pooled', got {centre!r}")
     # The stats method shrinks with shrink_lfc_arrays' closed form, a block
@@ -228,11 +255,36 @@ def shrink_lfc(
                 f"method='full' refits ~ perturbation, but the result was fitted with covariates {covariates}; "
                 "use method='stats', or nb_glm_test(..., lfc_shrinkage_type='apeglm'), which refits on its design."
             )
+        original_dataset_path = _uns_value(uns, "original_dataset_path")
+        if original_dataset_path is None and method == "full":
+            # nb_glm_test names none for an in-memory AnnData: its scratch copy is gone.
+            raise ValueError(
+                f"shrink_lfc: method='full' refits on the counts, so it needs a result computed from a file; "
+                f"'{path}' names none (it was computed from an in-memory AnnData). Use method='stats', or write "
+                "the AnnData to an h5ad file and run nb_glm_test on that."
+            )
+        counts_path = _recorded_counts_path(uns, path)
+        counts_identity = _recorded_counts_identity(uns)
+        if counts_path is None and method == "full":  # refused before the prior is fitted, as above
+            if counts_identity is None:
+                raise ValueError(
+                    f"shrink_lfc: method='full' refits on the counts {path} was computed from, which it names "
+                    "only by their path, without the size and modification time that tell them from other "
+                    "files: it was written before crispyx 0.3.0. Run nb_glm_test again, or use method='stats', "
+                    "which needs only the stored statistics."
+                )
+            raise FileNotFoundError(
+                f"shrink_lfc: method='full' refits on the counts {path} was computed from, but neither "
+                f"{original_dataset_path} (relative to its folder) nor "
+                f"{_uns_value(uns, 'original_dataset_absolute_path')} is a file of their size and modification "
+                "time: they were moved, copied or written again since, as a perturbation-sorted copy is by a test "
+                "that sorts the same input by another column. Put them back, compute the result again with "
+                "nb_glm_test(..., force=True), or use method='stats', which needs only the stored statistics."
+            )
         control_label = _uns_value(uns, "control_label", "control")
         perturbation_column = _uns_value(uns, "perturbation_column", "perturbation")
         lfc_base = _uns_value(uns, "lfc_base", "log2")
         size_factors_global = read_elem(uns["size_factors"]) if "size_factors" in uns else None
-        original_dataset_path = _uns_value(uns, "original_dataset_path")
         candidates = [str(g) for g in _h5_index(handle["obs"])]
         n_groups, n_genes = handle["X"].shape
 
@@ -318,28 +370,21 @@ def shrink_lfc(
             return np.vstack(shrunk_lfc), np.vstack(shrunk_se)
         backed = None
     else:  # method == "full"
-        # Full model re-fitting with L-BFGS-B per gene
+        # Each gene refitted on the counts under the prior (shrink_lfc_apeglm)
         logger.info("Using full model re-fitting (method='full')")
-        if original_dataset_path is None:
-            raise ValueError(
-                f"Input file '{path}' does not have 'original_dataset_path' in uns. "
-                "method='full' requires a result written by nb_glm_test. "
-                "Use method='stats' or re-run nb_glm_test."
-            )
-        original_path = Path(original_dataset_path)
-        if not original_path.exists():
+        backed = read_backed(counts_path)
+        if _size_and_mtime(counts_path) != counts_identity:  # the file opened may not be the one checked
+            backed.file.close()
             raise FileNotFoundError(
-                f"Original dataset not found: {original_dataset_path} (recorded "
-                f"in {path} by nb_glm_test). method='full' refits on the original "
-                "counts; move the file back or use method='stats', which needs "
-                "only the stored statistics."
+                f"shrink_lfc: the counts {counts_path} were written again while shrink_lfc ran, after it checked "
+                "them, so they are no longer those the result records: once nothing writes them, compute the "
+                "result again with nb_glm_test(..., force=True), or use method='stats'."
             )
-        backed = read_backed(original_path)
         labels = label_strings(backed.obs[perturbation_column])
         if size_factors_global is not None:
             size_factors_all = np.asarray(size_factors_global, dtype=np.float64)
         else:
-            size_factors_all = _library_size_factors(original_path)
+            size_factors_all = _library_size_factors(counts_path)
         control_idx = np.where(labels == control_label)[0]
         if len(control_idx) == 0:
             backed.file.close()
@@ -401,7 +446,7 @@ def shrink_lfc(
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     _shrink_lfc_disk_estimate = warn_if_disk_space_low(
-        path.stat().st_size + estimate_bytes(n_groups, n_genes, 2),
+        _shrink_lfc_disk_bytes(path, n_groups, n_genes),
         output_path,
         context="shrink_lfc",
     )
@@ -450,14 +495,21 @@ def shrink_lfc(
                 else:
                     profiling_uns = "NA"
                 _write_var_column(out, "shrinkage_centre", None if mu is None else mu / lfc_scale)
-                for key, value in {
+                entries = {
                     "lfc_shrinkage_type": "apeglm",
                     "apeglm_prior_scale": global_prior_scale,
                     "shrinkage_method": method,
                     "prior_scale_mode": prior_scale_mode,
                     "shrinkage_centre": centre,
                     "profiling": profiling_uns,
-                }.items():
+                }
+                if counts_path is not None:  # named again from this output's folder; size and time as checked
+                    entries.update(_counts_path_entries(counts_path, output_path))
+                elif original_dataset_path is not None:  # not found: where the input's record put them
+                    entries["original_dataset_path"] = _counts_path_entry(
+                        Path(os.path.realpath(path)).parent / original_dataset_path, output_path
+                    )
+                for key, value in entries.items():
                     if key in uns_out:
                         del uns_out[key]
                     write_elem(uns_out, key, value)
@@ -683,15 +735,21 @@ def shrink_lfc_arrays(
     return ShrunkLFC(lfc=out_lfc, se=out_se, prior_scale=prior_scale, centre=mu)
 
 
+def _shrink_lfc_disk_bytes(path: Path, n_groups: int, n_genes: int) -> float:
+    """Disk :func:`shrink_lfc` needs: its output is a copy of the result at
+    ``path`` (``n_groups`` x ``n_genes``) plus the MLE's fold changes and
+    standard errors, two float64 layers (a shrunk result has them already,
+    so for one this is an upper bound). Its disk warning and
+    ``estimate_disk_usage`` both count this."""
+    return path.stat().st_size + estimate_bytes(n_groups, n_genes, 2)
+
+
 def _estimate_shape_for_shrink_lfc(path: Path, **_ignored) -> dict[str, float]:
-    """``estimate_disk_usage``'s resolver: the obs-only preamble the call runs
-    before allocating, then the same counts as its own disk warning, so the
-    two never disagree."""
+    """``estimate_disk_usage``'s resolver: the result's shape, then the same
+    count as the call's own disk warning (:func:`_shrink_lfc_disk_bytes`)."""
     backed = read_backed(path)
     try:
         n_obs, n_vars = backed.n_obs, backed.n_vars
-        # AnnData 0.13 exposes X as layers[None]; count it once, via the + 1.
-        n_layers = sum(key is not None for key in backed.layers.keys()) + 1
     finally:
         backed.file.close()
-    return {"output": estimate_bytes(n_obs, n_vars, n_layers, overhead=1.10)}
+    return {"output": _shrink_lfc_disk_bytes(path, n_obs, n_vars)}

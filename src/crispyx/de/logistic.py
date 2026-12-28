@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Iterator, Sequence
 
 import anndata as ad
-import numba
 import numba as nb
 import numpy as np
 import pandas as pd
@@ -500,6 +499,12 @@ class _Rows:
             pass  # removed on close instead
         self.file.truncate(8 * self.nnz)
 
+    def shown(self) -> str:
+        """Where the matrix is, as a message has it."""
+        if self.where is None:
+            return "in memory"
+        return f"in a scratch file in {_messages.shown_path(self.where)}"
+
     def close(self) -> None:
         if self.file is not None:
             self.file.close()
@@ -688,7 +693,7 @@ def _train_once(
                                      "memory budget; the coefficients differ by rounding from a run on more threads")
             fixed_bytes = 24.0 * n_train + threads * gradient_bytes + 28 * gradient_bytes
             on_disk = 8.0 * nnz + fixed_bytes > _BUDGET_FRACTION * budget
-            rows = _Rows(indptr, (path.parent if path is not None else Path.cwd()) if on_disk else None)
+            rows = _Rows(indptr, (path.parent if path is not None else Path(".")) if on_disk else None)
             try:
                 # Pass 2: the labelled cells' kept genes, capped, into the compact copy.
                 for slc, block in _row_chunks(matrix, chunk_size, "labelled cells", verbose):
@@ -706,8 +711,7 @@ def _train_once(
                 _messages.vprint(
                     verbose, name,
                     f"fitting {n_classes} classes ({multi_class}) on {n_train:,} cells x {n_genes:,} genes, "
-                    f"{nnz:,} values {'in a scratch file in ' + _messages.shown_path(rows.where) if on_disk else 'in memory'}, "
-                    f"{threads} threads",
+                    f"{nnz:,} values {rows.shown()}, {threads} threads",
                 )
                 warm = {}
                 if fixed is not None:  # from the model; a new class from 0
@@ -828,7 +832,7 @@ def _objective(rows: _Rows, y, w, mean, sd, C, multinomial, threads, l2: float =
         G, gb, losses = buffers[n_classes]
         # numba's thread count belongs to the calling thread; a one-vs-rest
         # round is evaluated on whichever run's thread completes it.
-        numba.set_num_threads(threads)
+        nb.set_num_threads(threads)
         V = np.ascontiguousarray(W / sd[:, None])
         b = c - centre @ W
         G.fill(0.0)

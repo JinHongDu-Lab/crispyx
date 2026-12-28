@@ -68,11 +68,13 @@ from .nb_glm import (
     _DENSE_ARRAYS_PER_FIT,
     _MIN_BLOCK_GENES,
     _SIZE_FACTOR_METHODS,
+    _counts_path_uns,
     _default_min_mu,
     _global_size_factors,
     _group_rows,
     _nb_glm_matrices,
     _nb_glm_testable_genes,
+    _require_values,
     _sorted_input,
     _storage_format_warning_csc,
 )
@@ -599,14 +601,6 @@ def _cluster_variance(excess: np.ndarray, b: np.ndarray, n_informative: np.ndarr
     return np.where(n_informative >= min_perturbations, own, pooled), pooled
 
 
-def _require_values(obs: pd.DataFrame, column: str, used: np.ndarray, name: str) -> None:
-    """Raise when a cell the test uses (a control, or a tested perturbation's)
-    has no value in ``obs[column]``: it would fall in no stratum or level."""
-    n_missing = int((obs[column].isna().to_numpy() & used).sum())
-    if n_missing:
-        raise ValueError(f"{name}: obs[{column!r}] is missing for {n_missing} cells used as controls or tested")
-
-
 def _nb_offset_matrices(cluster: bool) -> dict[str, "np.typing.DTypeLike"]:
     """An ``nb_offset_test`` result's matrices, by key: an unshrunk
     ``nb_glm_test`` result's, and with ``cluster`` the model standard error
@@ -855,7 +849,11 @@ def nb_offset_test(
         ``covariates`` the genes the control fit holds dense at a time
         (``None``: the memory available). The baseline itself is
         ``strata x genes`` floats, or with ``covariates`` the controls'
-        sparse counts plus ``genes x columns`` coefficients.
+        sparse counts plus ``genes x columns`` coefficients and their
+        information (``X0' W0 X0`` per gene, for the baseline's variance),
+        ``genes x columns^2`` float64 held for the whole run: a
+        ``MemoryError`` is raised before the controls' fit when that array
+        alone would take over 90% of the budget.
     n_jobs
         Perturbations fitted concurrently, in threads (None or -1: all
         cores). The controls are read once, each perturbation's cells once.
@@ -929,8 +927,7 @@ def nb_offset_test(
                 raise KeyError(f"Column '{column}' was not found in adata.obs. Available columns: {list(backed.obs.columns)}")
         if size_factors is not None:
             size_factors = _validate_size_factors(size_factors, backed.n_obs, cell_mask)
-        if size_factors is not None or cell_mask is not None:
-            input_labels = label_strings(backed.obs[perturbation_column])  # as sort_by_perturbation orders them
+        input_labels = label_strings(backed.obs[perturbation_column])  # as sort_by_perturbation orders them
         if dispersion is not None and dispersion.ndim and dispersion.shape != (backed.n_vars,):
             raise ValueError(
                 f"{name}: dispersion has shape {dispersion.shape}; expected one value or ({backed.n_vars},)"
@@ -946,11 +943,23 @@ def nb_offset_test(
         min_mu = _default_min_mu(sample, verbose=verbose, name=name)
     del sample  # 1024 cells' (or 256 genes') counts, unbudgeted
 
+    # The control label among the cells kept, found once and checked before
+    # a sorted copy, shared with other calls, is ordered by it.
+    kept_input = input_labels if cell_mask is None else input_labels[cell_mask]
+    control_label = resolve_control_label(kept_input, control_label)
+    if not (kept_input == control_label).any():
+        outside = cell_mask is not None and (input_labels == control_label).any()  # else a typo, mask or not
+        raise ValueError(
+            f"Control group contains no cells: no cell{' kept by cell_mask' if outside else ''} in obs "
+            f"column {perturbation_column!r} is labelled {control_label!r}"
+        )
+    del kept_input
     path, size_factors, cell_mask = _sorted_input(
         path, perturbation_column=perturbation_column, control_label=control_label, size_factors=size_factors,
         input_labels=input_labels if size_factors is not None or cell_mask is not None else None, fn_name=name,
         verbose=verbose, memory_limit_gb=memory_limit_gb, cell_mask=cell_mask,
     )
+    del input_labels
 
     backed = read_backed(path)
     try:
@@ -960,7 +969,6 @@ def nb_offset_test(
             # Cells outside the mask carry a label no candidate or control has.
             labels = np.where(cell_mask, labels.astype(object), _OUTSIDE_MASK)
         kept_labels = labels if cell_mask is None else labels[cell_mask]
-        control_label = resolve_control_label(list(kept_labels), control_label)
         candidates = perturbation_candidates(kept_labels, control_label, perturbations)
         control_mask = labels == control_label
         control_rows = np.flatnonzero(control_mask)
@@ -1162,7 +1170,7 @@ def nb_offset_test(
             "pvalue_correction": corr_method,
             "size_factors": size_factors,
             "size_factor_method": size_factor_method,
-            "original_dataset_path": str(path),
+            **_counts_path_uns(path, output_path),
             "min_mu": float(min_mu),
             "dispersion_source": "given" if dispersion is not None else "controls",
             "dispersion_prior_var": baseline.prior_var,

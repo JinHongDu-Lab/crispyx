@@ -539,10 +539,10 @@ def test_wilcoxon_paths_agree_on_untested_genes(tmp_path):
 
 
 @pytest.mark.parametrize("fn", ["wilcoxon_test", "t_test", "nb_glm_test"])
-@pytest.mark.parametrize("memory_limit_gb", [128, 1e-7], ids=["standard", "streaming"])
+@pytest.mark.parametrize("memory_limit_gb", [128, 1e-6], ids=["standard", "streaming"])
 def test_n_genes_tested_counts_what_the_filters_kept(tmp_path, fn, memory_limit_gb):
     """obs["n_genes_tested"] is the number of finite p-values in each row,
-    on every result path."""
+    on every result path (1 KB holds t_test's sums of 3 groups x 3 genes)."""
     path = _make_dataset_partly_tested(tmp_path, log_normalise=fn != "nb_glm_test")
     result = getattr(cx, fn)(
         path, data_name=fn, memory_limit_gb=memory_limit_gb, **_UNTESTED_KW

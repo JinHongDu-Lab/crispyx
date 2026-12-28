@@ -109,6 +109,29 @@ def test_rest_includes_groups_not_tested(tmp_path):
     np.testing.assert_allclose(np.asarray(result.statistics[0])[tested], want["scores"][tested], rtol=1e-5)
 
 
+def test_logreg_rest_describes_groups_against_the_groups_not_fitted_too(tmp_path):
+    """logreg's model of a selection is fitted on the selected groups only, as
+    Scanpy's, but its logfoldchanges, pts and pts_rest are t_test's: each
+    group against every other labelled cell, those of groups left out too."""
+    adata = _clusters()
+    path = tmp_path / "clusters.h5ad"
+    adata.write_h5ad(path)
+    selected = ["c0", "c1"]
+    logreg = _markers(path, tmp_path / "logreg.h5ad", method="logreg", perturbations=selected)
+    t = _markers(path, tmp_path / "t.h5ad", method="t-test", perturbations=selected, **NO_FILTERS)
+    assert logreg.groups == t.groups == selected
+    tested = np.isfinite(np.asarray(t.logfoldchanges))
+    assert tested[:, :-1].all()  # all but the gene no cell expresses
+    np.testing.assert_allclose(np.asarray(logreg.logfoldchanges)[tested], np.asarray(t.logfoldchanges)[tested],
+                               rtol=1e-5)
+    np.testing.assert_array_equal(np.asarray(logreg.pts_rest), np.asarray(t.pts_rest))
+    np.testing.assert_array_equal(np.asarray(logreg.pts), np.asarray(t.pts))
+    only_selected = tmp_path / "selected.h5ad"
+    adata[adata.obs["cluster"].isin(selected)].copy().write_h5ad(only_selected)
+    fitted = _markers(only_selected, tmp_path / "fitted.h5ad", method="logreg")
+    np.testing.assert_allclose(np.asarray(logreg.statistics), np.asarray(fitted.statistics), rtol=1e-6, atol=1e-9)
+
+
 def test_unlabelled_cells_are_in_no_comparison(tmp_path):
     adata = _clusters()
     labelled = adata.obs["cluster"].to_numpy() != "c3"

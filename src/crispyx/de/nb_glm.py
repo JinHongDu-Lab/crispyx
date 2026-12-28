@@ -4,6 +4,7 @@ gene filters and sorted input it shares with ``nb_offset_test``."""
 from __future__ import annotations
 
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Iterable, Literal
@@ -26,7 +27,7 @@ from .._core.budget import (
     drop_file_cache,
     warn_if_disk_space_low,
 )
-from .._core.checkpoint import _create_progress_context, _get_checkpoint_interval
+from .._core.checkpoint import _create_progress_context, _get_checkpoint_interval, read_stamp
 from .._core.grouping import (
     contiguous_ranges,
     label_strings,
@@ -64,7 +65,7 @@ from .glm import (
     shrink_lfc_apeglm,
     summarize_controls,
 )
-from .result import RankGenesGroupsResult
+from .result import RankGenesGroupsResult, _counts_entries
 from .size_factors import (
     _control_geomeans_size_factors,
     _control_reference_size_factors,
@@ -141,6 +142,14 @@ def _nb_glm_testable_genes(
     return valid
 
 
+def _require_values(obs: pd.DataFrame, column: str, used: np.ndarray, name: str) -> None:
+    """Raise when a cell the test uses (a control, or a tested perturbation's)
+    has no value in ``obs[column]``: it would fall in no stratum or level."""
+    n_missing = int((obs[column].isna().to_numpy() & used).sum())
+    if n_missing:
+        raise ValueError(f"{name}: obs[{column!r}] is missing for {n_missing} cells used as controls or tested")
+
+
 def _group_rows(labels: np.ndarray, groups: Iterable[str]) -> "dict[str, slice | np.ndarray]":
     """Each of ``groups``' rows: a ``slice`` when its cells are one
     contiguous run (every group of a file sorted by perturbation; one read
@@ -191,6 +200,17 @@ def _nb_glm_matrices(shrunk: bool) -> dict[str, "np.typing.DTypeLike"]:
     }
 
 
+def _counts_path_uns(path: Path, output_path: Path) -> dict[str, str | int]:
+    """The ``uns`` entries of the result at ``output_path`` that name the
+    counts :func:`~crispyx.tl.shrink_lfc`'s ``method="full"`` refits on,
+    ``path`` (:func:`~crispyx.de.result._counts_entries`); none for a scratch
+    copy, which is gone once the call returns (an in-memory AnnData's, which
+    :func:`~crispyx.io.backed.accepts_in_memory` writes)."""
+    if _messages.in_scratch(path):
+        return {}
+    return _counts_entries(path, output_path)
+
+
 def _storage_format_warning_csc(path: Path, fn_name: str) -> str:
     """The on-disk format of ``path``'s matrix, with a warning when it is
     CSC: the cell-level tests read rows (size factors, the controls, each
@@ -212,7 +232,7 @@ def _sorted_input(
     path: Path,
     *,
     perturbation_column: str,
-    control_label: "str | None",
+    control_label: str,
     size_factors: "np.ndarray | None",
     input_labels: "np.ndarray | None",
     fn_name: str,
@@ -227,6 +247,16 @@ def _sorted_input(
     with them."""
     if not needs_sorting_for_nbglm(path, perturbation_column=perturbation_column):
         return path, size_factors, cell_mask
+    # The copy's name is crispyx's choice, not the caller's: anything there
+    # without crispyx's mark of a sorted copy, a dangling link included, is
+    # the user's, and is not replaced.
+    sorted_path = path.parent / f"{path.stem}_sorted.h5ad"
+    if os.path.lexists(sorted_path) and (read_stamp(sorted_path) or {}).get("kind") != "sorted":
+        raise FileExistsError(
+            f"{fn_name}: {path.name} is first copied, sorted by perturbation, to {sorted_path}, but that path holds "
+            "something without a crispyx sorted-copy stamp (uns['crispyx']), or that cannot be read; move or "
+            "rename it and run again"
+        )
     _messages.vprint(
         verbose, fn_name,
         f"the cells of each perturbation are scattered through {path.name}, which makes reading "
@@ -237,10 +267,10 @@ def _sorted_input(
     # made from this exact source.
     path = sort_by_perturbation(
         path, perturbation_column=perturbation_column, control_label=control_label,
-        output_path=path.parent / f"{path.stem}_sorted.h5ad", memory_limit_gb=memory_limit_gb, verbose=verbose,
+        output_path=sorted_path, memory_limit_gb=memory_limit_gb, verbose=verbose,
     )
     if size_factors is not None or cell_mask is not None:
-        order = perturbation_sort_order(input_labels, control_label or resolve_control_label(input_labels, None))
+        order = perturbation_sort_order(input_labels, control_label)
         size_factors = None if size_factors is None else size_factors[order]
         cell_mask = None if cell_mask is None else cell_mask[order]
     return path, size_factors, cell_mask
@@ -312,7 +342,8 @@ def nb_glm_test(
         Path to an h5ad file, or a crispyx AnnData / backed anndata.AnnData containing
         raw count data.
         An in-memory AnnData is streamed from a temporary copy; ``output_path``
-        is then required.
+        is then required, and the result names no file of counts, so
+        :func:`~crispyx.tl.shrink_lfc` shrinks it with ``method="stats"`` only.
     perturbation_column
         Column in `adata.obs` indicating perturbation labels.
     groupby
@@ -329,7 +360,9 @@ def nb_glm_test(
         dropped); numeric columns enter as one continuous column, so give a
         batch as strings or a categorical, not as integer codes. A design in
         which a covariate is confounded with the perturbation (a batch with
-        no control samples) raises ``ValueError``.
+        no control samples) raises ``ValueError``. The call raises
+        ``ValueError`` when a control or a tested perturbation's cell has no
+        value; the other cells are not fitted and may lack one.
     gene_name_column
         Column in `adata.var` with gene symbols. If None, uses `adata.var_names`.
     perturbations
@@ -535,7 +568,9 @@ def nb_glm_test(
         trend (``dispersion_trend``). When ``X`` is shrunk,
         ``logfoldchange_raw`` and ``standard_error_raw`` keep the MLE's fold
         change and standard error, from which :func:`~crispyx.tl.shrink_lfc`
-        can shrink again. The p-values and the values a later step computes
+        can shrink again, and ``standard_error`` is the posterior's: NaN
+        where its Hessian at the mode is not positive definite (``z_score``
+        and the p-values are the MLE's either way). The p-values and the values a later step computes
         from are float64; ``z_score``, ``dispersion_raw``,
         ``dispersion_trend`` and ``pts`` are float32.
         ``var["pts_rest"]`` is the controls' fraction of expressing cells.
@@ -629,9 +664,9 @@ def nb_glm_test(
             raise KeyError(
                 f"Perturbation column '{perturbation_column}' was not found in adata.obs. Available columns: {list(backed.obs.columns)}"
             )
+        input_labels = label_strings(backed.obs[perturbation_column])  # as sort_by_perturbation orders them
         if size_factors is not None:
             size_factors = _validate_size_factors(size_factors, backed.n_obs)
-            input_labels = label_strings(backed.obs[perturbation_column])  # as sort_by_perturbation orders them
     finally:
         backed.file.close()
     _validate_counts_chunk(sample, context="nb_glm_test")
@@ -639,11 +674,19 @@ def nb_glm_test(
         min_mu = _default_min_mu(sample, verbose=verbose, name="nb_glm_test")
     del sample  # 1024 cells' (or 256 genes') counts, unbudgeted
 
+    # Found once and checked before a sorted copy, shared with other calls, is ordered by it.
+    control_label = resolve_control_label(input_labels, control_label)
+    if not (input_labels == control_label).any():
+        raise ValueError(
+            f"Control group contains no cells: no cell in obs column {perturbation_column!r} "
+            f"is labelled {control_label!r}"
+        )
     path, size_factors, _ = _sorted_input(
         path, perturbation_column=perturbation_column, control_label=control_label, size_factors=size_factors,
         input_labels=input_labels if size_factors is not None else None, fn_name="nb_glm_test", verbose=verbose,
         memory_limit_gb=memory_limit_gb,
     )
+    del input_labels
 
     backed = read_backed(path)
     try:
@@ -654,7 +697,6 @@ def nb_glm_test(
             )
         obs_df = backed.obs[[perturbation_column] + covariates].copy()
         labels = label_strings(obs_df[perturbation_column])
-        control_label = resolve_control_label(list(labels), control_label)
         n_genes = backed.n_vars
         candidates = perturbation_candidates(labels, control_label, perturbations)
         control_mask = labels == control_label
@@ -667,14 +709,20 @@ def nb_glm_test(
         for label in candidates:
             if label not in observed:
                 raise ValueError(f"Perturbation '{label}' contains no cells")
+        if covariates:
+            # A cell without a covariate value would sit in the reference
+            # level (a categorical) or put NaN in the design (a numeric). A
+            # cell outside the controls and the tested perturbations is never
+            # fitted, so it may lack one.
+            used = control_mask | pd.Index(labels).isin(candidates)  # a hash lookup: np.isin on strings loops
+            for column in covariates:
+                _require_values(obs_df, column, used, "nb_glm_test")
     finally:
         backed.file.close()
 
     n_cells_total = obs_df.shape[0]
     if size_factors is None:
         size_factors = _global_size_factors(path, size_factor_method, chunk_size, labels, control_label)
-
-    offset = np.log(np.clip(size_factors, 1e-8, None))
 
     # -------------------------------------------------------------------------
     # Perturbations with covariates (or apeGLM shrinkage), fitted on their cells
@@ -980,7 +1028,7 @@ def nb_glm_test(
             "pvalue_correction": corr_method,
             "covariates": covariates,
             "size_factors": size_factors,
-            "original_dataset_path": str(path),  # For shrink_lfc to reload data
+            **_counts_path_uns(path, output_path),  # for shrink_lfc(method="full") to reload the counts
             "size_factor_method": size_factor_method,
             "min_mu": float(min_mu),
             "targets_per_fit": targets_per_fit,
@@ -1260,10 +1308,15 @@ def nb_glm_test(
             except Exception as exc:
                 return [{"group_idx": i, "error": f"{type(exc).__name__}: {exc}"} for i in kwargs["group_idxs"]]
 
+        # A worker process keeps the working directory it started in, which a
+        # reused one no longer shares once the caller's has changed: it gets
+        # the path whole (not resolved, which would leave a symlink's folder).
+        worker_path = Path(path).absolute()
+
         def _worker_args(labels_in_fit: list[str]) -> dict:
             return dict(
                 labels_in_fit=labels_in_fit, group_idxs=[candidate_to_idx[label] for label in labels_in_fit],
-                path=path, rows_in_fit=[group_rows[label] for label in labels_in_fit],
+                path=worker_path, rows_in_fit=[group_rows[label] for label in labels_in_fit],
                 control_mask=control_mask, control_matrix=control_matrix,
                 control_expr_counts=control_expr_counts, control_total=control_total, control_n=control_n,
                 obs_df=obs_df, covariates=covariates, size_factors=size_factors, n_genes=n_genes,
