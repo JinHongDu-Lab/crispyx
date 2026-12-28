@@ -29,6 +29,8 @@ from .._core.checkpoint import (
     _read_checkpoint,
     _unpack_bool_matrix,
     _write_checkpoint_atomic,
+    held_elsewhere,
+    refuse_if_held,
     reusable,
     reuse_mismatch,
     run_fingerprint,
@@ -364,15 +366,16 @@ def _uns_scalar(path: Path, key: str) -> Any:
     """The scalar the file at *path* stores as ``uns[key]`` (bytes decoded),
     or None where it stores none or cannot be read: an output that is not
     one of this function's runs keeps nothing a run could continue from. A
-    file another process holds open raises, as it is not damaged."""
+    file another process holds open for writing raises, as it is not
+    damaged."""
     try:
         with h5py.File(path, "r") as f:
             node = f.get(f"uns/{key}")
             if not isinstance(node, h5py.Dataset) or node.shape != ():
                 return None
             value = node[()]
-    except BlockingIOError:  # h5py's "unable to lock file": held open by another process
-        raise
+    except BlockingIOError as error:  # h5py's "unable to lock file": held open by another process
+        raise held_elsewhere(path, error) from error
     except Exception:  # not an HDF5 file, or damaged
         return None
     return value.decode(errors="replace") if isinstance(value, bytes) else value
@@ -402,8 +405,11 @@ def _missing_datasets(path: Path, names: list[str], shape: tuple[int, int]) -> l
     """Those of *names* the file at *path* does not hold as a dataset of
     *shape*. A file it cannot open raises: one just read is not damaged, only
     held (by another process's write, say)."""
-    with h5py.File(path, "r") as f:
-        return [name for name in names if not (isinstance(f.get(name), h5py.Dataset) and f[name].shape == shape)]
+    try:
+        with h5py.File(path, "r") as f:
+            return [name for name in names if not (isinstance(f.get(name), h5py.Dataset) and f[name].shape == shape)]
+    except BlockingIOError as error:  # h5py's "unable to lock file": held open by another process
+        raise held_elsewhere(path, error) from error
 
 
 def _check_channel_names(channels: tuple[str, ...]) -> None:
@@ -414,12 +420,14 @@ def _check_channel_names(channels: tuple[str, ...]) -> None:
             f"(a tuple of one name needs a trailing comma: ({channels!r},))"
         )
     names = list(channels)
-    for name in names:
-        # HDF5 reads '/' as a path, '.' as the group itself, and ends a name at a NUL.
-        if not isinstance(name, str) or name in ("", ".") or "/" in name or "\x00" in name:
+    for position, name in enumerate(names):
+        # Every channel but the first (which fills X) names a layer, and each
+        # one's weights go to '<name>_weight_sum'. HDF5 reads '/' as a path,
+        # '.' as the group itself, and ends a name at a NUL.
+        if not isinstance(name, str) or "/" in name or "\x00" in name or (position and name in ("", ".")):
             raise ValueError(
-                "tl.batch_process: each channel name must be a non-empty string other than '.', "
-                f"without '/' or NUL characters; got {name!r}"
+                "tl.batch_process: each channel name must be a string without '/' or NUL characters, and each "
+                f"but the first (which fills X) names a layer, so cannot be empty or '.'; got {name!r}"
             )
     repeated = sorted({name for name in names if names.count(name) > 1})
     if repeated:
@@ -824,7 +832,10 @@ def batch_process(
         # completion marker, written after the last chunk, can.
         complete = False  # whether an output found at the path is finished
         if resolved_output.exists() and not force:
-            existing = read_backed(resolved_output)
+            try:
+                existing = read_backed(resolved_output)
+            except BlockingIOError as error:  # h5py's "unable to lock file": another process writes it
+                raise held_elsewhere(resolved_output, error) from error
             try:
                 complete = _run_is_complete(existing)
             finally:
@@ -895,8 +906,8 @@ def batch_process(
             lost: list[str] = []
             try:
                 existing = read_backed(resolved_output)
-            except BlockingIOError:  # held open by another process: not damaged, so not recomputed
-                raise
+            except BlockingIOError as error:  # held open by another process: not damaged, so not recomputed
+                raise held_elsewhere(resolved_output, error) from error
             except Exception as error:  # not readable as an h5ad, on which the reuse check above raised without force
                 if not force:
                     raise
@@ -1002,6 +1013,10 @@ def batch_process(
         )
         _messages.print_disk_estimate(verbose, "tl.batch_process", _output_disk_estimate)
 
+        # A resume and a start-over both write the output in place: one another
+        # process holds open, even to read it, is refused, as HDF5 would
+        # truncate it before finding it locked.
+        refuse_if_held(resolved_output)
         if not reuse_existing_output:
             # A checkpoint read above describes no output this run continues
             # (a missing one, say), so none of its record seeds the run.

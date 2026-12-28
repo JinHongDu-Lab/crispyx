@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import hashlib
 import json
 import logging
@@ -155,8 +156,8 @@ def _find_last_completed_gene_chunk(
     a legitimately-zero weight there and looks indistinguishable from
     "not yet written".
 
-    A file another process holds open raises ``BlockingIOError`` (h5py's
-    "unable to lock file"), rather than reading as one with nothing done.
+    A file another process holds open for writing raises
+    :func:`held_elsewhere`, rather than reading as one with nothing done.
     """
     if not h5ad_path.exists():
         return -1
@@ -176,8 +177,8 @@ def _find_last_completed_gene_chunk(
                 else:
                     break
             return last
-    except BlockingIOError:  # held open by another process: not damaged
-        raise
+    except BlockingIOError as error:  # held open by another process: not damaged
+        raise held_elsewhere(h5ad_path, error) from error
     except Exception as e:
         logger.warning(f"Failed to scan h5ad for completed gene chunks: {e}")
         return -1
@@ -391,6 +392,34 @@ def _column_block_chunks(n_groups: int, n_genes: int, chunk_size: int) -> tuple[
     return rows, width
 
 
+def held_elsewhere(path: Path, error: OSError) -> BlockingIOError:
+    """h5py's "unable to lock file" for ``path``, naming the file and what
+    likely holds it (raised ``from`` h5py's error)."""
+    return BlockingIOError(
+        error.errno or errno.EAGAIN,
+        f"{_messages.shown_path(path)} is held open by another process (another run of this call, or a "
+        "session using it), so it was left as it is: close it there, or let that run finish, and call again",
+    )
+
+
+def refuse_if_held(path: Path) -> None:
+    """Raise :func:`held_elsewhere` if another process holds the h5 file at
+    ``path`` open at all, before a call writes over it or removes it.
+
+    HDF5 truncates a file it creates before it takes the file's lock, so a
+    write over a file another process holds open destroys it and then
+    fails. Only HDF5's file locks reveal a holder: with
+    ``HDF5_USE_FILE_LOCKING=FALSE`` nothing does. An absent file, or one
+    that does not open as HDF5, passes: the call replaces it.
+    """
+    try:
+        h5py.File(path, "r+").close()
+    except BlockingIOError as error:
+        raise held_elsewhere(path, error) from error
+    except OSError:
+        pass
+
+
 class ResumableRun:
     """A result file filled in place, and a progress checkpoint, that outlive
     an interruption.
@@ -416,7 +445,10 @@ class ResumableRun:
     opens with every dataset in ``datasets`` at its expected shape and dtype.
     Otherwise the stale checkpoint and directory are discarded and the run
     starts fresh, so a checkpoint can never be paired with another run's
-    data; a resume that throws away a checkpoint warns and says why.
+    data; a resume that throws away a checkpoint warns and says why. A work
+    file another process holds open (another run of the call, a job
+    submitted twice, say) raises :func:`held_elsewhere` instead: resuming
+    into it or discarding it would mix the two runs' results.
     """
 
     def __init__(
@@ -434,6 +466,7 @@ class ResumableRun:
         self.directory = output_path.with_name(f".{output_path.name}.resume")
         self.work_path = self.directory / "result.h5ad"
         self.file: h5py.File | None = None
+        refuse_if_held(self.work_path)
         checkpoint = _read_checkpoint(checkpoint_path, required_keys=("fingerprint",)) if resume else None
         mismatch = (
             fingerprint_difference(checkpoint["fingerprint"], fingerprint)
@@ -497,7 +530,8 @@ class ResumableRun:
 def _has_datasets(path: Path, datasets: dict) -> bool:
     """Whether the h5 file at ``path`` opens and holds every dataset in
     ``datasets`` with its ``(shape, dtype)``. A file another process holds
-    open raises ``BlockingIOError``: it is in use, not damaged."""
+    open for writing raises :func:`held_elsewhere`: it is in use, not
+    damaged."""
     try:
         with h5py.File(path, "r") as handle:
             return all(
@@ -506,8 +540,8 @@ def _has_datasets(path: Path, datasets: dict) -> bool:
                 and handle[name].dtype == np.dtype(dtype)
                 for name, (shape, dtype) in datasets.items()
             )
-    except BlockingIOError:  # h5py's "unable to lock file": held open by another process
-        raise
+    except BlockingIOError as error:  # h5py's "unable to lock file": held open by another process
+        raise held_elsewhere(path, error) from error
     except (OSError, KeyError):  # absent, or a kill mid-write left it unreadable
         return False
 
@@ -613,8 +647,9 @@ def without_stamp(uns: Mapping) -> dict:
 
 def read_stamp(path: Path) -> dict | None:
     """``uns["crispyx"]`` of the h5ad at ``path``, or ``None`` if it has none
-    (or cannot be opened). A file another process holds open raises
-    ``BlockingIOError`` rather than reading as one without a stamp."""
+    (or cannot be opened). A file another process holds open for writing
+    raises :func:`held_elsewhere` rather than reading as one without a
+    stamp."""
     try:
         with h5py.File(path, "r") as handle:
             group = handle.get(f"uns/{KEY}")
@@ -625,8 +660,8 @@ def read_stamp(path: Path) -> dict | None:
                 for name, obj in group.items()
                 if isinstance(obj, h5py.Dataset) and obj.shape == ()
             }
-    except BlockingIOError:  # h5py's "unable to lock file": held open by another process
-        raise
+    except BlockingIOError as error:  # h5py's "unable to lock file": held open by another process
+        raise held_elsewhere(path, error) from error
     except OSError:
         return None
 

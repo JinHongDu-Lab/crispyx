@@ -251,6 +251,28 @@ def test_resume_false_or_force_discards_a_checkpoint(screen, tmp_path, monkeypat
     assert not out.with_suffix(".progress.json").exists() and not _resume_dir(out).exists()
 
 
+@pytest.mark.parametrize("call", [{}, {"resume": False}, {"force": True}], ids=["resume", "resume=False", "force"])
+def test_a_work_file_another_process_holds_is_neither_resumed_into_nor_discarded(
+    screen, tmp_path, monkeypatch, held_by_another_process, call,
+):
+    """A second run of a call on one output (a job submitted twice, say)
+    raises while the first holds its work file, rather than discarding the
+    first's work or resuming into it: either mixed the two runs' rows."""
+    out = tmp_path / "result.h5ad"
+    with monkeypatch.context() as m:
+        _interrupt_after(m, 2)
+        with pytest.raises(Interrupted):
+            _run("wilcoxon", screen, out)
+    checkpoint = out.with_suffix(".progress.json").read_bytes()
+    work = _resume_dir(out) / "result.h5ad"
+    with held_by_another_process(work), pytest.raises(BlockingIOError, match=r"result\.h5ad is held open by another"):
+        _run("wilcoxon", screen, out, **call)
+    assert out.with_suffix(".progress.json").read_bytes() == checkpoint and not out.exists()
+    runs = _record_runs(monkeypatch)
+    _run("wilcoxon", screen, out)
+    assert runs[-1].resumed  # released, the first run's work is all there
+
+
 def test_a_checkpoint_from_another_crispyx_version_starts_over(screen, tmp_path, monkeypatch):
     out = tmp_path / "result.h5ad"
     with monkeypatch.context() as m:

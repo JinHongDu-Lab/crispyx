@@ -30,6 +30,9 @@ from crispyx._core.checkpoint import (
 )
 from crispyx.io.convert import convert_to_csc
 
+#: What a call says of an output another process holds open.
+HELD = r"out\.h5ad is held open by another process"
+
 
 def _write_data(tmp_path: Path, *, sparse: bool = True) -> tuple[Path, np.ndarray, np.ndarray, np.ndarray]:
     rng = np.random.default_rng(17)
@@ -849,8 +852,10 @@ def test_channel_names_that_cannot_each_have_their_own_layers_are_refused(tmp_pa
     assert not (tmp_path / "out.h5ad").exists()
 
 
-@pytest.mark.parametrize("names", [("x_weight_sum", "x"), ("mean", "weight_sum"), ("se", "X"), ("..", "a b")])
-def test_channel_names_that_only_look_alike_keep_layers_of_their_own(tmp_path, names):
+@pytest.mark.parametrize("names", [
+    ("x_weight_sum", "x"), ("mean", "weight_sum"), ("se", "X"), ("..", "a b"), (".", "b"), ("", "b"),
+], ids=["a weight-sum name", "weight_sum", "X", "dots and a space", "a dot first", "empty first"])
+def test_unusual_channel_names_keep_layers_of_their_own(tmp_path, names):
     path, *_ = _write_data(tmp_path)
     kwargs = dict(groupby="perturbation", batch_column="batch", statistic_name="std", chunk_size=2)
     plain = cx.batch_process(path, _two_channel(_moment_reducer()), output_path=tmp_path / "plain.h5ad", **kwargs)
@@ -867,15 +872,16 @@ def test_channel_names_that_only_look_alike_keep_layers_of_their_own(tmp_path, n
             np.testing.assert_array_equal(mine[name][()], theirs[plain_name][()])
 
 
+@pytest.mark.parametrize("mode", ["r", "r+"], ids=["read", "written"])
 @pytest.mark.parametrize("force", [False, True])
-def test_resume_raises_while_another_process_holds_its_output(tmp_path, held_by_another_process, force):
+def test_resume_raises_while_another_process_holds_its_output(tmp_path, held_by_another_process, force, mode):
     path, *_ = _write_data(tmp_path)
     kwargs = dict(groupby="perturbation", batch_column="batch", statistic_name="std", chunk_size=2,
                   cell_chunk_size=100, output_path=tmp_path / "out.h5ad")
     with pytest.raises(RuntimeError, match="Reducer failed"):
         cx.batch_process(path, _crashing_reducer(crash_after_updates=9 * 2 + 3), **kwargs)
     checkpoint = (tmp_path / "out.progress.json").read_bytes()
-    with held_by_another_process(tmp_path / "out.h5ad"), pytest.raises(BlockingIOError):
+    with held_by_another_process(tmp_path / "out.h5ad", mode), pytest.raises(BlockingIOError, match=HELD):
         cx.batch_process(path, _moment_reducer(), resume=True, force=force, **kwargs)
     assert (tmp_path / "out.progress.json").read_bytes() == checkpoint
     base, counter = _moment_reducer(), {"n": 0}
@@ -904,9 +910,34 @@ def test_resume_with_force_raises_when_its_output_is_held_as_it_reads_it(tmp_pat
         return read_backed(source, *args, **kwargs)
 
     monkeypatch.setattr(cxm_effects_batch, "read_backed", held)
-    with pytest.raises(BlockingIOError, match="unable to lock file"):
+    with pytest.raises(BlockingIOError, match=HELD):
         cx.batch_process(path, _moment_reducer(), resume=True, force=True, **kwargs)
     assert (tmp_path / "out.progress.json").read_bytes() == checkpoint
+
+
+@pytest.mark.parametrize("mode", ["r", "r+"], ids=["read", "written"])
+@pytest.mark.parametrize("call", [dict(force=True), dict(resume=True, force=True), dict(statistic_name="var")],
+                         ids=["force", "resume and force", "other parameters"])
+def test_an_output_another_process_holds_open_is_not_written_over(tmp_path, held_by_another_process, call, mode):
+    """HDF5 truncates a file it creates before it finds it locked: a session
+    reading a finished output, or a run writing one, must not lose it to a
+    call that would replace it."""
+    path, *_ = _write_data(tmp_path)
+    output = tmp_path / "out.h5ad"
+    kwargs = dict(groupby="perturbation", batch_column="batch", statistic_name="std", chunk_size=2,
+                  cell_chunk_size=100, output_path=output)
+    cx.batch_process(path, _moment_reducer(), **kwargs).close()
+
+    def stored():
+        with h5py.File(output, "r") as f:
+            return {name: f[name][()] for name in ["X", "layers/weight_sum"]}
+
+    before = stored()
+    with held_by_another_process(output, mode), pytest.raises(BlockingIOError, match=HELD):
+        cx.batch_process(path, _moment_reducer(), **{**kwargs, **call})
+    after = stored()
+    for name, values in before.items():
+        np.testing.assert_array_equal(after[name], values)
 
 
 @pytest.mark.parametrize("read", [
@@ -919,7 +950,7 @@ def test_resume_with_force_raises_when_its_output_is_held_as_it_reads_it(tmp_pat
 def test_a_file_another_process_holds_open_is_not_read_as_damaged(tmp_path, held_by_another_process, read):
     with h5py.File(tmp_path / "out.h5ad", "w") as f:
         f.create_dataset("X", data=np.zeros((3, 7)))
-    with held_by_another_process(tmp_path / "out.h5ad"), pytest.raises(BlockingIOError):
+    with held_by_another_process(tmp_path / "out.h5ad"), pytest.raises(BlockingIOError, match=HELD):
         read(tmp_path / "out.h5ad")
 
 
