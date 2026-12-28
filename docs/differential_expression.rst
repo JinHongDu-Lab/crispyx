@@ -144,7 +144,7 @@ per-stratum U statistics are summed, removing batch-driven rank inflation.
 
 .. code-block:: python
 
-   result = cx.tl.wilcoxon_test(
+   result = cx.wilcoxon_test(
        adata_csc,
        perturbation_column="perturbation",
        batch_column="batch",          # column in adata.obs
@@ -195,7 +195,7 @@ factor of about 1.5 of the permutation p-value, pooled or with
 
 .. code-block:: python
 
-   result = cx.tl.wilcoxon_test(
+   result = cx.wilcoxon_test(
        "screen_csc.h5ad", perturbation_column="perturbation", control_label="control",
        distribution="hypergeometric",
    )
@@ -217,7 +217,7 @@ by cell, so a label-permutation null needs no relabelled copy of the file:
    rng = np.random.default_rng(0)
    for i in range(100):
        shuffled = pd.Series(rng.permutation(labels.to_numpy()), index=labels.index, name="shuffle")
-       null = cx.tl.wilcoxon_test(
+       null = cx.wilcoxon_test(
            "screen_csc.h5ad", perturbation_column=shuffled, control_label="control",
            output_path=f"null/shuffle_{i}.h5ad",
        )

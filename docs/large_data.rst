@@ -563,8 +563,8 @@ Disk space
 
 crispyx's memory savings come from streaming, but several operations trade
 RAM for **disk**: the per-``(perturbation, batch)`` accumulator described
-above, the result file of ``cx.tl.t_test`` / ``cx.tl.wilcoxon_test`` /
-``cx.tl.nb_glm_test`` as it is filled, QC's chunk cache, and whole-file
+above, the result file of ``cx.t_test`` / ``cx.wilcoxon_test`` /
+``cx.nb_glm_test`` as it is filled, QC's chunk cache, and whole-file
 CSR↔CSC conversions. The DE functions fill their result file beside the output
 (in a hidden ``.<output name>.resume`` directory, moved to the output on
 success) rather than in ``$TMPDIR``, so an interrupted run continues where it
@@ -719,8 +719,8 @@ Messaging and verbosity
 ``verbose`` defaults to ``True`` (equivalent to ``1``) across crispyx, so a
 first-time call already reports what it did without any extra argument.
 Pass ``verbose=False`` (or ``0``) to silence it completely. A handful of
-differential-expression functions (``cx.tl.t_test``, ``cx.tl.nb_glm_test``,
-``cx.tl.wilcoxon_test``) additionally accept ``verbose=2`` for a per-
+differential-expression functions (``cx.t_test``, ``cx.nb_glm_test``,
+``cx.wilcoxon_test``) additionally accept ``verbose=2`` for a per-
 perturbation progress line; every other function currently stops at level 1.
 
 crispyx separates feedback into three channels with different visibility
@@ -750,7 +750,7 @@ A run with the defaults touches most of this in one pass, for example
    [cx] pb.aggregate: chunk_size=4096 (auto)
    [cx] pb.aggregate: estimated disk usage: 0.8 GB (812.3 GB free)
    [cx] pb.aggregate: 18 perturbations × 2000 genes
-   [cx] pb.aggregate: Saving → screen_pseudobulk_mean_log1p.h5ad
+   [cx] pb.aggregate: Saving → screen_cx_pseudobulk_mean_log1p.h5ad
 
 Coverage added beyond the basic Reading/Saving/Done triad:
 
@@ -785,7 +785,7 @@ notebook and script reruns instant:
 
 .. code-block:: python
 
-   # First call — runs the full analysis and writes crispyx_wilcoxon.h5ad
+   # First call — runs the full analysis and writes data_cx_wilcoxon.h5ad
    result = cx.wilcoxon_test(
        "data.h5ad",
        perturbation_column="perturbation",
@@ -798,7 +798,7 @@ notebook and script reruns instant:
        perturbation_column="perturbation",
        verbose=True,
    )
-   # [cx] Loading existing result: data/crispyx_wilcoxon.h5ad
+   # [cx] Loading existing result: data_cx_wilcoxon.h5ad
    # [cx] Pass force=True to rerun the analysis.
 
 Each output records in ``uns['crispyx']`` the input file (path, size and
@@ -811,7 +811,7 @@ invalidate it. Pass ``force=True`` to recompute regardless.
 Resume and checkpointing
 ------------------------
 
-``cx.tl.t_test``, ``cx.tl.wilcoxon_test``, ``cx.tl.nb_glm_test`` and
+``cx.t_test``, ``cx.wilcoxon_test``, ``cx.nb_glm_test`` and
 ``cx.tl.nb_offset_test`` resume an interrupted run by default: rerun the same call and the perturbations (or gene
 chunks) it had finished are skipped. A checkpoint is used only when it comes
 from the same crispyx version, input file and result-affecting arguments;
@@ -822,7 +822,7 @@ starts over.
 
 .. code-block:: python
 
-   result = cx.tl.nb_glm_test(
+   result = cx.nb_glm_test(
        "screen.h5ad",
        perturbation_column="perturbation",
        checkpoint_interval=10,  # save progress every 10 perturbations

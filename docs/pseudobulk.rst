@@ -202,7 +202,7 @@ stream cells in chunks. The cell ``chunk_size`` defaults to ``None`` and is
 then auto-selected from the dataset shape and the available memory. Pass
 ``memory_limit_gb`` to cap the budget in SLURM / cgroup-constrained
 environments (the value is forwarded to the chunk-size heuristic exactly as in
-``cx.tl.t_test`` / ``cx.tl.nb_glm_test``):
+``cx.t_test`` / ``cx.nb_glm_test``):
 
 .. code-block:: python
 
