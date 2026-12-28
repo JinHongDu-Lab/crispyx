@@ -22,7 +22,6 @@ from .effects import pseudobulk as _pseudobulk
 from .effects import residual as _residual
 from .io import convert as _convert
 from .io import readers as _readers
-from .io import stream as _stream
 from .io import subset as _subset
 from .io.backed import AnnData, resolve_data_path, resolve_output_path
 from .io.files import _scratch_root
@@ -49,11 +48,11 @@ _RESOLVERS: dict[str, Callable[..., dict[str, float]]] = {
     "normalize_total_log1p": _convert._estimate_shape_for_normalize_total_log1p,
     "quality_control_summary": _qc._estimate_shape_for_quality_control_summary,
     "qc_summary": _qc._estimate_shape_for_quality_control_summary,
-    "write_filtered_subset": _stream._estimate_shape_for_a_subset_of_the_input,
-    "subsample": _stream._estimate_shape_for_a_subset_of_the_input,
-    "downsample_counts": _stream._estimate_shape_for_thinned_counts,
-    "recover_counts": _stream._estimate_shape_for_recovered_counts,
-    "collapse_genes": _stream._estimate_shape_for_summed_genes,
+    "write_filtered_subset": _convert._estimate_shape_for_a_subset_of_the_input,
+    "subsample": _convert._estimate_shape_for_a_subset_of_the_input,
+    "downsample_counts": _convert._estimate_shape_for_thinned_counts,
+    "recover_counts": _convert._estimate_shape_for_recovered_counts,
+    "collapse_genes": _convert._estimate_shape_for_summed_genes,
     "sort_by_perturbation": _subset._estimate_shape_for_sort_by_perturbation,
     "compress_h5ad": _convert._estimate_shape_for_compress_h5ad,
     "read_10x_h5": _readers._estimate_shape_for_read_10x_h5,

@@ -517,6 +517,45 @@ def test_writers_of_part_of_the_input_are_bounded_by_it(tmp_path, name):
     assert estimate_disk_usage(name, path)["output"].required_bytes == estimate_sparse_output_bytes(nnz)
 
 
+@pytest.mark.parametrize("name, kwargs", [
+    ("subsample", {"frac": 0.99, "groupby": "perturbation"}),
+    ("downsample_counts", {"counts_per_cell": 10**6}),
+    ("recover_counts", {}),
+    ("qc_summary", {"perturbation_column": "perturbation", "control_label": "ctrl", "min_genes": 0,
+                    "min_cells_per_perturbation": 0, "min_cells_per_gene": 0}),
+])
+def test_estimates_count_the_layers_the_call_writes(tmp_path, name, kwargs):
+    rng = np.random.default_rng(0)
+    counts = sp.random(600, 400, density=0.3, format="csr", dtype=np.float32, random_state=0,
+                       data_rvs=lambda n: rng.integers(1, 5, n))
+    x = (counts * np.float32(0.37)).log1p() if name == "recover_counts" else counts
+    obs = pd.DataFrame({"perturbation": ["ctrl", "P1"] * 300}, index=[f"c{i}" for i in range(600)])
+    layers = {"a": counts, "b": counts.toarray()}
+    path, out = tmp_path / "in.h5ad", tmp_path / "out.h5ad"
+    ad.AnnData(x, obs=obs, layers=layers).write_h5ad(path)
+    required = estimate_disk_usage(name, path, **kwargs)["output"].required_bytes
+    getattr(cx.pp, name)(path, output_path=out, verbose=False, **kwargs)
+    with h5py.File(out, "r") as f:
+        stored = [f["X"], *f["layers"].values()]
+        written = sum(m["data"].nbytes + m["indices"].nbytes if isinstance(m, h5py.Group) else m.nbytes for m in stored)
+    assert len(stored) == 3 and written <= required
+
+
+@pytest.mark.parametrize("name", ["write_filtered_subset", "subsample", "recover_counts", "collapse_genes",
+                                  "qc_summary"])
+def test_estimates_count_the_csr_copy_of_a_csc_input(tmp_path, monkeypatch, name):
+    from crispyx.io import convert
+    from crispyx.io.stream import _x_copy_bytes
+
+    path = tmp_path / "csc.h5ad"
+    ad.AnnData(sp.random(60, 40, density=0.3, format="csc", dtype=np.float32, random_state=0)).write_h5ad(path)
+    for policy, copied in (("convert", True), ("warn", False)):
+        monkeypatch.setattr(convert, "_resolved_policy", lambda *args, resolved=policy, **kwargs: resolved)
+        estimate = estimate_disk_usage(name, path)
+        assert ("scratch" in estimate) == copied
+        assert not copied or estimate["scratch"].required_bytes == _x_copy_bytes(path)
+
+
 def test_concat_takes_a_list_of_files_and_the_others_one(tmp_path):
     path = _make_csr_h5ad(tmp_path)
     with pytest.raises(TypeError, match="concat_h5ad reads a list of files"):

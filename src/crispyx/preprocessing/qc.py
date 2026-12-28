@@ -26,7 +26,6 @@ from .._core.budget import (
     _resolve_memory_limit_bytes,
     drop_file_cache,
     estimate_bytes,
-    estimate_sparse_output_bytes,
     release_freed_memory,
     warn_if_disk_space_low,
 )
@@ -42,7 +41,7 @@ from ..io.backed import (
     resolve_output_path,
     resolve_path_to_update,
 )
-from ..io.convert import _replace_on_success, check_sparse_layout
+from ..io.convert import _estimate_shape_for_a_subset_of_the_input, _replace_on_success, check_sparse_layout
 from ..io.files import scratch
 from ..io.h5 import (
     get_matrix_storage_format,
@@ -56,6 +55,7 @@ from ..io.h5 import (
 from ..io.stream import (
     _detect_backed_sparse_format,
     _ensure_csr,
+    _matrix_shape_and_nbytes,
     _open_matrix,
     _selected_columns,
     _stored_dtype,
@@ -2061,17 +2061,22 @@ def _qc_masks_only(
 
 
 def _estimate_shape_for_quality_control_summary(
-    path: Path, *, cache_mode: str = "disk", **_ignored,
+    path: Path, *, cache_mode: str = "disk", chunk_size: int | None = None, memory_limit_gb: float | None = None,
+    **_ignored,
 ) -> dict[str, float]:
-    """The filtered file keeps at most the input's values, in their dtype
-    (:func:`~crispyx.io.subset.write_filtered_subset`); with
+    """The filtered file keeps at most the input's values and layers, in
+    their dtypes, and is written through a temporary CSR copy (``"scratch"``)
+    of a CSC input when :func:`~crispyx.io.subset.write_filtered_subset`
+    makes one; with
     ``cache_mode="disk"`` the streaming strategy also caches the kept rows'
     values and indices in a scratch file ("tempdir"), which a file small
     enough to be filtered in memory does not need."""
-    nnz, itemsize = _stored_values(path), _stored_dtype(path).itemsize
-    estimates = {"output": estimate_sparse_output_bytes(nnz, value_itemsize=itemsize)}
+    if chunk_size is None:  # as the call sizes it
+        budget_gb = _resolve_memory_limit_bytes(memory_limit_gb, "pp.qc_summary") / 1e9
+        chunk_size = calculate_optimal_chunk_size(*_matrix_shape_and_nbytes(path)[0], available_memory_gb=budget_gb)
+    estimates = _estimate_shape_for_a_subset_of_the_input(path, chunk_size=chunk_size)
     if cache_mode == "disk":
-        estimates["tempdir"] = estimate_bytes(nnz, itemsize=itemsize + 4)
+        estimates["tempdir"] = estimate_bytes(_stored_values(path), itemsize=_stored_dtype(path).itemsize + 4)
     return estimates
 
 

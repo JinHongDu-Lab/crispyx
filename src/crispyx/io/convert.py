@@ -36,12 +36,15 @@ from .h5 import _copy_h5_object, _element_format, _finish_interrupted_swaps, _ta
 from .stream import (
     _SLOW_AXIS_BLOCK_BYTES,
     _contiguous_bands,
+    _copied_layers_bytes,
     _ensure_csr,
     _matrix_shape_and_nbytes,
     _open_matrix,
     _scatter_band,
+    _subset_output_bytes,
     _warn_slow_axis,
     _x_copy_bytes,
+    _x_output_bytes,
     calculate_optimal_chunk_size,
     iter_matrix_chunks,
     other_layout_bytes,
@@ -1326,6 +1329,42 @@ def _estimate_shape_for_normalize_total_log1p(
         path, axis=0, policy=format_mismatch_policy, chunk_size=chunk_size
     )
     return {} if scratch is None else {"scratch": scratch}
+
+
+def _with_csr_copy(path: Path, output: float, *, policy: str, chunk_size: int) -> dict[str, float]:
+    """``output``, and the temporary CSR copy (``"scratch"``) of a CSC input
+    that the call streams by rows, when it makes one."""
+    copy = scratch_copy_bytes(path, axis=0, policy=policy, chunk_size=chunk_size)
+    return {"output": output} if copy is None else {"output": output, "scratch": copy}
+
+
+def _estimate_shape_for_a_subset_of_the_input(
+    path: Path, *, format_mismatch_policy: str = "auto", chunk_size: int = 4096, **_ignored,
+) -> dict[str, float]:
+    """``write_filtered_subset`` and ``subsample``: ``X`` and the layers, at most whole."""
+    return _with_csr_copy(path, _subset_output_bytes(path), policy=format_mismatch_policy, chunk_size=chunk_size)
+
+
+def _estimate_shape_for_thinned_counts(path: Path, **_ignored) -> dict[str, float]:
+    """``downsample_counts``: at most the input's values, and its layers unchanged."""
+    return {"output": _x_output_bytes(path, wide_indices=True) + _copied_layers_bytes(path)}
+
+
+def _estimate_shape_for_recovered_counts(
+    path: Path, *, format_mismatch_policy: str = "auto", chunk_size: int = 4096, **_ignored,
+) -> dict[str, float]:
+    """``recover_counts``: float32 counts, and the input's layers unchanged."""
+    output = _x_output_bytes(path, float32_values=True, wide_indices=True) + _copied_layers_bytes(path)
+    return _with_csr_copy(path, output, policy=format_mismatch_policy, chunk_size=chunk_size)
+
+
+def _estimate_shape_for_summed_genes(
+    path: Path, *, format_mismatch_policy: str = "auto", chunk_size: int = 4096, **_ignored,
+) -> dict[str, float]:
+    """``collapse_genes``: float32 sums; the layers are dropped."""
+    return _with_csr_copy(
+        path, _x_output_bytes(path, float32_values=True), policy=format_mismatch_policy, chunk_size=chunk_size,
+    )
 
 
 def _estimate_shape_for_compress_h5ad(path: Path, **_ignored) -> dict[str, float]:

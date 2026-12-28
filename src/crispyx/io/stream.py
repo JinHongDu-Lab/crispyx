@@ -163,39 +163,39 @@ def _stored_dtype(path: str | Path, key: str = "X") -> np.dtype:
         return (x["data"] if isinstance(x, h5py.Group) else x).dtype
 
 
-def _sparse_output_of_the_input(path: Path, *, float32_values: bool, wide_indices: bool) -> dict[str, float]:
-    """Disk for an output that keeps at most the input's values, as a sparse
-    file: an upper bound for the writers whose kept values are known only
+def _x_output_bytes(path: str | Path, *, float32_values: bool = False, wide_indices: bool = False) -> float:
+    """Disk for an ``X`` that keeps at most the input's values, as a sparse
+    matrix: an upper bound for the writers whose kept values are known only
     once they have read them, at the widths the writer stores -- the
     input's values or float32, and int32 indices or, with ``wide_indices``,
     int64 from 2**31 non-zeros (:func:`_index_dtype`) -- as its own disk
     warning counts them."""
     nnz = _stored_values(path)
-    shape, _ = _matrix_shape_and_nbytes(path)
-    return {"output": estimate_sparse_output_bytes(
+    shape, _ = _matrix_shape_and_nbytes(Path(path))
+    return estimate_sparse_output_bytes(
         nnz, value_itemsize=4 if float32_values else _stored_dtype(path).itemsize,
         index_itemsize=np.dtype(_index_dtype(nnz, shape)).itemsize if wide_indices else 4,
-    )}
+    )
 
 
-def _estimate_shape_for_a_subset_of_the_input(path: Path, **_ignored) -> dict[str, float]:
-    """``write_filtered_subset`` and ``subsample``: the input's values, int32 indices."""
-    return _sparse_output_of_the_input(path, float32_values=False, wide_indices=False)
+def _layer_keys(path: str | Path) -> list[str]:
+    """``layers/<name>`` of each layer of ``path``."""
+    with h5py.File(path, "r") as f:
+        return [f"layers/{name}" for name in f.get("layers", {})]
 
 
-def _estimate_shape_for_thinned_counts(path: Path, **_ignored) -> dict[str, float]:
-    """``downsample_counts``: the input's values, int64 indices from 2**31 non-zeros."""
-    return _sparse_output_of_the_input(path, float32_values=False, wide_indices=True)
+def _subset_output_bytes(path: str | Path) -> float:
+    """Disk ``write_filtered_subset`` needs at most: ``X`` and every layer,
+    each rewritten as CSR with int32 indices."""
+    return sum(
+        estimate_sparse_output_bytes(_stored_values(path, key), value_itemsize=_stored_dtype(path, key).itemsize)
+        for key in ("X", *_layer_keys(path))
+    )
 
 
-def _estimate_shape_for_recovered_counts(path: Path, **_ignored) -> dict[str, float]:
-    """``recover_counts``: float32 counts, int64 indices from 2**31 non-zeros."""
-    return _sparse_output_of_the_input(path, float32_values=True, wide_indices=True)
-
-
-def _estimate_shape_for_summed_genes(path: Path, **_ignored) -> dict[str, float]:
-    """``collapse_genes``: float32 sums, int32 indices."""
-    return _sparse_output_of_the_input(path, float32_values=True, wide_indices=False)
+def _copied_layers_bytes(path: str | Path) -> float:
+    """Disk the layers of ``path`` take copied unchanged, uncompressed."""
+    return float(sum(_matrix_shape_and_nbytes(Path(path), key)[1] for key in _layer_keys(path)))
 
 
 def _x_copy_bytes(path: Path) -> float:
