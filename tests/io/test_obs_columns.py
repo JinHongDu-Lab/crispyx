@@ -271,3 +271,14 @@ def test_column_writes_raise_no_warning(tmp_path):
         warnings.simplefilter("always")
         write_obs_columns(path, {"x": np.zeros(2_000), "label": np.where(np.arange(2_000) % 2, "a", "b")})
     assert not caught, [str(w.message) for w in caught]
+
+
+@pytest.mark.parametrize("spare", [[], ["black"]])
+def test_merged_categories_keep_the_first_ones_colour(tmp_path, spare):
+    path = tmp_path / "a.h5ad"
+    obs = pd.DataFrame({"g": pd.Categorical(["a", "b", "c", "d"])}, index=list("wxyz"))
+    ad.AnnData(np.eye(4, dtype=np.float32), obs=obs, uns={"g_colors": ["red", "green", "blue", "grey", *spare]}).write_h5ad(path)
+    rename_obs_categories(path, "g", {"c": "a"})
+    written = ad.read_h5ad(path)
+    assert list(written.obs["g"].cat.categories) == ["a", "b", "d"]
+    assert list(written.uns["g_colors"]) == ["red", "green", "grey"]

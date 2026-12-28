@@ -144,3 +144,16 @@ def test_qc_on_a_standardized_file_sizes_from_the_linked_matrix(raw, tmp_path, m
                                min_genes=1, min_cells_per_perturbation=1, min_cells_per_gene=1,
                                output_path=tmp_path / "qc.h5ad", verbose=False)
     assert seen and seen[0] >= h5py.File(path, "r")["X/data"].id.get_storage_size()
+
+
+def test_a_gene_without_a_symbol_keeps_its_var_name(raw, tmp_path):
+    """And a DataFrame in ``varm`` is indexed by the new names, as anndata 0.12 requires."""
+    path, _ = raw
+    adata = ad.read_h5ad(path)
+    adata.var["symbol"] = [None, *(f"S{i}" for i in range(1, 19)), None]
+    adata.varm["scores"] = pd.DataFrame({"s": np.arange(20.0)}, index=adata.var_names)
+    adata.write_h5ad(path)
+    out = ad.read_h5ad(standardize_dataset(path, "gene_target", "Non-Targeting", "symbol", tmp_path / "out"))
+    assert list(out.var_names) == ["g0", *(f"S{i}" for i in range(1, 19)), "g19"]
+    assert list(out.varm["scores"].index) == list(out.var_names)
+    np.testing.assert_array_equal(out.varm["scores"]["s"], np.arange(20.0))

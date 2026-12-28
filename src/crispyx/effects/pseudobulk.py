@@ -1490,6 +1490,8 @@ def compute_pseudobulk_effects(
                         f"Pseudo-bulk input contains multiple control profiles for batch '{batch}'."
                     )
                 control_by_batch[batch] = int(index)
+            if not control_by_batch:
+                raise ValueError(f"No profile in '{perturbation_column}' is labelled '{resolved_control}', the control.")
             target_rows: list[int] = []
             control_rows: list[int] = []
             missing_batches: set[str] = set()
@@ -1502,6 +1504,11 @@ def compute_pseudobulk_effects(
                     continue
                 target_rows.append(index)
                 control_rows.append(control_index)
+            if not target_rows:
+                raise ValueError(
+                    f"No batch in '{local_batch_column}' holds both the control '{resolved_control}' and a tested "
+                    "perturbation, so there is nothing to compare."
+                )
             if missing_batches:
                 _messages.warn(
                     "pb.effects",

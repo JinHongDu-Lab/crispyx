@@ -36,6 +36,7 @@ from .h5 import (
     _copy_h5_object,
     _element_format,
     _finish_interrupted_swaps,
+    _rename_dataframes,
     _repoint_references,
     _table_name,
     get_matrix_storage_format,
@@ -1442,6 +1443,8 @@ def _write_linked_h5ad(source: Path, dest: Path, *, obs: pd.DataFrame, var: pd.D
             else:
                 src.copy(src[key], out, key)
         _repoint_references(src, out)
+        for key, table in (("obs", obs), ("var", var)):
+            _rename_dataframes(out, key, np.asarray(table.index.astype(str), dtype=object))
 
 
 def _update_h5ad_dataframe(h5file: h5py.File, group_name: str, df: pd.DataFrame) -> None:

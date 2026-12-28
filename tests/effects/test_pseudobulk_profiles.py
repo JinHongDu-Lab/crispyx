@@ -549,3 +549,23 @@ def test_effects_refuse_to_replace_the_profiles_they_were_asked_to_keep(tmp_path
     with pytest.raises(ValueError, match="are both"):
         cx.pb.effects(path, perturbation_column="perturbation", control_label="ctrl", batch_column="lane",
                       bulk_output_path=tmp_path / "x.h5ad", output_path=tmp_path / "x.h5ad", verbose=False)
+
+
+@pytest.mark.parametrize("aggregate_batches", [False, True])
+@pytest.mark.parametrize("control, confounded, message", [
+    ("Control", False, "is labelled 'Control', the control"),
+    ("control", True, "No batch in 'batch' holds both the control 'control' and a tested perturbation"),
+])
+def test_effects_with_nothing_to_compare_raise(tmp_path, control, confounded, message, aggregate_batches):
+    """A mistyped control, or batches that hold either it or the
+    perturbations, not an empty result."""
+    labels = np.repeat(["control", "p1", "p2"], 8)
+    batch = np.where(labels == "control", "b0", "b1") if confounded else np.tile(["b0", "b1"], 12)
+    path = tmp_path / "s.h5ad"
+    ad.AnnData(np.random.default_rng(0).normal(1, 0.1, (24, 5)),
+               obs=pd.DataFrame({"perturbation": labels, "batch": batch}, index=[f"c{i}" for i in range(24)]),
+               ).write_h5ad(path)
+    with pytest.raises(ValueError, match=message):
+        cx.pb.effects(path, perturbation_column="perturbation", control_label=control, batch_column="batch",
+                      aggregate_batches=aggregate_batches, min_cells=1, output_path=tmp_path / "out.h5ad", verbose=False)
+    assert not (tmp_path / "out.h5ad").exists()

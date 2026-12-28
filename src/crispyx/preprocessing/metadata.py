@@ -155,7 +155,8 @@ def standardize_dataset(
     if gene_name_column is not None:
         if gene_name_column in var_df.columns:
             if not (var_df.index == var_df[gene_name_column]).all():
-                var_df.index = var_df[gene_name_column].values
+                names = pd.Index(var_df[gene_name_column], dtype=object).rename(None)  # none: the gene keeps its var_name
+                var_df.index = names.where(names.notna(), var_df.index).astype(str)
                 metadata["column_mappings"]["var.index"] = gene_name_column
                 logger.info(f"  - Set var.index from '{gene_name_column}'")
         else:

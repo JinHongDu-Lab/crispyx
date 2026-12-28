@@ -621,8 +621,9 @@ def rename_obs_categories(path: str | Path, column: str, mapping: "Mapping[str, 
     Only the column's list of categories is rewritten, so this takes
     milliseconds whatever the number of cells. A mapping that gives two
     categories the same name merges them, which rewrites the column's codes
-    too (one small integer per cell, still not the table). Categories not in
-    ``mapping`` keep their names; the column's order and ``ordered`` flag
+    too (one small integer per cell, still not the table), and of the
+    colours stored for them (``uns["<column>_colors"]``) the first is kept.
+    Categories not in ``mapping`` keep their names; the column's order and ``ordered`` flag
     are kept.
 
     Parameters
@@ -679,6 +680,9 @@ def rename_obs_categories(path: str | Path, column: str, mapping: "Mapping[str, 
             ordered=bool(element.attrs.get("ordered", False)),
         )
         _write_columns(f, group, {column: merged}, unit="cells")
+        colours = f.get(f"uns/{column}_colors")
+        if isinstance(colours, h5py.Dataset) and colours.shape and colours.shape[0] >= renamed.size:
+            _swap_member(f["uns"], f"{column}_colors", np.asarray(read_elem(colours))[np.sort(first)])
 
 
 def _close_wrappers_on(path: Path) -> None:
@@ -887,8 +891,13 @@ def _swap_dataframe(f: h5py.File, key: str, df: pd.DataFrame, *, unit: str) -> N
     f.move(key, old)
     f.move(new, key)
     del f[old]
-    # A DataFrame in obsm or varm repeats the names; anndata 0.12 refuses the file when they differ.
-    names = np.asarray(getattr(holder, key).index, dtype=object)
+    _rename_dataframes(f, key, np.asarray(getattr(holder, key).index, dtype=object))
+
+
+def _rename_dataframes(f: h5py.File, key: str, names: np.ndarray) -> None:
+    """Give the DataFrames in ``obsm`` (``key`` ``"obs"``) or ``varm`` the
+    row ``names`` of ``key``'s table, where theirs differ: they repeat them,
+    and anndata 0.12 refuses a file whose copies disagree."""
     for entry in f.get(f"{key}m", {}).values():
         if _attr_str(entry.attrs, "encoding-type") == "dataframe":
             index = _attr_str(entry.attrs, "_index", "_index")
