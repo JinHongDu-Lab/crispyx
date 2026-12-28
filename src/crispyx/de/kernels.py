@@ -3026,6 +3026,36 @@ def _apeglm_plateau(y, X, offset, size, log_size, scale, log_min_mu, shrink_inde
     return best, f_best, converged
 
 
+@nb.njit(cache=True)
+def _apeglm_from_mle(y, X, offset, start, size, log_size, scale, shrink_index, prior_scale, no_shrink_var, max_iter,
+                     ftol, best, f_best):
+    """The lower of ``best`` (objective ``f_best``), a mode within the prior's
+    scale, and the mode an unfloored gene's run reaches from the likelihood's
+    maximum, with its objective. A mode beyond the scale lies between that
+    maximum and no effect, so a run from the maximum meets it, but one from a
+    ``start`` short of it, an MLE fitted with a mean floor, can miss it. Where
+    ``start`` is the maximum (a Newton step would lower the objective by less
+    than 1e-4), ``best`` came from there and is returned."""
+    p = X.shape[1]
+    grad, hess, factor, step = np.empty(p), np.empty((p, p)), np.zeros((p, p)), np.empty(p)
+    flat = 1e75  # a Cauchy prior this wide adds nothing, and its square's square is finite
+    _apeglm_evaluate(y, X, offset, start, size, log_size, scale, False, -np.inf, 0.0, shrink_index, flat,
+                     no_shrink_var, grad, hess)
+    if _cholesky_solve_small(hess, grad, factor, step):
+        decrease = 0.0
+        for k in range(p):
+            decrease += 0.5 * grad[k] * step[k]
+        if decrease < 1e-4:
+            return best, f_best
+    other = start.copy()
+    for width in (flat, prior_scale):
+        f_other, converged = _apeglm_newton(y, X, offset, other, size, log_size, scale, False, -np.inf, 0.0,
+                                            shrink_index, width, no_shrink_var, max_iter, ftol)
+    if converged and f_other < f_best:
+        return other, f_other
+    return best, f_best
+
+
 @nb.njit(parallel=True, cache=True)
 def _apeglm_map(counts, X, offset, dispersion, beta_init, mle_se, prior_scale, no_shrink_scale, shrink_index,
                 max_iter, min_mu):
@@ -3038,7 +3068,10 @@ def _apeglm_map(counts, X, offset, dispersion, beta_init, mle_se, prior_scale, n
     The Cauchy prior can leave a second mode near no effect: where the shrunk
     coefficient is within the prior's scale, the objective is convex and has
     one minimum, so when the run ends outside it or does not converge, a
-    second run starts from no effect, and the lower end is the MAP.
+    second run starts from no effect, and the lower end is the MAP. When it
+    ends within the scale and ``beta_init`` is not the unfloored
+    likelihood's maximum, as an MLE fitted with a mean floor is not, the
+    second run starts from that maximum (:func:`_apeglm_from_mle`).
 
     A mean floor (``min_mu``) puts a kink in the likelihood wherever a cell's
     mean reaches it, and the posterior can then have modes on kinks, and
@@ -3177,6 +3210,9 @@ def _apeglm_map(counts, X, offset, dispersion, beta_init, mle_se, prior_scale, n
                 best, f_best, converged = other, f_other, other_converged
             else:
                 higher = other
+        else:
+            best, f_best = _apeglm_from_mle(y, X, offset, start, size, log_size, scale, shrink_index, prior_scale,
+                                            no_shrink_var, max_iter, ftol, best, f_best)
         if floored:
             grad, hess = np.empty(p), np.empty((p, p))
             # The objective along the shrunk coefficient, the others held.

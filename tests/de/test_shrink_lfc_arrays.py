@@ -169,6 +169,25 @@ def _floored_objective(beta, y, X, dispersion, prior_scale, min_mu, offset=0.0):
     return value, grad
 
 
+@pytest.mark.parametrize("prior_scale", [0.165, 0.1], ids=["mode at the effect", "mode near no effect"])
+def test_unfloored_apeglm_from_a_floored_mle_reaches_the_mode(prior_scale):
+    """nb_glm_test(lfc_shrinkage_type="apeglm") and shrink_lfc(method="full")
+    refit without a mean floor from an MLE fitted with one (min_mu 0.5 by
+    default for bulk counts), which for a gene of low mean lies near no
+    effect. The run from there stopped at the mode near no effect where the
+    one at the effect is lower."""
+    y, X, mle = _two_groups(np.repeat([0, 1, 2, 3], [327, 62, 9, 2]), np.repeat([0, 1], [95, 5]))
+    floored_mle = np.array([-0.83, -0.29])
+    tight = dict(method="L-BFGS-B", jac=True, bounds=[(-30, 30)] * 2, args=(y, X, 5.4, prior_scale, 1e-300),
+                 options=dict(ftol=1e-15, gtol=1e-10, maxiter=3000))
+    best = min((minimize(_floored_objective, x0, **tight) for x0 in (mle, [mle[0], 0.0])), key=lambda res: res.fun)
+    assert (abs(best.x[1]) > 0.9) == (prior_scale == 0.165)
+    for start in (floored_mle, mle):
+        coef, _, converged = _refit(y, X, start, 5.4, prior_scale)
+        assert converged
+        np.testing.assert_allclose(coef, best.x, atol=1e-5)
+
+
 def test_floored_apeglm_reaches_a_mode_away_from_both_starts():
     """Under a mean floor the posterior can have its mode away from both the
     MLE and no effect. Here (56 control cells, 16 perturbed cells with one
