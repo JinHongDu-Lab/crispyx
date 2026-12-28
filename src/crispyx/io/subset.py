@@ -426,10 +426,16 @@ def _write_filtered_subset(
     obs.index = obs.index.astype(str)
     var.index = var.index.astype(str)
     # Drop stale categories so downstream tools (e.g. scanpy) only see
-    # groups that have at least one cell in the filtered subset.
+    # groups that have at least one cell in the filtered subset, and their
+    # stored colours with them.
+    colours = {}
     for _col in obs.columns:
         if isinstance(obs[_col].dtype, pd.CategoricalDtype):
+            before = obs[_col].cat.categories
             obs[_col] = obs[_col].cat.remove_unused_categories()
+            stored = meta["uns"].get(f"{_col}_colors")
+            if isinstance(stored, np.ndarray) and len(stored) == len(before):
+                colours[f"{_col}_colors"] = stored[before.isin(obs[_col].cat.categories)]
     if var_assignments:
         for key, values in var_assignments.items():
             if len(values) != var.shape[0]:
@@ -441,7 +447,7 @@ def _write_filtered_subset(
         uns = filtered_sorting_metadata(meta["uns"], obs)
     else:  # the caller records the new order
         uns = {k: v for k, v in meta["uns"].items() if k != "sorting_metadata"}
-    uns = without_stamp(uns)  # the source's provenance is not this file's
+    uns = without_stamp(uns) | colours  # the source's provenance is not this file's
     layer_keys, obsm_keys, varm_keys, obsp_keys, varp_keys = (
         meta[slot] for slot in ("layers", "obsm", "varm", "obsp", "varp")
     )
@@ -1364,7 +1370,7 @@ def sort_by_perturbation(
         backed.file.close()
     del backed
     shell = ad.AnnData(obs=obs, var=var, **slots)[sort_indices].copy()
-    shell.obs = obs.iloc[sort_indices]  # subsetting the AnnData would drop unused categories
+    shell.obs, shell.var = obs.iloc[sort_indices], var  # subsetting the AnnData would drop unused categories
     del slots
     if has_raw:
         _messages.warn(

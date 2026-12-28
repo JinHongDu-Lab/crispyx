@@ -508,3 +508,19 @@ def test_sparse_and_table_embeddings_follow_the_kept_rows(tmp_path):
     np.testing.assert_array_equal(written.obsm["sparse"].toarray(), expected.obsm["sparse"].toarray())
     pd.testing.assert_frame_equal(written.obsm["table"], expected.obsm["table"])
     pd.testing.assert_frame_equal(written.varm["table"], expected.varm["table"])
+
+
+def test_a_dropped_category_takes_its_colour_along(tmp_path):
+    adata = ad.AnnData(sp.csr_matrix(np.eye(4, dtype=np.float32)))
+    adata.obs["cluster"] = pd.Categorical(list("abcb"))
+    adata.uns["cluster_colors"] = ["red", "green", "blue"]
+    adata.obs["line"] = pd.Categorical(["K562"] * 4)
+    adata.uns["line_colors"] = {"K562": "red"}  # not as Scanpy stores them: left as it is
+    adata.write_h5ad(tmp_path / "a.h5ad")
+    keep = np.array([False, True, True, True])
+    write_filtered_subset(tmp_path / "a.h5ad", cell_mask=keep, gene_mask=np.ones(4, dtype=bool),
+                          output_path=tmp_path / "s.h5ad")
+    written = ad.read_h5ad(tmp_path / "s.h5ad")
+    assert list(written.obs["cluster"].cat.categories) == ["b", "c"]
+    assert list(written.uns["cluster_colors"]) == ["green", "blue"]
+    assert dict(written.uns["line_colors"]) == {"K562": "red"}

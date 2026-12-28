@@ -787,6 +787,8 @@ def _swap_member(group: h5py.Group, name: str, value, *, order: "list[str] | Non
     except BaseException:
         if tmp in scratch:
             del scratch[tmp]
+        if not len(scratch):  # anndata cannot read a file with a root group it does not know
+            del f[_SWAP_SCRATCH]
         raise
     if name in group:
         group.move(name, old)
@@ -885,6 +887,13 @@ def _swap_dataframe(f: h5py.File, key: str, df: pd.DataFrame, *, unit: str) -> N
     f.move(key, old)
     f.move(new, key)
     del f[old]
+    # A DataFrame in obsm or varm repeats the names; anndata 0.12 refuses the file when they differ.
+    names = np.asarray(getattr(holder, key).index, dtype=object)
+    for entry in f.get(f"{key}m", {}).values():
+        if _attr_str(entry.attrs, "encoding-type") == "dataframe":
+            index = _attr_str(entry.attrs, "_index", "_index")
+            if not np.array_equal(_read_h5_1d(entry[index]), names):
+                _swap_member(entry, index, names)
 
 
 # Names a table takes while :func:`_replace_dataframe` swaps it.

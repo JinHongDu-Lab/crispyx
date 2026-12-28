@@ -393,3 +393,12 @@ def test_unused_categories_are_kept(tmp_path):
     sorted_obs = ad.read_h5ad(out).obs
     assert list(sorted_obs["perturbation"].cat.categories) == ["ctrl", "A", "B", "C"]
     assert list(sorted_obs["perturbation"])[:2] == ["ctrl", "ctrl"]
+
+
+def test_unused_var_categories_are_kept(tmp_path):
+    adata = ad.AnnData(sp.csr_matrix(np.eye(4, dtype=np.float32)), obs=pd.DataFrame({"perturbation": list("baba")},
+                       index=list("wxyz")))
+    adata.var["kind"] = pd.Categorical(["p", "q", "p", "q"], categories=["p", "q", "unused"])
+    adata.write_h5ad(tmp_path / "a.h5ad")
+    out = cxm_io_subset.sort_by_perturbation(tmp_path / "a.h5ad", control_label="a", output_path=tmp_path / "s.h5ad")
+    assert list(ad.read_h5ad(out).var["kind"].cat.categories) == ["p", "q", "unused"]

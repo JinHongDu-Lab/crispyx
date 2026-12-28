@@ -131,6 +131,9 @@ Version 0.3.0
 * ``wilcoxon_test`` against a control raises when ``X`` holds negative values, which it ranked above the zeros. ``reference="rest"`` ranks them rightly and takes them.
 * ``t_test``, ``wilcoxon_test`` against a control and ``logreg_test`` do not count a zero stored explicitly in a sparse ``X`` as a cell expressing the gene (``pts``, ``pts_rest`` and the low-expression filters).
 * ``wilcoxon_test(reference="rest")`` sums each gene in float64: in float32, the fold change of a gene a large group expresses and the rest barely does was off in the third digit (by 0.006 of 100,000 cells).
+* ``write_obs_columns`` and ``write_var_columns`` leave the file readable by anndata when it refuses a column (dates, numbers mixed with ``None``); an empty group they left at the file's root made ``ad.read_h5ad`` raise.
+* ``write_obs`` and ``write_var`` with new names rename the rows of the DataFrames in ``obsm`` and ``varm`` as well, without which anndata 0.12 refuses the file.
+* A subset that drops a category drops its colour from ``uns["<column>_colors"]``, as anndata does, so the others keep theirs. ``sort_by_perturbation`` keeps the unused categories of ``var``, as it does those of ``obs``.
 
 Version 0.2.18
 --------------
