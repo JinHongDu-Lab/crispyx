@@ -577,8 +577,28 @@ def test_sort_and_compress_estimates_are_what_the_calls_warn_with(tmp_path):
 
     path = _make_csr_h5ad(tmp_path)
     assert estimate_disk_usage("sort_by_perturbation", path)["output"].required_bytes == pytest.approx(
-        1.1 * h5ad_data_bytes(path))
+        1.1 * h5ad_data_bytes(path, uncompressed=True))
     assert estimate_disk_usage("compress_h5ad", path)["output"].required_bytes == path.stat().st_size
+
+
+def test_the_sort_estimate_covers_the_copy_of_a_compressed_file(tmp_path):
+    """The sorted copy is written uncompressed."""
+    adata = ad.AnnData(np.random.default_rng(0).poisson(1.0, (600, 300)).astype(np.float32),
+                       obs=pd.DataFrame({"perturbation": ["ctrl", "A"] * 300}, index=[f"c{i}" for i in range(600)]))
+    path, out = tmp_path / "small.h5ad", tmp_path / "sorted.h5ad"
+    adata.write_h5ad(path, compression="gzip")
+    from crispyx.io.subset import sort_by_perturbation
+
+    sort_by_perturbation(path, "perturbation", "ctrl", output_path=out, verbose=False)
+    assert out.stat().st_size > 2 * path.stat().st_size
+    assert estimate_disk_usage("sort_by_perturbation", path)["output"].required_bytes > 0.9 * out.stat().st_size
+
+
+def test_the_compress_estimate_is_of_the_folder_dst_is_in(tmp_path):
+    path = _make_csr_h5ad(tmp_path)
+    folder = tmp_path / "elsewhere"
+    folder.mkdir()
+    assert estimate_disk_usage("compress_h5ad", path, dst=folder / "out.h5ad")["output"].path == folder
 
 
 def test_de_estimates_take_scanpys_names(tmp_path):

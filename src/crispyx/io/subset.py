@@ -63,6 +63,7 @@ from .stream import (
     _segment_blocks,
     _segment_row_nnz,
     calculate_optimal_chunk_size,
+    chunk_starts,
     h5ad_data_bytes,
 )
 
@@ -1454,7 +1455,7 @@ def _write_sorted_dense(
         with _create_progress_context(n_chunks * len(bands), label, verbose, unit="chunk") as pbar:
             for lo, hi in bands:
                 band = np.empty((hi - lo, n_genes), dtype=dtype)
-                for start in _releasing(range(0, n_cells, chunk_size)):
+                for start in _releasing(chunk_starts(n_cells, chunk_size)):
                     rows = dest[start:start + chunk_size]
                     inside = (rows >= lo) & (rows < hi)
                     if inside.any():
@@ -1571,4 +1572,4 @@ def _write_sorted_sparse(
 
 def _estimate_shape_for_sort_by_perturbation(path: Path, **_ignored) -> dict[str, float]:
     """The sorted copy holds the source's data, written uncompressed."""
-    return {"output": 1.1 * float(h5ad_data_bytes(path))}
+    return {"output": 1.1 * float(h5ad_data_bytes(path, uncompressed=True))}

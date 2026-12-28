@@ -1009,9 +1009,12 @@ def _read_celltypist(path) -> "LogisticClassifier":
     sd = np.asarray(scaler.scale_, dtype=np.float64) if getattr(scaler, "scale_", None) is not None \
         else np.ones(genes.size)
     multi = str(getattr(clf, "multi_class", "ovr"))
+    C = getattr(clf, "C", 1.0)
+    if C == "deprecated":  # scikit-learn 1.10's own default, its strength given by alpha = 1 / C
+        C = 1.0 / clf.alpha if clf.alpha else np.inf
     return LogisticClassifier(
         classes=classes, genes=genes, coef_=np.asarray(coef, dtype=np.float64),
         intercept_=np.asarray(intercept, dtype=np.float64), mean=mean, sd=sd,
-        multi_class="multinomial" if multi == "multinomial" else "ovr", C=float(getattr(clf, "C", 1.0)),
+        multi_class="multinomial" if multi == "multinomial" else "ovr", C=float(C),
         n_iter=int(np.max(getattr(clf, "n_iter_", 0))), converged=True, version=f"CellTypist model ({path})",
     )

@@ -40,7 +40,7 @@ from ..io.h5 import (
     write_var_columns,
 )
 from ..io.readers import _append_sparse_block
-from ..io.stream import _open_matrix, iter_matrix_chunks, read_matrix_rows
+from ..io.stream import _open_matrix, chunk_starts, iter_matrix_chunks, read_matrix_rows
 
 #: GTF lines parsed per block.
 _GTF_BLOCK_LINES = 200_000
@@ -651,7 +651,7 @@ def infercnv(
                 def read_back():
                     with h5py.File(unthresholded, "r") as store, \
                             _create_progress_context(n_chunks, "threshold", verbose, unit="chunk") as bar:
-                        for start in _releasing(range(0, n_obs, chunk_size)):
+                        for start in _releasing(chunk_starts(n_obs, chunk_size)):
                             slc = slice(start, min(start + chunk_size, n_obs))
                             values = store["profiles"][slc]
                             evict(values.nbytes)

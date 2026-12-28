@@ -486,3 +486,25 @@ def test_write_filtered_subset_warns_and_drops_raw(tmp_path):
 
     out_mem = ad.read_h5ad(out_path)
     assert out_mem.raw is None
+
+
+def test_sparse_and_table_embeddings_follow_the_kept_rows(tmp_path):
+    """``obsm``/``varm`` entries that are sparse matrices or DataFrames are
+    subset in their own kind, columns' names and types included."""
+    rng = np.random.default_rng(0)
+    cells, genes = [f"c{i}" for i in range(12)], [f"g{i}" for i in range(5)]
+    adata = ad.AnnData(sp.csr_matrix(rng.poisson(2.0, (12, 5)).astype(np.float32)),
+                       obs=pd.DataFrame(index=cells), var=pd.DataFrame(index=genes))
+    adata.obsm["sparse"] = sp.csr_matrix(rng.poisson(0.5, (12, 4)).astype(np.float32))
+    adata.obsm["table"] = pd.DataFrame({"score": rng.normal(size=12), "kind": pd.Categorical(["a", "b"] * 6)},
+                                       index=cells)
+    adata.varm["table"] = pd.DataFrame({"weight": np.arange(5.0), "name": list("vwxyz")}, index=genes)
+    path, out = tmp_path / "in.h5ad", tmp_path / "out.h5ad"
+    adata.write_h5ad(path)
+    keep_cells, keep_genes = np.arange(12) % 3 != 0, np.array([True, False, True, True, False])
+    write_filtered_subset(path, cell_mask=keep_cells, gene_mask=keep_genes, output_path=out)
+    expected, written = ad.read_h5ad(path)[keep_cells, keep_genes].copy(), ad.read_h5ad(out)
+    assert sp.issparse(written.obsm["sparse"])
+    np.testing.assert_array_equal(written.obsm["sparse"].toarray(), expected.obsm["sparse"].toarray())
+    pd.testing.assert_frame_equal(written.obsm["table"], expected.obsm["table"])
+    pd.testing.assert_frame_equal(written.varm["table"], expected.varm["table"])

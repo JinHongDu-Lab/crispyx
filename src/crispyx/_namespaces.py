@@ -173,7 +173,8 @@ def estimate_disk_usage(
         As the call raises it before writing anything, from the estimates of
         ``wilcoxon_test``, ``cx.pb.aggregate``, ``cx.pb.effects``,
         ``cx.pb.normalized_effects``, ``residual_effects``,
-        ``cx.tl.batch_process`` and ``cx.pp.concat_h5ad``: when
+        ``cx.tl.batch_process``, ``cx.pp.qc_summary`` and
+        ``cx.pp.concat_h5ad``: when
         ``memory_limit_gb`` is within what the process held once crispyx was
         imported, or, for ``cx.pb.normalized_effects`` and
         ``residual_effects``, when their arrays do not fit in the memory
@@ -209,7 +210,7 @@ def estimate_disk_usage(
     # suffix only affects the filename, never the directory).
     output = resolve_output_path(
         first, suffix="estimate",
-        output_path=kwargs.get("output_path"),
+        output_path=kwargs.get("dst" if name == "compress_h5ad" else "output_path"),
         data_name=kwargs.get("data_name"),
     )
     output_parent = output.parent

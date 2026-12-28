@@ -49,7 +49,7 @@ def _write_checkpoint_atomic(
     tmp_path = checkpoint_path.with_suffix(".tmp")
     try:
         with open(tmp_path, "w") as f:
-            json.dump(data, f, indent=2)
+            json.dump(data, f, indent=2, default=_jsonable)
         os.replace(tmp_path, checkpoint_path)  # atomic, and overwrites on Windows too
     except Exception:
         # Clean up temp file on error

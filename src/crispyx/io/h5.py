@@ -307,6 +307,41 @@ def _copy_h5_object(obj: h5py.Group | h5py.Dataset, dest: h5py.Group, name: str,
         linked(block.nbytes)
 
 
+def _repoint_references(src: h5py.File, dest: h5py.File) -> None:
+    """Point the object references copied from ``src`` into ``dest`` at
+    ``dest``'s own objects. anndata 0.7 names a categorical column's
+    categories by such a reference in its attributes, which reaches nothing
+    from another file."""
+    def repoint(name: str, obj: h5py.HLObject) -> None:
+        for key, value in obj.attrs.items():
+            if type(value) is h5py.Reference and value and name in dest and key in dest[name].attrs:
+                target = obj.file[value].name
+                if target in dest:
+                    dest[name].attrs.modify(key, dest[target].ref)
+
+    src.visititems(repoint)
+
+
+def _axis_rows(value: Any, *selections: np.ndarray | None) -> Any:
+    """The rows of an ``obsm``/``varm`` entry that each selection in turn (a
+    mask or positions; ``None``: all) keeps, in the entry's own kind: a
+    DataFrame, a sparse matrix or an array."""
+    if not isinstance(value, pd.DataFrame):
+        value = value.tocsr() if sp.issparse(value) else np.asarray(value)
+    for rows in selections:
+        if rows is not None:
+            value = value.iloc[rows] if isinstance(value, pd.DataFrame) else value[rows]
+    return value
+
+
+def _write_axis_entry(f: h5py.File, slot: str, key: str, value: Any) -> None:
+    """``value`` as ``<slot>/<key>`` (``obsm`` or ``varm``)."""
+    if isinstance(value, np.ndarray):
+        (write_obsm_to_h5ad if slot == "obsm" else write_varm_to_h5ad)(f, key, value)
+    else:
+        write_elem(f.require_group(slot), key, value)
+
+
 def _copy_extra_slots(
     output_path: "str | Path",
     *,
@@ -333,17 +368,9 @@ def _copy_extra_slots(
         return
     with h5py.File(output_path, "r+") as f:
         for key in obsm_keys:
-            arr = np.asarray(source.obsm[key])
-            if cell_mask is not None:
-                arr = arr[cell_mask]
-            if row_order is not None:
-                arr = arr[row_order]
-            write_obsm_to_h5ad(f, key, arr)
+            _write_axis_entry(f, "obsm", key, _axis_rows(source.obsm[key], cell_mask, row_order))
         for key in varm_keys:
-            arr = np.asarray(source.varm[key])
-            if gene_mask is not None:
-                arr = arr[gene_mask]
-            write_varm_to_h5ad(f, key, arr)
+            _write_axis_entry(f, "varm", key, _axis_rows(source.varm[key], gene_mask))
         for key in obsp_keys:
             mat = source.obsp[key]
             mat = mat.tocsr() if sp.issparse(mat) else np.asarray(mat)

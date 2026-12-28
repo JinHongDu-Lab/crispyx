@@ -1074,13 +1074,14 @@ def test_celltypist_pkl_is_read_without_running_it(reference_path, tmp_path):
     Z = np.minimum(scaler.transform(X), 10)  # CellTypist's cap
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        clf = LogisticRegression(C=1.0, max_iter=1000).fit(Z, adata.obs["cell_type"].astype(str))
+        clf = LogisticRegression(max_iter=1000).fit(Z, adata.obs["cell_type"].astype(str))
     clf.features = adata.var_names.to_numpy()
     path = tmp_path / "model.pkl"
     with open(path, "wb") as fh:
         pickle.dump({"Model": clf, "Scaler_": scaler, "description": {"details": "test"}}, fh)
     model = cxm_de_logistic.LogisticClassifier.from_celltypist(path)
     assert list(model.classes) == list(clf.classes_) and list(model.genes) == list(adata.var_names)
+    assert model.C == 1.0  # scikit-learn's default, which 1.10 stores as 'deprecated'
     np.testing.assert_allclose(model.decision_function(adata.X, adata.var_names), clf.decision_function(Z),
                                atol=1e-10)
     query = adata.copy()

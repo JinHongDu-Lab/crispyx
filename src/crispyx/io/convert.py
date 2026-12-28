@@ -32,7 +32,14 @@ from .._core.checkpoint import _create_progress_context
 from .._core.messages import format_bytes
 from .backed import AnnData, _refuse_overwriting_input, read_backed, resolve_data_path, resolve_output_path
 from .files import _kept_fresh, _reserve_open_files, _spill_dir, _sweep_stale_scratch_copies, partial_name, scratch
-from .h5 import _copy_h5_object, _element_format, _finish_interrupted_swaps, _table_name, get_matrix_storage_format
+from .h5 import (
+    _copy_h5_object,
+    _element_format,
+    _finish_interrupted_swaps,
+    _repoint_references,
+    _table_name,
+    get_matrix_storage_format,
+)
 from .stream import (
     _SLOW_AXIS_BLOCK_BYTES,
     _contiguous_bands,
@@ -46,6 +53,7 @@ from .stream import (
     _x_copy_bytes,
     _x_output_bytes,
     calculate_optimal_chunk_size,
+    chunk_starts,
     iter_matrix_chunks,
     other_layout_bytes,
     read_in_other_layout,
@@ -893,6 +901,7 @@ def _convert_layout(
                         del dest[slot]
                     if slot in src:
                         _copy_h5_object(src[slot], dest, slot, evict)
+                _repoint_references(src, dest)
                 if _PROVENANCE_KEY in dest.get("uns", {}):  # the source's stamp is not this file's
                     del dest["uns"][_PROVENANCE_KEY]
     return n_obs, n_vars
@@ -928,7 +937,7 @@ def _convert_matrix(
         )
         _messages.vprint(verbose, label, f"chunk_size={chunk_size} {'rows' if read_axis == 0 else 'columns'} (auto)")
     n_major, n_minor = (n_obs, n_vars) if by_rows else (n_vars, n_obs)
-    n_chunks = -(-(n_obs if read_axis == 0 else n_vars) // chunk_size)
+    n_chunks = len(chunk_starts(n_obs if read_axis == 0 else n_vars, chunk_size))
     major_nnz = np.zeros(n_major, dtype=np.int64)
     total_nnz = 0
     with _open_matrix(source_path, key) as matrix, _create_progress_context(
@@ -1283,6 +1292,7 @@ def compress_h5ad(
 
             with _h5codec.open_source(src) as fsrc, h5py.File(partial, "w", track_order=tracks_order) as fdst:
                 _h5codec.copy_tree(fsrc, fdst, level=level, n_threads=n_threads, on_bytes=on_bytes)
+                _repoint_references(fsrc, fdst)
             if verify:
                 with _h5codec.open_source(src) as fsrc, h5py.File(partial, "r") as fdst:
                     _h5codec.verify_tree(fsrc, fdst, on_bytes=on_bytes)
@@ -1431,6 +1441,7 @@ def _write_linked_h5ad(source: Path, dest: Path, *, obs: pd.DataFrame, var: pd.D
                         src.copy(src[key][name], group, name)
             else:
                 src.copy(src[key], out, key)
+        _repoint_references(src, out)
 
 
 def _update_h5ad_dataframe(h5file: h5py.File, group_name: str, df: pd.DataFrame) -> None:

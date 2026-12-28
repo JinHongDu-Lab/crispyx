@@ -345,7 +345,10 @@ def _check_attrs(src, dst, path: str) -> None:
     for name in src.attrs:
         if src.attrs.get_id(name).get_type() != dst.attrs.get_id(name).get_type():
             raise ValueError(f"{path}: attribute {name!r} changed type")
-        if not _values_equal(src.attrs[name], dst.attrs[name]):
+        a, b = src.attrs[name], dst.attrs[name]
+        if type(a) is type(b) is h5py.Reference and a and b:  # what each reaches in its file
+            a, b = src.file[a].name, dst.file[b].name
+        if not _values_equal(a, b):
             raise ValueError(f"{path}: attribute {name!r} changed value")
 
 

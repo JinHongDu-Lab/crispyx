@@ -171,7 +171,7 @@ def test_result_does_not_depend_on_the_chunk_width(tmp_path, n_ctrl, n_perts):
     path = _write_log_normalised(tmp_path / "data.h5ad", data, _labels(n_ctrl, n_perts, 10))
     kw = dict(perturbation_column="perturbation", verbose=False)
     wide = wilcoxon_test(path, output_path=tmp_path / "wide.h5ad", **kw)
-    narrow = wilcoxon_test(path, output_path=tmp_path / "narrow.h5ad", chunk_size=7, **kw)
+    narrow = wilcoxon_test(path, output_path=tmp_path / "narrow.h5ad", chunk_size=np.int64(7), **kw)
     _assert_results_agree(wide, narrow)
 
 

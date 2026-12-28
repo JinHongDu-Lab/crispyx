@@ -330,6 +330,8 @@ def chunk_starts(
     Covering the selected entries greedily this way takes the fewest chunks
     of ``chunk_size`` possible, so never more than the fixed grid; when every
     entry is selected it is the grid."""
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be positive; received {chunk_size}")
     offset = start_chunk * chunk_size
     if selected is None:
         return list(range(offset, length, chunk_size))
@@ -1125,8 +1127,9 @@ def calculate_wilcoxon_chunk_size(
     return chunk_size
 
 
-def h5ad_data_bytes(path: str | Path) -> int:
-    """Bytes the data of the h5ad at ``path`` occupies on disk, counting
+def h5ad_data_bytes(path: str | Path, *, uncompressed: bool = False) -> int:
+    """Bytes the data of the h5ad at ``path`` occupies on disk (or would,
+    ``uncompressed``), counting
     datasets reached through external links -- for a file written by
     :func:`standardize_dataset`, its source's matrices. The file's own size
     is only its metadata then, and sizing work from it underestimates by
@@ -1136,7 +1139,7 @@ def h5ad_data_bytes(path: str | Path) -> int:
     def add(_name: str, obj) -> None:
         nonlocal total
         if isinstance(obj, h5py.Dataset):
-            total += obj.id.get_storage_size()
+            total += (obj.nbytes if obj.shape is not None else 0) if uncompressed else obj.id.get_storage_size()
 
     with h5py.File(path, "r") as handle:
         for key in handle:
