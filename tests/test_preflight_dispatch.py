@@ -206,6 +206,38 @@ def _make_screen_h5ad(tmp_path: Path, *, counts: bool) -> Path:
     return path
 
 
+def _matrix_storage(path: Path) -> int:
+    """The storage HDF5 allocated for a DE result's matrices: every dataset
+    of ``X``'s shape (``X``, the layers, and Scanpy's copy), chunks whole."""
+    sizes = []
+    with h5py.File(path, "r") as handle:
+        shape = handle["X"].shape
+
+        def add_matrix(key: str, item) -> None:
+            if isinstance(item, h5py.Dataset) and item.shape == shape:
+                sizes.append(item.id.get_storage_size())
+
+        handle.visititems(add_matrix)
+    return sum(sizes)
+
+
+#: The module whose disk warning each DE estimate stands for.
+_DE_MODULES = {"t_test": "t_test", "wilcoxon_test": "wilcoxon", "nb_glm_test": "nb_glm", "nb_offset_test": "nb_offset"}
+
+
+def _run_warning_bytes(monkeypatch, name: str) -> list[float]:
+    """The bytes each disk warning of the DE function ``name`` is given."""
+    module = importlib.import_module(f"crispyx.de.{_DE_MODULES[name]}")
+    warned, real = [], module.warn_if_disk_space_low
+
+    def warn(required_bytes, *args, **kwargs):
+        warned.append(required_bytes)
+        return real(required_bytes, *args, **kwargs)
+
+    monkeypatch.setattr(module, "warn_if_disk_space_low", warn)
+    return warned
+
+
 @pytest.mark.parametrize(
     "name, kwargs",
     [
@@ -213,6 +245,9 @@ def _make_screen_h5ad(tmp_path: Path, *, counts: bool) -> Path:
         ("t_test", {"control_label": "rest", "scanpy_format": True}),
         ("wilcoxon_test", {}),
         ("wilcoxon_test", {"control_label": "rest", "scanpy_format": True}),
+        # gene chunks of 7 leave the last column of HDF5 chunks 6 of 7 genes empty, allocated all the same
+        ("wilcoxon_test", {"chunk_size": 7}),
+        ("wilcoxon_test", {"chunk_size": 7, "control_label": "rest", "scanpy_format": True}),
         ("nb_glm_test", {}),
         ("nb_glm_test", {"lfc_shrinkage_type": "apeglm", "scanpy_format": True}),
         ("nb_offset_test", {}),
@@ -221,24 +256,56 @@ def _make_screen_h5ad(tmp_path: Path, *, counts: bool) -> Path:
         ("nb_offset_test", {"cell_mask": [f"c{i}" for i in range(140)], "gene_mask": [f"gene{j}" for j in range(30)]}),
     ],
 )
-def test_de_estimate_is_the_matrices_the_run_writes(tmp_path, name, kwargs):
-    """A DE estimate counts the result's matrices once, as the run fills its
-    result file in place, and Scanpy's copy of them with ``scanpy_format``:
-    all of a large result's file but its names and metadata."""
+def test_de_estimate_is_the_matrices_the_run_writes(tmp_path, monkeypatch, name, kwargs):
+    """A DE estimate, and the run's own disk warning, count the storage HDF5
+    allocates for the result's matrices once, as the run fills its result
+    file in place (Wilcoxon's in column-block chunks, each allocated whole),
+    and Scanpy's copy of them with ``scanpy_format``: all of a large
+    result's file but its names and metadata."""
     path = _make_screen_h5ad(tmp_path, counts=name in ("nb_glm_test", "nb_offset_test"))
     kwargs = {"perturbation_column": "perturbation", "control_label": "control", **kwargs}
     estimate = estimate_disk_usage(name, path, **kwargs)["output"].required_bytes
+    warned = _run_warning_bytes(monkeypatch, name)
     getattr(cx, name)(path, output_path=tmp_path / "result.h5ad", verbose=False, **kwargs)
-    written = []
+    assert warned == [estimate] and estimate == _matrix_storage(tmp_path / "result.h5ad")
+
+
+def test_wilcoxon_estimate_counts_partly_filled_chunks_whole(tmp_path, monkeypatch):
+    """Groups that do not fill the last row of chunks are allocated whole as
+    well: 3 groups and 50 genes in chunks of 2 x 7 take 4 x 56."""
+    from crispyx._core import checkpoint
+
+    monkeypatch.setattr(checkpoint, "_COLUMN_BLOCK_CHUNK_BYTES", 2 * 7 * 8)
+    path = _make_screen_h5ad(tmp_path, counts=False)
+    kwargs = {"perturbation_column": "perturbation", "control_label": "control", "chunk_size": 7}
+    estimate = estimate_disk_usage("wilcoxon_test", path, **kwargs)["output"].required_bytes
+    cx.wilcoxon_test(path, output_path=tmp_path / "result.h5ad", verbose=False, **kwargs)
     with h5py.File(tmp_path / "result.h5ad", "r") as handle:
-        shape = handle["X"].shape
+        assert handle["X"].shape == (3, 50) and handle["X"].chunks == (2, 7)
+    # X, z, pvalue, pvalue_adj, logfoldchanges, u and pts
+    assert estimate == _matrix_storage(tmp_path / "result.h5ad") == 4 * 56 * (4 + 4 + 8 + 8 + 4 + 4 + 4)
 
-        def add_matrix(key: str, item) -> None:
-            if isinstance(item, h5py.Dataset) and item.shape == shape:
-                written.append(item.nbytes)
 
-        handle.visititems(add_matrix)
-    assert estimate == sum(written)
+def test_shrink_lfc_estimate_is_what_the_call_warns_with(tmp_path, monkeypatch):
+    """Both count the copy of the result and the two float64 layers the call
+    adds to it. The estimate counted every matrix as float64, though z-scores,
+    pts and two dispersion layers are float32, and left out the two layers."""
+    import crispyx.de.shrink as cxm_de_shrink
+
+    path = _make_screen_h5ad(tmp_path, counts=True)
+    result = cx.nb_glm_test(path, perturbation_column="perturbation", control_label="control",
+                            output_path=tmp_path / "de.h5ad", verbose=False).result_path
+    estimate = estimate_disk_usage("shrink_lfc", result)["output"].required_bytes
+    warned, real = [], cxm_de_shrink.warn_if_disk_space_low
+    monkeypatch.setattr(cxm_de_shrink, "warn_if_disk_space_low",
+                        lambda required, *args, **kwargs: (warned.append(required), real(required, *args, **kwargs))[1])
+    shrunk = cx.tl.shrink_lfc(result, output_path=tmp_path / "shrunk.h5ad", verbose=False).result_path
+    assert warned == [estimate]
+    with h5py.File(shrunk, "r") as handle:
+        added = sum(handle[f"layers/{name}"].nbytes for name in ("logfoldchange_raw", "standard_error_raw"))
+    assert estimate == result.stat().st_size + added
+
+
 @pytest.mark.parametrize("spill", [False, True])
 @pytest.mark.parametrize(
     "name, kwargs, spill_bytes",
@@ -284,6 +351,63 @@ def test_pseudobulk_tempdir_entry_is_what_the_run_spills(tmp_path, monkeypatch, 
     assert len(spilled) == spill
 
 
+@pytest.mark.parametrize("memory_limit_gb", [None, 1e-9])
+@pytest.mark.parametrize("keep_profiles", [False, True])
+@pytest.mark.parametrize("aggregate_batches", [False, True])
+def test_pseudobulk_effects_from_cells_estimate_where_the_run_writes(
+    tmp_path, monkeypatch, aggregate_batches, keep_profiles, memory_limit_gb,
+):
+    """From cells, ``pb.effects`` writes the effects beside the output
+    ("output"), the profiles to ``bulk_output_path`` ("bulk_output", at its
+    folder) or a scratch file, and its scratch files (that file; the
+    profiles while they are summed, when they do not fit in half the memory
+    budget; a CSC copy of the file of them) into one scratch folder placed
+    with room for them all ("tempdir"): each entry is what the run writes or
+    reserves, where it does. The temporary directory here has room for the
+    file of profiles, or for the profiles summed, but not for both."""
+    import tempfile
+    from contextlib import contextmanager
+
+    import crispyx.io.files as files
+    from crispyx._core.budget import estimate_bytes
+    from crispyx.effects import pseudobulk as pb_mod
+
+    path = _make_normalised_h5ad(tmp_path, with_batch=True)  # the controls and 3 perturbations in 3 batches
+    tmp, results, kept = tmp_path / "tmp", tmp_path / "results", tmp_path / "kept"
+    for folder in (tmp, results, kept):
+        folder.mkdir()
+    bulk = estimate_bytes(12, 20, overhead=1.10)  # the file of 12 profiles of 20 genes, dense at most
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp))
+    monkeypatch.setattr(files, "_is_ram_backed", lambda folder: False)
+    monkeypatch.setattr(files, "_free_bytes_at", lambda folder: 1.15 * bulk if Path(folder) == tmp else 1e12)
+    reserved, inner = [], []
+    original = pb_mod.scratch
+
+    @contextmanager
+    def recording(name, near, *, nbytes=None, **kwargs):
+        with original(name, near, nbytes=nbytes, **kwargs) as folder:
+            (inner if nbytes is None else reserved).append((folder, nbytes))
+            yield folder
+
+    monkeypatch.setattr(pb_mod, "scratch", recording)
+    kwargs = dict(perturbation_column="perturbation", batch_column="batch", control_label="control", min_cells=1,
+                  aggregate_batches=aggregate_batches, memory_limit_gb=memory_limit_gb,
+                  bulk_output_path=kept / "bulk.h5ad" if keep_profiles else None, output_path=results / "effects.h5ad")
+    estimate = estimate_disk_usage("compute_pseudobulk_effects", path, **kwargs)
+    cx.pb.effects(path, verbose=False, **kwargs).close()
+
+    with h5py.File(results / "effects.h5ad", "r") as handle:
+        written = sum(handle[key].nbytes for key in ("X", "layers/target_profile", "layers/reference_profile"))
+    run = {"output": (written, results)}
+    if keep_profiles:
+        with h5py.File(kept / "bulk.h5ad", "r") as handle:
+            run["bulk_output"] = (estimate_bytes(*handle["X"].shape, overhead=1.10), kept)
+    assert len(reserved) == (memory_limit_gb is not None or not keep_profiles)
+    for folder, nbytes in reserved:
+        run["tempdir"] = (nbytes, folder.parent)
+        assert all(folder in held.parents for held, _ in inner)
+    assert len(inner) == (memory_limit_gb is not None)  # the profiles summed in a file
+    assert {key: (e.required_bytes, Path(e.path)) for key, e in estimate.items()} == run
 
 
 def test_scratch_follows_output_path_like_the_real_call(tmp_path, monkeypatch):

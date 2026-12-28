@@ -594,15 +594,22 @@ pass:
    cx.estimate_disk_usage(
        "compute_normalized_effects", "screen.h5ad",
        perturbation_column="guide_target", batch_column="gem_group",
+       memory_limit_gb=4, output_path="results/effects.h5ad",
    )
    # {'tempdir': 4.1 GB required, 812.3 GB free at /tmp [OK],
-   #  'output': 0.3 GB required, 812.3 GB free at /tmp [OK]}
+   #  'output': 300.0 MB required, 2.4 TB free at results [OK]}
 
-The result is keyed by filesystem location: ``"tempdir"`` for disk-backed
-intermediate accumulators (usually ``$TMPDIR``), ``"output"`` for the final
-result file, and ``"scratch"`` for the temporary fast-axis copy that a
-converting ``format_mismatch_policy`` writes *beside the output file* (pass
-``output_path`` to have it assessed at that location). Under the default
+The result is keyed by filesystem location: ``"tempdir"`` for scratch files
+(accumulators too large for the memory budget; intermediate files such as
+``cx.pb.effects``' profiles, CSC copies and QC's chunk cache) in ``$TMPDIR``
+when it is on disk with room, else beside the output, the files a call places
+together in one scratch folder counted as one; ``"output"`` for the final
+result file; ``"bulk_output"`` for the profiles ``cx.pb.effects`` keeps at
+``bulk_output_path``, assessed at that path's folder; and ``"scratch"`` for
+the temporary fast-axis copy that a converting ``format_mismatch_policy``
+writes *beside the output file*. ``"output"`` and ``"scratch"`` are assessed
+where the call will write: pass the ``output_path`` you will pass to it
+(without one, the input file's folder). Under the default
 ``"auto"`` policy the ``"scratch"`` entry appears when the real call would
 convert, which the estimate decides exactly as the call does -- including the
 bounded 64 MB probe read that decision needs, the one case where the query
@@ -620,7 +627,9 @@ the list of its files. Where the size is known only once the call has read the
 data (the cells QC keeps, a subset, thinned or recovered counts, the genes
 ``copykat`` keeps, the cells ``concat_h5ad`` finds shared), the estimate is an
 upper bound: the input's values. ``read_csv`` and ``read_text`` have none, as
-a text table's non-zeros are known only once it is read (the call warns then).
+a text table's non-zeros are known only once it is read (the call warns then),
+and no estimate counts the temporary copy a function makes of an in-memory
+``AnnData``, which ``estimate_disk_usage`` does not take.
 
 Every scratch file goes to the temporary directory (``$TMPDIR``) when that is
 on disk and has room for it, else beside the output; a RAM-backed ``$TMPDIR``

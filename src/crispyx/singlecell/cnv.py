@@ -29,7 +29,7 @@ from ..io.backed import (
     resolve_data_path,
     resolve_path_to_update,
 )
-from ..io.files import _sweep_stale_scratch_copies, partial_name, scratch
+from ..io.files import _kept_fresh, _sweep_stale_scratch_copies, partial_name, scratch
 from ..io.h5 import (
     _close_wrappers_on,
     _h5_index_length,
@@ -466,6 +466,9 @@ def infercnv(
     cleanup = ExitStack()
     parts = []
     try:
+        if inplace:  # the partial is touched while held, and removed once the touches stop
+            cleanup.callback(partial.unlink, missing_ok=True)
+            cleanup.enter_context(_kept_fresh(partial))
         key = "X" if layer is None else f"layers/{layer}"
         with h5py.File(path, "r") as handle:
             if key not in handle:
@@ -688,7 +691,6 @@ def infercnv(
                 del group[key_added]
             write_elem(group, key_added, uns)
     finally:
-        partial.unlink(missing_ok=True)
         cleanup.close()
     return None
 

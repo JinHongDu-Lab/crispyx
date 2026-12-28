@@ -133,6 +133,30 @@ def test_csc_files_memory_groups_and_cell_masks_give_the_same_programmes(tmp_pat
     np.testing.assert_allclose(alone["score"], ours["score"], rtol=1e-6)
 
 
+def test_disk_estimate_is_the_csr_copy_a_csc_file_is_read_through(tmp_path, monkeypatch):
+    """estimate_disk_usage("nmf_programs") gives the temporary CSR copy of a
+    CSC file, beside the input ("scratch"), when format_mismatch_policy makes
+    one, as the run does; nothing for a CSR file or a policy that streams."""
+    from crispyx.io import convert
+    from crispyx.io.stream import _x_copy_bytes
+
+    csc, _ = _planted(tmp_path, n_samples=2, cells=60, fmt="csc")
+    csr, _ = _planted(tmp_path, n_samples=2, cells=60)
+    estimate = cx.estimate_disk_usage("nmf_programs", csc, format_mismatch_policy="convert")
+    assert estimate.keys() == {"scratch"} and str(estimate["scratch"].path) == str(tmp_path)
+    copies = []
+    original = convert._convert_layout
+    monkeypatch.setattr(convert, "_convert_layout", lambda source, dest, *a, **k: (
+        copies.append(dest), original(source, dest, *a, **k))[1])
+    cx.tl.nmf_programs(csc, "sample", ranks=(3,), n_genes=300, format_mismatch_policy="convert", verbose=False)
+    assert [path.parent for path in copies] == [tmp_path]
+    assert estimate["scratch"].required_bytes == _x_copy_bytes(csc)
+    assert cx.estimate_disk_usage("nmf_programs", csc, format_mismatch_policy="warn") == {}
+    assert cx.estimate_disk_usage("nmf_programs", csr, format_mismatch_policy="convert") == {}
+    with pytest.raises(ValueError, match="format_mismatch_policy"):
+        cx.estimate_disk_usage("nmf_programs", csc, format_mismatch_policy="convrt")
+
+
 def test_nmf_programs_errors(tmp_path, monkeypatch):
     path, _ = _planted(tmp_path, n_samples=2, cells=20)
     with pytest.raises(ValueError, match=r"fewer cells than the largest rank \(30\) in s00 \(20\), s01 \(20\)"):

@@ -73,6 +73,46 @@ def _make_h5ad(
 # Validation
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("name", ["write_filtered_subset", "subsample", "downsample_counts", "recover_counts",
+                                  "collapse_genes"])
+def test_the_estimate_counts_the_widths_each_writer_stores(tmp_path, monkeypatch, name):
+    """Five writers share one upper bound, the input's non-zeros, but each
+    stores its own widths: the input's float64 values or float32, and int32
+    indices or int64 from 2**31 non-zeros (a stand-in threshold here). The
+    estimate counts what the writer stores, not the widest of them."""
+    import h5py
+
+    from crispyx._core.budget import estimate_sparse_output_bytes
+    from crispyx.io import stream
+    from crispyx.preprocessing import normalize
+
+    monkeypatch.setattr(normalize, "_index_dtype", lambda nnz, shape: np.int64)
+    monkeypatch.setattr(stream, "_index_dtype", lambda nnz, shape: np.int64)
+    rng = np.random.default_rng(3)
+    counts = rng.poisson(2.0, (40, 12)).astype(np.float64)
+    counts[np.arange(40), np.arange(40) % 12] = 1  # no empty cell; a 1 in each, as recover_counts needs
+    if name == "recover_counts":  # log-normalised input
+        counts = np.log1p(counts / counts.sum(axis=1, keepdims=True) * 1e4)
+    var = pd.DataFrame({"symbol": [f"G{j}" for j in range(12)]}, index=[f"g{j}" for j in range(12)])
+    obs = pd.DataFrame({"group": ["a", "b"] * 20}, index=[f"c{i}" for i in range(40)])
+    path = tmp_path / "input.h5ad"
+    ad.AnnData(sp.csr_matrix(counts), obs=obs, var=var).write(path)
+    out = tmp_path / "out.h5ad"
+    run = {
+        "write_filtered_subset": lambda: write_filtered_subset(path, cell_mask=np.ones(40, bool),
+                                                               gene_mask=np.ones(12, bool), output_path=out),
+        "subsample": lambda: cx.pp.subsample(path, frac=1.0, output_path=out),
+        "downsample_counts": lambda: cx.pp.downsample_counts(path, out, counts_per_cell=10**6, verbose=False),
+        "recover_counts": lambda: cx.pp.recover_counts(path, output_path=out, verbose=False),
+        "collapse_genes": lambda: cx.pp.collapse_genes(path, output_path=out, by="symbol", verbose=False),
+    }[name]
+    run()
+    with h5py.File(out, "r") as f:
+        stored = f["X/data"].dtype.itemsize, f["X/indices"].dtype.itemsize
+    nnz = sp.csr_matrix(counts).nnz
+    expected = estimate_sparse_output_bytes(nnz, value_itemsize=stored[0], index_itemsize=stored[1])
+    assert cx.estimate_disk_usage(name, path, output_path=out)["output"].required_bytes == expected
+
 
 def test_requires_exactly_one_of_n_or_frac(tmp_path):
     path = _make_h5ad(tmp_path, n_cells_per_group={"A": 10, "control": 10})

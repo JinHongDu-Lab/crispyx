@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 
 import anndata as ad
@@ -56,6 +57,71 @@ def test_de_on_in_memory_data_matches_the_file_and_leaves_no_scratch(tmp_path, s
     from_memory = fn(adata, output_path=tmp_path / "from_memory.h5ad", **kwargs)
     _same_result(from_file, from_memory)
     assert list(scratch_root.iterdir()) == []
+
+
+
+def test_residual_effects_on_in_memory_data_matches_the_file(tmp_path, scratch_root):
+    adata = _screen()
+    adata.obs["lane"] = np.tile(["L1", "L2"], adata.n_obs // 2)
+    path = tmp_path / "screen.h5ad"
+    adata.write_h5ad(path)
+    kwargs = dict(perturbation_column="perturbation", control_label="control", covariates=["lane"], min_cells=1,
+                  verbose=False)
+    from_file = cx.residual_effects(path, output_path=tmp_path / "from_file.h5ad", **kwargs)
+    from_memory = cx.residual_effects(adata, output_path=tmp_path / "from_memory.h5ad", **kwargs)
+    with h5py.File(from_file.path, "r") as fa, h5py.File(from_memory.path, "r") as fb:
+        for key in ["X", *(f"layers/{name}" for name in fa["layers"])]:
+            np.testing.assert_array_equal(fa[key][()], fb[key][()], err_msg=key)
+    assert list(scratch_root.iterdir()) == []
+
+
+def test_every_function_documented_to_take_in_memory_data_takes_it():
+    """A function whose docs say it streams an in-memory AnnData from a
+    temporary copy is the wrapper :func:`~crispyx.io.backed.accepts_in_memory`
+    returns, not the function it was meant to decorate."""
+    documented = {
+        f"{label}.{name}": getattr(owner, name)
+        for label, owner in (("cx", cx), ("cx.pp", cx.pp), ("cx.tl", cx.tl), ("cx.pb", cx.pb))
+        for name in dir(owner)
+        if not name.startswith("_") and callable(getattr(owner, name))
+        and "streamed from a temporary copy" in (getattr(getattr(owner, name), "__doc__", None) or "")
+    }
+    assert "cx.residual_effects" in documented
+    unwrapped = sorted(name for name, fn in documented.items()
+                       if fn.__code__.co_qualname != "accepts_in_memory.<locals>.wrapper")
+    assert unwrapped == []
+
+def test_a_result_of_in_memory_data_names_no_temporary_file(tmp_path, scratch_root):
+    """The scratch copy's path names the machine and is gone once the call
+    returns: the result's fingerprint records the input as an in-memory
+    AnnData, and no entry of its uns names the copy."""
+    result = cx.t_test(_screen(log=True), perturbation_column="perturbation", control_label="control",
+                       output_path=tmp_path / "de.h5ad", verbose=False)
+    uns = ad.read_h5ad(result.result_path).uns
+    assert json.loads(uns["crispyx"]["fingerprint"])["source"] == "an in-memory AnnData"
+    assert str(scratch_root) not in repr(uns)
+
+
+def test_a_result_of_in_memory_data_is_never_reused(tmp_path, scratch_root, capsys, monkeypatch):
+    """The scratch copy is new on every call: even copies of the same size
+    and time -- data changed in place, on a filesystem whose times count
+    whole seconds -- are different inputs. The result is computed again,
+    and the notice says why without naming an input file."""
+    import crispyx._core.checkpoint as checkpoint
+
+    real = checkpoint.run_fingerprint
+    monkeypatch.setattr(checkpoint, "run_fingerprint", lambda *a, **k: {**real(*a, **k), "source_mtime_ns": 1})
+    adata = _screen(log=True)
+    kwargs = dict(perturbation_column="perturbation", control_label="control", output_path=tmp_path / "de.h5ad")
+    first = cx.t_test(adata, verbose=False, **kwargs).result_path
+    before = ad.read_h5ad(first).X.copy()
+    adata.X.data[:] = adata.X.data[::-1]  # changed in place: the copy keeps its size
+    capsys.readouterr()
+    second = cx.t_test(adata, verbose=True, **kwargs).result_path
+    out = capsys.readouterr().out
+    assert "is not reused: this call's input is an in-memory AnnData" in out
+    assert "input file" not in out
+    assert not np.array_equal(ad.read_h5ad(second).X, before, equal_nan=True)
 
 
 def test_namespace_and_qc_take_in_memory_data(tmp_path, scratch_root):

@@ -18,7 +18,7 @@ import pandas as pd
 import scipy.sparse as sp
 from anndata.io import read_elem
 
-from ._core.grouping import UNLABELLED, label_strings
+from ._core.grouping import REST, UNLABELLED, label_strings
 from .de.statistics import _rank_order
 from .io.backed import AnnData, read_backed, resolve_data_path
 from .io.h5 import load_obs, load_var
@@ -890,7 +890,8 @@ def plot_ma(
         The group to plot.
     reference, perturbation_column
         The reference group and the ``obs`` column of labels; the result's
-        own when ``None``.
+        own when ``None``. With ``"rest"`` (a result tested against the
+        rest), the reference is every other labelled cell.
     key
         The result's ``uns`` key.
     de_df
@@ -973,7 +974,8 @@ def plot_ma(
     backed = read_backed(path)
     try:
         group_mask = labels == group
-        ref_mask = labels == reference
+        # Against the rest, the test compared the group with every other labelled cell.
+        ref_mask = (~group_mask & (labels != UNLABELLED)) if reference == REST else labels == reference
 
         mean_group, mean_ref = _mean_expression_by_group(
             backed,

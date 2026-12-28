@@ -7,6 +7,7 @@ docstring are written once, where the function is.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -50,9 +51,9 @@ _RESOLVERS: dict[str, Callable[..., dict[str, float]]] = {
     "qc_summary": _qc._estimate_shape_for_quality_control_summary,
     "write_filtered_subset": _stream._estimate_shape_for_a_subset_of_the_input,
     "subsample": _stream._estimate_shape_for_a_subset_of_the_input,
-    "downsample_counts": _stream._estimate_shape_for_a_subset_of_the_input,
-    "recover_counts": _stream._estimate_shape_for_a_subset_of_the_input,
-    "collapse_genes": _stream._estimate_shape_for_a_subset_of_the_input,
+    "downsample_counts": _stream._estimate_shape_for_thinned_counts,
+    "recover_counts": _stream._estimate_shape_for_recovered_counts,
+    "collapse_genes": _stream._estimate_shape_for_summed_genes,
     "sort_by_perturbation": _subset._estimate_shape_for_sort_by_perturbation,
     "compress_h5ad": _convert._estimate_shape_for_compress_h5ad,
     "read_10x_h5": _readers._estimate_shape_for_read_10x_h5,
@@ -62,11 +63,16 @@ _RESOLVERS: dict[str, Callable[..., dict[str, float]]] = {
     "pca": _embedding._estimate_shape_for_pca,
     "infercnv": _cnv._estimate_shape_for_infercnv,
     "copykat": _cnv._estimate_shape_for_copykat,
+    "nmf_programs": _programs._estimate_shape_for_nmf_programs,
 }
 
 # Locations that live in the system temp directory rather than next to the
-# output file. Anything not listed here is assessed against the output path.
+# output file, and those assessed at the folder of a path another keyword
+# names. Anything not listed here is assessed against the output path.
 _TEMPDIR_LOCATIONS = {"tempdir"}
+_PATH_LOCATIONS = {"bulk_output": "bulk_output_path"}
+#: The functions that fill their output in place, through a link at its path.
+_FILLED_IN_PLACE = {"batch_process"}
 #: The functions whose ``data`` is a list of files.
 _READ_MANY = {"concat_h5ad"}
 
@@ -100,12 +106,15 @@ def estimate_disk_usage(
     ----------
     func
         Either the function's name (e.g. ``"compute_normalized_effects"``,
-        ``"t_test"``, ``"convert_to_csc"``; every function that warns about
-        disk space has one, as do ``pca``, ``read_mtx``, ``read_10x_mtx`` and
-        ``concat_h5ad``) or the function object itself
+        ``"t_test"``, ``"convert_to_csc"``) or the function object itself
         (e.g. ``crispyx.t_test``). Both are accepted: the string form is the
         primary interface, and accepting the callable too costs one
-        ``getattr`` while removing a class of typo'd-string bugs.
+        ``getattr`` while removing a class of typo'd-string bugs. Every
+        function that warns about disk space has an estimator except
+        ``read_csv`` and ``read_text``, as a text table's non-zeros are known
+        only once it is read; so do ``pca``, ``read_mtx``, ``read_10x_mtx``
+        and ``concat_h5ad``. No estimate counts the temporary copy a function
+        streams an in-memory AnnData from, which ``data`` cannot be.
     data
         What the function reads: a path to an h5ad file, or a backed/wrapped
         AnnData, as every other crispyx function's ``data`` parameter; for
@@ -121,29 +130,61 @@ def estimate_disk_usage(
         whether ``"scratch"`` appears at all. Pass the ones you will pass to
         the real call; omitted, they resolve the way the real call resolves
         them.
-        Keywords that genuinely cannot change the estimate (``verbose``,
-        ``n_jobs``, ...) are accepted and ignored.
+        Keywords that cannot change the estimate (``verbose``, ...) are
+        accepted and ignored; ``n_jobs`` counts for ``residual_effects``
+        alone, whose memory check counts each thread's arrays.
 
     Returns
     -------
     dict[str, DiskEstimate]
-        Keyed by filesystem location -- ``"tempdir"`` for disk-backed
-        intermediate accumulators in ``$TMPDIR``, ``"output"`` for the final
-        result file (what a function writing into its input adds to it), and
-        ``"scratch"`` for a temporary file written beside the output: the
-        fast-axis copy of a ``format_mismatch_policy="convert"`` call,
-        ``pca``'s scores before they are copied in.
+        Keyed by filesystem location -- ``"tempdir"`` for scratch files
+        (accumulators too large for the memory budget; intermediate files
+        such as ``cx.pb.effects``' profiles, CSC copies and QC's chunk
+        cache) in ``$TMPDIR`` when it is on disk with room, else beside the
+        output, the files a call places together in one scratch folder
+        counted as one; ``"output"`` for the final result file (what a
+        function writing into its input adds to it); ``"scratch"`` for a
+        temporary file written beside the output: the fast-axis copy of a
+        ``format_mismatch_policy="convert"`` call, ``pca``'s scores before
+        they are copied in; and ``"bulk_output"`` for the profiles
+        ``cx.pb.effects`` keeps at ``bulk_output_path``, assessed at that
+        path's folder.
         Not every function uses all of them; a conversion function like
-        ``convert_to_csc`` only has ``"output"``. ``"output"`` and
+        ``convert_to_csc`` only has ``"output"``, and a call that writes
+        nothing has none. ``"output"`` and
         ``"scratch"`` are assessed where the target function would write:
         pass the same ``output_path`` you will pass to it; without one, the
         source file's directory.
+
+    Raises
+    ------
+    ValueError
+        When ``func`` has no estimator, or a list of files is empty; and, as
+        the call does, for many of the arguments the call refuses before
+        writing anything, though not all: ``perturbations`` naming a group
+        twice (the estimates of the DE tests, ``cx.pb.effects`` and
+        ``cx.pb.normalized_effects``), ``covariates`` a covariate twice
+        (``residual_effects``'), or a ``format_mismatch_policy`` it does not
+        know, say.
+    TypeError
+        When ``data`` is a list for a function that reads one file, or one
+        file for a function that reads several, or a keyword the call needs
+        (``perturbation_column``, say) is missing.
+    MemoryError
+        As the call raises it before writing anything, from the estimates of
+        ``wilcoxon_test``, ``cx.pb.aggregate``, ``cx.pb.effects``,
+        ``cx.pb.normalized_effects``, ``residual_effects``,
+        ``cx.tl.batch_process`` and ``cx.pp.concat_h5ad``: when
+        ``memory_limit_gb`` is within what the process held once crispyx was
+        imported, or, for ``cx.pb.normalized_effects`` and
+        ``residual_effects``, when their arrays do not fit in the memory
+        budget.
 
     Examples
     --------
     >>> import crispyx as cx
     >>> cx.estimate_disk_usage(cx.pb.normalized_effects, "screen.h5ad", perturbation_column="perturbation")
-    {'tempdir': DiskEstimate(...), 'output': DiskEstimate(...)}
+    {'output': DiskEstimate(...)}
     """
     name = getattr(func, "__name__", func)
     try:
@@ -167,19 +208,29 @@ def estimate_disk_usage(
     required_by_location = resolver(path, **kwargs)
     # Same resolution the target functions apply to their own output (the
     # suffix only affects the filename, never the directory).
-    output_parent = resolve_output_path(
+    output = resolve_output_path(
         first, suffix="estimate",
         output_path=kwargs.get("output_path"),
         data_name=kwargs.get("data_name"),
-    ).parent
-    return {
-        location: assess_bytes(
-            required_bytes,
+    )
+    output_parent = output.parent
+
+    def place(location: str, required_bytes: float) -> Path:
+        if location in _TEMPDIR_LOCATIONS:
             # where the call's scratch file would go (crispyx.io.files.scratch)
-            _scratch_root(required_bytes, output_parent) if location in _TEMPDIR_LOCATIONS else output_parent,
-        )
-        for location, required_bytes in required_by_location.items()
-    }
+            return _scratch_root(required_bytes, output_parent)
+        if location in _PATH_LOCATIONS:
+            return Path(kwargs[_PATH_LOCATIONS[location]]).parent
+        return output_parent
+
+    def assess(location: str, required_bytes: float) -> DiskEstimate:
+        if location == "output" and name in _FILLED_IN_PLACE and kwargs.get("output_path") is not None:
+            # Measured where the run writes, through a link at its path, as its
+            # own check measures; shown as the folder, as every output is.
+            return replace(assess_bytes(required_bytes, output), path=output_parent)
+        return assess_bytes(required_bytes, place(location, required_bytes))
+
+    return {location: assess(location, required_bytes) for location, required_bytes in required_by_location.items()}
 
 
 class _PreprocessingNamespace:

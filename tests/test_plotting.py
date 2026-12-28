@@ -101,6 +101,28 @@ def test_de_plotting_functions(small_dataset, tmp_path):
     assert ax.collections[0].get_offsets().shape == (25, 2)
 
 
+def test_ma_plot_against_the_rest_compares_with_every_other_labelled_cell(tmp_path):
+    """A result tested against the rest records "rest" as its reference: the
+    MA plot's reference is then every labelled cell outside the group, as
+    the test's was, not a group named "rest"."""
+    rng = np.random.default_rng(1)
+    labels = pd.Categorical(np.repeat(["control", "pert1", "pert2"], 10), categories=["control", "pert1", "pert2"])
+    labels[[0, 1]] = np.nan  # two cells in no group, and so in no rest
+    X = np.log1p(rng.poisson(2.0, size=(30, 12))).astype(np.float32)  # t_test refuses counts
+    path = tmp_path / "rest.h5ad"
+    ad.AnnData(sp.csr_matrix(X), obs=pd.DataFrame({"perturbation": labels}, index=[f"c{i}" for i in range(30)]),
+               var=pd.DataFrame(index=[f"gene_{j}" for j in range(12)])).write(path)
+    result = t_test(path, perturbation_column="perturbation", control_label="rest", n_jobs=1,
+                    output_path=tmp_path / "markers.h5ad")
+    ax = plot_ma(data=path, de_result=result.result_path, group="pert1", show=False)
+    assert ax.get_title() == "MA plot: pert1 vs rest"
+    group = np.arange(30) // 10 == 1
+    rest = ~group & (np.arange(30) >= 2)
+    expected = np.log1p((X[group].mean(axis=0) + X[rest].mean(axis=0)) / 2)  # mean_mode="raw"
+    plotted = np.concatenate([points.get_offsets()[:, 0] for points in ax.collections])
+    np.testing.assert_allclose(np.sort(plotted), np.sort(expected), rtol=1e-6)
+
+
 def test_rank_genes_groups_df_gives_float32_statistics_as_float64(small_dataset, tmp_path):
     """A result stores its z-scores as float32; the table gives them as float64,
     so a rounded table holds (and prints) the rounded values."""

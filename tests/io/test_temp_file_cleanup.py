@@ -266,6 +266,47 @@ def _positioned_cells(path: Path) -> Path:
     return path
 
 
+@pytest.mark.parametrize("function", ["pp.pca", "tl.infercnv"])
+def test_an_in_place_result_stays_fresh_for_another_hosts_sweep(tmp_path, monkeypatch, function):
+    """pp.pca and tl.infercnv write their results to a partial file beside
+    the input and then copy them in, only reading it: it is touched until it
+    is removed, as every file a run holds."""
+    import crispyx as cx
+    from crispyx.preprocessing import embedding
+    from crispyx.singlecell import cnv
+
+    monkeypatch.setattr(files, "_FRESHEN_SECONDS", 0.01)
+    if function == "pp.pca":
+        path = _write_counts(tmp_path / "counts.h5ad")
+        module, step, slot = embedding, "write_varm_to_h5ad", "X_pca"
+
+        def run():
+            cx.pp.pca(path, n_comps=3, use_highly_variable=False, show_progress=False)
+    else:
+        path = _positioned_cells(tmp_path / "cells.h5ad")
+        module, step, slot = cnv, "write_elem", "X_cnv"
+
+        def run():
+            cx.tl.infercnv(path, window_size=20, verbose=False)
+    partial, copying, kept = files.partial_name(path, slot), getattr(module, step), []
+
+    def while_copying(*args, **kwargs):
+        long_ago = time.time() - 2 * files._STALE_SCRATCH_SECONDS
+        os.utime(partial, (long_ago, long_ago))  # written long ago, only read since
+        deadline = time.monotonic() + 5
+        while partial.stat().st_mtime < long_ago + 60 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with monkeypatch.context() as other_host:
+            other_host.setattr(files, "_HOST_TAG", "elsewhere")
+            files._sweep_stale_scratch_copies(path.parent, fn_name="another host's run")
+        kept.append(partial.exists())
+        return copying(*args, **kwargs)
+
+    monkeypatch.setattr(module, step, while_copying)
+    run()
+    assert kept == [True] and not partial.exists()
+
+
 @pytest.mark.parametrize("held", ["file", "folder", "partial"])
 def test_the_touches_stop_before_a_held_file_is_let_go(tmp_path, monkeypatch, held):
     """On Windows a touch holds the file open, so a removal, rename or check
