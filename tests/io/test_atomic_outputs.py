@@ -9,6 +9,7 @@ could take for a result.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 import anndata as ad
@@ -68,10 +69,29 @@ def test_failure_removes_the_partial_and_keeps_the_previous_output(tmp_path):
     assert not _partials(tmp_path)
 
 
+def test_a_refused_rename_removes_the_partial(tmp_path, monkeypatch):
+    output = _write_counts(tmp_path / "out.h5ad", seed=1)
+    before = output.read_bytes()
+    real_replace = Path.replace
+
+    def refuse(self, target):
+        if self.name.endswith(".partial"):  # onto a file held open elsewhere, say
+            raise PermissionError("held open elsewhere")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", refuse)
+    with pytest.raises(PermissionError, match="held open elsewhere"):
+        with _replace_on_success(output) as partial:
+            _write_counts(partial, seed=2)
+    assert output.read_bytes() == before
+    assert not _partials(tmp_path)
+
+
 def test_truncated_sparse_write_is_refused_before_the_rename(tmp_path):
     output = _write_counts(tmp_path / "out.h5ad", seed=1)
     before = output.read_bytes()
-    with pytest.raises(ValueError, match="not written completely"):
+    # Named as the output, not as the partial, whose name carries the PID and host.
+    with pytest.raises(ValueError, match=rf"^{re.escape(str(output))}: the csr_matrix X .* not written completely"):
         with _replace_on_success(output) as partial:
             _write_counts(partial, seed=2)
             with h5py.File(partial, "r+") as f:

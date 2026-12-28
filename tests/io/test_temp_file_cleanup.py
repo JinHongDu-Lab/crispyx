@@ -5,7 +5,12 @@ from __future__ import annotations
 
 import ast
 import os
+import shutil
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import anndata as ad
@@ -53,6 +58,8 @@ def test_qc_gene_filter_cache_is_removed_when_filling_it_fails(tmp_path, monkeyp
             verbose=False,
         )
     assert not list(cache_root.iterdir())
+
+
 
 
 def test_a_failed_sort_leaves_no_file(tmp_path, monkeypatch):
@@ -126,6 +133,125 @@ def test_a_write_sweeps_the_partial_outputs_dead_runs_left_beside_it(tmp_path):
     assert left["live"].exists()
 
 
+@pytest.mark.parametrize("held", ["file", "folder", "partial"])
+def test_a_held_file_stays_fresh_for_another_hosts_sweep(tmp_path, monkeypatch, held):
+    """A run may write a file once and then only read it for over a day (a
+    fast-axis copy, an in-memory input's copy), or only read for long
+    stretches while it writes its output. Another host's sweep can go by age
+    alone, so every file a run holds is touched until the run lets it go,
+    while an abandoned one is still removed."""
+    monkeypatch.setattr(files, "_FRESHEN_SECONDS", 0.01)
+    long_ago = time.time() - 2 * files._STALE_SCRATCH_SECONDS
+    abandoned = tmp_path / f".cx_demo_1-{_HOST_TAG}_x.h5ad"  # PID 1 lives here: only another host's sweep removes it
+    abandoned.write_bytes(b"x")
+    os.utime(abandoned, (long_ago, long_ago))
+    if held == "partial":
+        holder = cxm_io_convert._replace_on_success(tmp_path / "out.h5ad")
+    else:
+        holder = scratch("demo", tmp_path, directory=held == "folder")
+    with holder as path:
+        if held == "partial":
+            ad.AnnData(sp.csr_matrix((2, 2), dtype=np.float32)).write(path)
+        os.utime(path, (long_ago, long_ago))  # written long ago, only read since
+        deadline = time.monotonic() + 5
+        while path.stat().st_mtime < long_ago + 60 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with monkeypatch.context() as other_host:
+            other_host.setattr(files, "_HOST_TAG", "elsewhere")
+            files._sweep_stale_scratch_copies(tmp_path, fn_name="another host's run")
+        assert path.exists()
+    assert not abandoned.exists()
+
+
+def _positioned_cells(path: Path) -> Path:
+    """120 cells of 240 genes, half on chr1 and half on chr2, for infercnv."""
+    rng = np.random.default_rng(0)
+    var = pd.DataFrame({"chromosome": np.repeat(["chr1", "chr2"], 120), "start": np.arange(240) * 1000},
+                       index=[f"g{i}" for i in range(240)])
+    var["end"] = var["start"] + 500
+    ad.AnnData(sp.csr_matrix(np.log1p(rng.poisson(1.0, (120, 240))).astype(np.float32)), var=var).write(path)
+    return path
+
+
+@pytest.mark.parametrize("held", ["file", "folder", "partial"])
+def test_the_touches_stop_before_a_held_file_is_let_go(tmp_path, monkeypatch, held):
+    """On Windows a touch holds the file open, so a removal, rename or check
+    of it then fails: a block waits for a touch under way, and stops the
+    touches, before a scratch file or folder is removed, or a partial output
+    checked and put in place."""
+    monkeypatch.setattr(files, "_FRESHEN_SECONDS", 0.001)
+    events, touching, ours, alive = [], threading.Event(), [], []
+    utime = os.utime
+
+    def slow_touch(path, *args, **kwargs):
+        events.append("touch")
+        touching.set()
+        time.sleep(0.2)
+        try:
+            utime(path, *args, **kwargs)
+        finally:
+            events.append("touched")
+
+    def letting_go(event, original):
+        def go(*args, **kwargs):
+            events.append(event)
+            alive.extend(thread for thread in ours if thread.is_alive())
+            return original(*args, **kwargs)
+        return go
+
+    before = set(threading.enumerate())
+    if held == "partial":
+        holder = cxm_io_convert._replace_on_success(tmp_path / "out.h5ad")
+    else:
+        holder = scratch("demo", tmp_path, directory=held == "folder")
+    with holder as path:
+        ours.extend(thread for thread in threading.enumerate() if thread not in before)
+        if held == "partial":
+            ad.AnnData(sp.csr_matrix((2, 2), dtype=np.float32)).write(path)
+        monkeypatch.setattr(os, "utime", slow_touch)
+        monkeypatch.setattr(Path, "unlink", letting_go("unlink", Path.unlink))
+        monkeypatch.setattr(Path, "replace", letting_go("replace", Path.replace))
+        monkeypatch.setattr(shutil, "rmtree", letting_go("rmtree", shutil.rmtree))
+        monkeypatch.setattr(cxm_io_convert, "check_sparse_layout",
+                            letting_go("check", cxm_io_convert.check_sparse_layout))
+        assert touching.wait(5)
+    let_go = {"file": ["unlink"], "folder": ["rmtree"], "partial": ["check", "replace"]}[held]
+    assert [thread.name for thread in ours] == ["crispyx-keep-fresh"]
+    assert events[-len(let_go) - 1:] == ["touched", *let_go] and alive == []
+
+
+def test_a_touch_stuck_on_a_slow_filesystem_does_not_hold_up_the_run(tmp_path, monkeypatch):
+    """The end of a block waits for a touch under way only briefly."""
+    monkeypatch.setattr(files, "_FRESHEN_SECONDS", 0.001)
+    monkeypatch.setattr(files, "_LAST_TOUCH_SECONDS", 0.05)
+    stuck, released = threading.Event(), threading.Event()
+
+    def hung(*args, **kwargs):
+        stuck.set()
+        released.wait(10)
+
+    monkeypatch.setattr(os, "utime", hung)
+    try:
+        start = time.monotonic()
+        with scratch("demo", tmp_path) as path:
+            assert stuck.wait(5)
+        assert time.monotonic() - start < 5 and not path.exists()
+    finally:
+        released.set()
+
+
+def test_a_file_held_at_exit_does_not_hang_the_interpreter(tmp_path):
+    """A writer never closed ends during interpreter shutdown, where waiting
+    for the thread that keeps its partial fresh would hang (Python 3.13)."""
+    script = (
+        "import pandas as pd\n"
+        "from crispyx.io.readers import H5adWriter\n"
+        f"writer = H5adWriter({str(tmp_path / 'out.h5ad')!r}, var=pd.DataFrame(index=['g']))\n"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=120)
+    assert not list(tmp_path.iterdir())
+
+
 def test_messages_name_no_host_and_no_temporary_path(tmp_path, capsys):
     """Notebooks commit what crispyx prints: the sweep counts what it
     removed rather than naming it (a name carries its run's host), the
@@ -152,6 +278,21 @@ def test_messages_name_no_host_and_no_temporary_path(tmp_path, capsys):
     )
     assert shown_path(f"outputs/.cx_qc_1-{_HOST_TAG}_x.dat") == "a scratch file in outputs"
     assert shown_path("outputs/effects.h5ad") == "outputs/effects.h5ad"
+    assert shown_path(".") == "the working directory"
+
+
+@pytest.mark.parametrize("directory", [False, True], ids=["file", "folder"])
+def test_a_scratch_path_keeps_the_folder_as_the_caller_gave_it(tmp_path, monkeypatch, directory):
+    """tempfile makes a scratch name absolute (mkdtemp from Python 3.12):
+    the path stays in the folder as given, so a message shows "outputs",
+    not the machine's absolute working directory."""
+    monkeypatch.chdir(tmp_path)
+    with scratch("demo", "outputs", directory=directory) as path:
+        assert path.parent == Path("outputs") and path.exists()
+        assert shown_path(path) == "a scratch file in outputs"
+    assert not path.exists()
+
+
 
 
 def test_a_scratch_output_is_not_announced_by_its_path(tmp_path, monkeypatch, capsys):

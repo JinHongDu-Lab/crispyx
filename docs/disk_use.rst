@@ -46,8 +46,9 @@ Scratch files
 What a killed run leaves
    A run killed outright (out of memory, a job's time limit) cannot remove its
    partial and scratch files. The next crispyx call that writes to the same
-   folder removes them once they are a day old and their process is gone, and
-   says how many it removed and their size.
+   folder removes them once they have gone a day untouched (a run touches
+   what it holds every hour) and their process is gone, and says how many it
+   removed and their size.
 
 The steps that write most:
 

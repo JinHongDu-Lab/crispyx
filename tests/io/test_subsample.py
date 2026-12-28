@@ -73,6 +73,7 @@ def _make_h5ad(
 # Validation
 # ---------------------------------------------------------------------------
 
+
 def test_requires_exactly_one_of_n_or_frac(tmp_path):
     path = _make_h5ad(tmp_path, n_cells_per_group={"A": 10, "control": 10})
     with pytest.raises(TypeError):

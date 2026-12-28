@@ -981,9 +981,10 @@ def read_10x_mtx(
         :func:`~crispyx.pp.collapse_genes` when they are one gene.
     gex_only
         Keep only the rows whose feature type (the table's third column,
-        stored as ``var["feature_types"]``) is ``Gene Expression``. With
-        False, the other rows -- guide capture, antibody capture -- stay as
-        genes; split them off with :func:`write_filtered_subset`.
+        stored as ``var["feature_types"]``) is ``Gene Expression``; a table
+        without one raises. With False, the other rows -- guide capture,
+        antibody capture -- stay as genes; split them off with
+        :func:`write_filtered_subset`.
     prefix
         Text before each of the three file names, as in
         ``<prefix>matrix.mtx.gz``.
@@ -1018,6 +1019,10 @@ def read_10x_mtx(
             var["feature_types"] = features[2].to_numpy()
             if gex_only:
                 keep_genes = (features[2] == "Gene Expression").to_numpy()
+                if not keep_genes.any():
+                    raise ValueError(
+                        f"{name}: {feature_file} has no 'Gene Expression' features; gex_only=False keeps the others"
+                    )
         return obs, var, keep_genes
 
     return _read_mtx(

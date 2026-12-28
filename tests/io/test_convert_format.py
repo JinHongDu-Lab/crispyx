@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import types
+import weakref
 from pathlib import Path
 
 import anndata as ad
@@ -265,6 +266,34 @@ def test_spill_files_are_removed_when_a_conversion_fails(tmp_path, monkeypatch, 
     with pytest.raises(KeyboardInterrupt):
         CONVERT[target](src, output_path=tmp_path / "out.h5ad", memory_limit_gb=1e-6, verbose=False)
     assert list((tmp_path / "tmp").iterdir()) == []
+
+
+@targets
+def test_a_spilled_band_is_read_back_within_the_budget(tmp_path, monkeypatch, target):
+    """Each band's spill file is read back in pieces no larger than the
+    band's buffers (half the budget), each dropped before the next is read,
+    so a band and one piece fit the budget. A whole band's records are
+    larger than its buffers (key, index and value against index and value)."""
+    half = 1200  # 100 non-zeros per band: about 5 bands
+    monkeypatch.setattr(cxm_io_convert, "_conversion_buffer_budget_bytes", lambda *args: half)
+    monkeypatch.setattr(cxm_io_convert, "_page_cache_is_charged", lambda: True)
+    monkeypatch.setattr(cxm_io_convert, "_spill_dir", lambda *args: tmp_path)
+    pieces = []
+    real_fromfile = np.fromfile
+
+    def fromfile(*args, **kwargs):
+        assert all(piece() is None for piece in pieces), "a piece is held while the next is read"
+        records = real_fromfile(*args, **kwargs)
+        assert records.nbytes <= half
+        pieces.append(weakref.ref(records))
+        return records
+
+    monkeypatch.setattr(np, "fromfile", fromfile)
+    dense = _dense()
+    src = _write(tmp_path / "src.h5ad", dense, OTHER[target])
+    CONVERT[target](src, output_path=tmp_path / "out.h5ad", verbose=False).close()
+    _assert_canonical(tmp_path / "out.h5ad", dense, target)
+    assert len(pieces) > 4
 
 
 def test_spill_goes_where_there_is_room(tmp_path, monkeypatch):

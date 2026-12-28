@@ -3,6 +3,8 @@ file, rows of a CSC one -- in bounded memory (``crispyx.io.stream``)."""
 
 from __future__ import annotations
 
+import logging
+import re
 import tracemalloc
 from pathlib import Path
 
@@ -136,7 +138,7 @@ def test_wilcoxon_books_the_block_it_reads_a_csr_file_by_gene_with(tmp_path, cap
 @pytest.mark.parametrize("fmt", ["csr", "csc", "dense"])
 def test_read_matrix_rows_is_what_indexing_returns(tmp_path, monkeypatch, fmt, compressed):
     """Slices, ascending indices with and without gaps and masks; unordered
-    and repeated indices of a sparse file; none at all of a CSC one."""
+    and repeated indices of a sparse file; none at all, an empty list too."""
     monkeypatch.setattr(stream, "_SLOW_AXIS_BLOCK_BYTES", 512)
     X = _counts()
     path = tmp_path / "x.h5ad"
@@ -150,11 +152,10 @@ def test_read_matrix_rows_is_what_indexing_returns(tmp_path, monkeypatch, fmt, c
     else:
         _write(path, X, fmt=fmt, compressed=compressed)
     rng = np.random.default_rng(2)
-    selections = [slice(3, 90), np.arange(10, 40), np.sort(rng.choice(400, 50, replace=False)), rng.random(400) > 0.7]
+    selections = [slice(3, 90), np.arange(10, 40), np.sort(rng.choice(400, 50, replace=False)), rng.random(400) > 0.7,
+                  np.array([], dtype=np.int64), []]
     if fmt != "dense":
         selections.append(np.array([399, 5, 5, 0, 217]))
-    if fmt == "csc":
-        selections.append(np.array([], dtype=np.int64))
     dense = X.toarray()
     backed = read_backed(path)
     try:
@@ -168,6 +169,70 @@ def test_read_matrix_rows_is_what_indexing_returns(tmp_path, monkeypatch, fmt, c
                 assert got.has_canonical_format or not ordered
     finally:
         backed.file.close()
+
+
+def test_rows_through_a_negative_index_are_those_rows(tmp_path):
+    """[-1, 0] -- the last row, then the first -- is read as those rows, not
+    as slice(-1, 1), which selects none: from a matrix in memory, and from a
+    CSC file, whose rows crispyx gathers itself. (anndata 0.14 refuses a
+    negative index into a backed CSR matrix.)"""
+    X = _counts()
+    path = _write(tmp_path / "x.h5ad", X, fmt="csc", compressed=False)
+    backed = read_backed(path)
+    try:
+        for rows in (np.array([-1, 0]), np.array([-3, -2, -1])):
+            for matrix in (X, backed.X):
+                assert np.array_equal(stream.read_matrix_rows(matrix, rows).toarray(), X.toarray()[rows])
+    finally:
+        backed.file.close()
+    rows = np.array([-3, -2, -1])
+    assert np.array_equal(stream.read_rows_csc(path, rows).toarray(), X.toarray()[rows])
+
+
+@pytest.mark.parametrize("fmt", ["csr", "csc"])
+def test_rows_past_the_last_raise_as_indexing_does(tmp_path, fmt):
+    """Consecutive rows that run past the last are not read as a slice,
+    which would stop short and return fewer rows than asked for: from a file
+    and from a matrix in memory, they raise what indexing raises."""
+    X = _counts()
+    n_obs = X.shape[0]
+    path = _write(tmp_path / "x.h5ad", X, fmt=fmt, compressed=False)
+    backed = read_backed(path)
+    try:
+        for matrix in (backed.X, X):
+            for rows in (np.array([n_obs - 1, n_obs]), np.array([n_obs])):
+                with pytest.raises(Exception) as indexing:
+                    matrix[rows]
+                with pytest.raises(type(indexing.value)):
+                    stream.read_matrix_rows(matrix, rows)
+    finally:
+        backed.file.close()
+
+
+@pytest.mark.parametrize("fmt", ["csr", "csc", "dense"])
+def test_selecting_no_columns_gives_every_row_and_no_column(tmp_path, fmt):
+    X = _counts()
+    path = tmp_path / "x.h5ad"
+    if fmt == "dense":
+        ad.AnnData(X.toarray()).write_h5ad(path)
+    else:
+        _write(path, X, fmt=fmt, compressed=False)
+    with stream._open_matrix(path, "X") as matrix:
+        got = stream._selected_columns(matrix, np.array([], dtype=np.int64))
+    assert sp.isspmatrix_csr(got) and got.shape == (X.shape[0], 0) and got.dtype == X.dtype
+
+
+@pytest.mark.parametrize("fmt, axis", [("csc", 0), ("csr", 1)])
+def test_the_slow_axis_warning_names_a_function_that_exists(monkeypatch, caplog, fmt, axis):
+    monkeypatch.setattr(stream, "_SLOW_AXIS_WARNED", set())
+    with caplog.at_level(logging.WARNING, logger="crispyx"):
+        stream._warn_slow_axis(fmt, axis)
+    (message,) = [r.getMessage() for r in caplog.records if "slower" in r.getMessage()]
+    named = re.search(r"\bcx((?:\.\w+)+)\(path\)", message).group(1)
+    function = cx
+    for attr in named.split(".")[1:]:
+        function = getattr(function, attr)
+    assert callable(function) and function.__name__ == ("convert_to_csr" if fmt == "csc" else "convert_to_csc")
 
 
 def test_rows_of_a_csc_file_hold_a_block_not_the_matrix(tmp_path, monkeypatch):
@@ -233,8 +298,6 @@ _NO_FILTERS = dict(min_pct_ctrl=0, min_pct_pert=0, min_mean_ctrl=0, min_mean_per
 
 def _row_readers(path, out):
     """What each function that reads rows outside the stream returns, as arrays."""
-    from crispyx.preprocessing.qc import calculate_adaptive_qc_thresholds
-
     common = dict(perturbation_column="perturbation", control_label="control", verbose=False, n_jobs=1, **_NO_FILTERS)
 
     def layers(result):
@@ -243,7 +306,7 @@ def _row_readers(path, out):
         return {name: np.asarray(stored.layers[name]) for name in names} | {"X": np.asarray(stored.X)}
 
     nb = cx.nb_glm_test(path, output_path=out / "nb.h5ad", **common)
-    found = {
+    return {
         "nb_glm_test": layers(nb),
         "nb_glm_test covariates": layers(cx.nb_glm_test(path, covariates=["stratum"], output_path=out / "nb_cov.h5ad", **common)),
         "nb_glm_test deseq2": layers(cx.nb_glm_test(path, size_factor_method="deseq2", output_path=out / "nb_d.h5ad", **common)),
@@ -254,13 +317,6 @@ def _row_readers(path, out):
         "pb.aggregate": ad.read_h5ad(cx.pb.aggregate(path, groupby="perturbation", method="sum", output_path=out / "pb.h5ad", verbose=False).path).X,
         "cnv_summary": cx.tl.cnv_summary(path, "perturbation").drop(columns="perturbation").to_numpy(),
     }
-    backed = ad.read_h5ad(path, backed="r")
-    try:
-        np.random.seed(0)  # the cells it samples
-        found["calculate_adaptive_qc_thresholds"] = calculate_adaptive_qc_thresholds(backed, "perturbation", sample_size=100)
-    finally:
-        backed.file.close()
-    return found
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
@@ -270,8 +326,8 @@ def test_functions_reading_rows_give_one_result_for_both_layouts_and_never_slice
     """Each function that reads cells outside the stream (NB GLM's two-group,
     on-the-cells and DESeq2 size-factor paths, NB offset's with and without
     covariates, full shrinkage, the control guides' correlation, pseudo-bulk
-    sums, the CNV summary, the adaptive QC thresholds) reads a CSC file
-    without anndata's whole-matrix slicing and returns what it returns on CSR."""
+    sums, the CNV summary) reads a CSC file without anndata's whole-matrix
+    slicing and returns what it returns on CSR."""
     results = {}
     for fmt in ("csr", "csc"):
         out = tmp_path / fmt

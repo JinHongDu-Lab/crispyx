@@ -136,10 +136,12 @@ class _LazyUnsMapping(Mapping[str, _LazyUnsEntry]):
         self._cache: dict[str, _LazyUnsEntry] = {}
 
     def _keys(self) -> list[str]:
-        try:
-            return list(self._parent.backed.uns.keys())
-        except AttributeError:
-            return []
+        # The names alone: the backed AnnData would read every entry, and
+        # obsm, varm, obsp and varp, to list them.
+        path = self._parent._reading()
+        _finish_interrupted_swaps(path)
+        with h5py.File(path, "r") as handle:
+            return list(handle["uns"]) if "uns" in handle else []
 
     def __getitem__(self, key: str) -> _LazyUnsEntry:
         keys = self._keys()
@@ -343,19 +345,27 @@ def read_backed(path: str | Path, mode: Literal["r", "r+"] = "r") -> ad.AnnData:
         raw = handle["raw"] if "raw" in handle else {}
         slots["raw"] = {key: read_elem(raw[key]) for key in ("var", "varm") if key in raw}
     adata = ad.AnnData(**slots, filename=path, filemode=mode)
-    layers = adata.file["layers"] if "layers" in adata.file._file else {}
-    for key in layers:
-        adata.layers[key] = _lazy_matrix(layers[key])
+    try:
+        layers = adata.file["layers"] if "layers" in adata.file._file else {}
+        for key in layers:
+            adata.layers[key] = _lazy_matrix(layers[key])
+    except BaseException:  # a layer that does not fit (its obs or var lost, say): leave no handle open
+        adata.file.close()
+        raise
     return adata
 
 
-def _rows_as_slice(rows: np.ndarray) -> "slice | np.ndarray":
-    """``rows`` as a slice when they are consecutive ascending indices, else
-    as given. A slice of a backed CSR matrix is one read of its ``data`` and
-    ``indices``; an index array (anndata's ``get_compressed_vectors``) is
-    two or three reads per row, minutes of overhead over a million cells."""
+def _rows_as_slice(rows: np.ndarray, n_rows: int) -> "slice | np.ndarray":
+    """``rows`` of a matrix of ``n_rows`` as a slice when they are
+    consecutive ascending indices of its rows, else as given: ``[-1, 0]``
+    (the last row, then the first) is no slice, and rows past the last raise
+    when indexed, where a slice would stop short. A slice of a backed CSR
+    matrix is one read of its ``data`` and ``indices``; an index array
+    (anndata's ``get_compressed_vectors``) is two or three reads per row,
+    minutes of overhead over a million cells."""
     rows = np.asarray(rows)
-    if rows.ndim == 1 and rows.size and rows.dtype.kind in "iu" and bool((np.diff(rows) == 1).all()):
+    if (rows.ndim == 1 and rows.size and rows.dtype.kind in "iu" and rows[0] >= 0 and rows[-1] < n_rows
+            and bool((np.diff(rows) == 1).all())):
         return slice(int(rows[0]), int(rows[-1]) + 1)
     return rows
 
@@ -641,7 +651,8 @@ def resolve_output_path(
     """Construct an informative output path for an intermediate ``.h5ad`` file.
 
     Output names follow the pattern ``{stem}_cx_{suffix}.h5ad`` where *stem*
-    is the input file's stem (or ``data_name`` when provided).  The ``_cx_``
+    is the input file's stem (or ``data_name`` when provided; a ``data_name``
+    that already ends with ``_cx_{suffix}`` is the name as it is).  The ``_cx_``
     token sits between the input identity and the processing step so that:
 
     * filenames sort naturally by input first, then by operation;
@@ -674,16 +685,8 @@ def _compose_output_path(
     parent = input_path.parent
 
     if data_name:
-        # If the provided name already encodes ``_cx_{suffix}``, use it as-is.
-        # If it ends with ``_{suffix}`` (old-style, no cx marker), insert _cx.
-        # Otherwise append ``_cx_{suffix}``.
-        _cx_suffix = f"_cx_{suffix}"
-        if data_name.endswith(_cx_suffix):
-            base = data_name
-        elif data_name.endswith(f"_{suffix}"):
-            base = data_name[: -len(f"_{suffix}")] + _cx_suffix
-        else:
-            base = f"{data_name}{_cx_suffix}"
+        cx_suffix = f"_cx_{suffix}"
+        base = data_name if data_name.endswith(cx_suffix) else f"{data_name}{cx_suffix}"
         return parent / f"{base}.h5ad"
 
     stem = input_path.stem

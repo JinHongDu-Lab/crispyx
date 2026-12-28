@@ -405,6 +405,19 @@ def test_folder_errors(tmp_path):
     assert not (tmp_path / "x.h5ad").exists() and _no_scratch(tmp_path)
 
 
+def test_gex_only_on_a_folder_without_gene_expression_raises(tmp_path):
+    """As read_10x_h5: gex_only writes no file of no genes."""
+    folder = _write_folder(tmp_path / "guides", _counts(6))
+    with gzip.open(folder / "features.tsv.gz", "wt") as f:
+        f.write("".join(f"ID{g}\tG{g}\tCRISPR Guide Capture\n" for g in range(N_GENES)))
+    with pytest.raises(ValueError, match=r"read_10x_mtx: .*features\.tsv\.gz has no 'Gene Expression' features; "
+                                         r"gex_only=False keeps the others"):
+        cx.read_10x_mtx(folder, output_path=tmp_path / "x.h5ad", verbose=False)
+    assert not (tmp_path / "x.h5ad").exists() and _no_scratch(tmp_path)
+    cx.read_10x_mtx(folder, output_path=tmp_path / "x.h5ad", gex_only=False, verbose=False)
+    assert ad.read_h5ad(tmp_path / "x.h5ad").n_vars == N_GENES
+
+
 def test_the_output_is_reused_until_a_file_or_the_call_changes(tmp_path, capsys, monkeypatch):
     folder = _write_folder(tmp_path / "mex", _counts(5))
     out = tmp_path / "x.h5ad"

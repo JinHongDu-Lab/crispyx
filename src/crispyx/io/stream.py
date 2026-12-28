@@ -90,14 +90,15 @@ def read_rows_csc(path: str | Path, rows: np.ndarray, chunk_rows: int = 4096) ->
                 yield start, chunk
 
         counts = np.zeros(n_cols, dtype=np.int64)
-        dtype = None
         for _, chunk in chunks():
             counts += np.bincount(chunk.indices, minlength=n_cols)
-            dtype = chunk.dtype
-        indptr = np.concatenate([[0], np.cumsum(counts)])
-        data = np.empty(int(indptr[-1]), dtype=dtype or np.float64)
-        indices = np.empty(int(indptr[-1]), dtype=np.int32 if rows.size <= np.iinfo(np.int32).max else np.int64)
-        offset = indptr[:-1].copy()
+        nnz = int(counts.sum())
+        # indices and indptr in one dtype, which scipy keeps without a copy
+        index = _index_dtype(nnz, (rows.size, n_cols))
+        indptr = np.zeros(n_cols + 1, dtype=index)
+        np.cumsum(counts, out=indptr[1:])
+        data, indices = np.empty(nnz, dtype=backed.X.dtype), np.empty(nnz, dtype=index)
+        offset = indptr[:-1].astype(np.int64)
         for start, chunk in chunks():
             _scatter_band(chunk.indptr, chunk.indices, chunk.data, start, 0, n_cols, offset, data, indices)
     finally:
@@ -132,7 +133,7 @@ def _warn_slow_axis(fmt: str, axis: int) -> None:
     logger.warning(
         "Backed X is stored as %s but is being streamed by %s slices, which is "
         "O(total_nnz) per chunk and can be ~100x slower. Consider running "
-        "cx.data.%s(path) once to store the matrix on its fast axis.",
+        "cx.pp.%s(path) once to store the matrix on its fast axis.",
         fmt.upper(), access, remedy,
     )
 
@@ -155,12 +156,46 @@ def _stored_values(path: str | Path, key: str = "X") -> int:
         return int(x["data"].shape[0]) if isinstance(x, h5py.Group) else int(np.prod(x.shape))
 
 
-def _estimate_shape_for_a_subset_of_the_input(path: Path, **_ignored) -> dict[str, float]:
+def _stored_dtype(path: str | Path, key: str = "X") -> np.dtype:
+    """The dtype of the values the matrix at ``key`` stores."""
+    with h5py.File(path, "r") as f:
+        x = f[key]
+        return (x["data"] if isinstance(x, h5py.Group) else x).dtype
+
+
+def _sparse_output_of_the_input(path: Path, *, float32_values: bool, wide_indices: bool) -> dict[str, float]:
     """Disk for an output that keeps at most the input's values, as a sparse
     file: an upper bound for the writers whose kept values are known only
-    once they have read them (a subset, thinned or recovered counts, genes
-    summed into fewer)."""
-    return {"output": estimate_sparse_output_bytes(_stored_values(path))}
+    once they have read them, at the widths the writer stores -- the
+    input's values or float32, and int32 indices or, with ``wide_indices``,
+    int64 from 2**31 non-zeros (:func:`_index_dtype`) -- as its own disk
+    warning counts them."""
+    nnz = _stored_values(path)
+    shape, _ = _matrix_shape_and_nbytes(path)
+    return {"output": estimate_sparse_output_bytes(
+        nnz, value_itemsize=4 if float32_values else _stored_dtype(path).itemsize,
+        index_itemsize=np.dtype(_index_dtype(nnz, shape)).itemsize if wide_indices else 4,
+    )}
+
+
+def _estimate_shape_for_a_subset_of_the_input(path: Path, **_ignored) -> dict[str, float]:
+    """``write_filtered_subset`` and ``subsample``: the input's values, int32 indices."""
+    return _sparse_output_of_the_input(path, float32_values=False, wide_indices=False)
+
+
+def _estimate_shape_for_thinned_counts(path: Path, **_ignored) -> dict[str, float]:
+    """``downsample_counts``: the input's values, int64 indices from 2**31 non-zeros."""
+    return _sparse_output_of_the_input(path, float32_values=False, wide_indices=True)
+
+
+def _estimate_shape_for_recovered_counts(path: Path, **_ignored) -> dict[str, float]:
+    """``recover_counts``: float32 counts, int64 indices from 2**31 non-zeros."""
+    return _sparse_output_of_the_input(path, float32_values=True, wide_indices=True)
+
+
+def _estimate_shape_for_summed_genes(path: Path, **_ignored) -> dict[str, float]:
+    """``collapse_genes``: float32 sums, int32 indices."""
+    return _sparse_output_of_the_input(path, float32_values=True, wide_indices=False)
 
 
 def _x_copy_bytes(path: Path) -> float:
@@ -533,7 +568,10 @@ def read_matrix_rows(matrix, rows: "slice | np.ndarray"):
     backed CSR matrix instead of one per row).
     """
     if not isinstance(rows, slice):
-        rows = _rows_as_slice(np.asarray(rows))
+        rows = np.asarray(rows)
+        if not rows.size and rows.dtype != bool:
+            rows = rows.astype(np.intp)  # [] became float64, which indexes nothing
+        rows = _rows_as_slice(rows, matrix.shape[0])
     slow = _detect_backed_sparse_format(matrix) == "csc" and isinstance(getattr(matrix, "group", None), h5py.Group)
     if not slow:
         return matrix[rows]
@@ -667,8 +705,8 @@ def _selected_columns(matrix, columns: np.ndarray) -> sp.csr_matrix:
     their stacked copy, then that copy and the CSR result."""
     columns = np.asarray(columns, dtype=np.int64)
     n_obs, n_vars = matrix.shape
-    if n_obs == 0:  # no chunks to stack
-        return sp.csr_matrix((0, columns.size), dtype=matrix.dtype)
+    if n_obs == 0 or columns.size == 0:  # nothing to stack
+        return sp.csr_matrix((n_obs, columns.size), dtype=matrix.dtype)
     if _detect_backed_sparse_format(matrix) != "csc":
         chunks = iter_matrix_chunks(
             None, axis=0, matrix=matrix, chunk_size=calculate_optimal_chunk_size(n_obs, n_vars), convert_to_dense=False,
