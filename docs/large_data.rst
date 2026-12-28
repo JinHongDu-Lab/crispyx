@@ -837,5 +837,9 @@ work that was lost.
 parameters, with ``resume=False`` by default. Its unit of resumable progress is a *gene chunk* rather than a
 perturbation, since a chunk's result depends on every group and batch having
 been swept once, not on one group alone; if the checkpoint file is itself
-missing or corrupted, it falls back to scanning the (already partially
-written) output file to detect the last completed chunk.
+missing, unreadable or written for another output (a run marks its output
+and its checkpoints with one id), it falls back to scanning the (already
+partially written) output file to detect the last completed chunk. Unlike
+the DE tests, ``force=True`` with ``resume=True`` still continues an
+unfinished output (it passes over a finished one only), so after changing a
+reducer, start over with ``force=True`` and ``resume=False``.

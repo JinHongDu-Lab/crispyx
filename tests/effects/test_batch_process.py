@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import warnings
@@ -16,10 +17,17 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
+import crispyx.effects.batch as cxm_effects_batch
 import crispyx.io.backed as cxm_io_backed
 import crispyx.io.convert as cxm_io_convert
 import crispyx.io.stream as cxm_io_stream
-from crispyx._core.checkpoint import _find_last_completed_gene_chunk, _pack_bool_matrix, _unpack_bool_matrix
+from crispyx._core.checkpoint import (
+    _find_last_completed_gene_chunk,
+    _has_datasets,
+    _pack_bool_matrix,
+    _unpack_bool_matrix,
+    read_stamp,
+)
 from crispyx.io.convert import convert_to_csc
 
 
@@ -505,9 +513,10 @@ def test_resume_falls_back_to_scanning_output_when_checkpoint_corrupted(tmp_path
     assert checkpoint_path.exists()
     checkpoint_path.write_text("{not valid json")  # simulate corruption
 
-    resumed = cx.batch_process(
-        path, _moment_reducer(), output_path=output_path, resume=True, **kwargs,
-    )
+    with pytest.warns(UserWarning, match="rerun with force=True and resume=False for an exact recount"):
+        resumed = cx.batch_process(
+            path, _moment_reducer(), output_path=output_path, resume=True, **kwargs,
+        )
     resumed_values = np.asarray(resumed.backed.X[:]).copy()
     resumed.close()
 
@@ -555,6 +564,571 @@ def test_resume_skips_already_completed_gene_chunks(tmp_path):
         output_path=output_path, resume=True, **kwargs,
     )
     assert counter["n"] == 9 * 2
+
+
+@pytest.mark.parametrize("target", ["a file", "nothing"])
+def test_a_link_at_the_output_is_filled_through_and_measured_there(tmp_path, monkeypatch, target):
+    """The run fills its output in place, so that a killed one can resume,
+    through a link at its path; its disk check, and the estimate, measure
+    where the link points."""
+    import shutil
+
+    path, *_ = _write_data(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    named = elsewhere / "out.h5ad"
+    if target == "a file":
+        named.write_bytes(path.read_bytes())  # no result of this call
+    link = tmp_path / "out.h5ad"
+    try:
+        link.symlink_to(named)
+    except OSError:  # Windows without the symlink privilege
+        pytest.skip("symlinks cannot be made here")
+    measured = []
+    real_disk_usage = shutil.disk_usage
+    monkeypatch.setattr(shutil, "disk_usage",
+                        lambda place: (measured.append(Path(place).resolve()), real_disk_usage(place))[1])
+    kwargs = dict(groupby="perturbation", batch_column="batch", statistic_name="std")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cx.batch_process(path, _moment_reducer(), output_path=link, **kwargs).close()
+    overwritten = [w for w in caught if "exists but cannot be reused" in str(w.message)]
+    assert len(overwritten) == (target == "a file")  # the file the link names is overwritten, and it says so
+    assert link.is_symlink() and "n_batches_used" in ad.read_h5ad(named).obs
+    assert any(elsewhere.resolve() in (place, *place.parents) for place in measured)
+    measured.clear()
+    estimate = cx.estimate_disk_usage("batch_process", path, perturbation_column="perturbation",
+                                      batch_column="batch", output_path=link)["output"]
+    assert estimate.free_bytes is not None and estimate.path == tmp_path  # shown as the folder, as every output
+    assert measured and all(elsewhere.resolve() in (place, *place.parents) for place in measured)
+
+
+def test_a_moved_output_linked_back_resumes_through_the_link(tmp_path):
+    """An unfinished output moved to another volume and linked back is
+    resumed exactly through the link, with the checkpoint beside it; while
+    that volume is not there (its folder gone, or left empty as a mount
+    point is) the run is refused, with nothing written and the checkpoint
+    kept."""
+    path, *_ = _write_data(tmp_path)
+    kwargs = dict(groupby="perturbation", batch_column="batch", statistic_name="std",
+                  chunk_size=2, cell_chunk_size=100)
+    reference = cx.batch_process(path, _moment_reducer(), output_path=tmp_path / "reference.h5ad", **kwargs)
+    expected = np.asarray(reference.backed.X[:]).copy(), np.asarray(reference.backed.obs["n_batches_used"])
+    reference.close()
+    output_path = tmp_path / "out.h5ad"
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=9 * 2 + 3), output_path=output_path, **kwargs)
+    (tmp_path / "big").mkdir()
+    os.replace(output_path, tmp_path / "big" / "out.h5ad")
+    try:
+        output_path.symlink_to(Path("big") / "out.h5ad")
+    except OSError:  # Windows without the symlink privilege
+        pytest.skip("symlinks cannot be made here")
+    checkpoint_path = output_path.with_suffix(".progress.json")
+    before = checkpoint_path.read_bytes()
+    os.replace(tmp_path / "big", tmp_path / "unmounted")
+    with pytest.raises(FileNotFoundError, match=r"is a link \(to big"):  # as the link reads
+        cx.batch_process(path, _moment_reducer(), output_path=output_path, resume=True, **kwargs)
+    (tmp_path / "big").mkdir()  # the mount point, left empty
+    with pytest.raises(FileNotFoundError, match=r"is a link \(to big.out\.h5ad\) to no file"):
+        cx.batch_process(path, _moment_reducer(), output_path=output_path, resume=True, **kwargs)
+    assert checkpoint_path.read_bytes() == before and not any((tmp_path / "big").iterdir())
+    (tmp_path / "big").rmdir()
+    os.replace(tmp_path / "unmounted", tmp_path / "big")
+    base, counter = _moment_reducer(), {"n": 0}
+
+    def counting_update(state, block):
+        counter["n"] += 1
+        return base.update(state, block)
+
+    resumed = cx.batch_process(path, replace(base, update=counting_update), output_path=output_path,
+                               resume=True, **kwargs)
+    np.testing.assert_allclose(np.asarray(resumed.backed.X[:]), expected[0])
+    np.testing.assert_array_equal(np.asarray(resumed.backed.obs["n_batches_used"]), expected[1])
+    resumed.close()
+    assert counter["n"] == 9 * 2 and output_path.is_symlink() and not checkpoint_path.exists()
+
+
+def test_resume_refuses_a_loop_of_links_at_its_output(tmp_path):
+    path, *_ = _write_data(tmp_path)
+    kwargs = dict(groupby="perturbation", batch_column="batch", statistic_name="std",
+                  chunk_size=2, cell_chunk_size=100)
+    output_path = tmp_path / "out.h5ad"
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=9 * 2 + 3), output_path=output_path, **kwargs)
+    output_path.unlink()
+    try:
+        output_path.symlink_to("loop.h5ad")
+        (tmp_path / "loop.h5ad").symlink_to("out.h5ad")
+    except OSError:  # Windows without the symlink privilege
+        pytest.skip("symlinks cannot be made here")
+    checkpoint_path = output_path.with_suffix(".progress.json")
+    before = checkpoint_path.read_bytes()
+    with pytest.raises(FileNotFoundError, match=r"is a link \(to loop\.h5ad\) to no file"):
+        cx.batch_process(path, _moment_reducer(), output_path=output_path, resume=True, **kwargs)
+    assert checkpoint_path.read_bytes() == before
+
+
+def _move_mtime(path):
+    """Mark *path* as changed since a run read it."""
+    stat = os.stat(path)
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9))
+
+
+def _stored_chunk_size(output_path):
+    with h5py.File(output_path, "r") as f:
+        return int(np.asarray(f["uns/chunk_size"][()]).item())
+
+
+@pytest.mark.parametrize("left", ["killed in its first chunk", "finished from an input since changed"])
+def test_a_resume_that_starts_over_is_sized_by_its_own_budget(tmp_path, left):
+    """Only a resume keeps to the width of the output it continues: one that
+    starts over takes the width this call's memory budget gives."""
+    path, *_ = _write_data(tmp_path)
+    common = dict(groupby="perturbation", batch_column="batch", statistic_name="std", cell_chunk_size=100)
+    output_path = tmp_path / "out.h5ad"
+    if left == "killed in its first chunk":
+        with pytest.raises(RuntimeError, match="Reducer failed"):
+            cx.batch_process(path, _crashing_reducer(crash_after_updates=3), output_path=output_path,
+                             chunk_size=2, **common)
+    else:
+        cx.batch_process(path, _moment_reducer(), output_path=output_path, chunk_size=2, **common).close()
+        _move_mtime(path)
+    assert _stored_chunk_size(output_path) == 2
+    reference = cx.batch_process(path, _moment_reducer(), output_path=tmp_path / "reference.h5ad",
+                                 memory_limit_gb=8.0, **common)
+    expected = np.asarray(reference.backed.X[:]).copy()
+    reference.close()
+    width = _stored_chunk_size(tmp_path / "reference.h5ad")
+    assert width != 2
+    with pytest.warns(UserWarning, match="restarting from scratch|none of it can be resumed"):
+        rerun = cx.batch_process(path, _moment_reducer(), output_path=output_path, resume=True,
+                                 memory_limit_gb=8.0, **common)
+    np.testing.assert_allclose(np.asarray(rerun.backed.X[:]), expected)
+    rerun.close()
+    assert _stored_chunk_size(output_path) == width
+
+
+def test_resume_ignores_a_checkpoint_written_for_another_output(tmp_path):
+    """A checkpoint beside the output that another run wrote (one that started
+    over through a link into an empty mount point, say) records chunks this
+    output never had: the output is scanned instead, so none is skipped."""
+    path, *_ = _write_data(tmp_path)
+    kwargs = dict(groupby="perturbation", batch_column="batch", statistic_name="std", chunk_size=2,
+                  cell_chunk_size=100)
+    reference = cx.batch_process(path, _moment_reducer(), output_path=tmp_path / "reference.h5ad", **kwargs)
+    expected = np.asarray(reference.backed.X[:]).copy()
+    reference.close()
+    output_path, other = tmp_path / "out.h5ad", tmp_path / "other.h5ad"
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=3), output_path=output_path, **kwargs)
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=9 * 2 + 3), output_path=other, **kwargs)
+    os.replace(other.with_suffix(".progress.json"), output_path.with_suffix(".progress.json"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # it starts over, and says so
+        resumed = cx.batch_process(path, _moment_reducer(), output_path=output_path, resume=True, **kwargs)
+    np.testing.assert_allclose(np.asarray(resumed.backed.X[:]), expected)
+    resumed.close()
+
+
+def test_resume_with_force_keeps_the_width_of_the_output_it_continues(tmp_path):
+    path, *_ = _write_data(tmp_path)
+    common = dict(groupby="perturbation", batch_column="batch", statistic_name="std", cell_chunk_size=100,
+                  output_path=tmp_path / "out.h5ad")
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=9 * 2 + 3), chunk_size=2, **common)
+    base, counter = _moment_reducer(), {"n": 0}
+
+    def counting_update(state, block):
+        counter["n"] += 1
+        return base.update(state, block)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)  # resumed, not overwritten
+        cx.batch_process(path, replace(base, update=counting_update), resume=True, force=True, memory_limit_gb=8.0,
+                         **common).close()
+    assert counter["n"] == 9 * 2 and _stored_chunk_size(tmp_path / "out.h5ad") == 2
+
+
+LOST = {"its var lost": "var", "its X lost": "X", "its layers lost": "layers",
+        "its weight layer lost": "layers/weight_sum"}
+
+
+@pytest.mark.parametrize("damage", ["truncated", *LOST])
+def test_force_recomputes_a_damaged_output_beside_its_checkpoint(tmp_path, damage):
+    path, *_ = _write_data(tmp_path)
+    common = dict(groupby="perturbation", batch_column="batch", statistic_name="std", chunk_size=2,
+                  cell_chunk_size=100, output_path=tmp_path / "out.h5ad")
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=9 * 2 + 3), **common)
+    assert (tmp_path / "out.progress.json").exists()
+    if damage == "truncated":
+        (tmp_path / "out.h5ad").write_bytes(b"\x89HDF\r\n\x1a\n truncated")
+    else:  # it still opens, and its checkpoint is still its own
+        with h5py.File(tmp_path / "out.h5ad", "r+") as f:
+            del f[LOST[damage]]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = cx.batch_process(path, _moment_reducer(), resume=True, force=True, **common)
+    assert np.isfinite(np.asarray(result.backed.X[:])).all()
+    result.close()
+    messages = [str(w.message) for w in caught]
+    assert sum("cannot be read as an h5ad (ValueError: " in m for m in messages) == (damage == "its var lost")
+    assert sum("the form a resume writes into" in m for m in messages) == (
+        damage not in ("truncated", "its var lost"))
+
+
+@pytest.mark.parametrize("damage", ["deleted", "of another width"])
+def test_resume_starts_over_an_output_whose_x_it_cannot_fill(tmp_path, damage):
+    path, *_ = _write_data(tmp_path)
+    common = dict(groupby="perturbation", batch_column="batch", statistic_name="std", chunk_size=2,
+                  cell_chunk_size=100, output_path=tmp_path / "out.h5ad")
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=9 * 2 + 3), **common)
+    with h5py.File(tmp_path / "out.h5ad", "r+") as f:
+        del f["X"]
+        if damage == "of another width":
+            f.create_dataset("X", data=np.zeros((3, 5)))
+    with pytest.warns(UserWarning, match=r"lacks X as a dense 3 x 7 array, the form a resume writes into; restarting"):
+        result = cx.batch_process(path, _moment_reducer(), resume=True, **common)
+    assert np.isfinite(np.asarray(result.backed.X[:])).all()
+    result.close()
+
+
+def _two_channel(reducer: cx.BatchReducer, names: tuple[str, str] = ("sd", "mean")) -> cx.BatchReducer:
+    """*reducer* with a second channel, the running mean, beside its SD,
+    under *names*."""
+    sd, mean = names
+
+    def finalize(state):
+        return {sd: reducer.finalize(state), mean: cx.BatchStatistic(state["mean"].copy(), state["n"])}
+
+    return replace(reducer, finalize=finalize, channels=names)
+
+
+@pytest.mark.parametrize("lost", [None, "layers/mean", "layers/mean_weight_sum", "layers/sd_weight_sum"])
+def test_a_multi_channel_output_resumes_unless_it_lacks_a_dataset_of_its_own(tmp_path, lost):
+    path, *_ = _write_data(tmp_path)
+    kwargs = dict(groupby="perturbation", batch_column="batch", statistic_name="std", chunk_size=2,
+                  cell_chunk_size=100, output_path=tmp_path / "out.h5ad")
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _two_channel(_crashing_reducer(crash_after_updates=9 * 2 + 3)), **kwargs)
+    if lost:
+        with h5py.File(tmp_path / "out.h5ad", "r+") as f:
+            del f[lost]
+    base, counter = _moment_reducer(), {"n": 0}
+
+    def counting_update(state, block):
+        counter["n"] += 1
+        return base.update(state, block)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cx.batch_process(path, _two_channel(replace(base, update=counting_update)), resume=True, **kwargs).close()
+    assert counter["n"] == (9 * 2 if lost is None else 9 * 4)  # a resume, or a run from scratch
+    assert sum(f"lacks {lost} as a dense 3 x 7 array" in str(w.message) for w in caught) == (lost is not None)
+
+
+@pytest.mark.parametrize(("channels", "error", "match"), [
+    (("mean", "mean_weight_sum"), ValueError,
+     r"one channel's values and another channel's weights both to layers/mean_weight_sum; rename"),
+    (("a", "a"), ValueError, r"repeats 'a'; name each channel once"),
+    (("a", "/b"), ValueError, r"each channel name must be .*; got '/b'"),
+    (("a", ""), ValueError, r"each channel name must be .*; got ''"),
+    (("a", "."), ValueError, r"each channel name must be .*; got '\.'"),
+    (("a", "b\x00"), ValueError, r"each channel name must be .*; got 'b\\x00'"),
+    ("mean", TypeError, r"not the string 'mean' \(a tuple of one name needs a trailing comma"),
+], ids=["another's weights", "repeated", "a slash", "empty", "a dot", "a NUL", "a string"])
+def test_channel_names_that_cannot_each_have_their_own_layers_are_refused(tmp_path, channels, error, match):
+    path, *_ = _write_data(tmp_path)
+    reducer = replace(_moment_reducer(), finalize=lambda state: dict.fromkeys(channels), channels=channels)
+    with pytest.raises(error, match=match):
+        cx.batch_process(path, reducer, groupby="perturbation", batch_column="batch", statistic_name="std",
+                         output_path=tmp_path / "out.h5ad")
+    assert not (tmp_path / "out.h5ad").exists()
+
+
+@pytest.mark.parametrize("names", [("x_weight_sum", "x"), ("mean", "weight_sum"), ("se", "X"), ("..", "a b")])
+def test_channel_names_that_only_look_alike_keep_layers_of_their_own(tmp_path, names):
+    path, *_ = _write_data(tmp_path)
+    kwargs = dict(groupby="perturbation", batch_column="batch", statistic_name="std", chunk_size=2)
+    plain = cx.batch_process(path, _two_channel(_moment_reducer()), output_path=tmp_path / "plain.h5ad", **kwargs)
+    named = cx.batch_process(path, _two_channel(_moment_reducer(), names), output_path=tmp_path / "named.h5ad",
+                             **kwargs)
+    plain.close()
+    named.close()
+    first, second = names
+    with h5py.File(tmp_path / "named.h5ad", "r") as mine, h5py.File(tmp_path / "plain.h5ad", "r") as theirs:
+        assert set(mine["layers"]) == {second, f"{first}_weight_sum", f"{second}_weight_sum"}
+        for name, plain_name in [("X", "X"), (f"layers/{second}", "layers/mean"),
+                                 (f"layers/{first}_weight_sum", "layers/sd_weight_sum"),
+                                 (f"layers/{second}_weight_sum", "layers/mean_weight_sum")]:
+            np.testing.assert_array_equal(mine[name][()], theirs[plain_name][()])
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_resume_raises_while_another_process_holds_its_output(tmp_path, held_by_another_process, force):
+    path, *_ = _write_data(tmp_path)
+    kwargs = dict(groupby="perturbation", batch_column="batch", statistic_name="std", chunk_size=2,
+                  cell_chunk_size=100, output_path=tmp_path / "out.h5ad")
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=9 * 2 + 3), **kwargs)
+    checkpoint = (tmp_path / "out.progress.json").read_bytes()
+    with held_by_another_process(tmp_path / "out.h5ad"), pytest.raises(BlockingIOError):
+        cx.batch_process(path, _moment_reducer(), resume=True, force=force, **kwargs)
+    assert (tmp_path / "out.progress.json").read_bytes() == checkpoint
+    base, counter = _moment_reducer(), {"n": 0}
+
+    def counting_update(state, block):
+        counter["n"] += 1
+        return base.update(state, block)
+
+    cx.batch_process(path, replace(base, update=counting_update), resume=True, force=force, **kwargs).close()
+    assert counter["n"] == 9 * 2  # released, it resumes where the killed run stopped
+
+
+def test_resume_with_force_raises_when_its_output_is_held_as_it_reads_it(tmp_path, monkeypatch):
+    path, *_ = _write_data(tmp_path)
+    output = tmp_path / "out.h5ad"
+    kwargs = dict(groupby="perturbation", batch_column="batch", statistic_name="std", chunk_size=2,
+                  cell_chunk_size=100, output_path=output)
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=9 * 2 + 3), **kwargs)
+    checkpoint = (tmp_path / "out.progress.json").read_bytes()
+    read_backed = cxm_effects_batch.read_backed
+
+    def held(source, *args, **kwargs):  # another process takes the output between the earlier reads and this one
+        if Path(source) == output:
+            raise BlockingIOError(errno.EAGAIN, "Unable to synchronously open file (unable to lock file)")
+        return read_backed(source, *args, **kwargs)
+
+    monkeypatch.setattr(cxm_effects_batch, "read_backed", held)
+    with pytest.raises(BlockingIOError, match="unable to lock file"):
+        cx.batch_process(path, _moment_reducer(), resume=True, force=True, **kwargs)
+    assert (tmp_path / "out.progress.json").read_bytes() == checkpoint
+
+
+@pytest.mark.parametrize("read", [
+    lambda path: cxm_effects_batch._uns_scalar(path, "chunk_size"),
+    lambda path: cxm_effects_batch._missing_datasets(path, ["X"], (3, 7)),
+    lambda path: _find_last_completed_gene_chunk(path, 4, 2, 7),
+    lambda path: _has_datasets(path, {"X": ((3, 7), np.float64)}),
+    lambda path: read_stamp(path),
+], ids=["a stored scalar", "its datasets", "the scan", "a DE work file's datasets", "its stamp"])
+def test_a_file_another_process_holds_open_is_not_read_as_damaged(tmp_path, held_by_another_process, read):
+    with h5py.File(tmp_path / "out.h5ad", "w") as f:
+        f.create_dataset("X", data=np.zeros((3, 7)))
+    with held_by_another_process(tmp_path / "out.h5ad"), pytest.raises(BlockingIOError):
+        read(tmp_path / "out.h5ad")
+
+
+@pytest.mark.parametrize("stored", [0, -3, 2.5])
+def test_force_with_resume_overwrites_an_h5ad_whose_stored_width_is_not_a_positive_integer(tmp_path, stored):
+    path, *_ = _write_data(tmp_path)
+    ad.AnnData(np.zeros((3, 7)), uns={"chunk_size": stored}).write(tmp_path / "out.h5ad")
+    result = cx.batch_process(path, _moment_reducer(), groupby="perturbation", batch_column="batch",
+                              statistic_name="std", cell_chunk_size=100, output_path=tmp_path / "out.h5ad",
+                              resume=True, force=True)  # chunk_size omitted
+    assert np.isfinite(np.asarray(result.backed.X[:])).all()
+    result.close()
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_force_with_resume_overwrites_an_hdf5_file_that_is_not_an_h5ad(tmp_path, checkpoint):
+    path, *_ = _write_data(tmp_path)
+    common = dict(groupby="perturbation", batch_column="batch", statistic_name="std", cell_chunk_size=100,
+                  output_path=tmp_path / "out.h5ad")
+    if checkpoint:
+        with pytest.raises(RuntimeError, match="Reducer failed"):
+            cx.batch_process(path, _crashing_reducer(crash_after_updates=9 * 2 + 3), chunk_size=2, **common)
+    with h5py.File(tmp_path / "out.h5ad", "w") as f:
+        f.create_dataset("matrix", data=np.zeros(3))
+    result = cx.batch_process(path, _moment_reducer(), resume=True, force=True, **common)  # chunk_size omitted
+    assert np.isfinite(np.asarray(result.backed.X[:])).all()
+    result.close()
+
+
+def test_resume_starts_over_an_output_whose_run_id_is_not_a_string(tmp_path):
+    path, *_ = _write_data(tmp_path)
+    common = dict(groupby="perturbation", batch_column="batch", statistic_name="std", chunk_size=2,
+                  cell_chunk_size=100, output_path=tmp_path / "out.h5ad")
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=9 * 2 + 3), **common)
+    ad.AnnData(np.zeros((3, 7)), uns={"run_id": {"tool": "other", "n": 1}}).write(tmp_path / "out.h5ad")
+    with pytest.warns(UserWarning, match="exists but cannot be reused"):
+        result = cx.batch_process(path, _moment_reducer(), resume=True, **common)
+    assert np.isfinite(np.asarray(result.backed.X[:])).all()
+    result.close()
+
+
+def test_stored_run_id_reads_only_a_string_and_never_raises(tmp_path):
+    def stored(build):
+        target = tmp_path / f"case{len(list(tmp_path.iterdir()))}.h5"
+        with h5py.File(target, "w") as f:
+            build(f)
+        return cxm_effects_batch._stored_run_id(target)
+
+    assert stored(lambda f: f.create_dataset("uns/run_id", data="abc")) == "abc"
+    assert isinstance(stored(lambda f: f.create_dataset("uns/run_id", data=np.bytes_(b"\xff\xfe"))), str)
+    assert stored(lambda f: f.create_group("uns/run_id")) is None
+    assert stored(lambda f: f.create_dataset("uns/run_id", data=[1, 2])) is None
+    assert stored(lambda f: f.create_dataset("uns", data=1)) is None
+    assert stored(lambda f: None) is None
+    (tmp_path / "text.h5ad").write_text("not an HDF5 file")
+    assert cxm_effects_batch._stored_run_id(tmp_path / "text.h5ad") is None
+    assert cxm_effects_batch._stored_run_id(tmp_path / "missing.h5ad") is None
+
+
+def test_a_resumed_run_keeps_its_outputs_run_id_in_its_checkpoints(tmp_path):
+    """A run interrupted twice resumes from its checkpoint both times."""
+    path, *_ = _write_data(tmp_path)
+    kwargs = dict(groupby="perturbation", batch_column="batch", statistic_name="std", chunk_size=2,
+                  cell_chunk_size=100, output_path=tmp_path / "out.h5ad")
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=9 + 3), **kwargs)
+    run_id = cxm_effects_batch._stored_run_id(tmp_path / "out.h5ad")
+    assert run_id
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=9 + 3), resume=True, **kwargs)
+    record = json.loads((tmp_path / "out.progress.json").read_text())
+    assert (record["run_id"], record["last_gene_chunk"]) == (run_id, 1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)  # from its checkpoint, not a scan
+        cx.batch_process(path, _moment_reducer(), resume=True, **kwargs).close()
+    assert cxm_effects_batch._stored_run_id(tmp_path / "out.h5ad") == run_id
+
+
+@pytest.mark.parametrize("changed", ["nothing", "the input", "the chunk width"])
+def test_overwriting_an_unfinished_output_advises_a_resume_only_for_the_same_call_input_and_width(tmp_path, changed):
+    path, *_ = _write_data(tmp_path)
+    kwargs = dict(groupby="perturbation", batch_column="batch", statistic_name="std", chunk_size=2,
+                  cell_chunk_size=100, output_path=tmp_path / "out.h5ad")
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=9 * 2 + 3), **kwargs)
+    if changed == "the input":
+        _move_mtime(path)
+    rerun = {**kwargs, "chunk_size": 3} if changed == "the chunk width" else kwargs
+    with pytest.warns(UserWarning, match="exists but cannot be reused") as caught:
+        cx.batch_process(path, _moment_reducer(), **rerun).close()
+    advice = [w for w in caught if "exists but cannot be reused" in str(w.message)]
+    assert ["pass resume=True" in str(w.message) for w in advice] == [changed == "nothing"]
+
+
+def test_verbose_announces_a_resume_only_once_it_resumes(tmp_path, capsys):
+    path, *_ = _write_data(tmp_path)
+    common = dict(groupby="perturbation", batch_column="batch", statistic_name="std", cell_chunk_size=100)
+    scanned, restarted = tmp_path / "scanned.h5ad", tmp_path / "restarted.h5ad"
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=9 * 2 + 3), output_path=scanned, chunk_size=2,
+                         **common)
+    scanned.with_suffix(".progress.json").write_text("{not valid json")
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=3), output_path=restarted, chunk_size=2, **common)
+    capsys.readouterr()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the scan's undercount, the restart's overwrite
+        cx.batch_process(path, _moment_reducer(), output_path=scanned, resume=True, memory_limit_gb=8.0, verbose=1,
+                         **common).close()
+        lines = capsys.readouterr().out.splitlines()
+        cx.batch_process(path, _moment_reducer(), output_path=restarted, resume=True, memory_limit_gb=8.0,
+                         verbose=1, **common).close()
+        out = capsys.readouterr().out
+    resuming = [line for line in lines if "resuming from" in line]
+    assert len(resuming) == 1 and "gene chunk_size=2 as scanned.h5ad was written" in resuming[0]
+    assert "progress recovered by scanning scanned.h5ad" in resuming[0]
+    assert sum("scanning" in line for line in lines) == 1  # no line of its own
+    assert "resuming from" not in out and "scanning" not in out
+    assert f"gene chunk_size={_stored_chunk_size(restarted)} (auto)" in out and _stored_chunk_size(restarted) != 2
+
+
+def test_a_run_that_starts_over_checkpoints_at_its_own_width(tmp_path, monkeypatch):
+    path, *_ = _write_data(tmp_path)
+    common = dict(groupby="perturbation", batch_column="batch", statistic_name="std", cell_chunk_size=100,
+                  output_path=tmp_path / "out.h5ad")
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=3), chunk_size=2, **common)
+    monkeypatch.setattr(cxm_effects_batch, "_auto_gene_chunk_size", lambda *args, **kwargs: 3)
+    # Every (chunks - 1) chunks: every 2nd of 3, where the discarded width's 4 would give every 3rd.
+    monkeypatch.setattr(cxm_effects_batch, "_get_checkpoint_interval", lambda n_chunks, interval: max(n_chunks - 1, 1))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # it starts over, and says so
+        with pytest.raises(RuntimeError, match="Reducer failed"):
+            cx.batch_process(path, _crashing_reducer(crash_after_updates=9 * 2 + 3), resume=True, **common)
+    record = json.loads((tmp_path / "out.progress.json").read_text())
+    assert (record["total_gene_chunks"], record["last_gene_chunk"]) == (3, 1)
+    assert _stored_chunk_size(tmp_path / "out.h5ad") == 3
+
+
+def test_resume_with_force_warns_before_overwriting_an_unfinished_output_it_cannot_continue(tmp_path):
+    path, *_ = _write_data(tmp_path)
+    common = dict(groupby="perturbation", batch_column="batch", statistic_name="std", cell_chunk_size=100,
+                  output_path=tmp_path / "out.h5ad")
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=9 * 2 + 3), chunk_size=2, **common)
+    with pytest.warns(UserWarning, match="does not match this call's parameters or source"):
+        cx.batch_process(path, _moment_reducer(), chunk_size=3, resume=True, force=True, **common).close()
+
+
+def test_overwriting_a_finished_output_does_not_advise_a_resume(tmp_path):
+    path, *_ = _write_data(tmp_path)
+    kwargs = dict(groupby="perturbation", batch_column="batch", statistic_name="std", chunk_size=2,
+                  output_path=tmp_path / "out.h5ad")
+    cx.batch_process(path, _moment_reducer(), **kwargs).close()
+    _move_mtime(path)
+    with pytest.warns(UserWarning, match=r"parameters or source\), so it is overwritten.*if you still need it\.$"):
+        cx.batch_process(path, _moment_reducer(), **kwargs).close()
+
+
+def test_resume_with_force_recomputes_a_finished_output(tmp_path):
+    """A finished output has nothing to resume: force=True recomputes it,
+    rather than rewriting obs["n_batches_used"] from an empty record."""
+    path, *_ = _write_data(tmp_path)
+    kwargs = dict(groupby="perturbation", batch_column="batch", statistic_name="std", chunk_size=2,
+                  output_path=tmp_path / "out.h5ad")
+    first = cx.batch_process(path, _moment_reducer(), **kwargs)
+    expected = np.asarray(first.backed.obs["n_batches_used"]).copy()
+    first.close()
+    assert expected.any()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        again = cx.batch_process(path, _moment_reducer(), resume=True, force=True, **kwargs)
+    np.testing.assert_array_equal(np.asarray(again.backed.obs["n_batches_used"]), expected)
+    again.close()
+    assert not [w for w in caught if "tl.batch_process" in str(w.message)]
+
+
+def test_resume_over_an_output_with_no_finished_chunk_says_none_of_it_can_be_resumed(tmp_path):
+    path, *_ = _write_data(tmp_path)
+    kwargs = dict(groupby="perturbation", batch_column="batch", statistic_name="std",
+                  chunk_size=2, cell_chunk_size=100, output_path=tmp_path / "out.h5ad")
+    with pytest.raises(RuntimeError, match="Reducer failed"):
+        cx.batch_process(path, _crashing_reducer(crash_after_updates=3), **kwargs)
+    with pytest.warns(UserWarning, match="none of it can be resumed") as caught:
+        cx.batch_process(path, _moment_reducer(), resume=True, **kwargs).close()
+    assert not [w for w in caught if "pass resume=True" in str(w.message)]
+
+
+def test_resume_with_its_output_missing_starts_over_without_the_checkpoints_record(tmp_path, capsys):
+    """A checkpoint whose output is gone (deleted, say) records batches the
+    new run never used: three groups, each in one batch, are counted once."""
+    rng = np.random.default_rng(5)
+    obs = pd.DataFrame({"perturbation": np.repeat(["A", "B", "C"], 6), "batch": np.repeat(["b1", "b2", "b3"], 6)},
+                       index=[f"c{i}" for i in range(18)])
+    path = tmp_path / "data.h5ad"
+    ad.AnnData(sp.csr_matrix(rng.normal(size=(18, 7))), obs=obs, var=pd.DataFrame(index=[f"g{i}" for i in range(7)])
+               ).write(path)
+    output_path = tmp_path / "out.h5ad"
+    output_path.with_suffix(".progress.json").write_text(json.dumps({
+        "total_gene_chunks": 4, "last_gene_chunk": 1, "batches_used": _pack_bool_matrix(np.ones((3, 3), dtype=bool)),
+    }))
+    with pytest.warns(UserWarning, match="is missing; restarting from scratch"):
+        result = cx.batch_process(path, _moment_reducer(), groupby="perturbation", batch_column="batch",
+                                  statistic_name="std", chunk_size=2, cell_chunk_size=100, output_path=output_path,
+                                  resume=True, verbose=1)
+    assert list(np.asarray(result.backed.obs["n_batches_used"])) == [1, 1, 1]
+    result.close()
+    assert "resuming from" not in capsys.readouterr().out  # nothing was resumed
 
 
 def test_find_last_completed_gene_chunk_requires_all_groups_written(tmp_path):
@@ -631,13 +1205,16 @@ def test_resume_with_nothing_left_preserves_n_batches_used(tmp_path):
     path, *_ = _write_data(tmp_path)
     kwargs = dict(
         groupby="perturbation", batch_column="batch", statistic_name="std",
-        chunk_size=2, cell_chunk_size=100, force=True,
+        chunk_size=2, cell_chunk_size=100,
     )
     output_path = tmp_path / "resumable_done.h5ad"
     result = cx.batch_process(path, _moment_reducer(), output_path=output_path, **kwargs)
     original_n_batches_used = np.asarray(result.backed.obs["n_batches_used"]).copy()
     result.close()
     assert (original_n_batches_used > 0).all()
+    # Killed after its last checkpoint, before it marked its output complete.
+    with h5py.File(output_path, "r+") as f:
+        del f[f"uns/{cxm_effects_batch._COMPLETE_KEY}"]
 
     checkpoint_path = output_path.with_suffix(".progress.json")
     checkpoint_path.write_text(json.dumps({
@@ -647,11 +1224,20 @@ def test_resume_with_nothing_left_preserves_n_batches_used(tmp_path):
         "method": "batch_process",
         "statistic_name": "std",
         "mode": "group",
+        "run_id": cxm_effects_batch._stored_run_id(output_path),  # a checkpoint of this output
     }))
 
-    resumed = cx.batch_process(path, _moment_reducer(), output_path=output_path, resume=True, **kwargs)
+    base, counter = _moment_reducer(), {"n": 0}
+
+    def counting_update(state, block):
+        counter["n"] += 1
+        return base.update(state, block)
+
+    resumed = cx.batch_process(path, replace(base, update=counting_update), output_path=output_path, resume=True,
+                               **kwargs)
     resumed_n_batches_used = np.asarray(resumed.backed.obs["n_batches_used"]).copy()
     resumed.close()
+    assert counter["n"] == 0  # resumed, with nothing left to compute
     np.testing.assert_array_equal(resumed_n_batches_used, original_n_batches_used)
 
 
@@ -1450,6 +2036,7 @@ def test_restart_from_scratch_does_not_inherit_the_stale_batches_used_grid(tmp_p
         "method": "batch_process",
         "statistic_name": "std",
         "mode": "group",
+        "run_id": cxm_effects_batch._stored_run_id(output_path),  # a checkpoint of this output
     }))
 
     with pytest.warns(UserWarning, match="does not match this call's parameters"):

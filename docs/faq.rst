@@ -349,7 +349,8 @@ Arguments that only change how a run is carried out (``chunk_size``,
 ``memory_limit_gb``, ``n_jobs``, ``verbose``, ...) do not invalidate a
 result.  Pass ``force=True`` to recompute regardless, for example after
 changing a ``batch_process`` reducer without changing its
-``statistic_name``.
+``statistic_name`` (with ``resume=False``: a resume continues an unfinished
+output, keeping the gene chunks the old reducer wrote).
 
 Can I pickle / serialise a ``RankGenesGroupsResult``?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
