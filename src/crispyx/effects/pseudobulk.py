@@ -30,6 +30,7 @@ from .._core.checkpoint import (
     stamp,
 )
 from .._core.grouping import (
+    UNLABELLED,
     _group_seed,
     as_text,
     canonical_call_args,
@@ -51,10 +52,11 @@ from ..io.backed import (
 )
 from ..io.convert import _convert_layout, _replace_on_success
 from ..io.files import scratch
-from ..io.h5 import get_matrix_storage_format
+from ..io.h5 import get_matrix_storage_format, load_obs
 from ..io.stream import (
     _x_copy_bytes,
     calculate_optimal_chunk_size,
+    chunk_starts,
     iter_matrix_chunks,
     read_matrix_rows,
     read_rows_csc,
@@ -966,6 +968,8 @@ def _aggregate_pseudobulk(
     folder whose room counts the profiles (:func:`compute_pseudobulk_effects`
     from cells reserves one for all it writes there), the profiles are
     summed in a file there rather than placed by the memory budget."""
+    if perturbations is not None:
+        perturbations = [str(p) for p in perturbations]
     call_args = dict(locals())  # for the result fingerprint, before any other local
     _check_method(
         method, PseudobulkMethod, "aggregate_pseudobulk",
@@ -1101,7 +1105,7 @@ def _aggregate_pseudobulk(
             local = multiplicity[start:end] > 0
             return not local.any() or _validate_expression_block(block_of(start, end, local), context=context)
 
-        all_integer = all([chunk_is_integer(start) for start in _releasing(range(0, backed.n_obs, chunk_size))])
+        all_integer = all([chunk_is_integer(start) for start in _releasing(chunk_starts(backed.n_obs, chunk_size))])
         if method == "sum" and not all_integer:
             raise ValueError(
                 "method='sum' requires raw non-negative integer counts; the selected "
@@ -1175,7 +1179,7 @@ def _aggregate_pseudobulk(
                 profiles[unique_codes] = profiles[unique_codes] + indicator @ block
 
             with _create_progress_context(n_chunks, "pb.aggregate", verbose, unit="chunk") as pbar:
-                for start in _releasing(range(0, backed.n_obs, chunk_size)):
+                for start in _releasing(chunk_starts(backed.n_obs, chunk_size)):
                     add_chunk(start)
                     pbar.update(1)
             if method == "mean_log1p" and len(keys):
@@ -1389,6 +1393,8 @@ def compute_pseudobulk_effects(
     ... )
     >>> effects.obs[["perturbation", "lane", "n_cells_target"]]  # one row per perturbation and lane
     """
+    if perturbations is not None:
+        perturbations = [str(p) for p in perturbations]
     call_args = dict(locals())  # for the result fingerprint, before any other local
     _check_method(method, PseudobulkMethod, "compute_pseudobulk_effects")
     perturbation_column, control_label = resolve_group_reference_aliases(
@@ -1405,6 +1411,11 @@ def compute_pseudobulk_effects(
         data_name=data_name,
         output_path=output_path,
     )
+    if bulk_output_path is not None and Path(bulk_output_path).resolve() == resolved_output.resolve():
+        raise ValueError(
+            f"compute_pseudobulk_effects: bulk_output_path and output_path are both {resolved_output}; "
+            "the effects would replace the profiles"
+        )
     # Identified by the caller's input, so a cell-level input's intermediate
     # pseudo-bulk file is an implementation detail of this call; checked
     # before that aggregation streams the matrix.
@@ -1415,6 +1426,13 @@ def compute_pseudobulk_effects(
     )
     if not force and reusable(resolved_output, "pseudobulk_effects", fingerprint, verbose):
         return AnnData(resolved_output)
+    if perturbations:
+        obs = load_obs(source_path)
+        if perturbation_column in obs.columns:  # a missing column is reported below
+            present = set(label_strings(obs[perturbation_column])) | {UNLABELLED}
+            missing = [p for p in perturbations if p not in present]
+            if missing:
+                raise ValueError(f"Requested perturbation(s) not found: {missing[:5]}")
     input_is_bulk = _has_pseudobulk_marker(source_path)
 
     def _run_from_bulk(bulk_path: Path, copy_folder: Path | None) -> AnnData:

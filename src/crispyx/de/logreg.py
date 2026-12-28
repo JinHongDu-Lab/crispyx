@@ -68,6 +68,8 @@ def logreg_test(
         ``statistics`` (and ``X``) the coefficients; genes without counts in
         the fitted cells score 0.
     """
+    if perturbations is not None:
+        perturbations = [str(p) for p in perturbations]
     call_args = dict(locals())  # for the result fingerprint, before any other local
     from .._core.grouping import _group_moments_csr
     from ..io.h5 import load_obs

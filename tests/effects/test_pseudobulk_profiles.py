@@ -503,3 +503,49 @@ def test_gene_name_column_unlike_var_names_is_written(tmp_path):
     var = result.backed.var
     assert list(var.index) == ["A1", "B2", "C3"]
     assert list(var["gene_name"]) == ["A1", "B2", "C3"]
+
+
+def _lanes(tmp_path):
+    rng = np.random.default_rng(0)
+    obs = pd.DataFrame({"perturbation": np.repeat(["ctrl", "A", "B"], 40), "lane": np.tile(["L1", "L2"], 60)},
+                       index=[f"c{i}" for i in range(120)])
+    path = tmp_path / "lanes.h5ad"
+    ad.AnnData(np.log1p(rng.poisson(2.0, (120, 6))).astype(np.float32), obs=obs).write_h5ad(path)
+    return path
+
+
+def test_perturbations_may_be_an_iterator(tmp_path):
+    """An iterator is read once: pb.effects checked it, then found it empty
+    and wrote no effect; and each call is identified by what it names, so
+    one output is not reused for another selection."""
+    path = _lanes(tmp_path)
+    for wanted in ("A", "B"):
+        effects = cx.pb.effects(path, perturbation_column="perturbation", control_label="ctrl", batch_column="lane",
+                                perturbations=(p for p in [wanted]), output_path=tmp_path / "e.h5ad", verbose=False)
+        profiles = cx.pb.aggregate(path, groupby=["perturbation", "lane"], method="mean_log1p",
+                                   perturbations=(p for p in [wanted]), output_path=tmp_path / "p.h5ad", verbose=False)
+        model = cx.tl.rank_genes_groups(path, groupby="perturbation", reference="ctrl", method="logreg",
+                                        perturbations=(p for p in [wanted]), output_path=tmp_path / "m.h5ad",
+                                        verbose=False)
+        assert list(effects.obs["perturbation"]) == [wanted, wanted]
+        assert list(profiles.obs["perturbation"]) == [wanted, wanted]
+        assert list(model.obs["perturbation"]) == [wanted]
+
+
+@pytest.mark.parametrize("bulk", [False, True], ids=["cells", "profiles"])
+def test_effects_names_a_requested_perturbation_the_data_lack(tmp_path, bulk):
+    path = _lanes(tmp_path)
+    if bulk:
+        path = cx.pb.aggregate(path, groupby=["perturbation", "lane"], method="mean_log1p",
+                               output_path=tmp_path / "p.h5ad", verbose=False)
+    with pytest.raises(ValueError, match=r"Requested perturbation\(s\) not found: \['typo'\]"):
+        cx.pb.effects(path, perturbation_column="perturbation", control_label="ctrl", batch_column="lane",
+                      perturbations=["A", "typo"], output_path=tmp_path / "e.h5ad", verbose=False)
+    assert not (tmp_path / "e.h5ad").exists()
+
+
+def test_effects_refuse_to_replace_the_profiles_they_were_asked_to_keep(tmp_path):
+    path = _lanes(tmp_path)
+    with pytest.raises(ValueError, match="are both"):
+        cx.pb.effects(path, perturbation_column="perturbation", control_label="ctrl", batch_column="lane",
+                      bulk_output_path=tmp_path / "x.h5ad", output_path=tmp_path / "x.h5ad", verbose=False)
