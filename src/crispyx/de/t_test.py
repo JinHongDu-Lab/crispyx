@@ -16,7 +16,7 @@ from scipy.stats import t as t_dist
 
 from .._core import messages as _messages
 from .._core.budget import Budget, _resolve_n_jobs, warn_if_disk_space_low
-from .._core.checkpoint import _create_progress_context, _get_checkpoint_interval
+from .._core.checkpoint import _create_progress_context, _get_checkpoint_interval, raise_if_interrupt
 from .._core.grouping import (
     REST,
     UNLABELLED,
@@ -566,6 +566,7 @@ def t_test(
                     try:
                         compute_perturbation(label, local_idx)
                     except Exception as e:
+                        raise_if_interrupt(e)
                         logger.error(f"Failed perturbation {label}: {e}")
                         newly_failed.append(label)
                         # NaN, not the file's zeros: a p-value of 0 would

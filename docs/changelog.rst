@@ -136,6 +136,8 @@ Version 0.3.0
 * A subset that drops a category drops its colour from ``uns["<column>_colors"]``, as anndata does, so the others keep theirs. ``sort_by_perturbation`` keeps the unused categories of ``var``, as it does those of ``obs``.
 * ``cx.tl.umap`` leaves the neighbour graph of an AnnData in memory as it is; it set the weakest edges to zero, with ``copy=True`` too.
 * ``detect_perturbation_column`` and ``infer_columns`` recognise a text column stored as plain strings with pandas 3, as with pandas 2.
+* ``nb_glm_test`` refuses an ``lfc_shrinkage_type`` it does not know (``"apeGLM"`` returned unshrunk fold changes), and ``nb_glm_test`` and ``nb_offset_test`` an ``lfc_base`` (any but ``"log2"`` was the natural logarithm).
+* Ctrl-C during ``nb_glm_test`` with covariates always stops the run. One that arrived in compiled code was taken for a failed perturbation, and the finished result kept its row of NaN.
 
 Version 0.2.18
 --------------

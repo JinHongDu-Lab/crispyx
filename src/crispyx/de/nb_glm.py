@@ -27,7 +27,7 @@ from .._core.budget import (
     drop_file_cache,
     warn_if_disk_space_low,
 )
-from .._core.checkpoint import _create_progress_context, _get_checkpoint_interval, read_stamp
+from .._core.checkpoint import _create_progress_context, _get_checkpoint_interval, raise_if_interrupt, read_stamp
 from .._core.grouping import (
     contiguous_ranges,
     label_strings,
@@ -626,6 +626,10 @@ def nb_glm_test(
     if size_factors is None and size_factor_method not in _SIZE_FACTOR_METHODS:
         # Checked before the file is read or sorted, which can take long.
         raise ValueError(f"size_factor_method must be 'libsize', 'geomeans' or 'deseq2', not {size_factor_method!r}")
+    if lfc_shrinkage_type not in ("apeglm", "none"):
+        raise ValueError(f"lfc_shrinkage_type must be 'apeglm' or 'none', got {lfc_shrinkage_type!r}")
+    if lfc_base not in ("log2", "ln"):
+        raise ValueError(f"lfc_base must be 'log2' or 'ln', got {lfc_base!r}")
     if int(targets_per_fit) != targets_per_fit or targets_per_fit < 1:
         raise ValueError(f"targets_per_fit must be a positive integer, got {targets_per_fit!r}")
     targets_per_fit = int(targets_per_fit)
@@ -1268,6 +1272,7 @@ def nb_glm_test(
                 _print_de_perturbation_verbose(verbose, label, res["n_tested"], n_genes)
                 logger.debug(f"Completed perturbation: {label}")
             except Exception as e:
+                raise_if_interrupt(e)
                 logger.error(f"Failed perturbation {label}: {e}")
                 newly_failed.append(label)
                 _write_failed_row(label)
@@ -1289,6 +1294,7 @@ def nb_glm_test(
             try:
                 by_label, error = {candidates[r["group_idx"]]: r for r in compute()}, None
             except Exception as e:
+                raise_if_interrupt(e)
                 by_label, error = {}, e
             for label in labels_in_fit:
                 if label in unfinished:
@@ -1310,6 +1316,7 @@ def nb_glm_test(
             try:
                 return _fit_perturbation_worker(**kwargs)
             except Exception as exc:
+                raise_if_interrupt(exc)
                 return [{"group_idx": i, "error": f"{type(exc).__name__}: {exc}"} for i in kwargs["group_idxs"]]
 
         # A worker process keeps the working directory it started in, which a

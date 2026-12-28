@@ -61,6 +61,15 @@ def _write_checkpoint_atomic(
         raise
 
 
+def raise_if_interrupt(error: Exception) -> None:
+    """Raise the ``KeyboardInterrupt`` that ``error`` stands for, if any: a
+    Ctrl-C that arrives in a compiled function comes out of it as a
+    ``SystemError`` caused by the interrupt, which a handler that records a
+    failed perturbation and goes on would take for one."""
+    if isinstance(error, SystemError) and isinstance(error.__cause__, KeyboardInterrupt):
+        raise error.__cause__
+
+
 def _read_checkpoint(
     checkpoint_path: Path,
     required_keys: tuple[str, ...],
