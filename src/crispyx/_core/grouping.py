@@ -148,8 +148,9 @@ def contiguous_ranges(labels: np.ndarray) -> dict[str, slice]:
 @nb.njit(cache=True, nogil=True)
 def _group_moments_csr(indptr, indices, data, codes, sums, sumsq, expr_counts, counts):
     """Add each group's per-gene sum and sum of squares (in float64), its
-    stored-entry count and its cell count over CSR rows into the
-    accumulators; row ``i`` is in group ``codes[i]``, ``-1`` rows left out.
+    count of non-zero values (not of zeros stored explicitly) and its cell
+    count over CSR rows into the accumulators; row ``i`` is in group
+    ``codes[i]``, ``-1`` rows left out.
 
     One pass over the stored entries whatever the row order, and each group
     summed in row order -- the same on a file sorted by group as unsorted."""
@@ -163,7 +164,7 @@ def _group_moments_csr(indptr, indices, data, codes, sums, sumsq, expr_counts, c
             value = np.float64(data[entry])
             sums[code, gene] += value
             sumsq[code, gene] += value * value
-            expr_counts[code, gene] += 1
+            expr_counts[code, gene] += value != 0
 
 
 def _add_group_moments(
@@ -174,7 +175,7 @@ def _add_group_moments(
     expr_counts: np.ndarray,
     counts: np.ndarray,
 ) -> None:
-    """Add each group's per-gene sum, sum of squares and stored-entry count,
+    """Add each group's per-gene sum, sum of squares and non-zero count,
     and its cell count, over the rows of ``block`` (group ``codes[i]`` for
     row ``i``; ``-1`` rows are left out) into the accumulators, in place.
 

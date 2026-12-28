@@ -202,3 +202,17 @@ def test_rest_with_one_group_raises(tmp_path, test):
     adata.write_h5ad(path)
     with pytest.raises(ValueError, match="at least two labelled groups"):
         test(path, groupby="cluster", reference="rest", output_path=tmp_path / "r.h5ad", verbose=False)
+
+
+def test_a_marker_of_a_large_group_keeps_its_fold_change(tmp_path):
+    """The rest's sum is what the group's leaves of the total: both in float64."""
+    n = 100_000
+    X = np.full((n + 100, 2), 3.3, dtype=np.float32)
+    X[:, 1] = np.random.default_rng(0).uniform(0.5, 1.5, n + 100)
+    X[n:, 0] = 0
+    X[n, 0] = 0.01
+    obs = pd.DataFrame({"cluster": np.repeat(["big", "small"], [n, 100])}, index=np.arange(n + 100).astype(str))
+    ad.AnnData(sp.csr_matrix(X), obs=obs).write_h5ad(tmp_path / "x.h5ad")
+    got = _markers(tmp_path / "x.h5ad", tmp_path / "de.h5ad", method="wilcoxon", **NO_FILTERS)
+    means = np.expm1([X[:n].mean(axis=0, dtype=np.float64), X[n:].mean(axis=0, dtype=np.float64)]) + 1e-9
+    np.testing.assert_allclose(got["big"].logfoldchanges, np.log2(means[0] / means[1]), rtol=1e-6)

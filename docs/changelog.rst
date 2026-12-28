@@ -128,6 +128,9 @@ Version 0.3.0
 * ``qc_summary`` leaves no disk cache behind when building the cache fails (too many open files, or its disk warning raised as an error), the input cannot be opened for the gene filter's pass, or, with ``sort_by_perturbation=True``, putting the kept cells in order fails (out of memory, or interrupted); before, the cache's scratch folder stayed until a later call's sweep removed it a day on (in 0.2, until the system cleared the temporary directory).
 * ``shrink_lfc`` on a result written with ``scanpy_format=True`` shrinks the fold changes in ``uns["rank_genes_groups"]`` too, so ``cx.pl.rank_genes_groups_df``, the volcano and MA plots and Scanpy show them; they showed the unshrunk ones.
 * ``scanpy_format=True`` takes perturbation names outside ASCII (``TGFβ``); the test raised ``UnicodeEncodeError`` after computing everything.
+* ``wilcoxon_test`` against a control raises when ``X`` holds negative values, which it ranked above the zeros. ``reference="rest"`` ranks them rightly and takes them.
+* ``t_test``, ``wilcoxon_test`` against a control and ``logreg_test`` do not count a zero stored explicitly in a sparse ``X`` as a cell expressing the gene (``pts``, ``pts_rest`` and the low-expression filters).
+* ``wilcoxon_test(reference="rest")`` sums each gene in float64: in float32, the fold change of a gene a large group expresses and the rest barely does was off in the third digit (by 0.006 of 100,000 cells).
 
 Version 0.2.18
 --------------

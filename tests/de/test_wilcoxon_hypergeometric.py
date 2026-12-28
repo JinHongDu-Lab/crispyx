@@ -27,7 +27,7 @@ def _screen(path: Path, n_strata: int, seed: int = 0):
     for g, (in_pert, in_ctrl) in enumerate(SPARSE):
         x[rng.choice(N_CTRL, in_ctrl, replace=False), g] = rng.integers(1, 4, in_ctrl)
         x[N_CTRL + rng.choice(N_PERT, in_pert, replace=False), g] = rng.integers(1, 4, in_pert)
-    x[:, -1] = rng.poisson(3.0, n) + rng.normal(0, 0.1, n)
+    x[:, -1] = np.abs(rng.poisson(3.0, n) + rng.normal(0, 0.1, n))
     labels = np.r_[np.repeat("control", N_CTRL), np.repeat("A", N_PERT)]
     strata = rng.integers(0, n_strata, n)
     obs = pd.DataFrame({"perturbation": labels, "batch": strata.astype(str)}, index=[f"c{i}" for i in range(n)])

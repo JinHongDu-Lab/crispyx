@@ -195,6 +195,21 @@ def _check_wilcoxon_input(block) -> None:
         )
 
 
+def _expressed_rows(block) -> sp.csr_matrix:
+    """A gene chunk as CSR without stored zeros, for the tests against a
+    control: they rank a gene's stored values above its zeros, and count
+    them as the cells expressing it. Raises on a negative value, which ranks
+    below."""
+    csr = sp.csr_matrix(block)  # keeps the dtype
+    if csr.nnz and csr.data.min() < 0:
+        raise ValueError(
+            "wilcoxon_test against a control label takes log-normalised expression, and the matrix holds negative "
+            "values. Pass a file whose X is log-normalised (cx.pp.normalize_total_log1p), or use reference='rest'."
+        )
+    csr.eliminate_zeros()
+    return csr
+
+
 def _wilcoxon_test_stratified(
     path: Path,
     *,
@@ -379,7 +394,7 @@ def _wilcoxon_test_stratified(
                     _check_wilcoxon_input(block)
                     dtype_checked = True
 
-                csr_block = sp.csr_matrix(block)
+                csr_block = _expressed_rows(block)
                 n_chunk_genes = csr_block.shape[1]
 
                 # ----- Pooled control stats (LFC / pts) -----
@@ -1128,7 +1143,7 @@ def _wilcoxon_test_rest(
                 group_expr = np.asarray((groups @ expressed).todense())
                 rest_expr = np.asarray(expressed.sum(axis=0)) - group_expr
                 # Exactly 0 where no cell of the rest expresses the gene, not a rounding residue.
-                rest_sum = np.where(rest_expr > 0, np.asarray(block.sum(axis=0)) - group_sum, 0.0)
+                rest_sum = np.where(rest_expr > 0, np.ones(n_cells) @ block - group_sum, 0.0)
 
                 rank_sums = np.zeros((n_groups, block.shape[1]))
                 ties = np.zeros(block.shape[1])
@@ -1270,7 +1285,7 @@ def _wilcoxon_test_standard(
                     _check_wilcoxon_input(block)
                     dtype_checked = True
 
-                csr_block = sp.csr_matrix(block)  # Keep native dtype (float32)
+                csr_block = _expressed_rows(block)
                 n_chunk_genes = csr_block.shape[1]
 
                 # ===== OPTIMIZED BATCH PROCESSING =====
