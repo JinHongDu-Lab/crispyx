@@ -103,7 +103,8 @@ def test_a_pass_that_pushes_the_system_into_swap_warns_once(monkeypatch):
         assert not caught
         one_pass(0.0, 2e9)  # 2 GB more: warns, and checks no more
         one_pass(0.0)
-    assert len(caught) == 1 and "moved 2.0 GB of memory to swap" in str(caught[0].message)
+    assert len(caught) == 1 and "the machine's swap grew by 2.0 GB" in str(caught[0].message)
+    assert "Another program may have caused it" in str(caught[0].message)
 
 
 def test_release_freed_memory_is_public():

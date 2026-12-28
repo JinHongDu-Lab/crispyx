@@ -29,13 +29,13 @@ def _safe_resolve(path: str | Path) -> Path:
     """Absolute form of *path* for the free-space lookup; never raises.
 
     Falls back to the unresolved path if resolution itself fails (e.g. a
-    broken symlink or an inaccessible network mount) -- this is only a
-    starting point for the free-space walk-up below, never a correctness
-    requirement.
+    broken symlink, an inaccessible network mount, or a loop of links, which
+    raises ``RuntimeError`` before Python 3.13) -- this is only a starting
+    point for the free-space walk-up below, never a correctness requirement.
     """
     try:
         return Path(path).resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return Path(path)
 
 
@@ -90,6 +90,13 @@ def estimate_sparse_output_bytes(
     return nnz * (value_itemsize + index_itemsize) * overhead
 
 
+#: The share of a filesystem's free space a write must leave unused, or
+#: :attr:`DiskEstimate.sufficient` is false and the disk warning fires.
+_MIN_FREE_FRACTION = 0.10
+#: A write larger than this warns whatever the free space.
+_LARGE_WRITE_BYTES = 20e9
+
+
 @dataclass(frozen=True)
 class DiskEstimate:
     """Required vs. free space at one filesystem location.
@@ -120,7 +127,7 @@ class DiskEstimate:
     def sufficient(self) -> bool:
         # Fail open: an unknown free-space reading should never claim a
         # shortfall it has no evidence for.
-        return self.free_bytes is None or self.required_bytes <= self.free_bytes * 0.90
+        return self.free_bytes is None or self.required_bytes <= self.free_bytes * (1 - _MIN_FREE_FRACTION)
 
     def __str__(self) -> str:
         required = format_bytes(self.required_bytes)
@@ -146,22 +153,22 @@ def warn_if_disk_space_low(
     required_bytes: float,
     output_path: str | Path,
     *,
-    min_free_fraction: float = 0.10,
-    large_file_gb: float = 20.0,
     context: str = "",
+    in_place: bool = False,
 ) -> DiskEstimate:
     """Warn (never raises) if *output_path*'s filesystem looks too tight.
 
     Free space is always auto-detected from the real filesystem via
     ``shutil.disk_usage`` -- there is no override parameter, since this is a
-    feasibility heads-up, not a configurable resource budget. Two
-    independent triggers:
+    feasibility heads-up, not a configurable resource budget, and its two
+    thresholds are fixed. Two independent triggers:
 
-    1. Insufficient headroom: projected usage would leave less than
-       ``min_free_fraction`` of free space unused on the target filesystem.
-    2. Large output: ``required_bytes`` alone exceeds ``large_file_gb``,
-       regardless of how much free space exists, so users on a shared or
-       quota'd volume get a heads-up before a multi-hour write starts.
+    1. Insufficient headroom: projected usage would leave less than 10% of
+       the free space on the target filesystem unused
+       (:attr:`DiskEstimate.sufficient`).
+    2. Large output: ``required_bytes`` alone exceeds 20 GB, regardless of
+       how much free space exists, so users on a shared or quota'd volume
+       get a heads-up before a multi-hour write starts.
 
     Behaves identically on macOS, Linux, and Windows (``shutil.disk_usage``
     is cross-platform). If free space cannot be determined at all -- an
@@ -172,20 +179,31 @@ def warn_if_disk_space_low(
     Returns the computed :class:`DiskEstimate` so callers can print a
     ``verbose``-gated confirmation alongside this unconditional warning
     without re-running the free-space lookup.
+
+    The free space is that of the folder holding *output_path*, as in
+    ``estimate_disk_usage``: an output is written there and replaces what is
+    at its path, a link included, rather than writing through it. An output
+    filled in place instead (``in_place=True``: ``tl.batch_process``, so that
+    a killed run can resume) is written where its path leads, through a link
+    or a mount there, and that place is measured.
     """
 
-    estimate = assess_bytes(required_bytes, output_path)
+    estimate = DiskEstimate(
+        required_bytes=required_bytes,
+        free_bytes=_free_bytes_at(output_path if in_place else Path(output_path).parent),
+        path=Path(output_path),
+    )
     label = f"{context}: " if context else ""
 
     if estimate.free_bytes is not None and not estimate.sufficient:
         _messages.emit(
             f"{label}estimated disk usage ({format_bytes(estimate.required_bytes)}) "
-            f"leaves less than {min_free_fraction:.0%} free space at {_messages.shown_path(estimate.path)} "
+            f"leaves less than {_MIN_FREE_FRACTION:.0%} of the free space at {_messages.shown_path(estimate.path)} "
             f"({format_bytes(estimate.free_bytes)} currently free). The operation may fail "
             "with 'No space left on device'. Free up space or point output_path/TMPDIR at a "
             "volume with more room before rerunning.",
         )
-    elif estimate.required_gb > large_file_gb:
+    elif estimate.required_bytes > _LARGE_WRITE_BYTES:
         _messages.emit(
             f"{label}this operation will write approximately "
             f"{format_bytes(estimate.required_bytes)} to disk. "
@@ -352,7 +370,9 @@ def _warn_if_swapping(start: float | None) -> None:
     """Warn, once per process, when the swap in use has grown by more than
     ``_SWAP_GROWTH_BYTES`` since ``start``: the system is writing memory
     to disk -- on macOS to files on the boot SSD -- which slows the run many
-    times over and wears the drive."""
+    times over and wears the drive. The swap is the whole machine's, as a
+    process's own is not reported everywhere, so the message says that
+    another program may have grown it."""
     global _warned_swap
     if _warned_swap or start is None:
         return
@@ -360,9 +380,9 @@ def _warn_if_swapping(start: float | None) -> None:
     if now is not None and now - start > _SWAP_GROWTH_BYTES:
         _warned_swap = True
         _messages.emit(
-            f"crispyx: the system moved {format_bytes(now - start)} of memory to swap during this pass. "
-            "Memory is short for this call or for another program; pass a lower memory_limit_gb, or close "
-            "other programs, so the run does not page to disk."
+            f"crispyx: the machine's swap grew by {format_bytes(now - start)} during this pass. Another "
+            "program may have caused it; if crispyx did, pass a lower memory_limit_gb so the run does not "
+            "page to disk."
         )
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
 from collections.abc import Iterable, Sequence
 
 import numba as nb
@@ -189,8 +190,9 @@ def _add_group_moments(
 def perturbation_candidates(labels: np.ndarray, control_label: str, perturbations: Iterable[str] | None) -> list[str]:
     """The perturbation groups a call computes: ``perturbations`` (as text), or every label of ``labels`` in order
     of appearance, less the control label and unlabelled cells. An empty selection gives none, so a caller that
-    splits perturbations between calls needs no guard. A file with no group but the control, or a selection
-    naming only the control or unlabelled cells, raises."""
+    splits perturbations between calls needs no guard. A file with no group but the control, a selection naming
+    only the control or unlabelled cells, or one naming a group more than once (a result has a row per group)
+    raises."""
     if perturbations is None:
         candidates = [label for label in pd.Index(labels).unique().tolist() if label not in (control_label, UNLABELLED)]
         if not candidates:
@@ -202,6 +204,12 @@ def perturbation_candidates(labels: np.ndarray, control_label: str, perturbation
         raise ValueError(
             f"No perturbation groups available: the requested perturbations {requested[:5]} are only the control "
             f"label '{control_label}' or unlabelled cells"
+        )
+    repeated = [label for label, times in Counter(candidates).items() if times > 1]
+    if repeated:
+        raise ValueError(
+            f"perturbations names {repeated[:5]}{'...' if len(repeated) > 5 else ''} more than once: name each "
+            "group once"
         )
     return candidates
 
