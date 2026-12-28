@@ -475,6 +475,7 @@ def shrink_lfc(
                 for name in ("logfoldchange_raw", "standard_error_raw"):
                     if name not in layers:
                         _create_unfilled_array(layers, name, (n_groups, n_genes), np.float64)
+                scanpy_copy = out.get("uns/rank_genes_groups/full")  # of an input written with scanpy_format
                 for sl in _row_blocks(n_groups, n_genes):
                     rows = read_rows(out, sl)
                     shrunk_lfc, shrunk_se = shrink_rows(rows, sl if method == "stats" else sl.start)
@@ -482,6 +483,8 @@ def shrink_lfc(
                     layers["standard_error_raw"][sl] = rows["se_mle"]
                     layers["standard_error"][sl] = shrunk_se / lfc_scale  # Posterior SE
                     out["X"][sl] = shrunk_lfc / lfc_scale
+                    if scanpy_copy is not None:
+                        scanpy_copy["logfoldchanges"][sl] = out["X"][sl]
                     out.flush()
                     drop_file_cache(partial)
                 uns_out = out["uns"]

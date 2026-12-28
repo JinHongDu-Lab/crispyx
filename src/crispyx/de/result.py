@@ -13,6 +13,7 @@ from typing import Mapping
 import h5py
 import numpy as np
 import pandas as pd
+from anndata.io import write_elem
 
 from .._core.budget import _resolve_memory_limit_bytes
 from .._core.checkpoint import KEY, _chunk_rows, _row_blocks
@@ -587,7 +588,7 @@ def _write_scanpy_rank_genes_groups(path: Path, *, method: str) -> None:
                 if name not in target:
                     target.create_dataset(name, shape=(n_groups, n_genes), dtype=values.dtype)
                 target[name][sl] = values
-        rgg.create_dataset("names", data=np.array(groups, dtype="S"))
+        write_elem(rgg, "names", np.array(groups, dtype=object))
         params_group = rgg.create_group("params")
         for key, value in params.items():
             params_group.attrs[key] = value

@@ -126,6 +126,8 @@ Version 0.3.0
 * ``estimate_disk_usage`` for ``cx.pb.aggregate``, and for ``cx.pb.effects`` on cell-level input, names a grouping column the file does not have, with the columns it has, as the calls do; it raised pandas' ``KeyError`` (``"['lane'] not in index"``), which did not list them.
 * ``cx.pl.ma`` on a result tested against the rest takes every other labelled cell as the reference, as the test did; it looked for a group named "rest" and raised "Group or reference has zero cells".
 * ``qc_summary`` leaves no disk cache behind when building the cache fails (too many open files, or its disk warning raised as an error), the input cannot be opened for the gene filter's pass, or, with ``sort_by_perturbation=True``, putting the kept cells in order fails (out of memory, or interrupted); before, the cache's scratch folder stayed until a later call's sweep removed it a day on (in 0.2, until the system cleared the temporary directory).
+* ``shrink_lfc`` on a result written with ``scanpy_format=True`` shrinks the fold changes in ``uns["rank_genes_groups"]`` too, so ``cx.pl.rank_genes_groups_df``, the volcano and MA plots and Scanpy show them; they showed the unshrunk ones.
+* ``scanpy_format=True`` takes perturbation names outside ASCII (``TGFβ``); the test raised ``UnicodeEncodeError`` after computing everything.
 
 Version 0.2.18
 --------------
