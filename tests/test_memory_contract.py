@@ -5,9 +5,10 @@ grows by no more than the budget (5% over for the allocator's rounding).
 Measured as the peak resident size less the size before the call, after a
 first call on a small file has compiled the kernels, with the allocator
 returning freed blocks to the system at once: macOS's default keeps them
-resident for reuse (100 MB or more here) and glibc's moves its mmap
-threshold up after a free, so either would add memory the call no longer
-holds. The peak is the probe's own: on Linux ``VmHWM``, restarted just
+resident for reuse (100 MB or more here), in its zone for blocks of 32 KB
+to 8 MB whatever else is asked of it, as many as the timing of the frees
+happens to leave, and glibc's moves its mmap threshold up after a free, so
+either would add memory the call no longer holds. The peak is the probe's own: on Linux ``VmHWM``, restarted just
 before the call, as ``ru_maxrss`` there also holds the peak of the pytest
 process that started the probe; on macOS ``ru_maxrss``, the probe's
 lifetime peak. Slow: deselect with ``-m "not slow"``.
@@ -82,7 +83,8 @@ def test_a_call_grows_by_no_more_than_its_budget(screens, tmp_path, case):
     kind, function, kwargs = CASES[case]
     args = dict(function=function, kwargs=kwargs, data=str(screens[kind]), warmup=str(screens[f"small_{kind}"]),
                 output=str(tmp_path / "out.h5ad"), budget_bytes=BUDGET)
-    env = dict(os.environ, MallocSpaceEfficient="1", MALLOC_MMAP_THRESHOLD_="131072", MALLOC_TRIM_THRESHOLD_="131072")
+    env = dict(os.environ, MallocSpaceEfficient="1", MallocMediumZone="0",  # macOS
+               MALLOC_MMAP_THRESHOLD_="131072", MALLOC_TRIM_THRESHOLD_="131072")  # glibc
     run = subprocess.run([sys.executable, str(PROBE), json.dumps(args)], capture_output=True, text=True, env=env,
                          timeout=600)
     assert run.returncode == 0, run.stderr[-3000:]
