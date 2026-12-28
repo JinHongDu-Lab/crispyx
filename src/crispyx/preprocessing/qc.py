@@ -62,6 +62,7 @@ from ..io.stream import (
     _stored_values,
     calculate_optimal_chunk_size,
     calculate_optimal_gene_chunk_size,
+    chunk_starts,
     h5ad_data_bytes,
     iter_matrix_chunks,
     read_matrix_rows,
@@ -1357,8 +1358,6 @@ def _qc_in_memory(
     
     # Load entire dataset
     adata = ad.read_h5ad(path)
-    original_n_vars = adata.n_vars
-    
     # Convert to CSR if needed (handles CSC)
     if sp.issparse(adata.X) and not sp.isspmatrix_csr(adata.X):
         adata.X = adata.X.tocsr()
@@ -1428,10 +1427,6 @@ def _qc_in_memory(
     with _replace_on_success(output_path) as partial:
         adata_filtered.write(partial)
     
-    # Expand gene_cell_counts to original size
-    gene_cell_counts_full = np.zeros(original_n_vars, dtype=np.int64)
-    gene_cell_counts_full[gene_mask] = gene_cell_counts[gene_mask]
-    
     # Build perturbation_keep dict from filtered data
     filtered_labels = pd.Series(label_strings(adata_filtered.obs[perturbation_column]))
     pert_counts_final = filtered_labels.value_counts()
@@ -1451,7 +1446,7 @@ def _qc_in_memory(
         perturbation_keep=perturbation_keep,
         filtered=filtered_adata_view,
         cell_gene_counts=gene_counts_per_cell,
-        gene_cell_counts=gene_cell_counts_full,
+        gene_cell_counts=gene_cell_counts,
     )
 
 
@@ -1523,7 +1518,7 @@ def _qc_column_oriented(
     backed = read_backed(path)
     try:
         with _create_progress_context(n_col_chunks, "pp.qc_summary (pass 1)", verbose, unit="chunk") as pbar:
-            for col_start in _releasing(range(0, n_vars, chunk_size)):
+            for col_start in _releasing(chunk_starts(n_vars, chunk_size)):
                 col_end = min(col_start + chunk_size, n_vars)
                 # Column slice is O(1) for CSC
                 block = backed.X[:, col_start:col_end]
@@ -1548,15 +1543,13 @@ def _qc_column_oriented(
     # Perturbation filtering (metadata only)
     combined_cell_mask, _ = _perturbation_mask(labels, cell_mask, control_label, min_cells_per_perturbation)
     
-    # Recompute cells_per_gene for filtered cells if needed
-    # (only if perturbation filtering removed cells)
-    removed_cells = cell_mask & ~combined_cell_mask
+    # Take the cells either filter removed out of cells_per_gene
+    removed_cells = ~combined_cell_mask
     if removed_cells.any():
-        # Subtract counts from removed cells using column-oriented pass
         backed = read_backed(path)
         try:
             with _create_progress_context(n_col_chunks, "pp.qc_summary (pass 2)", verbose, unit="chunk") as pbar:
-                for col_start in _releasing(range(0, n_vars, chunk_size)):
+                for col_start in _releasing(chunk_starts(n_vars, chunk_size)):
                     col_end = min(col_start + chunk_size, n_vars)
                     block = backed.X[:, col_start:col_end]
                     selected = block[removed_cells]
@@ -1692,7 +1685,7 @@ def _qc_row_oriented(
     combined_cell_mask = cell_mask & perturbation_mask
     
     # Compute gene counts for filtered cells using delta adjustment
-    removed_cell_mask = cell_mask & ~perturbation_mask
+    removed_cell_mask = ~combined_cell_mask
     n_removed = int(removed_cell_mask.sum())
     n_filtered = int(combined_cell_mask.sum())
     
@@ -1857,7 +1850,7 @@ def _qc_masks_only_column_oriented(
 
     backed = read_backed(path)
     try:
-        for col_start in _releasing(range(0, n_vars, chunk_size)):
+        for col_start in _releasing(chunk_starts(n_vars, chunk_size)):
             col_end = min(col_start + chunk_size, n_vars)
             # Column slice is O(1) for CSC.
             block = backed.X[:, col_start:col_end]
@@ -1878,13 +1871,13 @@ def _qc_masks_only_column_oriented(
     # Perturbation filtering (metadata only)
     combined_cell_mask, _ = _perturbation_mask(labels, cell_mask, control_label, min_cells_per_perturbation)
 
-    # Recompute cells_per_gene for filtered cells if perturbation filtering
-    # removed any cells (column-oriented pass, fast for CSC).
-    removed_cells = cell_mask & ~combined_cell_mask
+    # Take the cells either filter removed out of cells_per_gene
+    # (column-oriented pass, fast for CSC).
+    removed_cells = ~combined_cell_mask
     if removed_cells.any():
         backed = read_backed(path)
         try:
-            for col_start in _releasing(range(0, n_vars, chunk_size)):
+            for col_start in _releasing(chunk_starts(n_vars, chunk_size)):
                 col_end = min(col_start + chunk_size, n_vars)
                 block = backed.X[:, col_start:col_end]
                 selected = block[removed_cells]
@@ -2014,7 +2007,7 @@ def _qc_masks_only(
     combined_cell_mask = cell_mask & perturbation_mask
     
     # Compute gene counts for filtered cells using delta adjustment
-    removed_cell_mask = cell_mask & ~perturbation_mask
+    removed_cell_mask = ~combined_cell_mask
     n_removed = int(removed_cell_mask.sum())
     n_filtered = int(combined_cell_mask.sum())
     
@@ -2576,7 +2569,7 @@ def control_guide_correlation(
     sums = np.zeros((len(names), len(load_var(path))))
     backed = read_backed(path)
     try:
-        for start in _releasing(range(0, rows.size, chunk_size)):
+        for start in _releasing(chunk_starts(rows.size, chunk_size)):
             block_rows = rows[start:start + chunk_size]
             block = sp.csr_matrix(read_matrix_rows(backed.X, block_rows), dtype=np.float64)
             member = sp.csr_matrix((np.ones(block_rows.size), (code[block_rows], np.arange(block_rows.size))),
@@ -2739,7 +2732,7 @@ def assign_guides(
         if sp.issparse(matrix) and matrix.format == "csc":  # a row slice of CSC scans every non-zero
             matrix, columns = (matrix if columns is None else matrix[:, columns]).tocsr(), None
         calls = np.empty(matrix.shape[0], dtype=np.int64)
-        for start in _releasing(range(0, matrix.shape[0], chunk_size)):
+        for start in _releasing(chunk_starts(matrix.shape[0], chunk_size)):
             block = matrix[start:start + chunk_size]
             calls[start:start + block.shape[0]] = rule(block if columns is None else block[:, columns])
 

@@ -461,3 +461,31 @@ def test_filtering_a_sorted_file_keeps_it_sorted(tmp_path, sorted_screen, strate
     assert set(ranges) == set(labels)
     for label, rows in ranges.items():
         assert (labels[rows] == label).all() and rows.stop - rows.start == (labels == label).sum()
+
+
+@pytest.mark.parametrize("path_taken", ["in memory", "streamed", "masks only"])
+@pytest.mark.parametrize("fmt", ["csr", "csc"])
+def test_genes_are_counted_over_the_kept_cells_alone(tmp_path, fmt, path_taken):
+    """A gene that only cells failing ``min_genes`` express is dropped, and
+    its count is of the kept cells, whichever path runs."""
+    X = np.ones((30, 8), dtype=np.float32)
+    X[:, 6:] = 0
+    X[20:] = 0
+    X[20:, 6] = 1  # ten cells of one gene each, the only ones with gene 6
+    X[:2, 7] = 1  # in two kept cells: below the threshold, but counted
+    path = tmp_path / "screen.h5ad"
+    obs = pd.DataFrame({"perturbation": ["NTC", "P"] * 15}, index=[f"c{i}" for i in range(30)])
+    ad.AnnData(getattr(sp, f"{fmt}_matrix")(X), obs=obs, var=pd.DataFrame(index=[f"g{i}" for i in range(8)])
+               ).write_h5ad(path)
+    kw = dict(perturbation_column="perturbation", control_label="NTC", min_genes=3, min_cells_per_perturbation=2,
+              min_cells_per_gene=5, gene_name_column=None)
+    if path_taken == "in memory":
+        result = _qc_in_memory(path, output_path=tmp_path / "out.h5ad", **kw)
+    elif path_taken == "streamed":
+        run = _qc_row_oriented if fmt == "csr" else _qc_column_oriented
+        result = run(path, output_path=tmp_path / "out.h5ad", chunk_size=7, **kw)
+    else:
+        result = quality_control_summary(path, chunk_size=7, **kw)
+    np.testing.assert_array_equal(result.cell_mask, np.arange(30) < 20)
+    np.testing.assert_array_equal(result.gene_mask, np.arange(8) < 6)
+    np.testing.assert_array_equal(result.gene_cell_counts, [20] * 6 + [0, 2])
