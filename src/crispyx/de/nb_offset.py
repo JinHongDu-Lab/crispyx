@@ -930,10 +930,11 @@ def nb_offset_test(
         (``1 / sum_c (I_c/I)^2``),
         ``var["cluster_variance"]`` (``tau^2``, natural-log scale),
         ``obs["n_clusters"]`` and ``uns["cluster_variance_pooled"]``.
-        ``tau^2`` pooled over perturbations is right for the genes a
-        perturbation leaves alone, which decide the false-discovery rate;
-        unequal knockdown also spreads a strong effect in proportion to its
-        size, which it understates. With ``strata`` on the same column
+        ``tau^2`` takes in every difference between a perturbation's
+        clusters: where guides knock their target down unequally, their
+        real effects differ, and that spread is added to every
+        perturbation, those without an effect included, which makes the
+        test conservative (the guide's null check shows it). With ``strata`` on the same column
         (donor), the donors' main effects are in the baseline and ``tau^2``
         is the donor-by-perturbation spread.
     gene_name_column

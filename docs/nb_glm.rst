@@ -214,44 +214,49 @@ On 48 simulated null perturbations of 20-600 cells with 1, 2 or 4 guides,
 each guide shifting every gene by ``N(0, 0.05)``, the model's z-scores of the
 600-cell perturbations had a variance above 5; with ``cluster="guide"`` the
 variance was 0.8-1.25 at every size, and the median estimated ``tau^2`` 0.035-0.065
-(``tests/de/test_nb_offset_cluster.py``). The pooled ``tau^2`` fits the genes a
-perturbation leaves alone, which decide the false-discovery rate; unequal
-knockdown also spreads a strong effect in proportion to its size, which it
-understates.
+(``tests/de/test_nb_offset_cluster.py``). ``tau^2`` takes in every
+difference between the guides of one perturbation. Guides that knock their
+target down unequally differ in their real effects, and that spread, pooled,
+is added to every perturbation, those without an effect included: the test
+then turns conservative. Run the check below before using ``cluster="guide"``.
 
 Checking the calibration on your controls
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Control guides have no effect, so testing some of them against the others
-shows whether the z-scores are inflated. Copy the control cells to a file of
-their own (a column added to the counts file would make crispyx take every
-result computed from it for out of date), and label a fifth of the guides as
-made-up perturbations with as many guides each as the real ones:
+shows whether the z-scores are calibrated. Label a fifth of them as made-up
+perturbations with as many guides each as the real ones, and fit them with the
+whole screen: ``tau^2`` is pooled over every perturbation, so made-up ones
+fitted alone would not show what ``cluster`` does to the screen. Work on a
+copy, as a column added to the counts file would make crispyx take every
+result computed from it for out of date:
 
 .. code-block:: python
 
-   obs, n_genes = cx.load_obs("data/counts.h5ad"), len(cx.load_var("data/counts.h5ad"))
-   control = (obs["perturbation"] == "control").to_numpy()
-   cx.write_filtered_subset("data/counts.h5ad", cell_mask=control, gene_mask=np.ones(n_genes, bool),
-                            output_path="controls.h5ad")
-   guide = obs.loc[control, "guide"].astype(str)
-   guides = guide.unique()
+   shutil.copy("data/counts.h5ad", "null_check.h5ad")
+   obs = cx.load_obs("null_check.h5ad")
+   label, guide = obs["perturbation"].astype(str), obs["guide"].astype(str)
+   guides = guide[label == "control"].unique()
    held_out = np.random.default_rng(0).permutation(guides)[: len(guides) // 5]
    fake = {g: f"null_{i // 3}" for i, g in enumerate(held_out)}      # three guides each
-   cx.write_obs_columns("controls.h5ad", {"null_check": guide.map(fake).fillna("control")})
+   cx.write_obs_columns("null_check.h5ad", {"null_check": guide.map(fake).fillna(label)})
 
    for cluster in (None, "guide"):
-       result = cx.nb_offset_test("controls.h5ad", perturbation_column="null_check", control_label="control",
-                                  strata="stratum", cluster=cluster, output_path=f"null_{cluster}.h5ad")
-       expressed = result.result.var["pts_rest"].to_numpy() > 0.1
-       z = result.result.layers["z_score"][:][:, expressed]
+       result = cx.nb_offset_test("null_check.h5ad", perturbation_column="null_check", control_label="control",
+                                  strata="stratum", cluster=cluster, output_path=f"null_{cluster}.h5ad").result
+       nulls = np.isin(result.obs_names, list(fake.values()))
+       expressed = result.var["pts_rest"].to_numpy() > 0.1
+       z = result.layers["z_score"][:][np.ix_(nulls, expressed)]
        print(cluster, np.sqrt(np.nanmedian(z ** 2) / 0.455))         # 1 when calibrated
 
-0.455 is the median of ``z ** 2`` without inflation. A value above 1 with
-``strata`` alone that falls to about 1 with ``cluster="guide"`` is variation
-between guides: use ``cluster`` for the screen. On simulated controls whose
-guides each shift every gene by ``N(0, 0.15)``, it is 1.35 without ``cluster``
-and 0.96 with it.
+0.455 is the median of ``z ** 2`` without inflation. A value above 1 that
+comes down to about 1 with ``cluster="guide"`` is variation between guides:
+use ``cluster`` for the screen. A value well below 1 with it means unequal
+knockdown is taken for noise: leave it out. On simulated screens of 60
+perturbations with three guides each, the value is 1.44 without ``cluster``
+and 0.90 with it where every guide shifts every gene by ``N(0, 0.15)``, but
+0.96 and 0.66 where guides differ only in that one of the three has a fifth
+of the others' effect.
 
 A subset of cells or genes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
