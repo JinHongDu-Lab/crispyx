@@ -10,7 +10,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
-from crispyx.de.nb_offset import _cluster_variance, _fit_offset_group
+from crispyx.de.nb_offset import _TAU2_LEVELS, _cluster_variance, _fit_offset_group, _tau2_level
 
 
 def _clustered_screen(path, *, tau2, n_ctrl=4000, n_genes=150, alpha=0.2, seed=0):
@@ -84,6 +84,33 @@ def test_without_a_cluster_effect_the_standard_error_stays_the_wald_one(tmp_path
     assert np.nanmedian(ratio) < 1.05
 
 
+def test_guides_of_unequal_strength_are_not_taken_for_noise(tmp_path):
+    """One guide in three carries a fifth of its perturbation's effects. That
+    spread went into the pooled tau^2 and so into every standard error: null
+    perturbations had a z-score variance of 0.3."""
+    rng = np.random.default_rng(0)
+    n_genes, n_ctrl, per_guide, alpha = 200, 4000, 80, 0.2
+    base = np.exp(rng.uniform(np.log(1), np.log(15), n_genes))
+    labels, guide, effect = ["control"] * n_ctrl, ["ntc"] * n_ctrl, [np.zeros((n_ctrl, n_genes))]
+    for k in range(40):
+        null = k >= 30
+        shift = np.where(rng.random(n_genes) < 0.2, rng.normal(0, 0.8, n_genes), 0.0) * (not null)
+        for g in range(1 if null and k % 2 else 3):
+            labels += [f"{'null' if null else 'p'}{k}"] * per_guide
+            guide += [f"{k}_g{g}"] * per_guide
+            effect.append(np.tile(shift * (0.2 if g == 0 else 1.0), (per_guide, 1)))
+    depth = np.exp(rng.normal(0, 0.3, len(labels)))
+    mu = depth[:, None] * base * np.exp(np.vstack(effect))
+    counts = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * mu)).astype(np.float32)
+    obs = pd.DataFrame({"perturbation": labels, "guide": guide}, index=[f"c{i}" for i in range(len(labels))])
+    ad.AnnData(sp.csr_matrix(counts), obs=obs, var=pd.DataFrame(index=[f"g{j}" for j in range(n_genes)])).write(
+        tmp_path / "s.h5ad")
+    result = _fit(tmp_path / "s.h5ad", tmp_path / "o.h5ad", cluster="guide", size_factors=depth)
+    nulls = result.obs_names.str.startswith("null")
+    assert 0.8 < np.nanvar(result.layers["z_score"][nulls]) < 1.2
+    assert np.median(result.var["cluster_variance"]) < 0.001
+
+
 class _KnownBaseline:
     """A baseline known without error: one unit, no variance."""
 
@@ -134,15 +161,34 @@ def test_cluster_scores_and_information_match_statsmodels():
 
 
 def test_the_moment_estimate_pools_and_falls_back():
-    excess = np.array([1.0, 2.0, -5.0, 0.3])
-    b = np.array([10.0, 10.0, 10.0, 1.0])
-    n = np.array([12, 12, 12, 3])
-    tau2, pooled = _cluster_variance(excess, b, n, min_perturbations=10)
+    excess, b, n = np.zeros((3, _TAU2_LEVELS.size, 4))
+    excess[0], b[0], n[0] = [1.0, 2.0, -5.0, 0.3], [10.0, 10.0, 10.0, 1.0], [12, 12, 12, 3]
+    tau2, pooled, own = _cluster_variance(excess, b, n)
     assert pooled == pytest.approx(max((1 + 2 - 5 + 0.3) / 31, 0))
     np.testing.assert_allclose(tau2[:3], [0.1, 0.2, 0.0])
-    assert tau2[3] == pooled
-    zero, nan = _cluster_variance(np.zeros(2), np.zeros(2), np.zeros(2), min_perturbations=10)
-    assert np.isnan(nan) and (zero == 0).all()
+    assert tau2[3] == pooled and own.tolist() == [True, True, True, False]
+    zero, nan, own = _cluster_variance(*np.zeros((3, _TAU2_LEVELS.size, 2)))
+    assert np.isnan(nan) and (zero == 0).all() and not own.any()
+
+
+def test_each_gene_decides_by_its_own_tau2_which_effects_are_clear():
+    """Fold changes far beyond the model's standard error are effects in a
+    gene whose clusters agree, and noise in one whose clusters vary."""
+    se, w2 = np.full(3, 0.05), np.full(3, 1 / 3)
+    np.testing.assert_array_equal(_tau2_level(np.array([0.1, -0.5, 60.0]), se, w2), [0, 8, _TAU2_LEVELS.size - 1])
+    assert _TAU2_LEVELS[7] < ((0.5 / 3) ** 2 - 0.05 ** 2) * 3 <= _TAU2_LEVELS[8]
+    # Three genes with 12 perturbations. In the first, two have a clear effect
+    # and guides of unequal strength. In the second, half pass for effects by
+    # the model's standard error alone, as its clusters vary; the others, small
+    # ones, happen to show no spread. In the third, eight have effects: too few
+    # are left without them, so none is left out.
+    excess, b, n = np.zeros((3, _TAU2_LEVELS.size, 3))
+    b[0], n[0], excess[0] = [10.0, 6.0, 4.0], [10, 6, 4], [0.004, 0.0, 0.0]
+    b[8], n[8], excess[8] = [2.0, 6.0, 0.0], [2, 6, 0], [0.32, 1.2, 0.0]
+    b[10, 2], n[10, 2], excess[10, 2] = 8.0, 8, 0.8
+    tau2, pooled, own = _cluster_variance(excess, b, n)
+    np.testing.assert_allclose(tau2, [0.0004, 0.1, 0.8 / 12])
+    assert own.all() and pooled == pytest.approx(0.004 / 20)
 
 
 def test_missing_cluster_labels_among_perturbed_cells_are_refused(tmp_path):

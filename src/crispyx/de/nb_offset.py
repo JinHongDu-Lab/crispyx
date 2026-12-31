@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -685,7 +686,23 @@ def _fit_offset_group(
     return out
 
 
-def _cluster_variance(excess: np.ndarray, b: np.ndarray, n_informative: np.ndarray, *, min_perturbations: int):
+# Informative perturbations (cells in two clusters) a gene needs for its own tau^2.
+_MIN_CLUSTER_PERTURBATIONS = 10
+# A perturbation with a fold change of this many standard errors has a clear
+# effect on the gene, and is left out of its tau^2 (see _cluster_variance).
+_CLUSTER_MAX_Z = 3.0
+# The values of tau^2 those standard errors are tried with, a gene's sums kept
+# for each: at infinity no perturbation is left out.
+_TAU2_LEVELS = np.array([0.0, *(0.001 * 2.0 ** np.arange(12)), np.inf])
+
+
+def _tau2_level(lfc: np.ndarray, se: np.ndarray, w2: np.ndarray) -> np.ndarray:
+    """The first of :data:`_TAU2_LEVELS` at which each fold change is under
+    :data:`_CLUSTER_MAX_Z` standard errors ``sqrt(se^2 + tau^2 w2)``."""
+    return np.searchsorted(_TAU2_LEVELS, ((lfc / _CLUSTER_MAX_Z) ** 2 - se ** 2) / w2)
+
+
+def _cluster_variance(excess: np.ndarray, b: np.ndarray, n: np.ndarray):
     """The between-cluster variance ``tau^2`` of each gene's fold change, by
     the method of moments pooled over perturbations.
 
@@ -695,20 +712,49 @@ def _cluster_variance(excess: np.ndarray, b: np.ndarray, n_informative: np.ndarr
     sum I_c (1 - I_c / I) + tau^2 (sum I_c^2 - 2 sum I_c^3 / I + (sum
     I_c^2)^2 / I^2)``: the first term is the expectation without a cluster
     effect, less the degree of freedom ``beta`` takes, as for the controls'
-    dispersion. ``excess`` and ``b`` are each gene's sums over its
-    informative perturbations of ``sum U_c^2`` less the first term, and of
-    the coefficient of ``tau^2``. A gene with at least ``min_perturbations``
-    informative perturbations gets its own estimate, the others the one
-    pooled over every gene; estimates are clipped at 0. Returns
-    ``(tau2, pooled)``; ``pooled`` is NaN when no perturbation is
-    informative (and ``tau2`` 0)."""
-    total_b = float(b.sum())
-    if total_b <= 0:
-        return np.zeros_like(excess), float("nan")
-    pooled = max(float(excess.sum()) / total_b, 0.0)
+    dispersion. ``excess`` and ``b`` (levels x genes) are sums over the
+    informative perturbations, ``n`` of them, whose :func:`_tau2_level` is
+    that level: of ``sum U_c^2`` less the first term, and of the coefficient
+    of ``tau^2``.
+
+    A perturbation with a clear effect on the gene is left out. Guides that
+    knock their target down unequally carry unequal parts of that effect, a
+    spread in proportion to it which a perturbation without an effect does
+    not have; pooled, it would make the test of every other perturbation
+    conservative. What is clear depends on ``tau^2`` itself, by the gene: a
+    level fits a gene when it is at least twice the estimate from the
+    perturbations kept there (twice, as an estimate can fall short by
+    chance). The bound then leaves out few perturbations without an effect,
+    however much the gene's clusters vary, and so hardly biases ``tau^2``.
+
+    A gene with at least :data:`_MIN_CLUSTER_PERTURBATIONS` informative
+    perturbations gets its own estimate. It starts with none left out and
+    goes down to the first level that fits, estimating again, while half that
+    many are kept: at a low level the few small perturbations left could give
+    a gene that varies an estimate near 0. The other genes get the estimate
+    pooled over every gene, each at the lowest level that fits it, where the
+    fewest effects are left and one gene's error averages out. Estimates are
+    clipped at 0.
+    Returns ``(tau2, pooled, own)``, ``own`` marking the genes with their own
+    estimate; ``pooled`` is NaN when no perturbation is informative (and
+    ``tau2`` 0)."""
+    excess, b, n = (np.cumsum(sums, axis=0) for sums in (excess, b, n))
+    if b[-1].sum() <= 0:
+        return np.zeros(b.shape[1]), float("nan"), np.zeros(b.shape[1], dtype=bool)
     with np.errstate(divide="ignore", invalid="ignore"):
-        own = np.clip(excess / b, 0.0, None)
-    return np.where(n_informative >= min_perturbations, own, pooled), pooled
+        estimate = np.maximum(excess / b, 0.0)
+    genes = np.arange(b.shape[1])
+    lowest = np.argmax(2.0 * estimate <= _TAU2_LEVELS[:, None], axis=0), genes
+    pooled = max(float(excess[lowest].sum() / b[lowest].sum()), 0.0)
+    level = np.full(genes.size, _TAU2_LEVELS.size - 1)
+    while True:
+        lower = np.minimum(np.searchsorted(_TAU2_LEVELS, 2.0 * estimate[level, genes]), level)
+        lower = np.where(2 * n[lower, genes] >= _MIN_CLUSTER_PERTURBATIONS, lower, level)
+        if (lower == level).all():
+            break
+        level = lower
+    own = n[-1] >= _MIN_CLUSTER_PERTURBATIONS
+    return np.where(own, estimate[level, genes], pooled), pooled, own
 
 
 def _sparse_levels(
@@ -921,7 +967,8 @@ def nb_offset_test(
         ``tau^2``, one with four equal guides a quarter. ``tau^2`` is
         estimated per gene by the method of moments from the clusters'
         scores, pooled over the perturbations with cells in at least two
-        clusters (a sandwich estimate from a perturbation's 2-4 guides
+        clusters and no clear effect on the gene (a fold change under three
+        standard errors, ``tau^2`` included; a sandwich estimate from a perturbation's 2-4 guides
         alone is too variable to test with, and undefined for one guide);
         a gene with fewer than 10 such perturbations gets the estimate
         pooled over all genes; the clusters' scores' share of the
@@ -930,11 +977,10 @@ def nb_offset_test(
         (``1 / sum_c (I_c/I)^2``),
         ``var["cluster_variance"]`` (``tau^2``, natural-log scale),
         ``obs["n_clusters"]`` and ``uns["cluster_variance_pooled"]``.
-        ``tau^2`` takes in every difference between a perturbation's
-        clusters: where guides knock their target down unequally, their
-        real effects differ, and that spread is added to every
-        perturbation, those without an effect included, which makes the
-        test conservative (the guide's null check shows it). With ``strata`` on the same column
+        ``tau^2`` is the spread of the genes a perturbation leaves alone,
+        which decide the false-discovery rate; unequal knockdown also
+        spreads a strong effect in proportion to its size, which the
+        standard error does not include. With ``strata`` on the same column
         (donor), the donors' main effects are in the baseline and ``tau^2``
         is the donor-by-perturbation spread.
     gene_name_column
@@ -1371,9 +1417,10 @@ def nb_offset_test(
     # exactly those of the perturbations it lists as done.
     cluster_sums = None
     if cluster is not None:
-        cluster_sums = {"excess": np.zeros(n_genes), "b": np.zeros(n_genes), "n": np.zeros(n_genes)}
+        shape = (_TAU2_LEVELS.size, n_genes)
+        cluster_sums = {"excess": np.zeros(shape), "b": np.zeros(shape), "n": np.zeros(shape)}
         for key, packed in run.progress.get("cluster_sums", {}).items():
-            cluster_sums[key] = _unpack_floats(packed, n_genes)
+            cluster_sums[key] = _unpack_floats(packed, shape)
 
     def save_progress() -> None:
         extra = {} if cluster_sums is None else {"cluster_sums": {k: _pack_floats(v) for k, v in cluster_sums.items()}}
@@ -1430,9 +1477,9 @@ def nb_offset_test(
             "converged": tested & result["converged"], "pts": (expr_counts / max(n_pert, 1)).astype(np.float32),
         }
         if clusters is not None:
-            res["informative"] = tested & result["informative"]
             for key in ("cluster_excess", "cluster_b", "cluster_w2"):
                 res[key] = np.where(tested, result[key], np.nan)
+            res["informative"] = tested & result["informative"]
         return res
 
     def write(res: dict) -> None:
@@ -1451,10 +1498,11 @@ def nb_offset_test(
             out["layers/standard_error_model"][idx] = res["se"] / lfc_scale
             with np.errstate(divide="ignore"):
                 out["layers/clusters_effective"][idx] = 1.0 / res["cluster_w2"]
-            informative = res["informative"]
-            cluster_sums["excess"][informative] += res["cluster_excess"][informative]
-            cluster_sums["b"][informative] += res["cluster_b"][informative]
-            cluster_sums["n"][informative] += 1
+            genes = np.flatnonzero(res["informative"])
+            at = _tau2_level(res["lfc"][genes], res["se"][genes], res["cluster_w2"][genes]), genes
+            cluster_sums["excess"][at] += res["cluster_excess"][genes]
+            cluster_sums["b"][at] += res["cluster_b"][genes]
+            cluster_sums["n"][at] += 1
 
     def write_failed(label: str) -> None:
         idx = candidate_to_idx[label]
@@ -1513,19 +1561,16 @@ def nb_offset_test(
         )
     late_uns = counts_uns
     if cluster_sums is not None:
-        tau2, pooled = _cluster_variance(
-            cluster_sums["excess"], cluster_sums["b"], cluster_sums["n"], min_perturbations=_MIN_CLUSTER_PERTURBATIONS,
-        )
+        tau2, pooled, own = _cluster_variance(**cluster_sums)
         if np.isnan(pooled):
             _messages.warn(
                 name, f"no perturbation has fitted cells in two clusters of obs[{cluster!r}], so tau^2 cannot be "
                       "estimated; the standard errors are the model's, sqrt(1/I + V_base).",
             )
         else:
-            own = int((cluster_sums["n"] >= _MIN_CLUSTER_PERTURBATIONS).sum())
             _messages.vprint(
                 verbose, name, f"cluster variance tau^2 (ln scale): median {np.median(tau2):.3g} over genes, "
-                               f"pooled {pooled:.3g}; {own} of {n_genes} genes with their own estimate",
+                               f"pooled {pooled:.3g}; {own.sum()} of {n_genes} genes with their own estimate",
             )
         _apply_cluster_variance(run.file, tau2, lfc_scale=lfc_scale)
         _write_columns(run.file, run.file["var"], {"cluster_variance": tau2}, unit="genes")
@@ -1537,19 +1582,15 @@ def nb_offset_test(
     )
 
 
-# Informative perturbations (cells in two clusters) a gene needs for its own tau^2.
-_MIN_CLUSTER_PERTURBATIONS = 10
-
-
 def _pack_floats(values: np.ndarray) -> str:
-    return base64.b64encode(np.ascontiguousarray(values, dtype="<f8").tobytes()).decode("ascii")
+    return base64.b64encode(zlib.compress(np.ascontiguousarray(values, dtype="<f8").tobytes(), 1)).decode("ascii")
 
 
-def _unpack_floats(packed: str, n: int) -> np.ndarray:
-    values = np.frombuffer(base64.b64decode(packed), dtype="<f8").astype(np.float64)
-    if values.shape != (n,):
-        raise ValueError(f"checkpoint holds {values.size} values where {n} were expected")
-    return values
+def _unpack_floats(packed: str, shape: tuple[int, int]) -> np.ndarray:
+    values = np.frombuffer(zlib.decompress(base64.b64decode(packed)), dtype="<f8").astype(np.float64)
+    if values.size != shape[0] * shape[1]:
+        raise ValueError(f"checkpoint holds {values.size} values where {shape[0]} x {shape[1]} were expected")
+    return values.reshape(shape)
 
 
 def _apply_cluster_variance(handle: h5py.File, tau2: np.ndarray, *, lfc_scale: float) -> None:
