@@ -980,7 +980,10 @@ def nb_offset_test(
         ``tau^2`` is the spread of the genes a perturbation leaves alone,
         which decide the false-discovery rate; unequal knockdown also
         spreads a strong effect in proportion to its size, which the
-        standard error does not include. With ``strata`` on the same column
+        standard error does not include. It is taken to be the same in
+        every perturbation: guides that differ weakly over many genes, as
+        when they target different promoters, make the test conservative
+        for the others (the guide's null check shows it). With ``strata`` on the same column
         (donor), the donors' main effects are in the baseline and ``tau^2``
         is the donor-by-perturbation spread.
     gene_name_column

@@ -255,7 +255,11 @@ result computed from it for out of date:
 0.455 is the median of ``z ** 2`` without inflation. A value above 1 that
 comes down to about 1 with ``cluster="guide"`` is variation between guides:
 use ``cluster`` for the screen. One that stays above 1 has another cause, such
-as a batch missing from ``strata``. On simulated screens of 60 perturbations
+as a batch missing from ``strata``. One far below 1 with ``cluster`` means that
+the perturbations' guides differ over many genes where the controls' do not,
+for example when they target different promoters of a gene: leave ``cluster``
+out. Few perturbations with several guides make this more likely, as they
+alone set ``tau^2`` for the others. On simulated screens of 60 perturbations
 with three guides each, the value is 1.44 without ``cluster`` and 0.91 with it
 where every guide shifts every gene by ``N(0, 0.15)``, and 0.96 and 0.91 where
 guides differ only in that one of the three has a fifth of the others' effect.
