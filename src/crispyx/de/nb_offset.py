@@ -24,7 +24,7 @@ from .._core.budget import (
     Budget,
     _releasing,
     _resolve_n_jobs,
-    drop_file_cache,
+    drop_read_cache,
     warn_if_disk_space_low,
 )
 from .._core.checkpoint import (
@@ -1275,7 +1275,7 @@ def nb_offset_test(
         budget.release(per_gene)
         has_baseline_cell = ~unsupported_cell
         no_baseline = "some covariate levels have no control cell"
-    drop_file_cache(path)
+    drop_read_cache(path)
     orphan_cells = int((~has_baseline_cell & used & ~control_mask).sum())
     if orphan_cells:
         _messages.warn(

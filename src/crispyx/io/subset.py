@@ -177,7 +177,7 @@ def _stream_write_matrix_subset(
             data_buffer: list[np.ndarray] = []
             indices_buffer: list[np.ndarray] = []
             buffer_nnz = 0
-            evict = _EvictEvery(output_path, *{segment.source_path for segment in segments})
+            evict = _EvictEvery(output_path, read={segment.source_path for segment in segments})
 
             def flush() -> None:
                 nonlocal offset, data_buffer, indices_buffer, buffer_nnz
@@ -1271,9 +1271,9 @@ def sort_by_perturbation(
         Bounds the sorted rows held before they are written: half of it
         (``None``: of the memory available); from a CSC source, the columns
         read at a time take the other half. A larger output is written in
-        row bands, each reading the source once more; a sparse source that
-        does not fit in what a job's memory limit leaves is instead read
-        once and the later bands spilled to disk.
+        row bands, each reading the source once more; for a sparse source
+        where page cache counts against the memory limit (a Slurm job), the
+        source is instead read once and the later bands spilled to disk.
     force
         If True, recreate sorted file even if it already exists.
     verbose
@@ -1455,7 +1455,7 @@ def _write_sorted_dense(
                                    chunks=(max(1, min(chunk_size, n_cells)), n_genes) if n_cells else None)
         x_out.attrs["encoding-type"] = "array"
         x_out.attrs["encoding-version"] = "0.2.0"
-        evict = _EvictEvery(output_path, source_path)
+        evict = _EvictEvery(output_path, read=[source_path])
         n_chunks = -(-n_cells // chunk_size)
         label = fn_name if key == "X" else f"{fn_name} ({key})"
         with _create_progress_context(n_chunks * len(bands), label, verbose, unit="chunk") as pbar:
@@ -1518,9 +1518,9 @@ def _write_sorted_sparse(
     row's place is known before any value is read. The rows are then placed
     by :func:`_transpose_in_bands`, reading the source in its own order: in
     one pass when the sorted matrix fits half of ``memory_limit_gb``, else
-    in row bands, one pass each or, where the source does not fit in what a
-    job's memory limit leaves, one pass spilling the later bands to disk, as
-    the format converters do. Gathering each output chunk's scattered rows instead read
+    in row bands, one pass each or, where page cache counts against the
+    memory limit, one pass spilling the later bands to disk, as the format
+    converters do. Gathering each output chunk's scattered rows instead read
     a compressed source many times over.
 
     A CSC source is read ``chunk_size`` columns at a time, or fewer where

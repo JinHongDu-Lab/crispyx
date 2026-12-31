@@ -366,8 +366,8 @@ def test_rows_of_a_csc_file_are_reported_for_eviction(tmp_path, monkeypatch):
     reported = []
 
     class Recorder:
-        def __init__(self, *paths, nbytes=0):
-            self.names = [Path(p).name for p in paths]
+        def __init__(self, *written, read=(), nbytes=0):
+            self.names = [Path(p).name for p in (*written, *read)]
 
         def __call__(self, moved):
             reported.extend((name, moved) for name in self.names)

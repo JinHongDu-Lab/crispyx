@@ -20,6 +20,7 @@ from .._core import messages as _messages
 from .._core.budget import (
     _resolve_memory_limit_bytes,
     drop_file_cache,
+    drop_read_cache,
     estimate_bytes,
     warn_if_disk_space_low,
 )
@@ -477,7 +478,7 @@ def shrink_lfc(
     try:
         with _replace_on_success(output_path) as partial:
             shutil.copyfile(path, partial)
-            drop_file_cache(path)
+            drop_read_cache(path)
             with h5py.File(partial, "r+") as out:
                 layers = out["layers"]
                 for name in ("logfoldchange_raw", "standard_error_raw"):

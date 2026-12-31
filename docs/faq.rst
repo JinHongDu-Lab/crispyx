@@ -282,8 +282,9 @@ HPC / SLURM tips
 * Set ``memory_limit_gb`` to your SLURM ``--mem`` allocation.
 * A preempted DE job continues where it stopped when resubmitted (``resume``
   is on by default); ``checkpoint_interval=10`` saves progress more often.
-* A file too large for the memory the job has left is evicted from the page
-  cache as it is read or written; one that fits stays cached for the next pass.
+* A file crispyx reads stays in the page cache for the next pass when it fits in
+  the memory the job has left. A larger one, and any file being written, is
+  evicted as it goes, since cached pages count toward the job's limit.
 
 Can I pass an in-memory ``AnnData``?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

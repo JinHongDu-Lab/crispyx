@@ -471,7 +471,7 @@ def _copy_slots_unchanged(
     through here. Layers are copied as HDF5 objects, so no value is
     re-serialised."""
     if layer_keys:
-        evict = _EvictEvery(dest, source_path)
+        evict = _EvictEvery(dest, read=[source_path])
         with h5py.File(source_path, "r") as src, h5py.File(dest, "r+") as dst:
             dst_layers = dst.require_group("layers")
             for key in layer_keys:

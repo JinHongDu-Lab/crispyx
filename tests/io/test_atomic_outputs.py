@@ -146,7 +146,7 @@ class _FailingEvict:
     """Stands in for data._EvictEvery: raises on the first write of the
     streamed matrix, i.e. after the placeholder file exists."""
 
-    def __init__(self, *paths):
+    def __init__(self, *written, read=()):
         pass
 
     def __call__(self, n_bytes):

@@ -437,6 +437,8 @@ def evictions(monkeypatch):
     """The sizes of the files evicted, on any platform."""
     import os
 
+    # decided once per process: decided again under the test's limit
+    monkeypatch.setattr(_memory, "_page_cache_is_charged", _memory._page_cache_is_charged.__wrapped__)
     sizes = []
     monkeypatch.setattr(os, "posix_fadvise", lambda fd, *args: sizes.append(os.fstat(fd).st_size), raising=False)
     monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
@@ -448,7 +450,7 @@ def evictions(monkeypatch):
     [(None, False, False), (10.0, False, False), (9.0, False, True), (10.0, True, False), (None, True, True)],
     ids=["personal-machine", "fits-the-job", "exceeds-the-job", "slurm-fits", "slurm-limit-hidden"],
 )
-def test_a_file_is_evicted_only_when_the_job_has_no_room_for_it(
+def test_a_file_read_is_evicted_only_when_the_job_has_no_room_for_it(
     no_slurm, tmp_path, evictions, headroom, slurm, evicted,
 ):
     """A file that fits is kept, so a second pass over it reads from memory;
@@ -459,8 +461,26 @@ def test_a_file_is_evicted_only_when_the_job_has_no_room_for_it(
         no_slurm.setenv("SLURM_MEM_PER_NODE", "1024")
     path = tmp_path / "f.bin"
     path.write_bytes(b"x" * 10)
-    _memory.drop_file_cache(path)
+    _memory.drop_read_cache(path)
     assert evictions == ([10] if evicted else [])
+
+
+@pytest.mark.parametrize("headroom, evicted", [(15.0, [3, 10, 6]), (16.0, [3])], ids=["exceed-together", "fit-together"])
+def test_a_pass_evicts_what_it_writes_and_keeps_what_it_reads_if_all_of_it_fits(
+    no_slurm, tmp_path, evictions, headroom, evicted,
+):
+    """Files read are weighed together, as each may fit alone; a file being
+    written is evicted whatever its size, as dirty pages cannot be reclaimed."""
+    no_slurm.setattr(_memory, "_cgroup_available_bytes", lambda: headroom)
+    paths = {}
+    for name, size in {"written": 3, "a": 10, "b": 6}.items():
+        paths[name] = tmp_path / name
+        paths[name].write_bytes(b"x" * size)
+    evict = _memory._EvictEvery(paths["written"], read=[paths["a"], paths["b"]], nbytes=100)
+    evict(99)
+    assert evictions == []
+    evict(1)
+    assert evictions == evicted
 
 
 @pytest.mark.parametrize("fits", [True, False])

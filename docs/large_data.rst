@@ -60,12 +60,11 @@ for fine-grained breakdown.
 
    ``memory_limit_gb`` bounds the conversion's output buffers at half of it.
    An output larger than that is built in bands of columns. In a Slurm or
-   cgroup job without room for the source in memory beside a band, the source
-   is read once and the later bands are spilled to the temporary directory
-   (``$TMPDIR``; about 12 bytes per non-zero for float32 data), so put
-   ``$TMPDIR`` on node-local disk. A RAM-backed ``$TMPDIR`` (``tmpfs``) is
-   skipped, as the spill would count against the job's memory. Elsewhere, each
-   band reads the source again from page cache.
+   cgroup job, the source is read once and the later bands are spilled to
+   the temporary directory (``$TMPDIR``; about 12 bytes per non-zero for
+   float32 data), so put ``$TMPDIR`` on node-local disk. A RAM-backed
+   ``$TMPDIR`` (``tmpfs``) is skipped, as the spill would count against the
+   job's memory. Elsewhere, each band reads the source again from page cache.
 
    Because the source and destination coexist during conversion, this
    temporarily requires roughly 2× the source file's size in free disk space
@@ -139,13 +138,14 @@ NB-GLM then streams the CSR file:
   O(n_control × n_genes).
 * With covariates, the control cells are held in memory.
 
-A file that crispyx reads or writes stays in the kernel's page cache while it
-fits, so a second pass over it reads from memory. In a job with a memory limit
-(a cgroup, as Slurm and containers set), cached pages count toward the limit:
-crispyx evicts a file larger than the memory the job has left, after each
-streaming phase and every gigabyte or checkpoint of a pass. In a Slurm job that
-cannot see its limit it evicts every file. On a personal machine it evicts
-nothing.
+In a job with a memory limit (a cgroup, as Slurm and containers set), pages in
+the kernel's page cache count toward the limit. crispyx keeps a file it reads
+cached when the file fits in the memory the job has left, so a second pass over
+it reads from memory; a larger one it evicts every gigabyte and after each
+streaming phase. A file being written -- a DE result as it is filled, QC's chunk
+cache and its filtered output, sorted and converted copies -- is evicted every
+gigabyte or checkpoint whatever its size. In a Slurm job that cannot see its
+limit every file is evicted. On a personal machine nothing is.
 
 ``nb_offset_test`` and ``nb_glm_test`` read the whole file once for the library
 sizes and again for the fits. For a file too large to stay cached, save the
@@ -293,7 +293,7 @@ B batches or strata, k principal components.
        gradient per thread, L-BFGS's history (10 pairs of genes x classes),
        and O(n) labels and weights. Above 80% of the budget the copy goes to a scratch file in the temporary directory
        (else beside the input), read back a GB at a time each L-BFGS
-       evaluation and dropped from the page cache when a job has no room for it; a
+       evaluation and dropped from the page cache under a cgroup limit; a
        CSC file is first read into memory as CSR. A hierarchy trains one
        model at a time, each on its class's cells, reading the reference
        twice per model. Measured on 1.15M cells x 35,649 genes and 11

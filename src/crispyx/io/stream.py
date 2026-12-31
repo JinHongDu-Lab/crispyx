@@ -262,8 +262,8 @@ def iter_matrix_chunks(
 
     The pages of a backed file that does not fit in what the job's memory
     limit leaves are evicted from the page cache every GB read
-    (:class:`~crispyx._core.budget._EvictEvery`), so a pass over it does not
-    fill the job's cgroup with cache. The memory
+    (:func:`~crispyx._core.budget.drop_read_cache`), so a pass over it does
+    not fill the job's cgroup with cache. The memory
     the caller frees from one chunk to the next is returned to the system as
     the pass starts, every few seconds of it and as it ends
     (:func:`~crispyx._core.budget._releasing`), so the resident size follows
@@ -284,7 +284,7 @@ def iter_matrix_chunks(
     # source of a standardized file -- not the file the AnnData was opened as.
     node = getattr(matrix, "group", matrix)
     source = getattr(getattr(node, "file", None), "filename", None)
-    evict = _EvictEvery(source) if source is not None else None
+    evict = _EvictEvery(read=[source]) if source is not None else None
     read_block = _decoded_block_reader(matrix, fmt, axis, n_obs, n_vars)
     # Counts what it reads itself: the whole matrix, for each chunk.
     gather_block = None if read_block is not None else _slow_axis_block_reader(matrix, fmt, axis, evict)
@@ -537,7 +537,7 @@ def read_in_other_layout(matrix):
         np.diff(indptr), per_item_bytes=data_ds.dtype.itemsize + indices_ds.dtype.itemsize,
         budget_bytes=_SLOW_AXIS_BLOCK_BYTES,
     )
-    evict = _EvictEvery(group.file.filename)
+    evict = _EvictEvery(read=[group.file.filename])
     counts = np.zeros(n_minor, dtype=np.int64)
     for b0, b1 in bands:
         indices = _read_range(indices_ds, int(indptr[b0]), int(indptr[b1]))
@@ -582,7 +582,7 @@ def read_matrix_rows(matrix, rows: "slice | np.ndarray"):
         # Gathered rows come in the file's order: read each once, then order them.
         unique, inverse = np.unique(rows, return_inverse=True)
         return read_matrix_rows(matrix, unique)[inverse]
-    gather = _SlowAxisGather(matrix, evict=_EvictEvery(matrix.group.file.filename))
+    gather = _SlowAxisGather(matrix, evict=_EvictEvery(read=[matrix.group.file.filename]))
     return gather(*gather.position(rows))
 
 

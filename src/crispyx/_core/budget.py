@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -239,23 +240,18 @@ def _numba_threads(n_jobs: int | None):
         numba.set_num_threads(previous)
 
 
-def _exceeds_job_headroom(nbytes: float) -> bool:
-    """Whether ``nbytes`` of page cache would not fit in the memory this
-    process's job will still grant (:func:`_cgroup_available_bytes`).
+@functools.lru_cache(maxsize=None)
+def _page_cache_is_charged() -> bool:
+    """Whether this process's page cache counts against a memory limit: a
+    cgroup memory limit is visible, or it runs in a Slurm job (whose limit
+    a container may hide). Fixed for the life of the process.
 
-    Page cache counts against a job's limit, but the kernel reclaims it
-    before the job runs out. A file that fits is therefore kept, and a
-    second pass over it reads from memory; one that does not fit would only
-    fill the job with pages that are gone before they are read again.
-
-    ``False`` without a limit (a laptop, a workstation, an unconstrained
-    container), ``True`` in a Slurm job that cannot see its own (a container
-    may hide it).
+    Without such a limit -- a laptop, a workstation, an unconstrained
+    container -- the kernel reclaims page cache on its own and keeping it
+    is free, so nothing is evicted (a second pass over the same file then
+    reads from cache).
     """
-    headroom = _cgroup_available_bytes()
-    if headroom is None:
-        return "SLURM_JOB_ID" in os.environ
-    return nbytes > headroom
+    return _cgroup_available_bytes() is not None or "SLURM_JOB_ID" in os.environ
 
 
 def _is_ram_backed(path: str | Path) -> bool:
@@ -285,32 +281,55 @@ def _is_ram_backed(path: str | Path) -> bool:
 
 
 def drop_file_cache(path: str | Path) -> None:
-    """Evict *path*'s clean pages from the kernel page cache, when the file
-    does not fit in what the job's memory limit leaves
-    (:func:`_exceeds_job_headroom`).
+    """Evict *path*'s clean pages from the kernel page cache, when page cache
+    counts against a memory limit (:func:`_page_cache_is_charged`).
 
     Under a cgroup limit (SLURM, Kubernetes), page-cache pages count toward
     it. Calling this after a streaming read, or after a block of writes,
-    keeps such a file's pages out of the job's budget. Pages still dirty are
+    keeps the file's pages out of the job's budget. Pages still dirty are
     left for the kernel to write back, and a later call drops them; the file
     is not synced, which would stall each call on a network filesystem
     (~0.8 s a call on Lustre) for no gain in correctness: a killed process's
     writes are in the page cache either way.
 
-    A no-op without a limit, on platforms without ``posix_fadvise``
+    A no-op without such a limit, on platforms without ``posix_fadvise``
     (macOS, Windows), or when the file cannot be opened.
     """
-    if not hasattr(os, "posix_fadvise"):
+    if not hasattr(os, "posix_fadvise") or not _page_cache_is_charged():
         return
     try:
         fd = os.open(str(path), os.O_RDONLY)
         try:
-            if _exceeds_job_headroom(os.fstat(fd).st_size):
-                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         finally:
             os.close(fd)
     except OSError:
         pass
+
+
+def drop_read_cache(*paths: str | Path) -> None:
+    """:func:`drop_file_cache` files that were only read, unless they fit
+    together in what the job's memory limit leaves.
+
+    Their pages are clean, so the kernel reclaims them before the job runs
+    out: keeping files that fit costs nothing, and the next pass over them
+    reads from memory. Files that do not fit would only fill the job with
+    pages that are gone before they are read again. A file being written is
+    evicted as it goes whatever its size (:func:`drop_file_cache`), since
+    its pages cannot be reclaimed until they are on the disk. In a Slurm job
+    that cannot see its limit every file is evicted.
+    """
+    if not _page_cache_is_charged():
+        return
+    headroom = _cgroup_available_bytes()
+    if headroom is not None:
+        try:
+            if sum(os.path.getsize(path) for path in paths) <= headroom:
+                return
+        except OSError:
+            pass
+    for path in paths:
+        drop_file_cache(path)
 
 
 @functools.lru_cache(maxsize=None)
@@ -435,23 +454,27 @@ def _releasing(chunks):
 
 class _EvictEvery:
     """Count the bytes a streaming pass moves through some files and, every
-    ``nbytes`` of them, :func:`drop_file_cache` each file, so a pass over
-    files too large for the job keeps about ``nbytes`` of their pages
-    resident rather than filling the job with them.
+    ``nbytes`` of them, evict the files ``written``
+    (:func:`drop_file_cache`), so a pass over hundreds of GB keeps about
+    ``nbytes`` of their pages resident rather than all of them, and the
+    files ``read``, unless the job has room for them
+    (:func:`drop_read_cache`).
 
     Call it with the size of each block read or written.
     """
 
-    def __init__(self, *paths: str | Path, nbytes: int = 1 << 30) -> None:
-        self.paths = paths
+    def __init__(self, *written: str | Path, read: Iterable[str | Path] = (), nbytes: int = 1 << 30) -> None:
+        self.written = written
+        self.read = tuple(read)
         self.nbytes = nbytes
         self._pending = 0
 
     def __call__(self, moved: int) -> None:
         self._pending += int(moved)
         if self._pending >= self.nbytes:
-            for path in self.paths:
+            for path in self.written:
                 drop_file_cache(path)
+            drop_read_cache(*self.read)
             self._pending = 0
 
 

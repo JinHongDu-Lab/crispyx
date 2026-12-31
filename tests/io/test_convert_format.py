@@ -116,8 +116,8 @@ def test_conversion_evicts_its_output_as_it_writes(tmp_path, monkeypatch, target
     reported = []
 
     class Recorder:
-        def __init__(self, *paths, nbytes=0):
-            self.names = [Path(p).name for p in paths]
+        def __init__(self, *written, read=(), nbytes=0):
+            self.names = [Path(p).name for p in (*written, *read)]
 
         def __call__(self, moved):
             reported.extend((name, moved) for name in self.names)
@@ -230,7 +230,7 @@ def test_banded_conversion_reads_once_or_per_band_to_the_same_bytes(tmp_path, mo
     out_dir = tmp_path / "out"
     out_dir.mkdir()
     chosen = {"tmp": scratch_root, "beside_output": out_dir, "none": None}[spill]
-    monkeypatch.setattr(cxm_io_convert, "_exceeds_job_headroom", lambda nbytes: True)  # as in a Slurm job
+    monkeypatch.setattr(cxm_io_convert, "_page_cache_is_charged", lambda: True)  # as in a Slurm job
     monkeypatch.setattr(cxm_io_convert, "_spill_dir", lambda *args: chosen)
     for _module in (cxm_io_convert, cxm_io_readers):
         monkeypatch.setattr(_module, "_SPILL_READ_ITEMS", 5)  # several reads per band
@@ -256,7 +256,7 @@ def test_spill_files_are_removed_when_a_conversion_fails(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
     (tmp_path / "tmp").mkdir()
-    monkeypatch.setattr(cxm_io_convert, "_exceeds_job_headroom", lambda nbytes: True)
+    monkeypatch.setattr(cxm_io_convert, "_page_cache_is_charged", lambda: True)
     monkeypatch.setattr(cxm_io_convert, "_spill_dir", lambda *args: tmp_path / "tmp")
 
     def boom(*args, **kwargs):
@@ -277,7 +277,7 @@ def test_a_spilled_band_is_read_back_within_the_budget(tmp_path, monkeypatch, ta
     larger than its buffers (key, index and value against index and value)."""
     half = 1200  # 100 non-zeros per band: about 5 bands
     monkeypatch.setattr(cxm_io_convert, "_conversion_buffer_budget_bytes", lambda *args: half)
-    monkeypatch.setattr(cxm_io_convert, "_exceeds_job_headroom", lambda nbytes: True)
+    monkeypatch.setattr(cxm_io_convert, "_page_cache_is_charged", lambda: True)
     monkeypatch.setattr(cxm_io_convert, "_spill_dir", lambda *args: tmp_path)
     pieces = []
     real_fromfile = np.fromfile
@@ -358,7 +358,7 @@ def test_spilling_reserves_one_open_file_per_band(monkeypatch):
 def test_bands_reread_the_source_where_page_cache_is_free(tmp_path, monkeypatch, target):
     """Without a memory limit that charges page cache, a band's re-read is
     served from cache and spilling would only add disk traffic."""
-    monkeypatch.setattr(cxm_io_convert, "_exceeds_job_headroom", lambda nbytes: False)
+    monkeypatch.setattr(cxm_io_convert, "_page_cache_is_charged", lambda: False)
     monkeypatch.setattr(cxm_io_convert, "_spill_dir", lambda *args: pytest.fail("spilled"))
     dense = _dense()
     src = _write(tmp_path / "src.h5ad", dense, OTHER[target])

@@ -52,7 +52,7 @@ def test_sorted_rows_match_the_reference(tmp_path, monkeypatch, fmt, bands):
         for _module in (cxm_io_convert, cxm_io_readers, cxm_io_subset):
             monkeypatch.setattr(_module, "_conversion_buffer_budget_bytes", lambda _limit, _name=None: 2_000)
     if bands == "spilled":
-        monkeypatch.setattr(cxm_io_convert, "_exceeds_job_headroom", lambda nbytes: True)  # as in a Slurm job
+        monkeypatch.setattr(cxm_io_convert, "_page_cache_is_charged", lambda: True)  # as in a Slurm job
         monkeypatch.setattr(cxm_io_convert, "_spill_dir", lambda *args: tmp_path)
         passes = []
         real = cxm_io_convert._source_chunks
@@ -349,7 +349,7 @@ def test_layers_and_cell_slots_follow_the_cells(tmp_path, monkeypatch, fmt, band
         for _module in (cxm_io_convert, cxm_io_readers, cxm_io_subset):
             monkeypatch.setattr(_module, "_conversion_buffer_budget_bytes", lambda _limit, _name=None: 2_000)
     if bands == "spilled":  # as in a Slurm job: the later bands spilled to a scratch folder named for the layer
-        monkeypatch.setattr(cxm_io_convert, "_exceeds_job_headroom", lambda nbytes: True)
+        monkeypatch.setattr(cxm_io_convert, "_page_cache_is_charged", lambda: True)
         monkeypatch.setattr(cxm_io_convert, "_spill_dir", lambda *args: tmp_path)
     a = ad.read_h5ad(path)
     rng = np.random.default_rng(5)

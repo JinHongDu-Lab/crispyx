@@ -414,7 +414,7 @@ def _read_table(
             with open(path, "rb") as raw, _text_stream(raw) as handle, h5py.File(work, "w") as h5, \
                     _create_progress_context(max(1, path.stat().st_size >> 20), name, verbose, unit="MB") as pbar:
                 h5.attrs["encoding-type"], h5.attrs["encoding-version"] = "anndata", "0.1.0"
-                evict = _EvictEvery(work, path)
+                evict = _EvictEvery(work, read=[path])
                 comments: list[str] = []
                 col_names: list[str] | None = None
                 row_names: list[str] = []
@@ -791,7 +791,7 @@ def _read_mtx(
                 for band in bands:
                     band.touch()
 
-                evict = _EvictEvery(path, *bands)
+                evict = _EvictEvery(*bands, read=[path])
                 n_read, read_mb = 0, 0
                 with _create_progress_context(max(1, path.stat().st_size >> 20), name, verbose, unit="MB") as pbar:
                     for rows, cols, values in _mtx_blocks(handle, name, path, dtype, block_entries, field == "real"):
@@ -1218,7 +1218,7 @@ def read_10x_h5(
         bands = _contiguous_bands(row_nnz, per_item_bytes=per_item,
                                   budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb, name))
         del row_nnz
-        evict = _EvictEvery(path, partial)
+        evict = _EvictEvery(partial, read=[path])
         with h5py.File(partial, "w") as h5, _create_progress_context(len(bands), name, verbose, unit="band") as pbar:
             h5.attrs["encoding-type"], h5.attrs["encoding-version"] = "anndata", "0.1.0"
             for lo, hi in _releasing(bands):

@@ -299,7 +299,7 @@ def _copy_h5_object(obj: h5py.Group | h5py.Dataset, dest: h5py.Group, name: str,
     step = max(1, block_bytes * obj.shape[0] // obj.nbytes)
     if obj.chunks:  # whole chunks: each compressed chunk read and written once
         step = max(obj.chunks[0], step // obj.chunks[0] * obj.chunks[0])
-    linked = _EvictEvery(obj.file.filename)  # the file read, when a link leads out of the source
+    linked = _EvictEvery(read=[obj.file.filename])  # the file read, when a link leads out of the source
     for start in range(0, obj.shape[0], step):
         block = obj[start:start + step]
         out[start:start + step] = block

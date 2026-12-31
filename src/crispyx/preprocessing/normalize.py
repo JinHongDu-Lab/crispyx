@@ -348,7 +348,7 @@ def _normalize_total_log1p_impl(
             backed = read_backed(stream_path)
             try:
                 offset = 0
-                evict = _EvictEvery(partial, stream_path)
+                evict = _EvictEvery(partial, read=[stream_path])
                 for _, block in iter_matrix_chunks(
                     backed, axis=0, chunk_size=chunk_size, convert_to_dense=False,
                     warn_slow_axis=False,
@@ -604,7 +604,7 @@ def downsample_counts(
                 try:
                     offset = 0
                     row_offset = 0
-                    evict = _EvictEvery(partial, source_path)
+                    evict = _EvictEvery(partial, read=[source_path])
                     n_chunks = (n_obs + chunk_size - 1) // chunk_size
                     with _create_progress_context(n_chunks, "pp.downsample_counts", verbose, unit="chunk") as pbar:
                         for _, block in iter_matrix_chunks(backed, axis=0, chunk_size=chunk_size, convert_to_dense=False):
@@ -861,7 +861,7 @@ def recover_counts(
                 try:
                     offset = 0
                     row = 0
-                    evict = _EvictEvery(partial, stream_path)
+                    evict = _EvictEvery(partial, read=[stream_path])
                     n_chunks = (n_obs + chunk_size - 1) // chunk_size
                     with _create_progress_context(n_chunks, name, verbose, unit="chunk") as pbar:
                         for _, block in iter_matrix_chunks(
@@ -1076,7 +1076,7 @@ def collapse_genes(
                 try:
                     offset = 0
                     row = 0
-                    evict = _EvictEvery(partial, stream_path)
+                    evict = _EvictEvery(partial, read=[stream_path])
                     n_chunks = (n_obs + chunk_size - 1) // chunk_size
                     with _create_progress_context(n_chunks, name, verbose, unit="chunk") as pbar:
                         for _, block in iter_matrix_chunks(

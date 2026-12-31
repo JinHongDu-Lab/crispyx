@@ -24,7 +24,7 @@ from .._core.budget import (
     _releasing,
     _resolve_n_jobs,
     _worker_base_mb,
-    drop_file_cache,
+    drop_read_cache,
     warn_if_disk_space_low,
 )
 from .._core.checkpoint import _create_progress_context, _get_checkpoint_interval, raise_if_interrupt, read_stamp
@@ -975,7 +975,7 @@ def nb_glm_test(
             control_summary = summarize_controls(_control_blocks(), control_sf, n_genes)
         finally:
             backed.file.close()
-        drop_file_cache(path)
+        drop_read_cache(path)
         control_expr_counts = control_summary.nnz
         control_total = control_summary.total
     else:
@@ -991,7 +991,7 @@ def nb_glm_test(
         # CSC, so that a fit takes a block of genes without copying the rest;
         # in the file's dtype (a fit densifies its gene blocks to float64).
         control_matrix = read_rows_csc(path, np.flatnonzero(control_mask))
-        drop_file_cache(path)
+        drop_read_cache(path)
         control_expr_counts = np.asarray(control_matrix.getnnz(axis=0)).ravel()
         control_total = np.asarray(control_matrix.sum(axis=0), dtype=np.float64).ravel()
 

@@ -22,7 +22,7 @@ from scipy import optimize
 from scipy.special import expit, softmax
 
 from .._core import messages as _messages
-from .._core.budget import _exceeds_job_headroom, _numba_threads, _resolve_memory_limit_bytes
+from .._core.budget import _numba_threads, _page_cache_is_charged, _resolve_memory_limit_bytes
 from .._core.checkpoint import SCHEMAS, _create_progress_context
 from .._core.grouping import _group_moments_csr
 from .._version import __version__
@@ -545,10 +545,9 @@ class _Rows:
         return indptr, data[:n], indices[:n]
 
     def _evict(self) -> None:
-        """Drop the file's pages from the page cache when it does not fit in
-        what the job's memory limit leaves
-        (:func:`~crispyx._core.budget._exceeds_job_headroom`)."""
-        if hasattr(os, "posix_fadvise") and _exceeds_job_headroom(8 * self.nnz):
+        """Drop the file's pages from the page cache where it counts against
+        the job's memory (:func:`~crispyx._core.budget._page_cache_is_charged`)."""
+        if hasattr(os, "posix_fadvise") and _page_cache_is_charged():
             self.file.flush()
             os.posix_fadvise(self.file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 
