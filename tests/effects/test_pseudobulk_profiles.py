@@ -569,3 +569,52 @@ def test_effects_with_nothing_to_compare_raise(tmp_path, control, confounded, me
         cx.pb.effects(path, perturbation_column="perturbation", control_label=control, batch_column="batch",
                       aggregate_batches=aggregate_batches, min_cells=1, output_path=tmp_path / "out.h5ad", verbose=False)
     assert not (tmp_path / "out.h5ad").exists()
+
+
+@pytest.mark.parametrize("on_disk", [False, True])
+@pytest.mark.parametrize("method", ["sum", "mean_log1p"])
+def test_aggregate_reads_each_chunk_once(tmp_path, monkeypatch, method, on_disk):
+    """The check that the values are counts is made on the blocks being
+    summed, not in a pass of its own; a matrix that turns out continuous
+    after some chunks is summed again from its start, as continuous values."""
+    path, counts, obs = _write_screen(tmp_path)
+    if on_disk:  # the profiles in a scratch file, as when they exceed half the budget
+        monkeypatch.setattr(cxm_pseudobulk, "_accumulators", lambda *a, _real=cxm_pseudobulk._accumulators, **k: _real(
+            *a, **{**k, "on_disk": True}))
+    reads = []
+    real = cxm_pseudobulk.read_matrix_rows
+    monkeypatch.setattr(cxm_pseudobulk, "read_matrix_rows",
+                        lambda matrix, rows: (reads.append(rows.start), real(matrix, rows))[1])
+    kw = dict(groupby="perturbation", min_cells=1, chunk_size=7, verbose=0)
+    starts = list(range(0, len(obs), 7))
+
+    def expected(values):
+        labels = obs["perturbation"].to_numpy()
+        return {g: values[labels == g].sum(axis=0) if method == "sum" else values[labels == g].mean(axis=0)
+                for g in np.unique(labels)}
+
+    def check(result, values):
+        x, out_obs, uns = _materialise(result)
+        for name, want in expected(values).items():
+            np.testing.assert_allclose(x[out_obs.index.get_loc(name)], want, rtol=1e-12)
+        return uns["crispyx_pseudobulk"]["input_scale"]
+
+    result = cx.pb.aggregate(path, method=method, output_path=tmp_path / "counts_out.h5ad", **kw)
+    assert reads == starts
+    assert check(result, counts if method == "sum" else np.log1p(counts)) == "counts"
+
+    mixed = counts.copy()
+    mixed[20, 0] += 0.5  # the first continuous value, in the third chunk
+    adata = ad.read_h5ad(path)
+    adata.X = sp.csr_matrix(mixed)
+    adata.write(tmp_path / "mixed.h5ad")
+    reads.clear()
+    out = tmp_path / "mixed_out.h5ad"
+    if method == "sum":
+        with pytest.raises(ValueError, match="requires raw non-negative integer counts"):
+            cx.pb.aggregate(tmp_path / "mixed.h5ad", method=method, output_path=out, **kw)
+        assert reads == starts[:3] and not out.exists()
+    else:
+        result = cx.pb.aggregate(tmp_path / "mixed.h5ad", method=method, output_path=out, **kw)
+        assert reads == starts[:3] + starts
+        assert check(result, mixed) == "log1p"

@@ -1098,48 +1098,12 @@ def _aggregate_pseudobulk(
             raise ValueError("chunk_size must be positive")
 
         context = "X" if layer is None else f"layer '{layer}'"
-
-        def chunk_is_integer(start: int) -> bool:
-            # In a function, as add_chunk below: no block outlives its chunk.
-            end = min(start + chunk_size, backed.n_obs)
-            local = multiplicity[start:end] > 0
-            return not local.any() or _validate_expression_block(block_of(start, end, local), context=context)
-
-        all_integer = all([chunk_is_integer(start) for start in _releasing(chunk_starts(backed.n_obs, chunk_size))])
-        if method == "sum" and not all_integer:
-            raise ValueError(
-                "method='sum' requires raw non-negative integer counts; the selected "
-                f"{context} contains continuous values. Supply a raw-count layer."
-            )
-        if counts_per_cell is not None and not all_integer:
-            raise ValueError(
-                f"counts_per_cell thins raw counts, but the selected {context} contains continuous values. "
-                "Supply a raw-count layer."
-            )
         seeds = None
         if counts_per_cell is not None and cell_mask is None:
             seeds = _row_seeds(int(random_state), backed.n_obs)
         elif counts_per_cell is not None:  # a kept cell's row in the subset file, as downsample_counts there
             seeds = np.zeros(backed.n_obs, dtype=np.uint64)
             seeds[cell_mask] = _row_seeds(int(random_state), int(cell_mask.sum()))
-        input_scale = "counts" if all_integer else "log1p"
-        if method == "mean_log1p" and all_integer and int(verbose) >= 1:
-            print("[cx] pb.aggregate: detected count data; applying log1p before averaging")
-
-        metadata = {
-            "is_pseudobulk": True,
-            "groupby": columns,
-            "method": method,
-            "source_layer": "X" if layer is None else str(layer),
-            "input_scale": input_scale,
-            "min_cells": int(min_cells),
-            "sampling": "none" if bootstrap_size is None else "bootstrap_with_replacement",
-            "bootstrap_size": -1 if bootstrap_size is None else int(bootstrap_size),
-            "counts_per_cell": -1 if counts_per_cell is None else int(counts_per_cell),
-            "random_state": int(random_state),
-            "n_input_cells": int(backed.n_obs if cell_mask is None else cell_mask.sum()),
-            "n_profiles": int(len(keys)),
-        }
 
         resolved_output.parent.mkdir(parents=True, exist_ok=True)
         _output_disk_estimate = warn_if_disk_space_low(
@@ -1150,24 +1114,28 @@ def _aggregate_pseudobulk(
         with _accumulators(1, len(keys), n_genes, on_disk=profiles_on_disk, name="pb.aggregate",
                            near=profiles_folder or resolved_output.parent, reserved=profiles_folder is not None,
                            verbose=verbose) as (profiles,):
-            n_chunks = (backed.n_obs + chunk_size - 1) // chunk_size
-            def add_chunk(start: int) -> None:
+            starts = chunk_starts(backed.n_obs, chunk_size)
+
+            def add_chunk(start: int, as_counts: bool) -> bool:
                 # In a function, so that a chunk's dense block is dropped
-                # before the next is read and none outlives the pass.
+                # before the next is read and none outlives the pass. False,
+                # and nothing added, for continuous values read as_counts.
                 end = min(start + chunk_size, backed.n_obs)
                 local_codes = group_codes[start:end]
                 local_mult = multiplicity[start:end]
                 local = (local_codes >= 0) & (local_mult > 0)
                 if not local.any():
-                    return
+                    return True
                 block = block_of(start, end, local)
+                if not _validate_expression_block(block, context=context) and as_counts:
+                    return False
                 if seeds is not None:
                     block = sparse.csr_matrix(block)
                     thinned = np.rint(block.data).astype(np.int64)
                     _thin_csr_chunk(block.indptr, thinned, int(counts_per_cell), seeds[start:end][local])
                     block = sparse.csr_matrix((thinned, block.indices, block.indptr), shape=block.shape)
                 block = _densify_block(block)
-                if method == "mean_log1p" and all_integer:
+                if method == "mean_log1p" and as_counts:
                     np.log1p(block, out=block)
                 codes = local_codes[local]
                 weights = local_mult[local].astype(np.float64)
@@ -1177,11 +1145,39 @@ def _aggregate_pseudobulk(
                     shape=(unique_codes.size, codes.size),
                 )
                 profiles[unique_codes] = profiles[unique_codes] + indicator @ block
+                return True
 
-            with _create_progress_context(n_chunks, "pb.aggregate", verbose, unit="chunk") as pbar:
-                for start in _releasing(chunk_starts(backed.n_obs, chunk_size)):
-                    add_chunk(start)
-                    pbar.update(1)
+            # One pass, which reads the values as counts until a chunk shows
+            # they are not: the first one, in a log-normalised matrix.
+            with _create_progress_context(len(starts), "pb.aggregate", verbose, unit="chunk") as pbar:
+
+                def add_all(as_counts: bool) -> int:
+                    # The chunks added: all, or those before the first with continuous values.
+                    for done, start in enumerate(_releasing(starts)):
+                        if not add_chunk(start, as_counts):
+                            return done
+                        pbar.update(1)
+                    return len(starts)
+
+                done = add_all(as_counts=True)
+                is_counts = done == len(starts)
+                if not is_counts:
+                    if method == "sum":
+                        raise ValueError(
+                            "method='sum' requires raw non-negative integer counts; the selected "
+                            f"{context} contains continuous values. Supply a raw-count layer."
+                        )
+                    if counts_per_cell is not None:
+                        raise ValueError(
+                            f"counts_per_cell thins raw counts, but the selected {context} contains continuous "
+                            "values. Supply a raw-count layer."
+                        )
+                    if done:
+                        profiles[:] = 0.0
+                        pbar.update(-done)
+                    add_all(as_counts=False)
+            if method == "mean_log1p" and is_counts and int(verbose) >= 1:
+                print("[cx] pb.aggregate: detected count data; applying log1p before averaging")
             if method == "mean_log1p" and len(keys):
                 profiles[: len(keys)] /= aggregated_counts[:, None]
 
@@ -1206,6 +1202,20 @@ def _aggregate_pseudobulk(
             # rename, not name=: name=None would keep the symbol column's name, which
             # anndata refuses to write beside that column
             var.index = pd.Index(gene_symbols).rename(backed.var_names.name)
+            metadata = {
+                "is_pseudobulk": True,
+                "groupby": columns,
+                "method": method,
+                "source_layer": "X" if layer is None else str(layer),
+                "input_scale": "counts" if is_counts else "log1p",
+                "min_cells": int(min_cells),
+                "sampling": "none" if bootstrap_size is None else "bootstrap_with_replacement",
+                "bootstrap_size": -1 if bootstrap_size is None else int(bootstrap_size),
+                "counts_per_cell": -1 if counts_per_cell is None else int(counts_per_cell),
+                "random_state": int(random_state),
+                "n_input_cells": int(backed.n_obs if cell_mask is None else cell_mask.sum()),
+                "n_profiles": int(len(keys)),
+            }
             uns = {"crispyx_pseudobulk": metadata, _PROVENANCE_KEY: stamp("pseudobulk", fingerprint)}
             with _replace_on_success(resolved_output) as partial:
                 ad.AnnData(obs=obs, var=var, uns=uns).write(partial)
