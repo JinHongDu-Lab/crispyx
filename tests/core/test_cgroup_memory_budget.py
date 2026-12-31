@@ -104,31 +104,6 @@ def test_v2_max_means_unlimited(cgroup):
     assert _memory._cgroup_available_bytes() is None
 
 
-@pytest.mark.parametrize(
-    "high, maximum, held, default, granted",
-    [
-        (100, 200, 20, 80, 180),
-        (100, "max", 20, 80, None),
-        ("max", 200, 20, 180, 180),
-        (100, 200, 105, 2e9 / GIB, 95),  # the job is past it already
-        (0, 200, 20, 180, 180),
-    ],
-)
-def test_v2_memory_high_bounds_the_default_budget_only(cgroup, monkeypatch, high, maximum, held, default, granted):
-    """Past memory.high the kernel throttles the job rather than killing it:
-    a budget crispyx chooses stays under it, and never falls to nothing; a
-    limit the user gives is held to memory.max alone."""
-    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
-    monkeypatch.setattr(_memory.psutil, "virtual_memory", lambda: type("vm", (), {"available": 900 * GIB}))
-    monkeypatch.setattr(_memory, "_import_footprint", 0)
-    cgroup.proc_says("0::/")
-    value = {name: v if v == "max" else str(v * GIB) for name, v in (("high", high), ("max", maximum))}
-    cgroup.write(cgroup.v2, memory_max=value["max"], memory_high=value["high"], memory_current=str(held * GIB))
-    assert _memory._detected_available_bytes() == pytest.approx(default * GIB)
-    given = _memory._resolve_memory_limit_bytes(150 * GIB / 1e9)
-    assert given == pytest.approx(min(150, granted or 150) * GIB)
-
-
 def test_v1_unlimited_sentinel_is_ignored(cgroup):
     # cgroup v1 writes a value near 2**63 rather than a word when unlimited.
     cgroup.proc_says("7:memory:/")
@@ -477,6 +452,23 @@ def test_a_file_read_is_evicted_only_when_the_job_has_no_room_for_it(
     path.write_bytes(b"x" * 10)
     _memory.drop_read_cache(path)
     assert evictions == ([10] if evicted else [])
+
+
+@pytest.mark.parametrize("high, evicted", [("max", False), (130, False), (120, True), (90, True)])
+def test_memory_high_bounds_what_stays_cached_and_no_budget(
+    cgroup, tmp_path, monkeypatch, evictions, high, evicted,
+):
+    """Past memory.high the kernel slows a job down: a file that would take it
+    there is evicted. A job can stay past it (100 held, 90 allowed), so no
+    budget comes from it: a call would get nothing to work with."""
+    path = tmp_path / "f.bin"
+    path.write_bytes(b"x" * 25)
+    cgroup.proc_says("0::/")
+    cgroup.write(cgroup.v2, memory_max="200", memory_high=str(high), memory_current="140",
+                 memory_stat="anon 100\ninactive_file 30\nactive_file 10\n")
+    assert _memory._cgroup_available_bytes() == 100 and _memory._cgroup_limit_bytes() == 200
+    _memory.drop_read_cache(path)
+    assert evictions == ([25] if evicted else [])
 
 
 @pytest.mark.parametrize("headroom, evicted", [(15.0, [3, 10, 6]), (16.0, [3])], ids=["exceed-together", "fit-together"])

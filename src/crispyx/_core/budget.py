@@ -309,7 +309,9 @@ def drop_file_cache(path: str | Path) -> None:
 
 def drop_read_cache(*paths: str | Path) -> None:
     """:func:`drop_file_cache` files that were only read, unless they fit
-    together in what the job's memory limit leaves.
+    together in what the job's memory limit leaves, and below the
+    ``memory.high`` past which the kernel slows it down
+    (:func:`_unthrottled_bytes`).
 
     Their pages are clean, so the kernel reclaims them before the job runs
     out: keeping files that fit costs nothing, and the next pass over them
@@ -324,7 +326,7 @@ def drop_read_cache(*paths: str | Path) -> None:
     headroom = _cgroup_available_bytes()
     if headroom is not None:
         try:
-            if sum(os.path.getsize(path) for path in paths) <= headroom:
+            if sum(os.path.getsize(path) for path in paths) <= min(headroom, _unthrottled_bytes()):
                 return
         except OSError:
             pass
@@ -702,27 +704,20 @@ def _cgroup_limits():
         yield float(limit), max(0.0, float(usage or 0) - reclaimable)
 
 
-#: What a default budget may count on when the job is at its ``memory.high``.
-_THROTTLED_FLOOR_BYTES = 2e9
-
-
-def _unthrottled_bytes() -> float | None:
-    """What this process's cgroups can take before cgroup v2's
-    ``memory.high`` (systemd's ``MemoryHigh=``), or ``None`` without one.
-
-    Past it the kernel slows a job down rather than killing it, so a job --
-    or a login session, with everything its user runs -- can be over it.
-    Never less than ``_THROTTLED_FLOOR_BYTES``: a call sized from nothing
-    would read its input once per row or gene.
-    """
-    frees = []
+def _unthrottled_bytes() -> float:
+    """What this process's cgroups can take before the lowest ``memory.high``
+    on the chain (cgroup v2; systemd's ``MemoryHigh=``), or infinity without
+    one. Past it the kernel slows a job down rather than killing it, and a
+    job can stay past it: it says when to stop caching files, not how much a
+    call may allocate."""
+    free = float("inf")
     for directory in _cgroup_memory_dirs():
         high = _read_cgroup_int(directory / "memory.high")
-        if high:
+        if high is not None:
             held = (_read_cgroup_int(directory / "memory.current") or 0) - _read_cgroup_stat(
                 directory / "memory.stat", "inactive_file", "active_file")
-            frees.append(max(_THROTTLED_FLOOR_BYTES, float(high - max(0, held))))
-    return min(frees) if frees else None
+            free = min(free, high - max(0, held))
+    return free
 
 
 def _slurm_allocation_bytes() -> float | None:
@@ -779,13 +774,15 @@ def _detected_available_bytes() -> float:
     """Memory this process may actually use, in bytes.
 
     ``psutil.virtual_memory().available`` capped by what the job will grant
-    (:func:`_granted_bytes`) and by what it can take before the kernel slows
-    it down (:func:`_unthrottled_bytes`). Every crispyx auto-sizing path
-    routes its host-memory reading through here so that none of them can
-    budget from memory the job will not hand out.
+    (:func:`_granted_bytes`). Every crispyx auto-sizing path routes its
+    host-memory reading through here so that none of them can budget from
+    memory the job will not hand out.
     """
-    caps = (_granted_bytes(), _unthrottled_bytes())
-    return min([float(psutil.virtual_memory().available), *(cap for cap in caps if cap is not None)])
+    available = float(psutil.virtual_memory().available)
+    granted = _granted_bytes()
+    if granted is not None:
+        available = min(available, granted)
+    return available
 
 
 #: The default budget leaves this share of the detected memory, at least
