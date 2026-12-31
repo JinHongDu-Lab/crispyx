@@ -10,7 +10,17 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
-from crispyx.de.nb_offset import _TAU2_LEVELS, _cluster_variance, _fit_offset_group, _tau2_level
+from crispyx.de.nb_offset import (
+    _TAU2_LEVELS,
+    _cluster_variance,
+    _control_cluster_expectation,
+    _control_cluster_sums,
+    _control_cluster_variance,
+    _ControlClusters,
+    _fit_offset_group,
+    _offset_baseline,
+    _tau2_level,
+)
 
 
 def _clustered_screen(path, *, tau2, n_ctrl=4000, n_genes=150, alpha=0.2, seed=0):
@@ -198,6 +208,191 @@ def test_missing_cluster_labels_among_perturbed_cells_are_refused(tmp_path):
     adata.write(tmp_path / "m.h5ad")
     with pytest.raises(ValueError, match="missing for 1 tested cells"):
         _fit(tmp_path / "m.h5ad", tmp_path / "o.h5ad", cluster="guide")
+
+
+def _write_guide_screen(path, groups, *, n_genes=150, alpha=0.2, seed=0):
+    """``groups``: (label, guide, cells, the guide's shift of every gene)."""
+    rng = np.random.default_rng(seed)
+    base = np.exp(rng.uniform(np.log(1), np.log(15), n_genes))
+    cells = [size for _, _, size, _ in groups]
+    depth = np.exp(rng.normal(0, 0.3, sum(cells)))
+    mu = depth[:, None] * base * np.exp(np.repeat([shift for *_, shift in groups], cells, axis=0))
+    obs = pd.DataFrame({"perturbation": np.repeat([label for label, *_ in groups], cells),
+                        "guide": np.repeat([guide for _, guide, *_ in groups], cells)}).rename(index=str)
+    counts = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * mu)).astype(np.float32)
+    ad.AnnData(sp.csr_matrix(counts), obs=obs, var=pd.DataFrame(index=[f"g{j}" for j in range(n_genes)])).write(path)
+    return depth
+
+
+@pytest.mark.parametrize("tau2", [0.0, 0.03])
+def test_tau2_comes_from_the_control_guides(tmp_path, tau2, monkeypatch):
+    """Perturbations with one guide each, so none tells tau^2, beside a few
+    whose two guides differ over every gene, as when they target different
+    promoters: what those differ by is not the others' noise. A few doublets
+    whose top guide is a control one, controls with a tested guide and cells
+    without a label leave the control guides the controls'."""
+    rng = np.random.default_rng(1)
+
+    def shift(sd=0.0):
+        return rng.normal(0, np.sqrt(tau2 + sd ** 2), 150)
+
+    groups = [("control", f"ntc{g}", int(rng.integers(40, 200)), shift()) for g in range(60)]
+    groups += [(f"null{k}", f"n{k}", 300, shift()) for k in range(30)]
+    groups += [(f"two{k}", f"t{k}_{g}", 300, shift(0.3)) for k in range(12) for g in range(2)]
+    groups += [("doublet", "ntc0", 60, shift()), ("control", "n0", 3, shift()), (None, "ntc1", 2000, shift())]
+    depth = _write_guide_screen(tmp_path / "s.h5ad", groups)
+    result = _fit(tmp_path / "s.h5ad", tmp_path / "o.h5ad", cluster="guide", size_factors=depth)
+    assert result.uns["cluster_variance_from"] == "controls"
+    assert result.uns["cluster_variance_pooled"] == pytest.approx(tau2, abs=0.004)
+    nulls = result.obs_names.str.startswith("null")
+    assert 0.75 < np.nanvar(result.layers["z_score"][nulls]) < 1.25
+    # the controls' counts a few guides at a time, the larger guides' a block at a time, give the same
+    monkeypatch.setattr("crispyx._core.budget.Budget.share", lambda self, fraction, item, floor=0.0: 8e5)
+    again = _fit(tmp_path / "s.h5ad", tmp_path / "o2.h5ad", cluster="guide", size_factors=depth)
+    np.testing.assert_allclose(again.var["cluster_variance"], result.var["cluster_variance"], rtol=1e-6)
+
+
+def test_clusters_the_controls_share_or_lack_leave_tau2_to_the_perturbations(tmp_path):
+    """Donors: also where only a perturbation found in few of them is tested,
+    the others' controls hold no other tested cell but are no guides."""
+    rng = np.random.default_rng(2)
+    groups = [("control", f"d{d}", 200, np.zeros(150)) for d in range(12)]
+    groups += [("few", "d0", 50, np.zeros(150)), ("few", "d1", 50, np.zeros(150))]
+    groups += [(f"p{k}", f"d{d}", 25, rng.normal(0, 0.2, 150)) for k in range(12) for d in range(12)]
+    depth = _write_guide_screen(tmp_path / "s.h5ad", groups)
+    result = _fit(tmp_path / "s.h5ad", tmp_path / "o.h5ad", cluster="guide", size_factors=depth)
+    assert result.uns["cluster_variance_from"] == "perturbations"
+    assert result.uns["cluster_variance_pooled"] == pytest.approx(0.04, abs=0.01)
+    few = _fit(tmp_path / "s.h5ad", tmp_path / "f.h5ad", cluster="guide", size_factors=depth, perturbations=["few"])
+    assert few.uns["cluster_variance_from"] == "perturbations"
+    adata = ad.read_h5ad(tmp_path / "s.h5ad")
+    adata.obs["guide"] = np.where(adata.obs["perturbation"] == "control", None, adata.obs["guide"].astype(str))
+    adata.write(tmp_path / "m.h5ad")
+    lacking = _fit(tmp_path / "m.h5ad", tmp_path / "m_o.h5ad", cluster="guide", size_factors=depth)
+    np.testing.assert_allclose(lacking.var["cluster_variance"], result.var["cluster_variance"])
+
+
+def _control_tau2(guide, strata, mean, tau2, *, n_genes=600, alpha=0.3):
+    """The control clusters' moment estimate over simulated controls, the
+    shrunk ones, and the clusters' effective number."""
+    rng = np.random.default_rng(0)
+    n, n_strata = guide.size, strata.max() + 1
+    s = np.exp(rng.normal(0, 0.4, n))
+    shift = np.vstack([rng.normal(0, np.sqrt(tau2), (guide.max() + 1, n_genes)), np.zeros(n_genes)])  # -1: no guide
+    base = np.exp(rng.uniform(*np.log(mean), n_genes)) * np.exp(rng.normal(0, 0.3, (n_strata, n_genes)))
+    mu = s[:, None] * base[strata] * np.exp(shift[guide])
+    y = sp.csr_matrix(rng.negative_binomial(1 / alpha, 1 / (1 + alpha * mu)).astype(float))
+    baseline = _offset_baseline([(np.arange(n), y)], s, strata, n_strata, n_genes, dispersion=alpha, shrink=False)
+    design = _ControlClusters(guide, strata, s, n_strata)
+    sums = np.zeros((4, n_genes))
+    for c, weight in enumerate(design.weight):
+        cells = np.flatnonzero(guide == c)
+        part = _control_cluster_sums([(y[cells], s[cells], strata[cells])], baseline, block_cells=300)
+        sums += part * np.array([weight, weight ** 2, weight ** 2, weight ** 2])[:, None]
+    offset, b = _control_cluster_expectation(design, baseline)
+    excess = sums[0] - offset
+    return excess / b, _control_cluster_variance(excess, b, *sums[1:]), design.effective
+
+
+_GUIDES = np.random.default_rng(1).integers(0, 20, 2400)
+
+
+@pytest.mark.parametrize("guide, strata, mean, effective", [
+    (_GUIDES, np.repeat(np.arange(60), 40), (4, 12), 20),
+    (_GUIDES, np.repeat(np.arange(600), 4), (0.05, 1), 20),  # few controls a stratum: the prior holds the baseline
+    (np.repeat(np.arange(20), [1000] + [100] * 19), np.zeros(2900, int), (1, 10), 14.6),  # a guide of a third of them
+    (np.r_[_GUIDES, np.full(2400, -1)], np.tile(np.arange(5), 960), (1, 10), 20),  # half of them of no known guide
+], ids=["strata", "small strata", "a large guide", "no guide"])
+def test_tau2_from_the_control_guides_is_unbiased(guide, strata, mean, effective):
+    """The baseline is fitted to the very cells, which takes a part of every
+    guide's score: more where strata are small or a guide large."""
+    for tau2 in (0.0, 0.05):
+        _, (shrunk, pooled), found = _control_tau2(guide, strata, mean, tau2)
+        assert found == pytest.approx(effective, rel=0.05)
+        assert pooled == pytest.approx(tau2, abs=0.001 if tau2 == 0 else 0.005)
+        assert np.median(shrunk) == pytest.approx(tau2, abs=0.001 if tau2 == 0 else 0.006)
+
+
+def test_the_genes_estimates_are_shrunk_by_their_noise():
+    raw, (shrunk, _), _ = _control_tau2(_GUIDES, np.repeat(np.arange(60), 40), (4, 12), 0.05)
+    assert np.std(shrunk) < 0.35 * np.std(raw)  # one tau^2 for all: the estimates' spread, a third of it, is noise
+
+
+def test_clusters_of_one_cell_do_not_count_as_noise():
+    """Clones, or guides by donor: many hold one cell. They tell nothing of
+    tau^2, and the genes that vary most keep theirs all the same."""
+    guide = np.r_[np.repeat(np.arange(30), 100), np.arange(30, 2030)]
+    truth = np.where(np.arange(600) < 60, 0.03, 0.001)
+    _, (shrunk, _), effective = _control_tau2(guide, np.zeros(guide.size, int), (1, 10), truth)
+    assert effective == pytest.approx(30, rel=0.05)
+    assert shrunk[:60].mean() == pytest.approx(0.03, rel=0.15)
+    assert shrunk[60:].mean() == pytest.approx(0.001, abs=0.0005)
+
+
+@pytest.mark.parametrize("guide, strata", [
+    (np.repeat(np.arange(20), 100), np.repeat(np.arange(20), 100)),  # each guide in a stratum of its own
+    (np.r_[np.zeros(3000, int), np.arange(1, 12)], np.zeros(3011, int)),  # one group and a few stray cells
+])
+def test_control_guides_that_cannot_tell_tau2_do_not_count(guide, strata):
+    assert _ControlClusters(guide, strata, np.ones(guide.size), strata.max() + 1).effective < 2
+
+
+def test_genes_whose_guides_vary_more_keep_their_own_tau2():
+    rng = np.random.default_rng(3)
+    truth = np.where(np.arange(2000) < 200, 0.2, 0.002)
+    info = rng.uniform(20, 200, (100, 1)) * np.ones(2000)
+    excess = info * (1 + truth * info) * rng.chisquare(1, info.shape) - info
+    tau2, _ = _control_cluster_variance(*(x.sum(axis=0) for x in (excess, info ** 2, info ** 2, info ** 3, info ** 4)))
+    assert 0.17 < tau2[:200].mean() < 0.23 and tau2[200:].mean() < 0.01
+
+
+def test_one_gene_that_varies_far_more_leaves_the_others_shrunk():
+    rng = np.random.default_rng(5)
+    truth = np.where(np.arange(2000) < 1, 5.0, 0.02)
+    info = np.full((20, 2000), 200.0)
+    excess = info * (1 + truth * info) * rng.chisquare(1, info.shape) - info
+    sums = [x.sum(axis=0) for x in (excess, info ** 2, info ** 2, info ** 3, info ** 4)]
+    tau2, _ = _control_cluster_variance(*sums)
+    assert tau2[0] == pytest.approx(sums[0][0] / sums[1][0])  # its own estimate, not pulled to the others'
+    others = tau2[1:]
+    assert np.median(others) == pytest.approx(0.02, rel=0.1)
+    assert np.mean((others < 0.01) | (others > 0.04)) < 0.02  # a gene's own estimate from 20 guides is, in one of ten
+
+
+def test_a_gene_that_dominates_the_pooled_tau2_keeps_its_own():
+    """Its share of the information sets the noise the genes are first held
+    against, wide enough to hide it."""
+    info = np.r_[12000.0, np.full(2000, 100.0)] * np.ones((10, 1))
+    truth = np.r_[1.0, np.full(2000, 0.01)]
+    excess = info * (1 + truth * info) - info  # each cluster at its expectation
+    tau2, pooled = _control_cluster_variance(
+        *(x.sum(axis=0) for x in (excess, info ** 2, info ** 2, info ** 3, info ** 4)))
+    assert pooled > 0.8
+    np.testing.assert_allclose(tau2, truth, rtol=1e-6)
+
+
+def test_chance_counts_in_one_guide_are_not_taken_for_a_large_tau2():
+    """Genes with 4 to 40 counts in all the controls together."""
+    guide = np.repeat(np.arange(20), 100)
+    raw, (shrunk, _), _ = _control_tau2(guide, np.zeros(2000, int), (0.002, 0.02), 0.01, n_genes=4000)
+    assert np.mean(raw > 0.5) > 0.1
+    assert np.mean(shrunk > 0.5) < 0.004
+
+
+def test_dense_float16_counts_give_the_same_tau2(tmp_path):
+    rng = np.random.default_rng(6)
+    groups = [("control", f"ntc{g}", 40, rng.normal(0, 0.2, 150)) for g in range(15)]
+    groups += [(f"p{k}", f"p{k}", 40, np.zeros(150)) for k in range(3)]
+    depth = _write_guide_screen(tmp_path / "s.h5ad", groups)
+    adata = ad.read_h5ad(tmp_path / "s.h5ad")
+    adata.X = adata.X.toarray().astype(np.float16)
+    adata.write(tmp_path / "dense.h5ad")
+    sparse, dense = (
+        _fit(tmp_path / f"{name}.h5ad", tmp_path / f"{name}_o.h5ad", cluster="guide", size_factors=depth)
+        for name in ("s", "dense")
+    )
+    assert dense.uns["cluster_variance_from"] == "controls"
+    np.testing.assert_allclose(dense.var["cluster_variance"], sparse.var["cluster_variance"], rtol=1e-6)
 
 
 def test_with_cluster_on_the_strata_tau2_leaves_out_the_baseline_variance(tmp_path):

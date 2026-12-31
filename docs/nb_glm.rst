@@ -201,19 +201,40 @@ adds that variance:
 
 The standard error becomes ``sqrt(1/I + V_base + tau^2 sum_c (I_c/I)^2)``, ``I_c``
 cluster ``c``'s share of the information: a perturbation with one guide gets
-the whole ``tau^2``, one with four equal guides a quarter. ``tau^2`` is
-estimated per gene by the method of moments from each cluster's score at the
-fitted ``beta``, pooled over the perturbations with cells in two or more
-clusters and no clear effect on the gene, so it is stable where a sandwich
-estimate from one perturbation's 2-4 guides is not (and defined for a
-perturbation with one guide). A
-cluster's score also moves with the baseline's error when its cells' strata
-differ from the perturbation's (most, with ``cluster`` and ``strata`` on the
-same donor column), and its expected share is taken out first, so that
-estimation noise in the baseline is not counted as ``tau^2``. A gene
-with fewer than 10 such perturbations gets the estimate pooled over all
-genes. ``beta`` is unchanged; the result also holds ``standard_error_model``
-(``sqrt(1/I + V_base)``), ``clusters_effective`` and ``var["cluster_variance"]``.
+the whole ``tau^2``, one with four equal guides a quarter. ``beta`` is
+unchanged; the result also holds ``standard_error_model`` (``sqrt(1/I +
+V_base)``), ``clusters_effective`` and ``var["cluster_variance"]``.
+
+``tau^2`` is estimated per gene by the method of moments, from one of two
+sources, named in ``uns["cluster_variance_from"]``:
+
+* **The control guides**, when the controls' clusters hold few other cells. They
+  have no effect, so what they differ by is what a perturbation without an
+  effect shows too, and a screen with one guide per target can use
+  ``cluster``. They must be worth 10 guides of equal size, spread over the
+  strata: a guide alone in its lane cannot be told from the lane. Each gene's
+  estimate is shrunk toward the genes' mean by how noisy it is, which with 20
+  or 30 control guides is most of the way; a gene far above the others keeps
+  its own. Leave the cluster of a control without a known guide missing.
+* **The perturbations** with cells in two or more clusters otherwise, as for
+  donors, which the controls share, or with ``covariates``. A perturbation
+  with a clear effect on the gene (three standard errors, ``tau^2`` included)
+  is left out: clusters carry unequal parts of an effect, a spread that
+  perturbations without one do not have. A gene with fewer than 10
+  perturbations left gets the estimate pooled over all genes.
+
+Either way the baseline's own error is taken out of the clusters' scores
+first, so that it is not counted as ``tau^2``. The standard error of a strong
+effect does not include how unequally its guides carry it.
+
+Name the largest unit whose cells are related, as clusters are taken to be
+independent. That is the guide when it shifts genes alike in every donor.
+Where cells of one guide are related only because they descend from a few
+founders, which another donor does not share, the unit is the guide in one
+donor (one column of ``guide + "|" + donor``). With that column a shift the
+guide has in every donor counts as several independent ones, and the standard
+errors are too small: use it only if the check below, run with both columns,
+stays about 1 with it.
 
 On 48 simulated null perturbations of 20-600 cells with 1, 2 or 4 guides,
 each guide shifting every gene by ``N(0, 0.05)``, the model's z-scores of the
@@ -221,21 +242,15 @@ each guide shifting every gene by ``N(0, 0.05)``, the model's z-scores of the
 variance was 0.8-1.25 at every size, and the median estimated ``tau^2`` 0.035-0.065
 (``tests/de/test_nb_offset_cluster.py``).
 
-A perturbation has a clear effect on a gene from a fold change of three
-standard errors, ``tau^2`` included. Guides that knock their target down
-unequally carry unequal parts of its effects, a spread that perturbations
-without an effect do not have; pooled, it would make their tests
-conservative. The standard error of a strong effect therefore leaves out how
-unequally its guides carry it.
-
 Checking the calibration on your controls
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Control guides have no effect, so testing some of them against the others
 shows whether the z-scores are calibrated. Label a fifth of them as made-up
 perturbations with as many guides each as the real ones, and fit them with the
-whole screen, as ``tau^2`` is pooled over its perturbations. Work on a copy, as a column added to the counts file would make crispyx take every
-result computed from it for out of date:
+whole screen, whose perturbations ``tau^2`` can come from. Work on a copy, as
+a column added to the counts file would make crispyx take every result
+computed from it for out of date:
 
 .. code-block:: python
 
@@ -259,14 +274,14 @@ result computed from it for out of date:
 0.455 is the median of ``z ** 2`` without inflation. A value above 1 that
 comes down to about 1 with ``cluster="guide"`` is variation between guides:
 use ``cluster`` for the screen. One that stays above 1 has another cause, such
-as a batch missing from ``strata``. One far below 1 with ``cluster`` means that
-the perturbations' guides differ over many genes where the controls' do not,
-for example when they target different promoters of a gene: leave ``cluster``
-out. Few perturbations with several guides make this more likely, as they
-alone set ``tau^2`` for the others. On simulated screens of 60 perturbations
-with three guides each, the value is 1.44 without ``cluster`` and 0.91 with it
-where every guide shifts every gene by ``N(0, 0.15)``, and 0.96 and 0.91 where
-guides differ only in that one of the three has a fifth of the others' effect.
+as a batch missing from ``strata``. One far below 1 with ``cluster`` can occur
+when ``tau^2`` comes from the perturbations, whose guides may differ over many
+genes (targeting different promoters, say) where the controls' do not: leave
+``cluster`` out. On simulated screens of 60 perturbations
+with three guides each, the value is 1.44 without ``cluster`` and 0.90 with it
+where every guide shifts every gene by ``N(0, 0.15)``, and 0.96 with and
+without where guides differ only in that one of the three has a fifth of the
+others' effect.
 
 A subset of cells or genes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -36,6 +36,7 @@ from .._core.checkpoint import (
     raise_if_interrupt,
 )
 from .._core.grouping import (
+    UNLABELLED,
     group_indicator,
     label_strings,
     perturbation_candidates,
@@ -51,7 +52,7 @@ from ..io.backed import (
     resolve_data_path,
 )
 from ..io.h5 import _write_columns
-from ..io.stream import _validate_counts_chunk, read_matrix_rows, read_rows_csc
+from ..io.stream import _ensure_csr, _validate_counts_chunk, read_matrix_rows, read_rows_csc
 from ..io.subset import _resolve_axis_mask
 from .driver import (
     _checkpoint_fingerprint,
@@ -759,7 +760,12 @@ def _fit_offset_group(
     return out
 
 
-# Informative perturbations (cells in two clusters) a gene needs for its own tau^2.
+# Clusters of control cells, by their effective number, that tau^2 needs to be estimated from them.
+_MIN_CONTROL_CLUSTERS = 10
+# How alike the controls and the other cells may lie over the clusters (0: none shared, as guides; 1: the same shares,
+# as donors) for the controls' to be their own. Not 0: a doublet's guide may be a control one.
+_MAX_SHARED_CLUSTERS = 0.1
+# Else from the perturbations: the informative ones (cells in two clusters) a gene needs for its own.
 _MIN_CLUSTER_PERTURBATIONS = 10
 # A perturbation with a fold change of this many standard errors has a clear
 # effect on the gene, and is left out of its tau^2 (see _cluster_variance).
@@ -767,6 +773,165 @@ _CLUSTER_MAX_Z = 3.0
 # The values of tau^2 those standard errors are tried with, a gene's sums kept
 # for each: at infinity no perturbation is left out.
 _TAU2_LEVELS = np.array([0.0, *(0.001 * 2.0 ** np.arange(12)), np.inf])
+
+
+class _ControlClusters:
+    """How the clusters of control cells lie over the strata, and what that
+    makes of the moments ``tau^2`` is estimated from.
+
+    ``clusters`` codes each control's cluster (-1: none, in the baseline
+    only). A control cell has no effect, so with its score ``r_i = w_i (y_i -
+    mu_i)`` and information ``I_i`` at the baseline, a cluster's ``U_c^2 - sum
+    r_i^2``, ``U_c = sum r_i``, sums the products of pairs of its cells: 0 on
+    average without a cluster effect, whatever the dispersion, and with one
+    ``tau^2`` times their information. But the baseline was fitted to these
+    very cells, and moves in stratum ``b`` by ``kappa_b / A_b`` times the sum
+    of its scores (``A_b`` its information, ``kappa_b = Y_b / (Y_b + 1)`` what
+    the prior's one count leaves). That takes from each cluster's score its
+    share ``p_cb`` of every other's, and of its own. With ``p_cb`` the
+    cluster's share of the stratum's exposure, whatever the gene, the sum over clusters
+    has an expectation in closed form, ``offset + b tau^2``
+    (:meth:`expectation`), exact also where a cluster holds most of a stratum
+    or a stratum few cells.
+
+    A cluster is weighted by ``1 / e_c``, its exposure: by the pairs alone, one
+    large group (controls "unassigned" to a guide) would outweigh all guides.
+    ``effective`` is the number of clusters of equal weight that would tell as
+    much, near 0 when each has a stratum to itself: then its effect cannot be
+    told from the stratum's."""
+
+    def __init__(self, clusters: np.ndarray, strata: np.ndarray, s: np.ndarray, n_strata: int):
+        n_clusters = int(clusters.max(initial=-1)) + 1
+        exposure = np.bincount(strata, weights=s, minlength=n_strata)
+        known = clusters >= 0
+        share = s[known] / exposure[strata[known]]
+        shape, at = (n_clusters, n_strata), (clusters[known], strata[known])
+        p = sp.csr_matrix((share, at), shape=shape)
+        cells = sp.csr_matrix((share ** 2, at), shape=shape)  # sum of p_i^2 over the cluster's cells in the stratum
+        self.weight = 1.0 / np.bincount(clusters[known], weights=s[known], minlength=n_clusters)
+        weigh = sp.diags(self.weight)
+        squared, both = p.multiply(p).tocsr(), (p.T @ p).toarray()
+        # E sum_c weight_c (...) as forms in A (strata) and kappa A
+        self._own = (p.T @ weigh @ p).toarray()
+        self._pull = (p.T @ weigh @ squared).toarray()
+        self._others = self._own * both
+        self._pairs = self.weight @ (squared - cells)
+        self._cells = self.weight @ cells, self.weight @ cells.multiply(p).tocsr(), np.diag(both)
+        # each cluster's part of b at A = exposure, kappa = 1
+        reach = p @ sp.diags(exposure)
+        info = np.asarray(reach.sum(axis=1)).ravel()
+        cell_part = cells @ (exposure ** 2 * (1.0 + np.diag(both))) - 2.0 * cells.multiply(p) @ exposure ** 2
+        part = self.weight * (
+            info ** 2 - 2.0 * info * (squared @ exposure)
+            + np.asarray(reach.multiply(reach @ both).sum(axis=1)).ravel() - cell_part
+        )
+        part = np.where(part > 1e-9 * self.weight * info ** 2, part, 0.0)
+        self.effective = float(part.sum() ** 2 / (part ** 2).sum()) if part.any() else 0.0
+
+    def expectation(self, info: np.ndarray, kappa: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """``offset`` and ``b`` per gene, from the strata's information and
+        ``kappa`` (strata x genes)."""
+        moved = kappa * info
+        sizes, shares, squares = (x[:, None] for x in self._cells)
+        offset = -(self._pairs[:, None] * (2.0 * kappa - kappa ** 2) * info).sum(axis=0)
+        b = (
+            np.einsum("bg,bg->g", info, self._own @ info) - 2.0 * np.einsum("bg,bg->g", info, self._pull @ moved)
+            + np.einsum("bg,bg->g", moved, self._others @ moved)
+            - (info ** 2 * (sizes * (1.0 + kappa ** 2 * squares) - 2.0 * kappa * shares)).sum(axis=0)
+        )
+        return offset, b
+
+
+def _control_cluster_sums(
+    blocks: Iterable[tuple[sp.csr_matrix, np.ndarray, np.ndarray]], baseline: _OffsetBaseline, *, block_cells: int,
+) -> np.ndarray:
+    """One control cluster's ``U^2 - sum r_i^2`` (:class:`_ControlClusters`)
+    and the three parts of its variance, ``P``, ``P^2 / I`` and ``P^2``, per
+    gene (:func:`_control_cluster_variance`), from ``blocks`` of its cells:
+    their counts, size factors and strata."""
+    score, info, score_sq, info_sq = np.zeros((4, baseline.dispersion.size))
+    for y, s, strata in blocks:
+        for start in range(0, y.shape[0], block_cells):
+            sl = slice(start, start + block_cells)
+            r = s[sl, None] * baseline.mean[strata[sl]]  # mu, then mu w, then the scores: three arrays at a time
+            w = 1.0 / (1.0 + baseline.dispersion * r)
+            r *= w
+            info += r.sum(axis=0)
+            info_sq += np.einsum("ig,ig->g", r, r)
+            w *= y[sl].toarray()
+            np.subtract(w, r, out=r)
+            score += r.sum(axis=0)
+            score_sq += np.einsum("ig,ig->g", r, r)
+    pairs = info ** 2 - info_sq
+    return np.stack([score ** 2 - score_sq, pairs, pairs ** 2 / np.where(info > 0, info, 1.0), pairs ** 2])
+
+
+def _control_cluster_expectation(design: _ControlClusters, baseline: _OffsetBaseline) -> tuple[np.ndarray, np.ndarray]:
+    """:meth:`_ControlClusters.expectation` at the baseline, by blocks of genes."""
+    n_genes = baseline.dispersion.size
+    offset, b = np.zeros((2, n_genes))
+    held = baseline.has_controls
+    for start in range(0, n_genes, 1024):
+        part = slice(start, start + 1024)
+        mu = np.where(held[:, None], baseline.mean[:, part], 0.0)
+        info = mu * _weighted_exposure(baseline.s1_at, baseline.depths, baseline.dispersion[part] * mu)
+        fitted = baseline.s1[:, None] * mu
+        kappa = fitted / (fitted + 1.0) if held.size > 1 else np.ones_like(fitted)
+        offset[part], b[part] = design.expectation(info, kappa)
+    return offset, b
+
+
+def _control_cluster_variance(excess: np.ndarray, b: np.ndarray, v0: np.ndarray, v1: np.ndarray, v2: np.ndarray):
+    """The between-cluster variance ``tau^2`` of each gene from the clusters
+    of control cells: ``excess`` is the weighted sum of their moments less its
+    offset, ``b`` its coefficient (:class:`_ControlClusters`), and ``v0`` to
+    ``v2`` the sums of ``weight^2`` times ``P``, ``P^2 / I`` and ``P^2``.
+
+    A gene's own estimate is ``excess / b``. A cluster's moment sums the
+    products of pairs of its cells, whose information is ``P = I^2 - sum
+    I_i^2``: 0 for a cluster of one cell, which tells nothing and adds no
+    noise. With scores about normal the estimate has the sampling variance ``v = 2
+    sum weight^2 (P + 2 tau^2 P^2 / I + tau^4 P^2) / b^2`` (the middle term for
+    cells of equal information), taken at the genes' mean ``tau^2``:
+    with 20 or 30 control guides it is wider than most ``tau^2`` are, and a
+    perturbation of more cells than a guide would pay for every gene whose
+    estimate came out high. So the estimates are shrunk toward their mean by
+    how much of their spread that explains: ``m + V / (V + v) (excess / b -
+    m)``, ``V`` the variance of ``tau^2`` between genes (DerSimonian and Laird's
+    moment estimate) and ``m`` the mean weighted by ``1 / (V + v)``. Many
+    guides, or genes that differ, keep each gene its own; with neither, all
+    get about the pooled one, ``sum excess / sum b``. A gene far above
+    ``m`` keeps its own estimate and is left out of ``m``, ``V`` and the level
+    ``v`` is taken at: one that varies far more than the rest would make ``V``
+    wide enough to leave every gene its noise. Far is 3 standard deviations
+    ``sqrt(V + v)``, and more by the estimate's skew (Cornish and Fisher's
+    first term, for Poisson counts): of a gene with few control counts, two
+    or three that fall in one guide are chance. Clipped at 0. Returns ``(tau2, pooled)``."""
+    told = b > 0
+    if not told.any():
+        return np.zeros(b.size), 0.0
+    pooled = max(float(excess[told].sum() / b[told].sum()), 0.0)
+    estimate = excess[told] / b[told]
+    # the cut in standard deviations, with the skew that n clusters of information I give the estimate
+    n, info = b[told] ** 2 / v2[told], v1[told] / v0[told]
+    cut = 3.0 + 4.0 / 3.0 * (8.0 ** 0.5 + 2.0 ** 0.5 / info) / np.sqrt(n)
+    level, bulk = pooled, np.ones(estimate.size, dtype=bool)
+    for _ in range(100):
+        noise = 2.0 * (v0 + 2.0 * level * v1 + level ** 2 * v2)[told] / b[told] ** 2
+        within, weight = estimate[bulk], 1.0 / noise[bulk]
+        mean = np.average(within, weights=weight)
+        freedom = weight.sum() - (weight ** 2).sum() / weight.sum()
+        spread = float((weight * (within - mean) ** 2).sum()) - (within.size - 1)
+        between = max(spread / freedom, 0.0) if freedom > 0 else 0.0
+        mean = np.average(within, weights=1.0 / (between + noise[bulk]))
+        last, last_size, level = level, bulk.sum(), max(mean, 0.0)
+        bulk &= estimate <= mean + cut * np.sqrt(between + noise)
+        if bulk.sum() == last_size and abs(level - last) <= 1e-3 * level:
+            break
+    tau2 = np.full(b.size, max(mean, 0.0))
+    shrunk = mean + between / (between + noise) * (estimate - mean)
+    tau2[told] = np.maximum(np.where(bulk, shrunk, estimate), 0.0)
+    return tau2, pooled
 
 
 def _tau2_level(lfc: np.ndarray, se: np.ndarray, w2: np.ndarray) -> np.ndarray:
@@ -777,7 +942,8 @@ def _tau2_level(lfc: np.ndarray, se: np.ndarray, w2: np.ndarray) -> np.ndarray:
 
 def _cluster_variance(excess: np.ndarray, b: np.ndarray, n: np.ndarray):
     """The between-cluster variance ``tau^2`` of each gene's fold change, by
-    the method of moments pooled over perturbations.
+    the method of moments pooled over perturbations, where the controls have
+    too few clusters of their own (:func:`_control_cluster_variance`).
 
     In cluster ``c`` of a perturbation the fold change is ``beta + b_c``,
     ``Var b_c = tau^2``. With ``U_c`` and ``I_c`` the cluster's score and
@@ -1041,24 +1207,26 @@ def nb_offset_test(
         the information: a perturbation with one guide gets the whole
         ``tau^2``, one with four equal guides a quarter. ``tau^2`` is
         estimated per gene by the method of moments from the clusters'
-        scores, pooled over the perturbations with cells in at least two
-        clusters and no clear effect on the gene (a fold change under three
-        standard errors, ``tau^2`` included; a sandwich estimate from a perturbation's 2-4 guides
-        alone is too variable to test with, and undefined for one guide);
-        a gene with fewer than 10 such perturbations gets the estimate
-        pooled over all genes; the clusters' scores' share of the
-        baseline's error is taken out first. ``beta`` is unchanged. Also
-        stored: ``standard_error_model`` (``sqrt(1/I + V_base)``), ``clusters_effective``
+        scores, less their share of the baseline's error. When the
+        controls' clusters hold few other cells, as guides do, and are worth
+        10 of equal size or more, it comes from those, which have no effect to
+        carry unequally, each gene's estimate shrunk toward the genes' mean by
+        its noise. Otherwise, as for donors or with ``covariates``, it is pooled over the perturbations with cells in at least
+        two clusters and no clear effect on the gene (a fold change under
+        three standard errors, ``tau^2`` included), and a gene with fewer
+        than 10 such perturbations gets the estimate pooled over all genes.
+        (A sandwich estimate from a perturbation's 2-4 guides alone is too
+        variable to test with, and undefined for one guide.) ``beta`` is
+        unchanged. Also stored: ``standard_error_model`` (``sqrt(1/I + V_base)``), ``clusters_effective``
         (``1 / sum_c (I_c/I)^2``),
         ``var["cluster_variance"]`` (``tau^2``, natural-log scale),
-        ``obs["n_clusters"]`` and ``uns["cluster_variance_pooled"]``.
+        ``obs["n_clusters"]``, ``uns["cluster_variance_pooled"]`` and
+        ``uns["cluster_variance_from"]`` (``"controls"`` or
+        ``"perturbations"``).
         ``tau^2`` is the spread of the genes a perturbation leaves alone,
         which decide the false-discovery rate; unequal knockdown also
         spreads a strong effect in proportion to its size, which the
-        standard error does not include. It is taken to be the same in
-        every perturbation: guides that differ weakly over many genes, as
-        when they target different promoters, make the test conservative
-        for the others (the guide's null check shows it). With ``strata`` on the same column
+        standard error does not include. With ``strata`` on the same column
         (donor), the donors' main effects are in the baseline and ``tau^2``
         is the donor-by-perturbation spread.
     gene_name_column
@@ -1263,14 +1431,27 @@ def nb_offset_test(
             stratum_codes = np.zeros(labels.size, dtype=np.int64)
             stratum_codes[used], stratum_names = pd.factorize(label_strings(backed.obs[strata])[used])
         factors = [(strata, stratum_names, stratum_codes)]  # each categorical column's levels, coded by cell
-        cluster_codes = None
+        cluster_codes = control_clusters = None
         if cluster is not None:
             values = backed.obs[cluster]
-            # Only a tested cell's cluster is read: not a control's, nor a cell's of no comparison.
-            n_missing = int((values.isna().to_numpy() & used & ~control_mask).sum())
+            missing = values.isna().to_numpy()
+            n_missing = int((missing & used & ~control_mask).sum())
             if n_missing:
                 raise ValueError(f"{name}: obs[{cluster!r}] is missing for {n_missing} tested cells")
             cluster_codes = pd.factorize(label_strings(values))[0].astype(np.int64)
+            # The controls' clusters, -1 for a control without one, when they are theirs: guides, which carry no
+            # effect in a control cell. A donor's cells of any perturbation, tested here or not, make the column one
+            # that the controls share. A few stray cells do not, nor those without a label.
+            kept = ~missing & (labels != UNLABELLED) & (True if cell_mask is None else cell_mask)
+            n_clusters = int(cluster_codes.max()) + 1
+            ours, others = (
+                np.bincount(cluster_codes[kept & cells], minlength=n_clusters) for cells in (control_mask, ~control_mask)
+            )
+            ours, others = ours / max(ours.sum(), 1), others / max(others.sum(), 1)
+            own = ours > others
+            if own.any() and np.minimum(ours, others).sum() <= _MAX_SHARED_CLUSTERS:
+                position = np.where(own, np.cumsum(own) - 1, -1)
+                control_clusters = np.where(missing[control_rows], -1, position[cluster_codes[control_rows]])
         design_all = None
         if covariates:
             # The controls' design, with the same columns for every cell. A
@@ -1495,11 +1676,70 @@ def nb_offset_test(
     if run.resumed:
         _messages.vprint(verbose, name, f"Resuming: {len(completed)}/{n_groups} perturbations already done")
     interval = _get_checkpoint_interval(n_groups, checkpoint_interval)
+    # tau^2 from the control cells' clusters, which have no effect to carry unequally, where they tell it; else
+    # from the perturbations'.
+    control_moments = None
+    if control_clusters is not None and design_all is None:
+        control_design = _ControlClusters(
+            control_clusters, stratum_codes[control_rows], size_factors[control_rows], n_strata)
+        if control_design.effective >= _MIN_CONTROL_CLUSTERS:
+            # Each pass over the controls keeps the counts of as many clusters as a third of the budget left holds,
+            # twice while they are joined; a cluster of more than half of that has a pass of its own, which keeps
+            # none. A cluster of one cell has no pair to add.
+            backed = read_backed(path)
+            control_s, control_strata = size_factors[control_rows], stratum_codes[control_rows]
+
+            def counts_of(chosen: np.ndarray) -> Iterable[tuple[np.ndarray, sp.csr_matrix]]:
+                """The positions and counts of the chosen clusters' cells, by blocks of the controls."""
+                for start in _releasing(range(0, control_rows.size, 4096)):
+                    at = control_clusters[start:start + 4096]
+                    keep = np.flatnonzero((at >= 0) & chosen[at])
+                    if keep.size:
+                        block = _ensure_csr(read_matrix_rows(backed.X, control_rows[start:start + 4096]))[keep]
+                        yield start + keep, block if gene_columns is None else block[:, gene_columns]
+
+            def add(c: int, part: np.ndarray) -> None:
+                weight = control_design.weight[c]
+                sums[:] += part * np.array([weight, weight ** 2, weight ** 2, weight ** 2])[:, None]
+
+            try:
+                cells = np.bincount(control_clusters[control_clusters >= 0])
+                cell_bytes = 2.0 * (max(np.dtype(backed.X.dtype).itemsize, 4) + 8) * baseline.nnz.sum() / n_control
+                pass_bytes = 0.5 * budget.share(0.3, "the control clusters' counts, as many clusters at a time")
+                large = cells * cell_bytes > pass_bytes
+                small = ~large & (cells > 1)
+                passes = np.where(small, np.cumsum(cells * small) * cell_bytes / pass_bytes, -1).astype(np.int64)
+                sums = np.zeros((4, n_genes))
+                for c in np.flatnonzero(large):
+                    blocks = ((y, control_s[at], control_strata[at]) for at, y in counts_of(np.arange(cells.size) == c))
+                    add(c, _control_cluster_sums(blocks, baseline, block_cells=block_cells))
+                for one_pass in np.unique(passes[small]):
+                    rows, blocks = zip(*counts_of(passes == one_pass))
+                    rows, counts = np.concatenate(rows), sp.vstack(blocks, format="csr")
+                    del blocks
+                    order = np.argsort(control_clusters[rows], kind="stable")
+                    chosen = np.flatnonzero(passes == one_pass)
+                    members = np.split(order, np.cumsum(cells[chosen])[:-1])
+                    wave = 4 * n_threads  # the results that wait for an earlier cluster's
+                    for start in range(0, chosen.size, wave):
+                        parts = Parallel(n_jobs=n_threads, backend="threading")(
+                            delayed(_control_cluster_sums)(
+                                [(counts[of_one], control_s[rows[of_one]], control_strata[rows[of_one]])],
+                                baseline, block_cells=block_cells,
+                            ) for of_one in members[start:start + wave]
+                        )
+                        for c, part in zip(chosen[start:start + wave], parts):
+                            add(c, part)
+                    del counts
+            finally:
+                backed.file.close()
+            offset, b = _control_cluster_expectation(control_design, baseline)
+            control_moments = (sums[0] - offset, b, *sums[1:])
     # Each gene's sums over its informative perturbations for tau^2 (see
     # _cluster_variance), saved with every checkpoint so a resumed run has
     # exactly those of the perturbations it lists as done.
     cluster_sums = None
-    if cluster is not None:
+    if cluster is not None and control_moments is None:
         shape = (_TAU2_LEVELS.size, n_genes)
         cluster_sums = {"excess": np.zeros(shape), "b": np.zeros(shape), "n": np.zeros(shape)}
         for key, packed in run.progress.get("cluster_sums", {}).items():
@@ -1517,7 +1757,6 @@ def nb_offset_test(
             raise ValueError(f"every cell of '{label}' is in a stratum or level without controls")
         if not keep.all():
             y, rows = y[keep], rows[keep]
-        s, codes = size_factors[rows], stratum_codes[rows]
         n_pert = y.shape[0]
         expr_counts = y.getnnz(axis=0)
         total = np.asarray(y.sum(axis=0)).ravel()
@@ -1528,6 +1767,7 @@ def nb_offset_test(
             min_mean_ctrl=min_mean_ctrl, min_mean_pert=min_mean_pert, min_cells_ctrl=min_cells_ctrl,
             min_cells_pert=min_cells_pert, min_total_count=min_total_count,
         )
+        s, codes = size_factors[rows], stratum_codes[rows]
         if design_all is None:
             means = {}  # the stratum means of the genes asked for, gathered once per gene set
 
@@ -1577,10 +1817,11 @@ def nb_offset_test(
         out["layers/dispersion_trend"][idx] = baseline.dispersion_trend
         out["layers/converged"][idx] = res["converged"]
         out["layers/pts"][idx] = res["pts"]
-        if cluster_sums is not None:
+        if cluster is not None:
             out["layers/standard_error_model"][idx] = res["se"] / lfc_scale
             with np.errstate(divide="ignore"):
                 out["layers/clusters_effective"][idx] = 1.0 / res["cluster_w2"]
+        if cluster_sums is not None:
             genes = np.flatnonzero(res["informative"])
             at = _tau2_level(res["lfc"][genes], res["se"][genes], res["cluster_w2"][genes]), genes
             cluster_sums["excess"][at] += res["cluster_excess"][genes]
@@ -1643,21 +1884,25 @@ def nb_offset_test(
             f"{failed[:5]}{'...' if len(failed) > 5 else ''}",
         )
     late_uns = counts_uns
-    if cluster_sums is not None:
-        tau2, pooled, own = _cluster_variance(**cluster_sums)
+    if cluster is not None:
+        if control_moments is None:
+            tau2_from, (tau2, pooled, _) = "perturbations", _cluster_variance(**cluster_sums)
+        else:
+            tau2_from, (tau2, pooled) = "controls", _control_cluster_variance(*control_moments)
         if np.isnan(pooled):
             _messages.warn(
-                name, f"no perturbation has fitted cells in two clusters of obs[{cluster!r}], so tau^2 cannot be "
+                name, f"no perturbation has fitted cells in two clusters of obs[{cluster!r}], and the controls "
+                      f"no {_MIN_CONTROL_CLUSTERS} clusters of their own that tell it, so tau^2 cannot be "
                       "estimated; the standard errors are the model's, sqrt(1/I + V_base).",
             )
         else:
             _messages.vprint(
-                verbose, name, f"cluster variance tau^2 (ln scale): median {np.median(tau2):.3g} over genes, "
-                               f"pooled {pooled:.3g}; {own.sum()} of {n_genes} genes with their own estimate",
+                verbose, name, f"cluster variance tau^2 (ln scale) from the {tau2_from}' clusters: median "
+                               f"{np.median(tau2):.3g} over genes, pooled {pooled:.3g}",
             )
         _apply_cluster_variance(run.file, tau2, lfc_scale=lfc_scale)
         _write_columns(run.file, run.file["var"], {"cluster_variance": tau2}, unit="genes")
-        late_uns = {**counts_uns, "cluster_variance_pooled": pooled}
+        late_uns = {**counts_uns, "cluster_variance_pooled": pooled, "cluster_variance_from": tau2_from}
     _messages.print_saving(verbose, name, output_path)
     return _finish_result(
         run, output_path, obs=obs, method="nb_offset", corr_method=corr_method, scanpy_format=scanpy_format,
