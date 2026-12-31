@@ -4,17 +4,40 @@ Changelog
 Version 0.3.0
 -------------
 
-*Released 2026-12-14.* A breaking release: no compatibility with 0.2.x code paths or files.
+*Unreleased.* A breaking release: no compatibility with 0.2.x code paths or files.
 
 **Breaking**
 
 * Python 3.11-3.13. Python 3.10, whose support ended in October 2026, is no longer supported.
 * Modules regrouped into subpackages, one per concern: ``crispyx.io`` (``files``, ``h5``, ``backed``, ``stream``, ``convert``, ``subset``, ``readers``, ``codec``), ``crispyx.preprocessing`` (``qc``, ``normalize``, ``metadata``, ``hvg``, ``embedding``, ``sample``), ``crispyx.de`` (a module per test: ``t_test``, ``wilcoxon``, ``nb_glm``, ``nb_offset``, ``logreg`` and ``shrink``, with ``result`` for their result class, ``driver`` for what they share and ``methods`` for ``rank_genes_groups``; ``overlap``, ``glm``, ``kernels``, ``statistics``, ``size_factors``, ``logistic``), ``crispyx.effects`` (``pseudobulk``, ``residual``, ``batch``) and ``crispyx.singlecell`` (``score``, ``programs``, ``cnv``, ``classify``). ``crispyx.data``, ``crispyx.qc``, ``crispyx.classify`` and the other flat modules are gone: import from ``crispyx`` (``cx.pp``, ``cx.pb``, ``cx.tl``, ``cx.pl`` and the top-level functions are unchanged), or from the new module.
+
+  .. list-table::
+     :header-rows: 1
+
+     * - In 0.2
+       - In 0.3.0
+     * - ``cx.de.t_test``, ``wilcoxon_test``, ``nb_glm_test``, ``nb_offset_test``, ``shrink_lfc``
+       - the same names in ``cx``: ``cx.t_test``, ... (``cx.de`` is now the subpackage, and ``cx.de.t_test`` the module that holds the test)
+     * - ``cx.data.write_obs``, ``write_obs_columns``, ``write_filtered_subset``, ``convert_to_csr``, ``convert_to_csc``, ``read_backed``
+       - the same names in ``cx``: ``cx.write_obs``, ...
+     * - ``crispyx.classify.LogisticClassifier``, ``HierarchicalClassifier``
+       - ``cx.LogisticClassifier``, ``cx.HierarchicalClassifier``
+     * - ``crispyx.data`` (the rest)
+       - ``crispyx.io``, ``crispyx.preprocessing.normalize``, ``crispyx.preprocessing.metadata``
+     * - ``crispyx.glm``
+       - ``crispyx.de.glm``
+     * - ``crispyx.qc``, ``hvg``, ``sample``, ``dimred``
+       - ``crispyx.preprocessing.qc``, ``hvg``, ``sample``, ``embedding``
+     * - ``crispyx.pseudobulk``, ``residual``, ``batch``
+       - ``crispyx.effects.pseudobulk``, ``residual``, ``batch``
+     * - ``crispyx.score``, ``programs``, ``cnv``, ``classify``
+       - ``crispyx.singlecell.score``, ``programs``, ``cnv``, ``classify``
+
 * ``output_dir`` removed from every function but ``standardize_dataset``, whose cache it holds: ``output_path`` names the output, and without it the output is named from ``data_name`` (or the input) beside the input. ``cx.quality_control_summary`` writes its filtered file when given ``output_path`` or ``data_name``, and returns the masks only otherwise; ``shrink_lfc`` takes ``output_path``.
 * Outputs and checkpoints of crispyx 0.2 are recomputed, never read: every output kind's schema is now the crispyx version that last changed it (``"0.3.0"``), and a 0.2 file carries an integer.
 * DE results are 11-31% smaller. ``nb_glm_test`` and ``nb_offset_test`` no longer store ``logfoldchange_raw_ln`` and ``standard_error_ln``, which are ``X`` and ``standard_error`` times ln 2 (``shrink_lfc`` derives them), and the statistics that are only read are float32: z-scores, the Wilcoxon test's AUC, U and fold change, the logistic regression's scores, and the gene-wise and trend dispersions (``cx.pl.rank_genes_groups_df`` returns them as float64, as before). P-values, and the values a later step computes from, stay float64.
 * ``shrink_lfc`` no longer takes ``batch_size``, which batched its apeGLM refits as joblib tasks: they run in one kernel, a gene per thread.
-* Classifiers saved by crispyx 0.2 are refused by ``LogisticClassifier.load``, ``HierarchicalClassifier.load`` and ``celltypist(model=...)``: train them again. A saved model records its format.
+* Classifiers saved by crispyx 0.2 are refused by ``LogisticClassifier.load``, ``HierarchicalClassifier.load`` and ``celltypist(model=...)``: train them again. The training algorithm is unchanged, so the same cells, genes and settings give the same model. A saved model records its format.
 * ``cx.pb.effects`` and ``cx.pb.normalized_effects`` on a file whose only group is the control raise, as the DE functions do, instead of writing an empty result; so does ``cx.pb.effects`` with ``perturbations`` naming only the control, as ``cx.pb.normalized_effects`` did. From cells, ``cx.pb.effects`` raises from ``obs``, before it reads the matrix.
 * A ``data_name`` gets ``_cx_<suffix>`` appended unless it already ends with it: one ending in ``_<suffix>`` alone is no longer rewritten to end in ``_cx_<suffix>``, so ``qc_summary(data_name="screen_filtered")`` writes ``screen_filtered_cx_filtered.h5ad``, not ``screen_cx_filtered.h5ad``.
 * ``calculate_adaptive_qc_thresholds`` (in ``crispyx.data`` in 0.2, never documented and called by nothing in crispyx) is removed: it sampled cells with NumPy's global random state, so two calls on a file of more cells than ``sample_size`` could give different thresholds. ``cx.pp.mad_outliers`` gives each sample's thresholds from its own cells.
@@ -43,7 +66,7 @@ Version 0.3.0
 * Every public function and class documents each of its parameters, and every function what it returns; the most-used ones have examples, and a test runs every docstring example on the small screen in ``data/``.
 * The README is an overview: what crispyx is, installation, the quick start and a table of what it does, each row linking its guide; the feature paragraphs and the cluster advice live in the docs.
 * A page on disk use and drive wear: where crispyx writes, the steps that write most, swap, cluster storage and checking a drive; the memory model opens with how to choose ``memory_limit_gb``, and the differential expression guide with a table for choosing the method.
-* ``nb_offset_test``'s standard error includes the control baseline's own variance, ``sqrt(1/I + V_base)`` by the delta method (with ``strata`` through each stratum's control total and the pooled mean, with ``covariates`` through the controls' coefficient covariance); with ``cluster``, ``tau^2`` no longer takes the baseline's error for a cluster effect. With few controls the z-scores were inflated by about ``1 + N_pert/N_ctrl`` (variance up to 5 with 50 controls against 200 cells); they now match ``nb_glm_test``'s to a few percent, and with tens of thousands of controls change by under 0.5%. With ``covariates`` the controls' coefficient information (genes x columns², float64) is held for the run and counted in the memory budget; a ``MemoryError`` names it when it alone would take over 90%.
+* ``nb_offset_test``'s standard error includes the control baseline's own variance, ``sqrt(1/I + V_base)`` by the delta method (with ``strata`` through each stratum's control total and the pooled mean, with ``covariates`` through the controls' coefficient covariance); with ``cluster``, ``tau^2`` no longer takes the baseline's error for a cluster effect. The standard error rises by about ``sqrt(1 + N_pert/N_ctrl)``, a perturbation's cells over the control cells: under 1% with tens of thousands of controls, and twofold with three times as many perturbed cells as controls. The z-scores' variance was inflated by the square of that (up to 5 with 50 controls against 200 cells); they now match ``nb_glm_test``'s to a few percent. Fold changes do not change, and fewer genes pass a threshold where the ratio is not small, so refit before comparing with a 0.2 result. With ``covariates`` the controls' coefficient information (genes x columns², float64) is held for the run and counted in the memory budget; a ``MemoryError`` names it when it alone would take over 90%.
 * apeGLM's refits (``nb_glm_test(lfc_shrinkage_type="apeglm")``, ``shrink_lfc(method="full")``) run in one numba kernel by Newton's method, a gene per thread, instead of SciPy's L-BFGS-B a gene at a time: on 20,500 cells, 3.4 ms a gene on one thread instead of 11.8, and 4,000 genes in 0.7 s on 32 cores. ``nb_glm_test`` with apeGLM on two perturbations of that screen takes 21 s instead of 116 s on 32 cores, and ``shrink_lfc(method="full")`` 1.8 s instead of 5.8 s.
 * apeGLM's posterior standard errors (``standard_error`` after ``nb_glm_test(lfc_shrinkage_type="apeglm")`` or ``shrink_lfc(method="full")``) come from the observed information plus the priors' curvature, as PyDESeq2's ``lfc_shrink`` does, instead of the expected information. They match PyDESeq2's to 5e-5, where they were 0.2% apart at the median and up to 31%. On simulated screens they change by 0.1-0.2% at the median, by over 1% for 3-5% of genes, and by up to 40%. Where the information is weak, the Cauchy prior's negative curvature made the variance negative, and the standard error was reported as 1e-5 for a clear shrunk fold change (11 of 4,000 random genes; one perturbed cell with 1,544 counts gave a shrunk 3.3 with 1e-5, now 1.7). Where the Hessian is not positive definite the standard error is NaN (no unfloored refit of 16,000, 1 floored refit of 5,000).
 * ``cx.tl.score_genes`` reads its next chunk while it sums the current one: 19% faster on 60,000 cells.

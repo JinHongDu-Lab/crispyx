@@ -147,6 +147,12 @@ streaming phase and every gigabyte or checkpoint of a pass. In a Slurm job that
 cannot see its limit it evicts every file. On a personal machine it evicts
 nothing.
 
+``nb_offset_test`` and ``nb_glm_test`` read the whole file once for the library
+sizes and again for the fits. For a file too large to stay cached, save the
+first read by passing each cell's total count over the file's genes:
+``size_factors=cx.load_obs(path)["total_counts"]`` after
+``cx.pp.calculate_qc_metrics``. The result is the same.
+
 To see what a call read from disk rather than from the cache on Linux, compare
 ``read_bytes`` in ``/proc/self/io`` before and after it.
 

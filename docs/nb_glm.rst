@@ -141,10 +141,27 @@ cells into the batch effects.
 
 The baseline is itself estimated, and its error moves every perturbation's
 ``beta`` alike. Its variance is about ``1/I_ctrl`` against the fit's
-``1/I``, so leaving it out understates the standard error by a factor of
-about ``sqrt(1 + N_pert/N_ctrl)``: nothing with tens of thousands of
-controls, but on a screen of 437 controls over four strata the z-scores of
-the largest perturbations had a variance near 1.5. The standard error is
+``1/I``, so leaving it out, as crispyx 0.2 did, understates the standard
+error by a factor of about ``sqrt(1 + N_pert/N_ctrl)``:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Perturbed cells per control cell
+     - 0.01
+     - 0.1
+     - 0.5
+     - 1
+     - 3
+   * - Factor
+     - 1.005
+     - 1.05
+     - 1.22
+     - 1.41
+     - 2
+
+On a screen of 437 controls over four strata the z-scores of the largest
+perturbations had a variance near 1.5. The standard error is
 therefore ``sqrt(1/I + V_base)``, ``V_base`` the delta-method variance of
 the baseline as the perturbation's cells weigh it: with ``strata``, each
 stratum's control total enters through its own mean and, through the pooled
@@ -201,6 +218,36 @@ variance was 0.8-1.25 at every size, and the median estimated ``tau^2`` 0.035-0.
 perturbation leaves alone, which decide the false-discovery rate; unequal
 knockdown also spreads a strong effect in proportion to its size, which it
 understates.
+
+Checking the calibration on your controls
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Control guides have no effect, so testing some of them against the others
+shows whether the z-scores are inflated. Label a fifth of them as made-up
+perturbations with as many guides each as the real ones:
+
+.. code-block:: python
+
+   obs = cx.load_obs("data/counts.h5ad")
+   label, guide = obs["perturbation"].astype(str), obs["guide"].astype(str)
+   guides = guide[label == "control"].unique()
+   held_out = np.random.default_rng(0).permutation(guides)[: len(guides) // 5]
+   fake = {g: f"null_{i // 3}" for i, g in enumerate(held_out)}      # three guides each
+   cx.write_obs_columns("data/counts.h5ad", {"null_check": guide.map(fake).fillna(label)})
+
+   for cluster in (None, "guide"):
+       result = cx.nb_offset_test("data/counts.h5ad", perturbation_column="null_check",
+                                  control_label="control", perturbations=sorted(set(fake.values())),
+                                  strata="stratum", cluster=cluster, output_path=f"null_{cluster}.h5ad")
+       expressed = result.result.var["pts_rest"].to_numpy() > 0.1
+       z = result.result.layers["z_score"][:][:, expressed]
+       print(cluster, np.sqrt(np.nanmedian(z ** 2) / 0.455))         # 1 when calibrated
+
+0.455 is the median of ``z ** 2`` without inflation. A value above 1 with
+``strata`` alone that falls to about 1 with ``cluster="guide"`` is variation
+between guides: use ``cluster`` for the screen. On simulated controls whose
+guides each shift every gene by ``N(0, 0.15)``, it is 1.35 without ``cluster``
+and 0.96 with it.
 
 A subset of cells or genes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
