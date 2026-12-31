@@ -309,9 +309,10 @@ def drop_file_cache(path: str | Path) -> None:
 
 def drop_read_cache(*paths: str | Path) -> None:
     """:func:`drop_file_cache` files that were only read, unless they fit
-    together in what the job's memory limit leaves, and below the
-    ``memory.high`` past which the kernel slows it down
-    (:func:`_unthrottled_bytes`).
+    together in what the job's memory limit leaves, and below any
+    ``memory.high`` set under that limit, past which the kernel slows the job
+    down (:func:`_unthrottled_bytes`). With ``memory.high`` alone nothing is
+    evicted, as without a limit (:func:`_page_cache_is_charged`).
 
     Their pages are clean, so the kernel reclaims them before the job runs
     out: keeping files that fit costs nothing, and the next pass over them
