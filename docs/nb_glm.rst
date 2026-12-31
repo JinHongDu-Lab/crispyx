@@ -237,8 +237,8 @@ result computed from it for out of date:
 
    shutil.copy("data/counts.h5ad", "null_check.h5ad")
    obs = cx.load_obs("null_check.h5ad")
-   label, guide = obs["perturbation"].astype(str), obs["guide"].astype(str)
-   guides = guide[label == "control"].unique()
+   label, guide = obs["perturbation"].astype(object), obs["guide"].astype(object)
+   guides = guide[label == "control"].dropna().unique()
    held_out = np.random.default_rng(0).permutation(guides)[: len(guides) // 5]
    fake = {g: f"null_{i // 3}" for i, g in enumerate(held_out)}      # three guides each
    null = guide.where(label == "control").map(fake)                  # other cells may share a guide's name
