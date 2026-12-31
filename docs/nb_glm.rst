@@ -223,21 +223,25 @@ Checking the calibration on your controls
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Control guides have no effect, so testing some of them against the others
-shows whether the z-scores are inflated. Label a fifth of them as made-up
-perturbations with as many guides each as the real ones:
+shows whether the z-scores are inflated. Copy the control cells to a file of
+their own (a column added to the counts file would make crispyx take every
+result computed from it for out of date), and label a fifth of the guides as
+made-up perturbations with as many guides each as the real ones:
 
 .. code-block:: python
 
-   obs = cx.load_obs("data/counts.h5ad")
-   label, guide = obs["perturbation"].astype(str), obs["guide"].astype(str)
-   guides = guide[label == "control"].unique()
+   obs, n_genes = cx.load_obs("data/counts.h5ad"), len(cx.load_var("data/counts.h5ad"))
+   control = (obs["perturbation"] == "control").to_numpy()
+   cx.write_filtered_subset("data/counts.h5ad", cell_mask=control, gene_mask=np.ones(n_genes, bool),
+                            output_path="controls.h5ad")
+   guide = obs.loc[control, "guide"].astype(str)
+   guides = guide.unique()
    held_out = np.random.default_rng(0).permutation(guides)[: len(guides) // 5]
    fake = {g: f"null_{i // 3}" for i, g in enumerate(held_out)}      # three guides each
-   cx.write_obs_columns("data/counts.h5ad", {"null_check": guide.map(fake).fillna(label)})
+   cx.write_obs_columns("controls.h5ad", {"null_check": guide.map(fake).fillna("control")})
 
    for cluster in (None, "guide"):
-       result = cx.nb_offset_test("data/counts.h5ad", perturbation_column="null_check",
-                                  control_label="control", perturbations=sorted(set(fake.values())),
+       result = cx.nb_offset_test("controls.h5ad", perturbation_column="null_check", control_label="control",
                                   strata="stratum", cluster=cluster, output_path=f"null_{cluster}.h5ad")
        expressed = result.result.var["pts_rest"].to_numpy() > 0.1
        z = result.result.layers["z_score"][:][:, expressed]
