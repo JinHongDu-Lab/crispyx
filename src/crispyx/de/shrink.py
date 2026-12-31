@@ -30,7 +30,13 @@ from ..io.backed import AnnData, _refuse_overwriting_input, read_backed, resolve
 from ..io.convert import _replace_on_success
 from ..io.stream import read_matrix_rows
 from .driver import _group_row_indices
-from .glm import _apeglm_prior_scale_from_blocks, _estimate_apeglm_prior_scale, cauchy_map, shrink_lfc_apeglm
+from .glm import (
+    _MIN_PRIOR_VAR,
+    _apeglm_prior_scale_from_blocks,
+    _estimate_apeglm_prior_scale,
+    cauchy_map,
+    shrink_lfc_apeglm,
+)
 from .result import (
     RankGenesGroupsResult,
     _counts_path_entries,
@@ -364,6 +370,8 @@ def shrink_lfc(
     global_prior_scale = _apeglm_prior_scale_from_blocks(prior_blocks)
     del prior_blocks
     logger.info(f"Global prior scale for apeGLM: {global_prior_scale:.4f}")
+    if prior_scale_mode == "global":
+        _warn_if_at_bound("shrink_lfc", global_prior_scale)
 
     if method == "stats":
         def shrink_rows(rows: dict[str, np.ndarray], sl: slice) -> tuple[np.ndarray, np.ndarray]:
@@ -598,6 +606,19 @@ def _prior_scale(deviation: np.ndarray, se: np.ndarray, pick: np.ndarray) -> flo
     return _estimate_apeglm_prior_scale(deviation[pick], se[pick]) if pick.any() else 1.0
 
 
+def _warn_if_at_bound(name: str, prior_scale: float) -> None:
+    """Warn when the prior scale estimated from a whole result is the lowest
+    the estimate returns. (One comparison's may well be: a perturbation
+    without an effect.)"""
+    if prior_scale <= np.sqrt(_MIN_PRIOR_VAR):
+        _messages.warn(
+            name, f"the estimated prior scale is at its lower bound ({prior_scale:.3g}): the fold changes vary no more "
+                  "than their standard errors, so nearly every one is shrunk to the centre. A slightly smaller "
+                  "standard error can lift the estimate well above the bound; cx.tl.shrink_lfc_arrays takes a fixed "
+                  "prior_scale.",
+        )
+
+
 def _shrink_entries(lfc, se, valid, excluded, prior_scale: float, mu: np.ndarray | None):
     """The posterior mode and standard error of each entry under a Cauchy
     prior of scale ``prior_scale`` centred on ``mu`` (zero when None);
@@ -670,7 +691,11 @@ def shrink_lfc_arrays(
         ``X`` and ``standard_error`` times ln 2). An entry with a non-finite value in
         either is NaN in the result; ``se == 0`` is returned unshrunk.
     prior_scale
-        The Cauchy prior's scale; None estimates it from the data.
+        The Cauchy prior's scale; None estimates it from the data, and warns
+        when the estimate is at its lower bound, 0.001. Where few fold
+        changes stand out from their standard errors the estimate moves
+        strongly with them: pass one scale to compare two versions of the
+        same data.
     exclude
         Boolean mask of entries kept as given (after ``floor``) and left out
         of the prior-scale estimate, such as each perturbation's own target
@@ -743,6 +768,7 @@ def shrink_lfc_arrays(
         mu = _pooled_centre(lambda: [(lfc, se, pick, weights)], lfc.shape[1])
     if prior_scale is None:
         prior_scale = _prior_scale(lfc if mu is None else lfc - mu, se, pick)
+        _warn_if_at_bound("shrink_lfc_arrays", prior_scale)
     prior_scale = float(prior_scale)
     out_lfc, out_se = _shrink_entries(lfc, se, valid, excluded, prior_scale, mu)
     return ShrunkLFC(lfc=out_lfc, se=out_se, prior_scale=prior_scale, centre=mu)

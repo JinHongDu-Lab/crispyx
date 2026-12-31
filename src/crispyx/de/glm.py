@@ -366,6 +366,11 @@ def _design_csr(design: np.ndarray, protected_columns: Sequence[int] = ()) -> tu
             csr.data.astype(np.float64), int(csr.shape[1]), group, int(block.size))
 
 
+#: The lowest prior variance the estimate returns, PyDESeq2's: the fold
+#: changes vary no more than their standard errors.
+_MIN_PRIOR_VAR = 1e-6
+
+
 def _estimate_apeglm_prior_scale(
     mle_lfc: np.ndarray,
     se: np.ndarray,
@@ -422,7 +427,7 @@ def _apeglm_prior_scale_from_blocks(blocks, init_scale: float = 1.0) -> float:
     # Match PyDESeq2's _fit_prior_var exactly:
     # - If objective(min_var) < 0, return min_var (maximum shrinkage)
     # - Otherwise, find root in [min_var, max_var]
-    min_var, max_var = 1e-6, 400.0
+    min_var, max_var = _MIN_PRIOR_VAR, 400.0
 
     try:
         f_min = objective(min_var)

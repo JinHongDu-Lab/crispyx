@@ -5,9 +5,13 @@ from __future__ import annotations
 
 import time
 
+import anndata as ad
+import h5py
 import numba
 import numpy as np
+import pandas as pd
 import pytest
+import scipy.sparse as sp
 from scipy.optimize import minimize, minimize_scalar
 
 import crispyx as cx
@@ -410,3 +414,36 @@ def test_apeglm_standard_error_matches_pydeseq2():
                                                         _WEAK["prior_scale"])
     np.testing.assert_allclose(beta, coef, atol=1e-3)
     assert se == pytest.approx(np.sqrt(abs(inverse_hessian[1, 1])), rel=1e-3)
+
+
+def test_a_prior_scale_at_its_lower_bound_is_reported(recwarn):
+    """Noise alone puts the estimate at its bound, where nearly every entry
+    goes to the centre; a scale the caller gives is not an estimate."""
+    rng = np.random.default_rng(0)
+    se = np.full((20, 500), 0.2)
+    noise = rng.normal(0, 0.9 * se)
+    with pytest.warns(UserWarning, match=r"shrink_lfc_arrays: the estimated prior scale is at its lower bound \(0.001\)"):
+        assert cx.tl.shrink_lfc_arrays(noise, se).prior_scale == 1e-3
+    recwarn.clear()
+    cx.tl.shrink_lfc_arrays(noise, se, prior_scale=1e-3)
+    cx.tl.shrink_lfc_arrays(noise + rng.normal(0, 0.5, se.shape), se)
+    assert not recwarn
+
+
+@pytest.mark.parametrize("mode", ["global", "per_comparison"])
+def test_shrink_lfc_reports_a_global_prior_scale_at_its_bound(tmp_path, recwarn, mode):
+    """A single comparison may well be at the bound (no effect), so only the
+    scale of the whole result is reported."""
+    rng = np.random.default_rng(0)
+    counts = rng.poisson(5.0, (300, 60)).astype(np.float32)
+    obs = pd.DataFrame({"perturbation": np.repeat(["ctrl", "A", "B"], 100)}, index=[f"c{i}" for i in range(300)])
+    path = tmp_path / "counts.h5ad"
+    ad.AnnData(sp.csr_matrix(counts), obs=obs).write_h5ad(path)
+    result = cx.nb_glm_test(path, perturbation_column="perturbation", control_label="ctrl",
+                            output_path=tmp_path / "de.h5ad", verbose=False)
+    with h5py.File(result.result_path, "r+") as handle:  # standard errors larger than the spread
+        handle["layers/standard_error"][...] = handle["layers/standard_error"][:] * 3
+    recwarn.clear()
+    cx.shrink_lfc(result.result_path, prior_scale_mode=mode, output_path=tmp_path / "shrunk.h5ad", verbose=False)
+    said = [w for w in recwarn if "lower bound" in str(w.message)]
+    assert len(said) == (1 if mode == "global" else 0)

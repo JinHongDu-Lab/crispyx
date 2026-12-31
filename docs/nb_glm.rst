@@ -491,7 +491,39 @@ exact optimum.
 For effects that did not come from one ``nb_glm_test`` file (several results
 combined, a subset, another estimator's output with a standard error),
 :func:`crispyx.tl.shrink_lfc_arrays` applies the same shrinkage to arrays
-and returns the prior scale it used. Two arguments handle a case the prior
+and returns the prior scale it used.
+
+The prior scale is estimated from how much the fold changes vary beyond their
+standard errors. Where few genes respond, that is a small difference between
+two nearly equal numbers, and it moves strongly with the standard errors.
+Simulated fold changes with a 1% larger standard error show it:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Entries with an effect
+     - Prior scale
+     - With 1% larger standard errors
+     - Correlation of the shrunk fold changes
+   * - 10%
+     - 0.158
+     - 0.157
+     - 0.9998
+   * - 1%
+     - 0.048
+     - 0.046
+     - 0.986
+   * - None
+     - 0.001 (the bound)
+     - 0.001
+     - 1
+
+A few entries then change by a lot, rather than all by a little. When two
+versions of the same data are compared (two crispyx versions, two filters), pass
+both the same ``prior_scale``. At the lower bound, 0.001, nearly every entry is
+shrunk to the centre, and both functions warn.
+
+Two arguments of ``shrink_lfc_arrays`` handle a case the prior
 gets wrong: under a genome-wide prior scale (0.02 on a screen of thousands
 of perturbations), apeGLM acts like a threshold, taking \|z\| of 3-5 to about
 zero, and that also zeroes each perturbation's own knockdown, where a shift
