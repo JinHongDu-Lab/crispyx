@@ -104,6 +104,17 @@ def test_v2_max_means_unlimited(cgroup):
     assert _memory._cgroup_available_bytes() is None
 
 
+@pytest.mark.parametrize("high, maximum, ceiling", [(100, 200, 100), (100, "max", 100), ("max", 200, 200)])
+def test_v2_memory_high_is_a_ceiling_too(cgroup, high, maximum, ceiling):
+    """Past memory.high the kernel throttles the job rather than killing it:
+    a budget sized from a higher memory.max would run into it."""
+    cgroup.proc_says("0::/")
+    value = {name: v if v == "max" else str(v * GIB) for name, v in (("high", high), ("max", maximum))}
+    cgroup.write(cgroup.v2, memory_max=value["max"], memory_high=value["high"], memory_current=str(20 * GIB))
+    assert _memory._cgroup_available_bytes() == pytest.approx((ceiling - 20) * GIB)
+    assert _memory._cgroup_limit_bytes() == pytest.approx(ceiling * GIB)
+
+
 def test_v1_unlimited_sentinel_is_ignored(cgroup):
     # cgroup v1 writes a value near 2**63 rather than a word when unlimited.
     cgroup.proc_says("7:memory:/")

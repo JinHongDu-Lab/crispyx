@@ -664,9 +664,13 @@ def _cgroup_limit_bytes() -> float | None:
 
 def _cgroup_limits():
     """``(ceiling, memory held)`` of each cgroup on this process's chain that
-    sets a memory ceiling, the page cache of files left out."""
+    sets a memory ceiling, the page cache of files left out. In v2 the
+    ceiling is the lower of ``memory.max``, past which the job is killed, and
+    ``memory.high`` (systemd's ``MemoryHigh=``), past which the kernel slows
+    it down to a crawl."""
     for directory in _cgroup_memory_dirs():
-        limit = _read_cgroup_int(directory / "memory.max")
+        ceilings = [_read_cgroup_int(directory / name) for name in ("memory.max", "memory.high")]
+        limit = min((ceiling for ceiling in ceilings if ceiling is not None), default=None)
         if limit is not None:  # cgroup v2
             usage = _read_cgroup_int(directory / "memory.current")
             reclaimable = _read_cgroup_stat(directory / "memory.stat", "inactive_file", "active_file")
