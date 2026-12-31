@@ -205,9 +205,9 @@ class _DiskChunkCache:
     room, else beside the output; then read back one chunk at a time for the
     write phase. The files are written
     and read with plain I/O, not mapped, and every GB of traffic their pages
-    are evicted (:class:`~crispyx._core.budget._EvictEvery`), so
-    the cache -- as large as the kept cells' matrix -- never accumulates in
-    the page cache a cgroup-limited job is charged for.
+    are evicted when they do not fit in what the job's memory limit leaves
+    (:class:`~crispyx._core.budget._EvictEvery`), so the cache -- as large as
+    the kept cells' matrix -- never fills a cgroup-limited job.
 
     Parameters
     ----------

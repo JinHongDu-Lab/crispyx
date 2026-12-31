@@ -991,7 +991,7 @@ def nb_glm_test(
         # CSC, so that a fit takes a block of genes without copying the rest;
         # in the file's dtype (a fit densifies its gene blocks to float64).
         control_matrix = read_rows_csc(path, np.flatnonzero(control_mask))
-        drop_file_cache(path)  # Free page cache from control matrix read
+        drop_file_cache(path)
         control_expr_counts = np.asarray(control_matrix.getnnz(axis=0)).ravel()
         control_total = np.asarray(control_matrix.sum(axis=0), dtype=np.float64).ravel()
 

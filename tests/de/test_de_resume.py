@@ -544,7 +544,7 @@ def test_wilcoxon_writes_column_blocks_and_resumes_in_them(screen, reference_of,
     from crispyx._core import budget as _memory
     from crispyx._core import checkpoint as _checkpoint
 
-    monkeypatch.setattr(_memory, "_page_cache_is_charged", lambda: True)  # evict, as in a Slurm job
+    monkeypatch.setattr(_memory, "_exceeds_job_headroom", lambda nbytes: True)  # evict, as in a Slurm job
     monkeypatch.setattr(_checkpoint, "_COLUMN_BLOCK_CHUNK_BYTES", 25 * 8 * 4)  # 4 rows x 25 genes
     out = tmp_path / "small_chunks.h5ad"
     with monkeypatch.context() as m:

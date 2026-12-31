@@ -60,11 +60,12 @@ for fine-grained breakdown.
 
    ``memory_limit_gb`` bounds the conversion's output buffers at half of it.
    An output larger than that is built in bands of columns. In a Slurm or
-   cgroup job, the source is read once and the later bands are spilled to
-   the temporary directory (``$TMPDIR``; about 12 bytes per non-zero for
-   float32 data), so put ``$TMPDIR`` on node-local disk. A RAM-backed
-   ``$TMPDIR`` (``tmpfs``) is skipped, as the spill would count against the
-   job's memory. Elsewhere, each band reads the source again from page cache.
+   cgroup job without room for the source in memory beside a band, the source
+   is read once and the later bands are spilled to the temporary directory
+   (``$TMPDIR``; about 12 bytes per non-zero for float32 data), so put
+   ``$TMPDIR`` on node-local disk. A RAM-backed ``$TMPDIR`` (``tmpfs``) is
+   skipped, as the spill would count against the job's memory. Elsewhere, each
+   band reads the source again from page cache.
 
    Because the source and destination coexist during conversion, this
    temporarily requires roughly 2× the source file's size in free disk space
@@ -138,16 +139,16 @@ NB-GLM then streams the CSR file:
   O(n_control × n_genes).
 * With covariates, the control cells are held in memory.
 
-After each streaming phase,
-``drop_file_cache()`` evicts file data from the kernel page cache so that
-cgroup-limited environments (e.g. SLURM) do not count cached pages toward the
-memory limit. Streaming reads, and files being written -- a DE result as it is
-filled, QC's chunk cache and its filtered output, sorted and converted copies
--- are evicted the same way every gigabyte or checkpoint. This happens only
-when page cache counts against a limit: a cgroup memory limit is visible, or
-the process runs in a Slurm job. On a personal machine the kernel manages
-the cache on its own and nothing is evicted, so a second pass over a file
-still reads from memory.
+A file that crispyx reads or writes stays in the kernel's page cache while it
+fits, so a second pass over it reads from memory. In a job with a memory limit
+(a cgroup, as Slurm and containers set), cached pages count toward the limit:
+crispyx evicts a file larger than the memory the job has left, after each
+streaming phase and every gigabyte or checkpoint of a pass. In a Slurm job that
+cannot see its limit it evicts every file. On a personal machine it evicts
+nothing.
+
+To see what a call read from disk rather than from the cache on Linux, compare
+``read_bytes`` in ``/proc/self/io`` before and after it.
 
 .. note::
 
@@ -286,7 +287,7 @@ B batches or strata, k principal components.
        gradient per thread, L-BFGS's history (10 pairs of genes x classes),
        and O(n) labels and weights. Above 80% of the budget the copy goes to a scratch file in the temporary directory
        (else beside the input), read back a GB at a time each L-BFGS
-       evaluation and dropped from the page cache under a cgroup limit; a
+       evaluation and dropped from the page cache when a job has no room for it; a
        CSC file is first read into memory as CSR. A hierarchy trains one
        model at a time, each on its class's cells, reading the reference
        twice per model. Measured on 1.15M cells x 35,649 genes and 11

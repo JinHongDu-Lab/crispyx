@@ -21,7 +21,7 @@ from .._core import messages as _messages
 from .._core.budget import (
     Budget,
     _EvictEvery,
-    _page_cache_is_charged,
+    _exceeds_job_headroom,
     _resolve_memory_limit_bytes,
     _resolve_n_jobs,
     assess_bytes,
@@ -606,9 +606,9 @@ def _presized_sparse(
     grp.create_dataset("indptr", data=indptr)
 
 
-# Bytes of one band written per call; the output's page cache is evicted
-# between calls, so a band of tens of GB never sits in a job's page cache
-# all at once.
+# Bytes of one band written per call; between calls the page cache of an
+# output too large for the job is evicted, so a band of tens of GB never sits
+# in it all at once.
 _BAND_WRITE_BYTES = 1 << 30
 
 
@@ -725,10 +725,10 @@ def _transpose_in_bands(
     gives a fresh pass over ``source_path`` each call.
 
     With one band the source is read once. With several, each band reads
-    the source again -- except where page cache counts against a memory
-    limit (:func:`~crispyx._core.budget._page_cache_is_charged`, e.g. a Slurm
-    job). There a re-read cannot come from cache, since the source's pages
-    are evicted, so the source is read once where :func:`_spill_dir` finds
+    the source again -- except where the source and a band's buffers do not
+    fit together in what a job's memory limit leaves
+    (:func:`~crispyx._core.budget._exceeds_job_headroom`). There a re-read
+    cannot come from cache, so the source is read once where :func:`_spill_dir` finds
     somewhere worth spilling to: the first band is built in memory while the
     others' non-zeros are appended to one spill file per band, each then
     read back to build its band, in pieces taking no more memory than the
@@ -747,11 +747,12 @@ def _transpose_in_bands(
     output_bytes = total_nnz * (value_dtype.itemsize + minor_dtype.itemsize)
     n_bands = len(bands)
     spill_bytes = (total_nnz - int(indptr[bands[0][1]])) * record_dtype.itemsize
-    spill = n_bands > 1 and _page_cache_is_charged()
+    band_bytes = max(int(indptr[hi] - indptr[lo]) for lo, hi in bands) * (value_dtype.itemsize + minor_dtype.itemsize)
+    source_bytes = _matrix_shape_and_nbytes(source_path, group)[1]
+    spill = n_bands > 1 and _exceeds_job_headroom(source_bytes + band_bytes)
     spill_dir = None
     if spill and _reserve_open_files(n_bands - 1):
-        reread_bytes = (n_bands - 1) * _matrix_shape_and_nbytes(source_path, group)[1]
-        spill_dir = _spill_dir(spill_bytes, output_path, output_bytes, source_path, reread_bytes)
+        spill_dir = _spill_dir(spill_bytes, output_path, output_bytes, source_path, (n_bands - 1) * source_bytes)
     if n_bands > 1:
         if spill_dir is not None:
             how = f"one pass over the source, spilling {format_bytes(spill_bytes)} to {_messages.shown_path(spill_dir)}"

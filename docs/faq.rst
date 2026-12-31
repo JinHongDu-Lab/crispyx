@@ -282,8 +282,8 @@ HPC / SLURM tips
 * Set ``memory_limit_gb`` to your SLURM ``--mem`` allocation.
 * A preempted DE job continues where it stopped when resubmitted (``resume``
   is on by default); ``checkpoint_interval=10`` saves progress more often.
-* ``drop_file_cache()`` is called automatically to prevent cgroup-cached
-  pages from counting toward memory limits.
+* A file too large for the memory the job has left is evicted from the page
+  cache as it is read or written; one that fits stays cached for the next pass.
 
 Can I pass an in-memory ``AnnData``?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

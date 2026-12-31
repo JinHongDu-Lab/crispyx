@@ -260,9 +260,10 @@ def iter_matrix_chunks(
     chunk and :data:`_SLOW_AXIS_BLOCK_BYTES`, not the whole matrix that
     anndata's slicing reads into memory for every chunk.
 
-    A backed file's pages are evicted from the page cache every GB read
-    (:class:`~crispyx._core.budget._EvictEvery`), so a pass over a file larger
-    than the job's memory does not fill its cgroup with cache. The memory
+    The pages of a backed file that does not fit in what the job's memory
+    limit leaves are evicted from the page cache every GB read
+    (:class:`~crispyx._core.budget._EvictEvery`), so a pass over it does not
+    fill the job's cgroup with cache. The memory
     the caller frees from one chunk to the next is returned to the system as
     the pass starts, every few seconds of it and as it ends
     (:func:`~crispyx._core.budget._releasing`), so the resident size follows

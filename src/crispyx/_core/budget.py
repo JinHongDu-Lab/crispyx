@@ -239,18 +239,23 @@ def _numba_threads(n_jobs: int | None):
         numba.set_num_threads(previous)
 
 
-@functools.lru_cache(maxsize=None)
-def _page_cache_is_charged() -> bool:
-    """Whether this process's page cache counts against a memory limit: a
-    cgroup memory limit is visible, or it runs in a Slurm job (whose limit
-    a container may hide). Fixed for the life of the process.
+def _exceeds_job_headroom(nbytes: float) -> bool:
+    """Whether ``nbytes`` of page cache would not fit in the memory this
+    process's job will still grant (:func:`_cgroup_available_bytes`).
 
-    Without such a limit -- a laptop, a workstation, an unconstrained
-    container -- the kernel reclaims page cache on its own and keeping it
-    is free, so nothing is evicted (a second pass over the same file then
-    reads from cache).
+    Page cache counts against a job's limit, but the kernel reclaims it
+    before the job runs out. A file that fits is therefore kept, and a
+    second pass over it reads from memory; one that does not fit would only
+    fill the job with pages that are gone before they are read again.
+
+    ``False`` without a limit (a laptop, a workstation, an unconstrained
+    container), ``True`` in a Slurm job that cannot see its own (a container
+    may hide it).
     """
-    return _cgroup_available_bytes() is not None or "SLURM_JOB_ID" in os.environ
+    headroom = _cgroup_available_bytes()
+    if headroom is None:
+        return "SLURM_JOB_ID" in os.environ
+    return nbytes > headroom
 
 
 def _is_ram_backed(path: str | Path) -> bool:
@@ -280,26 +285,28 @@ def _is_ram_backed(path: str | Path) -> bool:
 
 
 def drop_file_cache(path: str | Path) -> None:
-    """Evict *path*'s clean pages from the kernel page cache, when page cache
-    counts against a memory limit (:func:`_page_cache_is_charged`).
+    """Evict *path*'s clean pages from the kernel page cache, when the file
+    does not fit in what the job's memory limit leaves
+    (:func:`_exceeds_job_headroom`).
 
     Under a cgroup limit (SLURM, Kubernetes), page-cache pages count toward
     it. Calling this after a streaming read, or after a block of writes,
-    keeps the file's pages out of the job's budget. Pages still dirty are
+    keeps such a file's pages out of the job's budget. Pages still dirty are
     left for the kernel to write back, and a later call drops them; the file
     is not synced, which would stall each call on a network filesystem
     (~0.8 s a call on Lustre) for no gain in correctness: a killed process's
     writes are in the page cache either way.
 
-    A no-op without such a limit, on platforms without ``posix_fadvise``
+    A no-op without a limit, on platforms without ``posix_fadvise``
     (macOS, Windows), or when the file cannot be opened.
     """
-    if not hasattr(os, "posix_fadvise") or not _page_cache_is_charged():
+    if not hasattr(os, "posix_fadvise"):
         return
     try:
         fd = os.open(str(path), os.O_RDONLY)
         try:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            if _exceeds_job_headroom(os.fstat(fd).st_size):
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         finally:
             os.close(fd)
     except OSError:
@@ -429,8 +436,8 @@ def _releasing(chunks):
 class _EvictEvery:
     """Count the bytes a streaming pass moves through some files and, every
     ``nbytes`` of them, :func:`drop_file_cache` each file, so a pass over
-    hundreds of GB keeps about ``nbytes`` of their pages resident rather
-    than all of them.
+    files too large for the job keeps about ``nbytes`` of their pages
+    resident rather than filling the job with them.
 
     Call it with the size of each block read or written.
     """
@@ -551,17 +558,19 @@ def _read_cgroup_int(path: Path) -> int | None:
         return None
 
 
-def _read_cgroup_stat(path: Path, key: str) -> int | None:
-    """The value of one ``key value`` line of a cgroup ``memory.stat``."""
+def _read_cgroup_stat(path: Path, *keys: str) -> int:
+    """The sum of the ``key value`` lines ``keys`` of a cgroup
+    ``memory.stat``; 0 for those that cannot be read."""
+    total = 0
     try:
         with open(path) as handle:
             for line in handle:
                 name, _, value = line.partition(" ")
-                if name == key:
-                    return int(value)
+                if name in keys:
+                    total += int(value)
     except (OSError, ValueError):
-        return None
-    return None
+        pass
+    return total
 
 
 def _cgroup_memory_dirs() -> list[Path]:
@@ -636,10 +645,11 @@ def _cgroup_available_bytes() -> float | None:
     granted in total, not what is left to allocate: a job holding 150 GB of
     its 200 GB allocation has 50 GB for the next buffer, and budgeting 200
     would OOM exactly as budgeting the host's free memory does. Usage counts
-    only the working set (``memory.current`` less ``inactive_file``), since
-    page cache charged to the cgroup by streaming an h5ad is reclaimed under
-    pressure rather than causing it -- subtracting it whole would collapse
-    every chunk size as soon as a large file had been read once.
+    leaves out the page cache of files (``inactive_file`` and
+    ``active_file``, where pages read twice go), since what streaming an
+    h5ad charges to the cgroup is reclaimed under pressure rather than
+    causing it -- counting it would collapse every chunk size as soon as a
+    large file had been read.
     """
     frees = [max(0.0, limit - working_set) for limit, working_set in _cgroup_limits()]
     return min(frees) if frees else None
@@ -653,22 +663,20 @@ def _cgroup_limit_bytes() -> float | None:
 
 
 def _cgroup_limits():
-    """``(ceiling, working set)`` of each cgroup on this process's chain
-    that sets a memory ceiling."""
+    """``(ceiling, memory held)`` of each cgroup on this process's chain that
+    sets a memory ceiling, the page cache of files left out."""
     for directory in _cgroup_memory_dirs():
         limit = _read_cgroup_int(directory / "memory.max")
         if limit is not None:  # cgroup v2
             usage = _read_cgroup_int(directory / "memory.current")
-            reclaimable = _read_cgroup_stat(directory / "memory.stat", "inactive_file")
+            reclaimable = _read_cgroup_stat(directory / "memory.stat", "inactive_file", "active_file")
         else:  # cgroup v1
             limit = _read_cgroup_int(directory / "memory.limit_in_bytes")
             usage = _read_cgroup_int(directory / "memory.usage_in_bytes")
-            reclaimable = _read_cgroup_stat(
-                directory / "memory.stat", "total_inactive_file"
-            )
+            reclaimable = _read_cgroup_stat(directory / "memory.stat", "total_inactive_file", "total_active_file")
         if limit is None or not 0 < limit < _CGROUP_UNLIMITED:
             continue
-        yield float(limit), max(0.0, float(usage or 0) - float(reclaimable or 0))
+        yield float(limit), max(0.0, float(usage or 0) - reclaimable)
 
 
 def _slurm_allocation_bytes() -> float | None:
