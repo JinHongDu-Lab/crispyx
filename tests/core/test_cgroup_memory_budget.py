@@ -104,15 +104,29 @@ def test_v2_max_means_unlimited(cgroup):
     assert _memory._cgroup_available_bytes() is None
 
 
-@pytest.mark.parametrize("high, maximum, ceiling", [(100, 200, 100), (100, "max", 100), ("max", 200, 200)])
-def test_v2_memory_high_is_a_ceiling_too(cgroup, high, maximum, ceiling):
+@pytest.mark.parametrize(
+    "high, maximum, held, default, granted",
+    [
+        (100, 200, 20, 80, 180),
+        (100, "max", 20, 80, None),
+        ("max", 200, 20, 180, 180),
+        (100, 200, 105, 2e9 / GIB, 95),  # the job is past it already
+        (0, 200, 20, 180, 180),
+    ],
+)
+def test_v2_memory_high_bounds_the_default_budget_only(cgroup, monkeypatch, high, maximum, held, default, granted):
     """Past memory.high the kernel throttles the job rather than killing it:
-    a budget sized from a higher memory.max would run into it."""
+    a budget crispyx chooses stays under it, and never falls to nothing; a
+    limit the user gives is held to memory.max alone."""
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    monkeypatch.setattr(_memory.psutil, "virtual_memory", lambda: type("vm", (), {"available": 900 * GIB}))
+    monkeypatch.setattr(_memory, "_import_footprint", 0)
     cgroup.proc_says("0::/")
     value = {name: v if v == "max" else str(v * GIB) for name, v in (("high", high), ("max", maximum))}
-    cgroup.write(cgroup.v2, memory_max=value["max"], memory_high=value["high"], memory_current=str(20 * GIB))
-    assert _memory._cgroup_available_bytes() == pytest.approx((ceiling - 20) * GIB)
-    assert _memory._cgroup_limit_bytes() == pytest.approx(ceiling * GIB)
+    cgroup.write(cgroup.v2, memory_max=value["max"], memory_high=value["high"], memory_current=str(held * GIB))
+    assert _memory._detected_available_bytes() == pytest.approx(default * GIB)
+    given = _memory._resolve_memory_limit_bytes(150 * GIB / 1e9)
+    assert given == pytest.approx(min(150, granted or 150) * GIB)
 
 
 def test_v1_unlimited_sentinel_is_ignored(cgroup):
