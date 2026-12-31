@@ -123,8 +123,12 @@ cell fallback (50 perturbations, 21,674 controls in 28 strata), genes with a
 control mean of at least 0.5 counts per cell gave ``beta`` correlation
 0.9992, median \|Δbeta\| 0.0034 and a median standard error ratio of 0.995
 (5th-95th percentile 0.94-1.09); over all tested genes the median ratio is
-0.997 (0.87-1.07). A stratum's control mean has a prior worth one count at
-the pooled control mean, ``m (sum y + 1) / (m sum s + 1)``: a rare gene that
+0.997 (0.87-1.07). A stratum's control mean weighs its cells as the
+perturbations' fits weigh theirs (deep cells less, the more so the larger the
+dispersion): with a plain ``sum y / sum s``, a gene whose counts are not
+proportional to depth would show the same small fold change in any group of
+cells, controls included, and its z-score would grow with the group. The mean
+has a prior worth one count at the pooled control mean: a rare gene that
 happens to have no count among a stratum's controls stays near the pooled
 mean, so a single count among the perturbed cells does not send ``beta``
 toward its upper bound (the joint fit's stratum coefficient diverges there),

@@ -107,16 +107,18 @@ class _OffsetBaseline:
     moves every stratum's baseline), all taken at the fitted totals ``Y_b =
     S1_b mu_b`` (the observed ones with one stratum): at the observed totals
     a sparse stratum whose controls saw fewer counts than expected would
-    weigh far more than its expectation does. ``Var Y_b = v[b] = S1_b mu_b +
-    alpha S2_b mu_b^2``. All of them follow from ``mean``, the strata's
-    ``S1`` and ``S2``, the dispersion and two per-gene sums, so these are
+    weigh far more than its expectation does. ``Var Y_b = v[b] = S1_b^2 mu_b /
+    sum_i w_i s_i``, ``w_i = 1 / (1 + alpha s_i mu_b)`` the weights ``Y_b`` is
+    summed with (:func:`_offset_baseline`). All of them follow from ``mean``, the strata's
+    exposures, the dispersion and two per-gene sums, so these are
     what is held (no further strata x genes array); :class:`_StrataVariance`
     forms the rest for the genes it needs."""
 
     mean: np.ndarray            # (strata, genes)
     has_controls: np.ndarray    # (strata,)
     s1: np.ndarray              # (strata,): sum s over the stratum's controls
-    s2: np.ndarray              # (strata,): sum s^2
+    depths: np.ndarray          # (depths,): the size factors the weights are taken at
+    s1_at: np.ndarray           # (strata, depths): s1 split between them
     pooled_fit: np.ndarray      # (genes,): m from the fitted totals, sum_b S1_b mu_b / S
     var_sum: np.ndarray         # (genes,): v summed over strata
     pooled_mean: np.ndarray     # (genes,): sum y / sum s over every control
@@ -129,6 +131,32 @@ class _OffsetBaseline:
     n_cells: int
 
 
+# Depths at which the baseline's weights 1 / (1 + alpha s mu) are taken, a
+# cell's counts split between the two around its own: a linear interpolation
+# in log s, off by under 0.01 when they are a factor of 2 apart.
+_N_DEPTHS = 8
+
+
+def _split_by_depth(s: np.ndarray, strata: np.ndarray, n_strata: int, depths: np.ndarray) -> sp.csr_matrix:
+    """The ``(n_strata * depths) x cells`` matrix that sums cells by stratum
+    and depth, each cell shared between the two of ``depths`` around it."""
+    position = np.interp(np.log(s), np.log(depths), np.arange(depths.size))
+    lower = np.minimum(position.astype(np.int64), max(depths.size - 2, 0))
+    upper = np.minimum(lower + 1, depths.size - 1)
+    share = position - lower
+    first = strata * depths.size
+    return sp.csr_matrix(
+        (np.r_[1.0 - share, share], (np.r_[first + lower, first + upper], np.tile(np.arange(s.size), 2))),
+        shape=(n_strata * depths.size, s.size),
+    )
+
+
+def _weighted_exposure(s1_at: np.ndarray, depths: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    """``sum_i w_i s_i`` per stratum and gene, ``w_i = 1 / (1 + s_i scale)``,
+    ``scale = alpha mu`` (strata x genes)."""
+    return sum(at[:, None] / (1.0 + depth * scale) for at, depth in zip(s1_at.T, depths))
+
+
 def _offset_baseline(
     blocks, size_factors: np.ndarray, strata: np.ndarray, n_strata: int, n_genes: int,
     *, dispersion: "float | np.ndarray | None", shrink: bool, min_mean_for_dispersion: float = 0.5,
@@ -136,10 +164,19 @@ def _offset_baseline(
     """One pass over the control cells.
 
     ``blocks`` yields ``(rows, csr)``: positions into ``size_factors`` /
-    ``strata`` and those cells' counts. The baseline of stratum ``b`` is
-    ``m_g (sum y + 1) / (m_g sum s + 1)`` over its controls: the stratum's
-    mean with a prior worth one count at the pooled control mean ``m_g``
-    (one stratum: exactly ``m_g``). A stratum whose controls have no count
+    ``strata``, which hold the controls', and those cells' counts. The
+    baseline of stratum ``b`` is ``m_g (Y + 1) / (m_g S + 1)`` over its
+    controls, ``S = sum s``: the stratum's mean with a prior worth one count
+    at the pooled control mean ``m_g`` (one stratum: exactly ``m_g``). ``Y``
+    is the stratum's total weighted as the perturbations' fits weigh their
+    cells, ``S sum w y / sum w s`` with ``w = 1 / (1 + alpha s mu_b)``, so
+    without the prior ``mu_b`` is the NB maximum-likelihood estimate. With
+    the plain total, ``sum y / sum s``, the two sides weigh deep cells
+    differently, and for a gene whose counts are not proportional to depth
+    any group of control cells, too, has a fold change: small, but the same
+    whatever its size, so its z-score grows with the cells. The weights
+    depend on the baseline and the dispersion, known after the pass, so it
+    keeps the counts at :data:`_N_DEPTHS` depths. A stratum whose controls have no count
     of a gene departs from ``m_g`` only as far as its expected count
     ``m_g sum s`` says that is informative: a gene expressed in other donors
     only stays small, while a rare gene that happens to miss a stratum's
@@ -153,8 +190,8 @@ def _offset_baseline(
     controls, for genes with a pooled mean of at least
     ``min_mean_for_dispersion`` counts per unit size factor, and the
     parametric mean-dispersion trend through them for the others. The
-    residuals are about the stratum's own mean ``mu_b = sum y / S`` (``S =
-    sum s``), which takes a degree of freedom from each stratum: with
+    residuals are about the stratum's own plain mean ``mu_b = sum y / S``,
+    which takes a degree of freedom from each stratum: with
     ``Var y = s mu + alpha s^2 mu^2``, ``E sum (y - s mu_b)^2 = mu (S -
     s2/S) + alpha mu^2 (s2 - 2 s3/S + s2^2/S^2)`` (``s2``, ``s3`` the sums
     of ``s^2``, ``s^3``), the ``(n-1)/n`` of a sample variance when the
@@ -172,7 +209,10 @@ def _offset_baseline(
     1e-8 and is tested as Poisson.
     """
     s_all = np.asarray(size_factors, dtype=np.float64)
-    sy = np.zeros((n_strata, n_genes))
+    low, high = np.quantile(s_all, [0.005, 0.995])
+    depths = np.geomspace(low, high, _N_DEPTHS) if high > low else np.array([low])
+    y_at = np.zeros((n_strata * depths.size, n_genes), dtype=np.float32)
+    s1_at = np.zeros(n_strata * depths.size)
     syy = np.zeros((n_strata, n_genes)) if dispersion is None else None
     ssy = np.zeros((n_strata, n_genes)) if dispersion is None else None
     s1 = np.zeros(n_strata)
@@ -189,7 +229,12 @@ def _offset_baseline(
         rows = np.asarray(rows)
         b, s = strata[rows], s_all[rows]
         onehot = group_indicator(b, n_strata)
-        sy += (onehot @ csr).toarray()
+        for start in range(0, rows.size, 256):  # the product has two entries for each count
+            few = slice(start, start + 256)
+            split = _split_by_depth(s[few], b[few], n_strata, depths)
+            part = split @ csr[few]
+            y_at[np.repeat(np.arange(part.shape[0]), np.diff(part.indptr)), part.indices] += part.data
+            s1_at += split @ s[few]
         if dispersion is None:
             syy += (onehot @ csr.multiply(csr)).toarray()
             ssy += (onehot @ (sp.diags(s) @ csr)).toarray()
@@ -201,9 +246,10 @@ def _offset_baseline(
         total += np.asarray(csr.sum(axis=0)).ravel()
         n_cells += rows.size
     has_controls = s1 > 0
-    pooled = sy.sum(axis=0) / s1.sum()
-    mean = np.full((n_strata, n_genes), np.nan)
-    mean[has_controls] = pooled * (sy[has_controls] + 1.0) / (pooled * s1[has_controls][:, None] + 1.0)
+    y_at = y_at.reshape(n_strata, depths.size, n_genes)
+    s1_at = s1_at.reshape(n_strata, depths.size)
+    pooled = total / s1.sum()
+    blocks_of_genes = [slice(start, start + 512) for start in range(0, n_genes, 512)]
     if dispersion is not None:
         final = np.broadcast_to(np.asarray(dispersion, dtype=np.float64), (n_genes,)).astype(np.float64)
         raw = trend = np.full(n_genes, np.nan)
@@ -212,12 +258,15 @@ def _offset_baseline(
         # A stratum of one control has no residual about its own mean (both
         # its terms are zero in exact arithmetic) and is left out.
         usable = has_controls & (n_per_stratum >= 2)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            S, S2, S3 = (x[usable][:, None] for x in (s1, s2, s3))
-            mu = sy[usable] / S
-            residual_ss = syy[usable] - 2 * mu * ssy[usable] + mu ** 2 * S2
-            numerator = (residual_ss - mu * (S - S2 / S)).sum(axis=0)
-            estimate = numerator / (mu ** 2 * (S2 - 2 * S3 / S + S2 ** 2 / S ** 2)).sum(axis=0)
+        estimate = np.full(n_genes, np.nan)
+        S, S2, S3 = (x[usable][:, None] for x in (s1, s2, s3))
+        for part in blocks_of_genes:
+            with np.errstate(invalid="ignore", divide="ignore"):
+                mu = y_at[usable, :, part].sum(axis=1, dtype=np.float64) / S
+                residual_ss = syy[usable, part] - 2 * mu * ssy[usable, part] + mu ** 2 * S2
+                numerator = (residual_ss - mu * (S - S2 / S)).sum(axis=0)
+                estimate[part] = numerator / (mu ** 2 * (S2 - 2 * S3 / S + S2 ** 2 / S ** 2)).sum(axis=0)
+        del syy, ssy
         raw = np.where(np.isfinite(estimate), np.clip(estimate, 1e-8, None), np.nan)
         genewise = (pooled >= min_mean_for_dispersion) & np.isfinite(raw)
         trend = fit_dispersion_trend(pooled, np.where(genewise, raw, np.nan))
@@ -234,13 +283,35 @@ def _offset_baseline(
             final[genewise], prior_var = map_moment_dispersion(
                 estimate[genewise], mean_count, trend[genewise], n_used, df,
             )
-    # The two per-gene sums behind the delta method (see _StrataVariance):
-    # over the strata with controls, at the dispersion tested at.
-    held_mean = mean[has_controls]
-    s1_held, s2_held = s1[has_controls], s2[has_controls]
+    # The strata's means at the dispersion tested at, from the plain ones: a
+    # change of the mean moves the weights of both sums alike, so each round
+    # leaves a small part of the last one's error. A gene is final once its
+    # means settle, whatever the others in its block do. With them, the two
+    # per-gene sums behind the delta method (see _StrataVariance).
+    mean = np.full((n_strata, n_genes), np.nan)
+    pooled_fit, var_sum = np.zeros((2, n_genes))
+    at_held, s1_held = s1_at[has_controls], s1[has_controls][:, None]
+    for part in blocks_of_genes:
+        y_held, alpha = y_at[has_controls, :, part], final[part]
+        weighted = y_held.sum(axis=1, dtype=np.float64)
+        held, settled = np.zeros(weighted.shape), np.zeros(alpha.size, dtype=bool)
+        for _ in range(50):
+            prior_mean = weighted.sum(axis=0) / s1.sum()
+            new = prior_mean * (weighted + 1.0) / (prior_mean * s1_held + 1.0)
+            near = (np.abs(new - held) <= 1e-7 * new).all(axis=0)
+            held = np.where(settled, held, new)
+            settled |= near
+            if settled.all():
+                break
+            scale = alpha * held
+            weighted = sum(y_held[:, k] / (1.0 + depth * scale) for k, depth in enumerate(depths))
+            weighted *= s1_held / _weighted_exposure(at_held, depths, scale)
+        mean[has_controls, part] = held
+        pooled_fit[part] = (s1_held * held).sum(axis=0) / s1.sum()
+        var_sum[part] = (s1_held ** 2 * held / _weighted_exposure(at_held, depths, alpha * held)).sum(axis=0)
     return _OffsetBaseline(
-        mean=mean, has_controls=has_controls, s1=s1, s2=s2, pooled_fit=s1_held @ held_mean / s1.sum(),
-        var_sum=s1_held @ held_mean + final * (s2_held @ held_mean ** 2), pooled_mean=pooled, dispersion=final,
+        mean=mean, has_controls=has_controls, s1=s1, depths=depths, s1_at=s1_at,
+        pooled_fit=pooled_fit, var_sum=var_sum, pooled_mean=pooled, dispersion=final,
         dispersion_raw=raw, dispersion_trend=trend, prior_var=prior_var, nnz=nnz, total=total, n_cells=n_cells,
     )
 
@@ -475,11 +546,13 @@ class _StrataVariance:
         stratum here has controls), and ``v`` summed over all strata."""
         if self._cols is not cols:
             base = self._baseline
-            s1, s2 = base.s1[self._strata, None], base.s2[self._strata, None]
+            s1 = base.s1[self._strata, None]
             mu = self._mean[:, cols]
             fitted = s1 * mu
             inv_y = 1.0 / (fitted + 1.0)
-            var_cross = inv_y * (fitted + base.dispersion[cols] * s2 * mu * mu)
+            var_cross = inv_y * s1 * fitted / _weighted_exposure(
+                base.s1_at[self._strata], base.depths, base.dispersion[cols] * mu,
+            )
             pooled = base.pooled_fit[cols]
             with np.errstate(divide="ignore"):
                 shrink = np.where(pooled > 0, 1.0 / ((pooled * s1 + 1.0) * (base.s1.sum() * pooled)), 0.0)
@@ -861,8 +934,10 @@ def nb_offset_test(
     minutes.
 
     The baseline comes in two forms. With ``strata``, one categorical
-    column, it is the closed form: the stratum's control mean
-    ``m_g (sum y + 1) / (m_g sum s + 1)``, with a prior worth one count at
+    column, it is the stratum's control mean, its cells weighted as the
+    perturbations' fits weigh theirs (so that a group of control cells has no
+    fold change against it also where counts are not proportional to depth),
+    with a prior worth one count at
     the pooled control mean ``m_g``, so that a stratum whose controls happen
     to have no count of a gene, where few were expected, stays near ``m_g``
     rather than near zero (which would send a single count among the
@@ -1043,7 +1118,8 @@ def nb_offset_test(
         Bounds the cells a fit holds dense at a time, and with
         ``covariates`` the genes the control fit holds dense at a time
         (``None``: the memory available). The baseline itself is
-        ``strata x genes`` floats, or with ``covariates`` the controls'
+        ``strata x genes`` floats, and 48 bytes for each more while it is
+        formed (32 with ``dispersion`` given), whatever the limit, or with ``covariates`` the controls'
         sparse counts plus ``genes x columns`` coefficients and their
         information (``X0' W0 X0`` per gene, for the baseline's variance),
         ``genes x columns^2`` float64 held for the whole run: a
@@ -1268,12 +1344,16 @@ def nb_offset_test(
                 for start in _releasing(range(0, control_rows.size, 4096)):
                     rows = control_rows[start:start + 4096]
                     block = read_matrix_rows(backed.X, rows)
-                    yield rows, (block if gene_columns is None else sp.csr_matrix(block)[:, gene_columns])
+                    yield np.arange(start, start + rows.size), (
+                        block if gene_columns is None else sp.csr_matrix(block)[:, gene_columns])
 
+            strata_sums = "the strata's sums over the controls"
+            budget.take((_N_DEPTHS * 4 + (16 if dispersion is None else 0)) * n_strata * n_genes, strata_sums)
             baseline = _offset_baseline(
-                control_blocks(), size_factors, stratum_codes, n_strata, n_genes, dispersion=dispersion,
-                shrink=shrink_dispersion,
+                control_blocks(), size_factors[control_rows], stratum_codes[control_rows], n_strata, n_genes,
+                dispersion=dispersion, shrink=shrink_dispersion,
             )
+            budget.release(strata_sums)
         finally:
             backed.file.close()
         has_baseline_cell = baseline.has_controls[stratum_codes]

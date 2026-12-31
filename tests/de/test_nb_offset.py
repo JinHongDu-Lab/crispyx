@@ -746,16 +746,57 @@ def _baseline_mean(sy, s1):
     return pooled * (sy + 1) / (pooled * s1[:, None] + 1)
 
 
-def test_the_stratum_baseline_variance_is_the_delta_method_of_its_closed_form():
+def test_the_stratum_baseline_is_the_maximum_likelihood_mean():
+    """Weighted as the perturbations' fits weigh their cells, not sum y / sum
+    s: here counts are not proportional to depth, and the two are up to 0.2
+    apart. The prior's one count is lost among thousands."""
+    rng = np.random.default_rng(5)
+    n, alpha = 6000, 0.5
+    strata, s = rng.integers(0, 2, n), np.exp(rng.normal(0, 0.6, n))
+    mu = np.array([3.0, 8.0, 20.0]) * s[:, None] ** np.array([0.5, 1.0, 1.5])
+    y = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * mu)).astype(float)
+    base = _offset_baseline([(np.arange(n), sp.csr_matrix(y))], s, strata, 2, 3, dispersion=alpha, shrink=False)
+    for b in range(2):
+        yb, sb = y[strata == b], s[strata == b, None]
+        fitted = plain = yb.sum(0) / sb.sum()
+        for _ in range(100):
+            w = 1 / (1 + alpha * sb * fitted)
+            fitted = (w * yb).sum(0) / (w * sb).sum(0)
+        assert np.abs(np.log(plain / fitted)).max() > 0.05
+        np.testing.assert_allclose(np.log(base.mean[b] / fitted), 0, atol=5e-3)
+
+
+def test_a_large_group_of_controls_shows_no_fold_change_where_counts_are_not_proportional_to_depth(tmp_path):
+    """Null groups of 3,000 cells: the baseline sum y / sum s, against fits
+    that weigh deep cells less, gave them the same fold change whatever their
+    size, and z-scores of variance 13."""
+    rng = np.random.default_rng(6)
+    n_genes, alpha = 120, 0.4
+    labels = np.array(["control"] * 12000 + [f"p{k}" for k in range(4) for _ in range(3000)])
+    s = np.exp(rng.normal(0, 0.6, labels.size))
+    mu = np.exp(rng.uniform(np.log(1), np.log(20), n_genes)) * s[:, None] ** rng.uniform(0.5, 1.5, n_genes)
+    y = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * mu)).astype(np.float32)
+    obs = pd.DataFrame({"perturbation": labels, "stratum": rng.choice(["a", "b", "c"], labels.size)},
+                       index=[f"c{i}" for i in range(labels.size)])
+    ad.AnnData(sp.csr_matrix(y), obs=obs, var=pd.DataFrame(index=[f"g{j}" for j in range(n_genes)])).write(
+        tmp_path / "s.h5ad")
+    for strata in (None, "stratum"):
+        z = _run(tmp_path / "s.h5ad", tmp_path / "o.h5ad", strata=strata, size_factors=s, **NO_FILTERS).layers["z_score"]
+        assert 0.7 < np.nanvar(z) < 1.3, strata
+
+
+def test_the_stratum_baseline_variance_is_the_delta_method_of_its_weighted_totals():
     rng = np.random.default_rng(3)
     n, alpha = 300, 0.4
     strata = rng.integers(0, 3, n)
     s = np.exp(rng.normal(0, 0.3, n))
     counts = sp.csr_matrix(rng.negative_binomial(2, 0.4, (n, 4)).astype(float))
     base = _offset_baseline([(np.arange(n), counts)], s, strata, 3, 4, dispersion=alpha, shrink=False)
-    s1, s2 = np.bincount(strata, s), np.bincount(strata, s * s)
-    sy = np.vstack([np.asarray(counts[strata == b].sum(0)).ravel() for b in range(3)])
-    np.testing.assert_allclose(base.mean, _baseline_mean(sy, s1))
+    s1 = np.bincount(strata, s)
+    w = 1 / (1 + alpha * s[:, None] * base.mean[strata])  # the cells' weights, and their sums by stratum
+    weighted = np.vstack([(w * s[:, None])[strata == b].sum(0) for b in range(3)])
+    totals = np.vstack([(w * counts.toarray())[strata == b].sum(0) for b in range(3)]) * s1[:, None] / weighted
+    np.testing.assert_allclose(base.mean, _baseline_mean(totals, s1), rtol=5e-3)
     # d ln mean[b] / d Y[b'] by central differences, gene by gene, at the fitted totals
     fitted = s1[:, None] * base.mean
     jac = np.zeros((4, 3, 3))
@@ -764,7 +805,7 @@ def test_the_stratum_baseline_variance_is_the_delta_method_of_its_closed_form():
         step[b] = 1e-4 * fitted[b]
         diff = np.log(_baseline_mean(fitted + step, s1)) - np.log(_baseline_mean(fitted - step, s1))
         jac[:, :, b] = (diff / (2 * step[b])).T
-    v = s1[:, None] * base.mean + alpha * s2[:, None] * base.mean ** 2
+    v = s1[:, None] ** 2 * base.mean / weighted  # Var sum w y = sum w s mu
     # a perturbation whose cells are in strata 0 and 2 only: stratum 1 still enters through the pooled mean
     codes = np.array([0, 2, 2, 0])
     sums = rng.uniform(1, 5, (2, 4))  # its information by stratum (0, 2)
@@ -774,7 +815,7 @@ def test_the_stratum_baseline_variance_is_the_delta_method_of_its_closed_form():
     expected += (q ** 2 / (fitted.T + 1) ** 2).sum(axis=1)  # the prior's one count, as uncertain as an observed one
     variance = _StrataVariance(base, codes)
     cols = np.arange(4)
-    np.testing.assert_allclose(variance.form(sums, sums, cols), expected, rtol=1e-6)
+    np.testing.assert_allclose(variance.form(sums, sums, cols), expected, rtol=5e-3)
     other = rng.uniform(1, 5, (2, 4))
     np.testing.assert_allclose(variance.form(sums, other, cols), variance.form(other, sums, cols))
     # the clusters' forms in one pass, from (cluster, unit) pair sums

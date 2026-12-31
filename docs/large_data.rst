@@ -359,7 +359,8 @@ B batches or strata, k principal components.
        block of at least 64 genes per fit.
      - Worker count, gene block
    * - ``nb_offset_test``
-     - Without covariates: B × g baselines. With covariates: the control
+     - Without covariates: B × g baselines, with 48 bytes more for each
+       while they are formed. With covariates: the control
        cells, sparse, an n × covariates design and the controls'
        information, g × columns² float64, held for the run (raises
        ``MemoryError`` up front when it alone would pass 90% of the budget).
