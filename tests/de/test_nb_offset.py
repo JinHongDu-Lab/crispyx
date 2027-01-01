@@ -3,14 +3,17 @@ fixed per-stratum baseline."""
 
 from __future__ import annotations
 
+import os
 import warnings
 from pathlib import Path
 
 import anndata as ad
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sp
+from scipy.optimize import minimize
 
 import crispyx as cx
 import crispyx._core.budget as cxm__core_budget
@@ -18,6 +21,7 @@ import crispyx.de.nb_glm as cxm_de_nb_glm
 import crispyx.de.nb_offset as cxm_de_nb_offset
 import crispyx.io.backed as cxm_io_backed
 import crispyx.io.subset as cxm_io_subset
+from crispyx._core.checkpoint import reuse_mismatch, run_fingerprint
 from crispyx.de.nb_offset import _design_baseline, _DesignVariance, _offset_baseline, _StrataVariance
 
 NO_FILTERS = dict(min_pct_ctrl=0, min_pct_pert=0, min_mean_ctrl=0, min_mean_pert=0, min_total_count=0)
@@ -173,6 +177,18 @@ def test_log2_layers_and_shrink_lfc_on_the_result(tmp_path):
     assert (np.abs(shrunk.X[finite]) <= np.abs(got.X[finite]) + 1e-9).all()
     with pytest.raises(ValueError, match="method='full'"):
         cx.shrink_lfc(result.result_path, method="full", verbose=False)
+
+
+def test_a_result_of_in_memory_data_names_no_file_of_counts(tmp_path):
+    """The scratch copy an in-memory AnnData is read from is removed when the
+    call returns, so the result does not name it: it shipped an absolute
+    temporary path."""
+    _screen(tmp_path / "s.h5ad", n_pert=2, n_genes=12)
+    from_file = _run(tmp_path / "s.h5ad", tmp_path / "file.h5ad", strata="stratum")
+    assert from_file.uns["original_dataset_path"] == "s.h5ad"
+    from_memory = _run(ad.read_h5ad(tmp_path / "s.h5ad"), tmp_path / "memory.h5ad", strata="stratum")
+    assert "original_dataset_path" not in from_memory.uns
+    np.testing.assert_array_equal(from_memory.X, from_file.X)
 
 
 def test_given_dispersion_per_gene_and_bad_shapes(tmp_path):
@@ -730,16 +746,57 @@ def _baseline_mean(sy, s1):
     return pooled * (sy + 1) / (pooled * s1[:, None] + 1)
 
 
-def test_the_stratum_baseline_variance_is_the_delta_method_of_its_closed_form():
+def test_the_stratum_baseline_is_the_maximum_likelihood_mean():
+    """Weighted as the perturbations' fits weigh their cells, not sum y / sum
+    s: here counts are not proportional to depth, and the two are up to 0.2
+    apart. The prior's one count is lost among thousands."""
+    rng = np.random.default_rng(5)
+    n, alpha = 6000, 0.5
+    strata, s = rng.integers(0, 2, n), np.exp(rng.normal(0, 0.6, n))
+    mu = np.array([3.0, 8.0, 20.0]) * s[:, None] ** np.array([0.5, 1.0, 1.5])
+    y = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * mu)).astype(float)
+    base = _offset_baseline([(np.arange(n), sp.csr_matrix(y))], s, strata, 2, 3, dispersion=alpha, shrink=False)
+    for b in range(2):
+        yb, sb = y[strata == b], s[strata == b, None]
+        fitted = plain = yb.sum(0) / sb.sum()
+        for _ in range(100):
+            w = 1 / (1 + alpha * sb * fitted)
+            fitted = (w * yb).sum(0) / (w * sb).sum(0)
+        assert np.abs(np.log(plain / fitted)).max() > 0.05
+        np.testing.assert_allclose(np.log(base.mean[b] / fitted), 0, atol=5e-3)
+
+
+def test_a_large_group_of_controls_shows_no_fold_change_where_counts_are_not_proportional_to_depth(tmp_path):
+    """Null groups of 3,000 cells: the baseline sum y / sum s, against fits
+    that weigh deep cells less, gave them the same fold change whatever their
+    size, and z-scores of variance 13."""
+    rng = np.random.default_rng(6)
+    n_genes, alpha = 120, 0.4
+    labels = np.array(["control"] * 12000 + [f"p{k}" for k in range(4) for _ in range(3000)])
+    s = np.exp(rng.normal(0, 0.6, labels.size))
+    mu = np.exp(rng.uniform(np.log(1), np.log(20), n_genes)) * s[:, None] ** rng.uniform(0.5, 1.5, n_genes)
+    y = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * mu)).astype(np.float32)
+    obs = pd.DataFrame({"perturbation": labels, "stratum": rng.choice(["a", "b", "c"], labels.size)},
+                       index=[f"c{i}" for i in range(labels.size)])
+    ad.AnnData(sp.csr_matrix(y), obs=obs, var=pd.DataFrame(index=[f"g{j}" for j in range(n_genes)])).write(
+        tmp_path / "s.h5ad")
+    for strata in (None, "stratum"):
+        z = _run(tmp_path / "s.h5ad", tmp_path / "o.h5ad", strata=strata, size_factors=s, **NO_FILTERS).layers["z_score"]
+        assert 0.7 < np.nanvar(z) < 1.3, strata
+
+
+def test_the_stratum_baseline_variance_is_the_delta_method_of_its_weighted_totals():
     rng = np.random.default_rng(3)
     n, alpha = 300, 0.4
     strata = rng.integers(0, 3, n)
     s = np.exp(rng.normal(0, 0.3, n))
     counts = sp.csr_matrix(rng.negative_binomial(2, 0.4, (n, 4)).astype(float))
     base = _offset_baseline([(np.arange(n), counts)], s, strata, 3, 4, dispersion=alpha, shrink=False)
-    s1, s2 = np.bincount(strata, s), np.bincount(strata, s * s)
-    sy = np.vstack([np.asarray(counts[strata == b].sum(0)).ravel() for b in range(3)])
-    np.testing.assert_allclose(base.mean, _baseline_mean(sy, s1))
+    s1 = np.bincount(strata, s)
+    w = 1 / (1 + alpha * s[:, None] * base.mean[strata])  # the cells' weights, and their sums by stratum
+    weighted = np.vstack([(w * s[:, None])[strata == b].sum(0) for b in range(3)])
+    totals = np.vstack([(w * counts.toarray())[strata == b].sum(0) for b in range(3)]) * s1[:, None] / weighted
+    np.testing.assert_allclose(base.mean, _baseline_mean(totals, s1), rtol=5e-3)
     # d ln mean[b] / d Y[b'] by central differences, gene by gene, at the fitted totals
     fitted = s1[:, None] * base.mean
     jac = np.zeros((4, 3, 3))
@@ -748,16 +805,17 @@ def test_the_stratum_baseline_variance_is_the_delta_method_of_its_closed_form():
         step[b] = 1e-4 * fitted[b]
         diff = np.log(_baseline_mean(fitted + step, s1)) - np.log(_baseline_mean(fitted - step, s1))
         jac[:, :, b] = (diff / (2 * step[b])).T
-    v = s1[:, None] * base.mean + alpha * s2[:, None] * base.mean ** 2
+    v = s1[:, None] ** 2 * base.mean / weighted  # Var sum w y = sum w s mu
     # a perturbation whose cells are in strata 0 and 2 only: stratum 1 still enters through the pooled mean
     codes = np.array([0, 2, 2, 0])
     sums = rng.uniform(1, 5, (2, 4))  # its information by stratum (0, 2)
     q = np.zeros((4, 3))
     q[:, [0, 2]] = sums.T
     expected = np.einsum("gb,gbc,cg,gdc,gd->g", q, jac, v, jac, q)
+    expected += (q ** 2 / (fitted.T + 1) ** 2).sum(axis=1)  # the prior's one count, as uncertain as an observed one
     variance = _StrataVariance(base, codes)
     cols = np.arange(4)
-    np.testing.assert_allclose(variance.form(sums, sums, cols), expected, rtol=1e-6)
+    np.testing.assert_allclose(variance.form(sums, sums, cols), expected, rtol=5e-3)
     other = rng.uniform(1, 5, (2, 4))
     np.testing.assert_allclose(variance.form(sums, other, cols), variance.form(other, sums, cols))
     # the clusters' forms in one pass, from (cluster, unit) pair sums
@@ -777,7 +835,7 @@ def test_the_covariate_baseline_information_is_the_glm_covariance():
     s = np.exp(rng.normal(0, 0.3, n))
     mu = s[:, None] * np.exp(design @ np.array([[1.5, 2.0], [0.4, -0.3], [0.6, 0.2]]))
     counts = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * mu)).astype(float)
-    base = _design_baseline(sp.csc_matrix(counts), s, design, dispersion=alpha, shrink=False, min_mu=1e-8,
+    base = _design_baseline(sp.csc_matrix(counts), s, design, np.zeros((0, 3)), dispersion=alpha, shrink=False, min_mu=1e-8,
                             block_genes=2, threads=2, spare_bytes=1e9)
     for g in range(2):
         fit = sm.GLM(counts[:, g], design, family=sm.families.NegativeBinomial(alpha=alpha), offset=np.log(s)).fit(
@@ -797,6 +855,99 @@ def test_the_covariate_baseline_information_is_the_glm_covariance():
                                sum(variance.form(a, a, cols) for a in by_cluster), rtol=1e-10)
 
 
+def test_a_levels_prior_is_the_stratum_baselines():
+    """With Poisson counts and one covariate, a level's baseline is the
+    closed form of a stratum's, a level without a count of a gene included."""
+    rng = np.random.default_rng(11)
+    codes = np.repeat([0, 1, 2], [5, 60, 80])
+    design = np.column_stack([np.ones(codes.size), codes == 1, codes == 2]).astype(float)
+    s = np.exp(rng.normal(0, 0.3, codes.size))
+    counts = rng.poisson(s[:, None] * np.array([0.05, 0.4, 3.0, 50.0]), (codes.size, 4)).astype(float)
+    counts[codes == 0, :3] = 0
+    counts[codes == 1, 1] = 0
+    kw = dict(dispersion=1e-12, shrink=False)
+    strata = _offset_baseline([(np.arange(codes.size), sp.csr_matrix(counts))], s, codes, 3, 4, **kw)
+    base = _design_baseline(sp.csc_matrix(counts), s, design, np.unique(design, axis=0), min_mu=0, block_genes=4,
+                            threads=1, spare_bytes=1e9, **kw)
+    means = np.exp(base.coef @ design[[0, 5, 65]].T).T
+    np.testing.assert_allclose(means, strata.mean, rtol=1e-6)
+
+
+def test_the_covariate_baseline_is_the_mode_under_its_prior():
+    rng = np.random.default_rng(12)
+    n, alpha = 90, 0.4
+    a, b, x = np.repeat([0, 1], [6, 84]), rng.integers(0, 3, n), rng.normal(0, 1, n)
+    design = np.column_stack([np.ones(n), a == 1, b == 1, b == 2, x]).astype(float)
+    levels = np.vstack([design[codes == level].mean(axis=0) for codes in (a, b) for level in np.unique(codes)])
+    s = np.exp(rng.normal(0, 0.3, n))
+    counts = rng.negative_binomial(1 / alpha, 1 / (1 + alpha * s[:, None] * np.array([0.3, 2.0]))).astype(float)
+    counts[a == 0] = 0
+    base = _design_baseline(sp.csc_matrix(counts), s, design, levels, dispersion=alpha, shrink=False, min_mu=0,
+                            block_genes=2, threads=1, spare_bytes=1e9)
+    for g in range(2):
+        y, pooled = counts[:, g], counts[:, g].sum() / s.sum()
+
+        def loss(coef, y=y, pooled=pooled):
+            mu, prior = s * np.exp(design @ coef), np.exp(levels @ coef) / pooled
+            return ((y + 1 / alpha) * np.log1p(alpha * mu) - y * np.log(mu)).sum() + (prior - np.log(prior)).sum()
+
+        best = minimize(loss, [np.log(pooled), 0, 0, 0, 0], method="BFGS", options={"gtol": 1e-7})
+        np.testing.assert_allclose(base.coef[g], best.x, atol=1e-4)
+
+
+def test_every_expressed_gene_has_a_baseline_at_a_large_dispersion():
+    """Rare bursts of counts: full scoring steps go back and forth forever."""
+    rng = np.random.default_rng(0)
+    n, n_genes = 600, 400
+    batch, s = rng.integers(0, 4, n), rng.lognormal(0, 0.7, n)
+    s /= s.mean()
+    x = np.log(s) + rng.normal(0, 0.3, n)
+    bursts = rng.random((n, n_genes)) < rng.choice([0.01, 0.02, 0.05, 0.2], n_genes)
+    mu = s[:, None] * np.exp(rng.normal(0, 0.3, (4, n_genes)))[batch]
+    mu *= np.where(bursts, rng.choice([3, 10, 50, 300], n_genes), 0.02)
+    counts = rng.negative_binomial(2, 1 / (1 + 0.5 * mu)).astype(float)
+    design = np.column_stack([np.ones(n), batch == 1, batch == 2, batch == 3, x]).astype(float)
+    levels = np.vstack([design[batch == level].mean(axis=0) for level in range(4)])
+    base = _design_baseline(sp.csc_matrix(counts), s, design, levels, dispersion=None, shrink=True, min_mu=0.5,
+                            block_genes=n_genes, threads=2, spare_bytes=1e9)
+    tested = (counts.sum(axis=0) > 0) & np.isfinite(base.dispersion)
+    assert base.dispersion[tested].max() > 50
+    assert np.isfinite(base.coef[tested]).all()
+
+
+@pytest.fixture(scope="module")
+def few_controls(tmp_path_factory):
+    """No perturbation effect; three batches, with 8, 150 and 150 controls."""
+    rng = np.random.default_rng(0)
+    n_genes, n_controls = 2000, [8, 150, 150]
+    labels = np.repeat(["control", "p1", "p2"], [sum(n_controls), 150, 150])
+    batch = np.r_[np.repeat(["a", "b", "c"], n_controls), rng.choice(["a", "b", "c"], 300)]
+    mu = np.exp(rng.normal(-1.5, 1.3, n_genes)) * np.exp(rng.normal(0, 0.2, (3, n_genes)))[pd.factorize(batch)[0]]
+    counts = rng.negative_binomial(2, 1 / (1 + 0.5 * mu * rng.lognormal(0, 0.4, (labels.size, 1)))).astype(np.float32)
+    path = tmp_path_factory.mktemp("few") / "s.h5ad"
+    ad.AnnData(sp.csr_matrix(counts), obs=pd.DataFrame({"perturbation": labels, "batch": batch},
+               index=[f"c{i}" for i in range(labels.size)])).write_h5ad(path)
+    return path
+
+
+@pytest.mark.parametrize("design", [{"covariates": ["batch"]}, {"strata": "batch"}], ids=["covariates", "strata"])
+def test_a_batch_of_few_controls_gives_no_false_hits_and_a_warning(few_controls, tmp_path, design):
+    """A gene none of the batch's controls express has a baseline there, not zero."""
+    with pytest.warns(UserWarning, match=r"too few controls in batch=a \(8 controls, 3\d% of the perturbed cells\)"):
+        got = _run(few_controls, tmp_path / "o.h5ad", **design)
+    assert (got.layers["pvalue_adj"] < 0.05).sum(axis=1).max() <= 4
+    unseen = np.asarray(ad.read_h5ad(few_controls).X[:8].sum(axis=0)).ravel() == 0
+    pvalues = got.layers["pvalue"][:, unseen]
+    assert np.nanmean(pvalues < 0.05) < 0.12
+
+
+def test_batches_with_enough_controls_give_no_warning(few_controls, tmp_path):
+    keep = (cx.load_obs(few_controls)["batch"] != "a").to_numpy()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _run(few_controls, tmp_path / "o.h5ad", covariates=["batch"], cell_mask=keep)
+
+
 @pytest.mark.parametrize(
     "n, k, n_genes, blocks",
     [(300, 4, 7, (2, 5, 7)),
@@ -812,11 +963,12 @@ def test_the_covariate_baseline_information_does_not_depend_on_the_threads(n, k,
     s = np.exp(rng.normal(0, 0.3, n))
     mu = s[:, None] * np.exp(1.0 + design[:, 1:] @ rng.normal(0, 0.3 / np.sqrt(k - 1), (k - 1, n_genes)))
     counts = sp.csc_matrix(rng.negative_binomial(5, 5 / (5 + mu)).astype(float))
+    levels = design[:2]
     for block_genes in blocks:
-        one = _design_baseline(counts, s, design, dispersion=0.2, shrink=False, min_mu=0.5, block_genes=block_genes,
-                               threads=1, spare_bytes=1e9)
+        one = _design_baseline(counts, s, design, levels, dispersion=0.2, shrink=False, min_mu=0.5,
+                               block_genes=block_genes, threads=1, spare_bytes=1e9)
         for threads in (2, 64):
-            got = _design_baseline(counts, s, design, dispersion=0.2, shrink=False, min_mu=0.5,
+            got = _design_baseline(counts, s, design, levels, dispersion=0.2, shrink=False, min_mu=0.5,
                                    block_genes=block_genes, threads=threads, spare_bytes=1e9)
             assert np.array_equal(got.information, one.information), (block_genes, threads)
 
@@ -832,17 +984,183 @@ def test_the_covariate_baseline_information_fits_what_the_budget_leaves(monkeypa
     mu = s[:, None] * np.exp(1.0 + design[:, 1:] @ rng.normal(0, 0.1, (k - 1, n_genes)))
     counts = sp.csc_matrix(rng.negative_binomial(5, 5 / (5 + mu)).astype(float))
     kw = dict(dispersion=0.2, shrink=False, min_mu=0.5, block_genes=n_genes, threads=4)
-    roomy = _design_baseline(counts, s, design, spare_bytes=1e9, **kw)
+    levels = design[:2]
+    roomy = _design_baseline(counts, s, design, levels, spare_bytes=1e9, **kw)
     calls = []
     gram = cxm_de_nb_offset.gram_batched
     monkeypatch.setattr(cxm_de_nb_offset, "gram_batched", lambda x, w, target_mb: calls.append((w.shape, target_mb))
                         or gram(x, w, target_mb=target_mb))
-    tight = _design_baseline(counts, s, design, spare_bytes=spare, **kw)
+    tight = _design_baseline(counts, s, design, levels, spare_bytes=spare, **kw)
     assert len(calls) > 1
     for (cells, genes), target_mb in calls:
         assert 8 * cells * genes <= spare / 4 and 16 * genes * k * k <= spare / 4 and target_mb * 1e6 <= spare / 4
-    np.testing.assert_allclose(tight.information, roomy.information, rtol=1e-12)
+    np.testing.assert_allclose(tight.information, roomy.information, rtol=1e-9)
 
+
+
+def test_nb_offset_test_finds_the_control_among_the_masked_cells_when_it_sorts_first(tmp_path, monkeypatch):
+    """With a cell mask and the control label left to be found, the control
+    is the one among the cells kept, whether or not the input is sorted
+    first: a second control-like label outside the mask is not considered."""
+    path, labels = _masked_screen(tmp_path)
+    fitted = {}
+    for sort in (False, True):
+        monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *args, _sort=sort, **kwargs: _sort)
+        result = cxm_de_nb_offset.nb_offset_test(
+            path, perturbation_column="perturbation", cell_mask=labels != "non-targeting",
+            output_path=tmp_path / f"offset_{sort}.h5ad", verbose=False, n_jobs=1,
+        )
+        fitted[sort] = list(ad.read_h5ad(result.result_path).obs_names)
+    assert fitted[False] == fitted[True] == ["P1", "P2"]
+
+
+def _masked_screen(tmp_path):
+    rng = np.random.default_rng(0)
+    labels = rng.permutation(np.array(["ctrl"] * 60 + ["non-targeting"] * 30 + ["P1"] * 30 + ["P2"] * 30))
+    counts = np.maximum(rng.poisson(20, size=(labels.size, 30)), 1).astype(np.float32)
+    path = tmp_path / "screen.h5ad"
+    ad.AnnData(counts, obs=pd.DataFrame({"perturbation": labels}, index=[f"c{i}" for i in range(labels.size)]),
+               var=pd.DataFrame(index=[f"g{i}" for i in range(30)])).write_h5ad(path)
+    return path, labels
+
+
+def _link_or_skip(link, target):
+    try:
+        link.symlink_to(target)
+    except OSError:  # Windows without the symlink privilege
+        pytest.skip("symlinks cannot be made here")
+
+
+def test_a_control_label_outside_the_mask_is_refused_before_the_sorted_copy_is_touched(tmp_path, monkeypatch):
+    """A given control label that only cells outside the mask carry is
+    refused before the shared sorted copy is ordered by it, so the results
+    computed from that copy keep their counts."""
+    path, labels = _masked_screen(tmp_path)
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *args, **kwargs: True)
+    cxm_de_nb_glm.nb_glm_test(path, perturbation_column="perturbation", control_label="ctrl",
+                              output_path=tmp_path / "glm.h5ad", verbose=False, n_jobs=1)
+    message = "no cell kept by cell_mask in obs column 'perturbation' is labelled 'non-targeting'"
+    with pytest.raises(ValueError, match=message):
+        cxm_de_nb_offset.nb_offset_test(
+            path, perturbation_column="perturbation", control_label="non-targeting",
+            cell_mask=labels != "non-targeting", output_path=tmp_path / "offset.h5ad", verbose=False, n_jobs=1,
+        )
+    with h5py.File(tmp_path / "screen_sorted.h5ad", "r") as handle:
+        assert handle["uns/sorting_metadata/control_label"][()].decode() == "ctrl"
+
+
+@pytest.mark.parametrize("test, mask", [("nb_glm_test", False), ("nb_offset_test", False), ("nb_offset_test", True)])
+def test_a_mistyped_control_label_is_named_before_anything_is_sorted(tmp_path, monkeypatch, test, mask):
+    """Named as a label no cell carries, with a mask too, not as one the
+    mask leaves out."""
+    path, labels = _masked_screen(tmp_path)
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *args, **kwargs: True)
+    fit = getattr(cxm_de_nb_glm if test == "nb_glm_test" else cxm_de_nb_offset, test)
+    keep = {"cell_mask": labels != "non-targeting"} if mask else {}
+    with pytest.raises(ValueError, match="no cell in obs column 'perturbation' is labelled 'ctlr'"):
+        fit(path, perturbation_column="perturbation", control_label="ctlr", output_path=tmp_path / "out.h5ad",
+            verbose=False, n_jobs=1, **keep)
+    assert not (tmp_path / "screen_sorted.h5ad").exists()
+
+
+@pytest.mark.parametrize("what", ["a user's h5ad", "a DE result", "a dangling link"])
+@pytest.mark.parametrize("test", ["nb_glm_test", "nb_offset_test"])
+def test_the_sorted_copy_replaces_nothing_but_a_sorted_copy(tmp_path, monkeypatch, capsys, test, what):
+    """Refused before the sorted-copy notice is printed or anything is written."""
+    path, _ = _masked_screen(tmp_path)
+    there = tmp_path / "screen_sorted.h5ad"  # the copy's name
+    if what == "a user's h5ad":
+        adata = ad.read_h5ad(path)
+        adata.obs["my_annotation"] = "kept"
+        adata.write_h5ad(there)
+    elif what == "a DE result":
+        cxm_de_nb_glm.nb_glm_test(path, perturbation_column="perturbation", control_label="ctrl", output_path=there,
+                                  verbose=False, n_jobs=1)
+    else:  # to a copy on a volume since unmounted
+        _link_or_skip(there, tmp_path / "unmounted" / "screen_sorted.h5ad")
+    state = os.readlink(there) if there.is_symlink() else there.read_bytes()
+    capsys.readouterr()
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *args, **kwargs: True)
+    fit = getattr(cxm_de_nb_glm if test == "nb_glm_test" else cxm_de_nb_offset, test)
+    with pytest.raises(FileExistsError, match="screen_sorted.h5ad, but that path holds something without a crispyx"):
+        fit(path, perturbation_column="perturbation", control_label="ctrl", output_path=tmp_path / "out.h5ad",
+            verbose=True, n_jobs=1)
+    assert "perturbation-sorted copy" not in capsys.readouterr().out
+    assert (os.readlink(there) if there.is_symlink() else there.read_bytes()) == state
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_a_link_to_the_sorted_copy_is_reused_or_replaced(tmp_path, monkeypatch, stale):
+    """A copy kept elsewhere through a link at its name is reused; once the
+    input is written again, the new copy replaces the link, as every crispyx
+    output does, after the free space of the link's folder, where it is
+    written, is checked."""
+    path, _ = _masked_screen(tmp_path)
+    (tmp_path / "big_volume").mkdir()
+    copy = cxm_io_subset.sort_by_perturbation(path, "perturbation", "ctrl", verbose=False,
+                                              output_path=tmp_path / "big_volume" / "screen_sorted.h5ad")
+    there = tmp_path / "screen_sorted.h5ad"
+    _link_or_skip(there, copy)
+    if stale:  # the input written again since
+        os.utime(path, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns + 10**9))
+    before = copy.read_bytes()
+    measured = []
+    real_disk_usage = cxm__core_budget.shutil.disk_usage
+    monkeypatch.setattr(cxm__core_budget.shutil, "disk_usage",
+                        lambda place: (measured.append(Path(place).resolve()), real_disk_usage(place))[1])
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *args, **kwargs: True)
+    cxm_de_nb_glm.nb_glm_test(path, perturbation_column="perturbation", control_label="ctrl",
+                              output_path=tmp_path / "out.h5ad", verbose=False, n_jobs=1)
+    assert copy.read_bytes() == before  # the file the link named, as it was
+    if stale:
+        assert not there.is_symlink()
+    else:
+        assert there.is_symlink() and os.path.samefile(there, copy)
+    big_volume = (tmp_path / "big_volume").resolve()
+    assert not any(big_volume in (place, *place.parents) for place in measured)
+    fingerprint = run_fingerprint(path, params={"perturbation_column": "perturbation", "control_label": "ctrl"})
+    assert reuse_mismatch(there, "sorted", fingerprint) is None
+
+
+@pytest.mark.parametrize("what", ["another control label", "another input", "an older layout"])
+def test_a_sorted_copy_a_call_cannot_reuse_is_written_again(tmp_path, monkeypatch, what):
+    """A sorted copy crispyx wrote of another input, in another order or
+    layout, is crispyx's to write again."""
+    path, _ = _masked_screen(tmp_path)
+    there = tmp_path / "screen_sorted.h5ad"
+    source = path
+    if what == "another input":
+        (tmp_path / "other").mkdir()
+        source, _ = _masked_screen(tmp_path / "other")
+    control = "non-targeting" if what == "another control label" else "ctrl"
+    cxm_io_subset.sort_by_perturbation(source, "perturbation", control, output_path=there, verbose=False)
+    if what == "an older layout":
+        with h5py.File(there, "r+") as handle:
+            stamp = handle["uns/crispyx"]
+            attrs = dict(stamp["schema"].attrs)
+            del stamp["schema"]
+            stamp.create_dataset("schema", data="0.2.0", dtype=h5py.string_dtype())
+            stamp["schema"].attrs.update(attrs)
+    fingerprint = run_fingerprint(path, params={"perturbation_column": "perturbation", "control_label": "ctrl"})
+    assert reuse_mismatch(there, "sorted", fingerprint) is not None
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *args, **kwargs: True)
+    cxm_de_nb_glm.nb_glm_test(path, perturbation_column="perturbation", control_label="ctrl",
+                              output_path=tmp_path / "out.h5ad", verbose=False, n_jobs=1)
+    assert reuse_mismatch(there, "sorted", fingerprint) is None
+
+
+@pytest.mark.parametrize("test", ["nb_glm_test", "nb_offset_test"])
+def test_a_control_label_found_is_announced_once(tmp_path, monkeypatch, capsys, test):
+    """Found once, before the input is sorted, not again by the sort and
+    the fit that follow."""
+    screen, labels = _masked_screen(tmp_path)
+    path = tmp_path / "kept.h5ad"  # one control-like label among the cells
+    ad.read_h5ad(screen)[labels != "non-targeting"].copy().write_h5ad(path)
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *args, **kwargs: True)
+    fit = getattr(cxm_de_nb_glm if test == "nb_glm_test" else cxm_de_nb_offset, test)
+    fit(path, perturbation_column="perturbation", size_factors=np.ones(int((labels != "non-targeting").sum())),
+        output_path=tmp_path / "out.h5ad", verbose=True, n_jobs=1)
+    assert capsys.readouterr().out.count("Inferred control label") == 1
 
 
 def test_nb_offset_test_leaves_the_covariate_information_what_it_does_not_hold(tmp_path, monkeypatch):
@@ -853,10 +1171,10 @@ def test_nb_offset_test_leaves_the_covariate_information_what_it_does_not_hold(t
     budget, seen = 1e6, {}
     baseline = cxm_de_nb_offset._design_baseline
 
-    def spy(counts, s, design, **kw):
+    def spy(counts, s, design, levels, **kw):
         seen.update(spare=kw["spare_bytes"], design=design.nbytes,
                     counts=counts.data.nbytes + counts.indices.nbytes + counts.indptr.nbytes)
-        out = baseline(counts, s, design, **kw)
+        out = baseline(counts, s, design, levels, **kw)
         seen["information"] = out.information.nbytes
         return out
 
@@ -902,10 +1220,10 @@ def test_nb_offset_test_fits_the_covariate_controls_within_what_their_inputs_lea
     seen = {}
     baseline = cxm_de_nb_offset._design_baseline
 
-    def spy(counts, s, design, **kw):
+    def spy(counts, s, design, levels, **kw):
         seen.update(block_genes=kw["block_genes"], n_ctrl=design.shape[0], design=design.nbytes,
                     counts=counts.data.nbytes + counts.indices.nbytes + counts.indptr.nbytes)
-        return baseline(counts, s, design, **kw)
+        return baseline(counts, s, design, levels, **kw)
 
     monkeypatch.setattr(cxm_de_nb_offset, "_design_baseline", spy)
     kwargs = dict(covariates=["stratum", "logn"], dispersion=0.2, min_mu=0.5, n_jobs=1, **NO_FILTERS)
@@ -939,3 +1257,57 @@ def test_the_final_pass_by_gene_blocks_gives_the_one_block_result(tmp_path, monk
         monkeypatch.setattr(cxm__core_budget, "_resolve_memory_limit_bytes", lambda *args, **kw: 2e4)
         with pytest.raises(MemoryError, match="coefficient information"):
             _run(tmp_path / "s.h5ad", tmp_path / "refused.h5ad", n_jobs=1, **kwargs, **NO_FILTERS)
+
+
+def test_a_gene_whose_controls_lie_below_the_mean_floor_shows_no_false_effect(tmp_path):
+    """At min_mu 0.5 a perturbation's mean was held up to the floor while the
+    controls' was not, so a gene of low mean came out up-regulated with
+    nothing changed, at p 1e-16."""
+    n, means = 600, np.r_[0.1, 0.2, 0.4, np.full(27, 5.0)]
+    obs = pd.DataFrame({"perturbation": ["ctrl"] * 400 + ["P0"] * 200, "stratum": ["a", "b"] * 300},
+                       index=[f"c{i}" for i in range(n)])
+    path = tmp_path / "null.h5ad"
+    ad.AnnData(sp.csr_matrix(np.random.default_rng(0).poisson(means, (n, 30)).astype(np.float32)),
+               obs=obs).write_h5ad(path)
+    kw = dict(perturbation_column="perturbation", control_label="ctrl", size_factors=np.ones(n), min_mu=0.5,
+              verbose=False)
+    for k, baseline in enumerate(({}, {"strata": "stratum"}, {"covariates": ["stratum"]})):
+        result = cx.nb_offset_test(path, output_path=tmp_path / f"{k}.h5ad", **kw, **baseline)
+        assert 0 <= np.asarray(result.logfoldchanges)[0, :3].min() and np.asarray(result.pvalues)[0].min() > 1e-3
+
+
+def test_the_stacked_solve_matches_numpy_and_marks_a_matrix_not_definite():
+    from crispyx.de.kernels import _cholesky_solve_stack
+
+    rng = np.random.default_rng(0)
+    root = rng.normal(size=(5, 7, 12))
+    matrices, rhs = root @ root.transpose(0, 2, 1), rng.normal(size=(3, 7, 4))
+    which = np.array([4, 0, 2])
+    np.testing.assert_allclose(_cholesky_solve_stack(matrices, which, rhs), np.linalg.solve(matrices[which], rhs),
+                               rtol=1e-8)
+    matrices[0] = 0
+    solved = _cholesky_solve_stack(matrices, which, rhs)
+    assert np.isnan(solved[1]).all() and np.isfinite(solved[[0, 2]]).all()
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_neither_the_input_nor_its_sorted_copy_is_written_over(tmp_path, monkeypatch, moved):
+    """A large scattered input is tested through a sorted copy, which the
+    result names as its counts; the input itself is not replaced either."""
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *a, **k: True)
+    folder = tmp_path / "project"
+    folder.mkdir()
+    _screen(folder / "screen.h5ad", n_ctrl=300, n_pert=2)
+    path = folder / "screen.h5ad"
+    kw = dict(perturbation_column="perturbation", control_label="control", verbose=False)
+    for test in (cx.nb_offset_test, cx.nb_glm_test):
+        with pytest.raises(ValueError, match="is the input file"):
+            test(path, output_path=folder / "screen_sorted.h5ad", **kw)
+    cx.nb_offset_test(path, output_path=folder / "de.h5ad", **kw)
+    if moved:
+        folder = folder.rename(tmp_path / "moved")
+    before = (folder / "screen.h5ad").read_bytes()
+    for name in ("screen", "screen_sorted"):
+        with pytest.raises(ValueError, match="is the input file"):
+            cx.shrink_lfc(folder / "de.h5ad", output_path=folder / f"{name}.h5ad", verbose=False)
+    assert (folder / "screen.h5ad").read_bytes() == before

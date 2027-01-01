@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import tracemalloc
+import warnings
 from pathlib import Path
 
 import anndata as ad
@@ -171,6 +172,27 @@ def test_a_zero_covariance_falls_back_to_eigh():
     values, vectors = embedding._leading_eigenpairs(np.zeros((150, 150), order="F"), 20)
     assert values.shape == (20,) and not values.any()
     assert vectors.shape == (150, 20) and np.isfinite(vectors).all()
+
+
+def test_a_repeated_leading_eigenvalue_is_found_every_time():
+    """Lanczos from one start vector finds a repeated eigenvalue only as
+    many times as rounding seeds its copies, and returns a smaller one in
+    place of a copy it misses (unchecked, 15 of 20 calls found 18 of the 20
+    copies when this test was written); checked against the matrix deflated
+    by the vectors found, every call gives eigh's eigenpairs."""
+    from scipy.linalg import eigh
+
+    from crispyx.preprocessing import embedding
+
+    n, k = 400, 50
+    rotation, _ = np.linalg.qr(np.random.default_rng(0).standard_normal((n, n)))
+    matrix = (rotation * np.concatenate([np.full(20, 5.0), np.linspace(4, 0.1, n - 20)])) @ rotation.T
+    matrix = (matrix + matrix.T) / 2
+    expected = eigh(matrix, subset_by_index=[n - k, n - 1], eigvals_only=True)[::-1]
+    for _ in range(20):
+        values, vectors = embedding._leading_eigenpairs(np.asfortranarray(np.triu(matrix)), k)
+        np.testing.assert_allclose(values, expected, rtol=1e-12)
+        np.testing.assert_allclose(matrix @ vectors, vectors * values, atol=1e-10)
 
 
 def test_covariance_pca_does_not_depend_on_the_chunk():
@@ -466,6 +488,17 @@ def test_umap_on_threads_keeps_the_graphs_neighbours(branches):
     assert np.isfinite(threaded).all() and abs(kept(threaded) - kept(serial)) < 0.03
 
 
+@pytest.mark.parametrize("copy", [False, True])
+def test_umap_leaves_the_graph_as_it_is(branches, copy):
+    """Weak edges too, which umap-learn drops for its layout."""
+    adata = branches.copy()
+    before = adata.obsp["connectivities"].copy()
+    before.data[::50] = 1e-4
+    adata.obsp["connectivities"] = before.copy()
+    umap(adata, n_jobs=1, copy=copy)
+    np.testing.assert_array_equal(adata.obsp["connectivities"].data, before.data)
+
+
 def test_umap_takes_copy_in_scanpys_position():
     """``n_jobs`` came after scanpy's arguments, so ``copy`` keeps its place."""
     adata = _embedded()
@@ -512,6 +545,18 @@ def test_pca_neighbors_umap_pipeline_on_a_backed_file(tmp_path):
     assert "umap" in reopened.uns
 
 
+def test_pca_neighbors_and_umap_take_data_by_name(tmp_path):
+    """Their first parameter is ``data``, as every crispyx function's is,
+    given a path or an AnnData."""
+    path = _write(tmp_path / "named.h5ad", _counts(n_obs=100))
+    cx.pp.pca(data=path, n_comps=5, use_highly_variable=False, show_progress=False)
+    cx.pp.neighbors(data=path, n_neighbors=5, method="sklearn", show_progress=False)
+    cx.tl.umap(data=path, n_jobs=1)
+    assert {"X_pca", "X_umap"} <= set(ad.read_h5ad(path).obsm)
+    copied = cx.pp.pca(data=ad.read_h5ad(path), n_comps=5, copy=True, show_progress=False)
+    assert copied.obsm["X_pca"].shape == (100, 5)
+
+
 def test_leiden_matches_scanpy_on_the_stored_graph(tmp_path):
     pytest.importorskip("igraph")
     import scanpy as sc
@@ -536,6 +581,23 @@ def test_leiden_without_neighbors_raises(tmp_path):
         cx.tl.leiden(path)
     with pytest.raises(ValueError, match=r"read_h5ad_ondisk\(path\) instead\.$"):  # no inplace=False to offer
         cx.tl.leiden(ad.read_h5ad(path, backed="r"))
+
+
+def test_leiden_passes_scanpy_no_argument_it_deprecates(tmp_path):
+    """Scanpy 1.13 deprecates leiden's neighbors_key and key_added; crispyx
+    passes neither, whatever keys its own caller gives."""
+    pytest.importorskip("igraph")
+    path = _write(tmp_path / "leiden.h5ad", _counts(n_obs=150))
+    cx.pp.pca(path, n_comps=10, show_progress=False)
+    cx.pp.neighbors(path, n_neighbors=10, method="sklearn", key_added="alt", show_progress=False)
+    package = Path(cx.__file__).resolve().parent
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cx.tl.leiden(path, 0.8, neighbors_key="alt", key_added="clusters")
+    ours = [f"{w.filename}:{w.lineno}: {w.message}" for w in caught
+            if issubclass(w.category, FutureWarning) and Path(w.filename).resolve().is_relative_to(package)]
+    assert not ours
+    assert ad.read_h5ad(path).obs["clusters"].nunique() > 1
 
 
 # ---------------------------------------------------------------------------

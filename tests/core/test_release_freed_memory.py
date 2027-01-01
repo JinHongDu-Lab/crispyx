@@ -64,9 +64,9 @@ def test_a_loop_outside_the_iterator_releases_too(monkeypatch):
     assert list(_memory._releasing([])) == [] and len(calls) == 5
 
 
-def test_pseudobulk_passes_release(tmp_path, monkeypatch):
-    """aggregate_pseudobulk reads its chunks itself: both its passes hand
-    freed memory back, and no dense block outlives its chunk."""
+def test_the_pseudobulk_pass_releases(tmp_path, monkeypatch):
+    """aggregate_pseudobulk reads its chunks itself: its pass hands freed
+    memory back, and no dense block outlives its chunk."""
     rng = np.random.default_rng(0)
     adata = ad.AnnData(sp.csr_matrix(rng.poisson(1.0, (40, 8)).astype(np.float32)),
                        obs=pd.DataFrame({"group": np.repeat(["a", "b"], 20)}, index=[f"c{i}" for i in range(40)]))
@@ -75,7 +75,7 @@ def test_pseudobulk_passes_release(tmp_path, monkeypatch):
     calls = _count_releases(monkeypatch)
     cx.aggregate_pseudobulk(path, groupby="group", method="sum", min_cells=1, chunk_size=10,
                             output_path=tmp_path / "pb.h5ad", verbose=False)
-    assert len(calls) >= 4  # the start and end of the validation and of the sums pass
+    assert len(calls) >= 2  # the start and end of the pass
     pb = ad.read_h5ad(tmp_path / "pb.h5ad")
     np.testing.assert_array_equal(np.asarray(pb.X.todense() if sp.issparse(pb.X) else pb.X),
                                   np.vstack([adata.X[:20].sum(axis=0), adata.X[20:].sum(axis=0)]))
@@ -103,7 +103,8 @@ def test_a_pass_that_pushes_the_system_into_swap_warns_once(monkeypatch):
         assert not caught
         one_pass(0.0, 2e9)  # 2 GB more: warns, and checks no more
         one_pass(0.0)
-    assert len(caught) == 1 and "moved 2.0 GB of memory to swap" in str(caught[0].message)
+    assert len(caught) == 1 and "the machine's swap grew by 2.0 GB" in str(caught[0].message)
+    assert "Another program may have caused it" in str(caught[0].message)
 
 
 def test_release_freed_memory_is_public():

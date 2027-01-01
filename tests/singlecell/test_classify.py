@@ -259,6 +259,22 @@ def test_out_of_core_fit_equals_in_memory(reference_path, monkeypatch, tmp_path)
     assert list(scratch.iterdir()) == []
 
 
+def test_scratch_file_beside_no_input_file_is_shown_without_its_path(monkeypatch, tmp_path, capsys):
+    """An AnnData in memory has no folder to spill beside: with no room in the
+    temporary directory its scratch file goes in the working directory, which
+    the message names as such, not by its absolute path."""
+    import crispyx.io.files as cxm_io_files
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cxm_io_files, "_is_ram_backed", lambda path: True)
+    monkeypatch.setattr(cxm_de_logistic, "_BUDGET_FRACTION", 0.0)
+    _train(_reference(), verbose=True)
+    out = capsys.readouterr().out
+    assert "in a scratch file in the working directory" in out
+    assert str(tmp_path) not in out and str(tmp_path.resolve()) not in out
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_not_converged_warns(reference_path):
     with pytest.warns(UserWarning, match="max_iter"):
         model = _train(reference_path, max_iter=2)
@@ -1058,13 +1074,14 @@ def test_celltypist_pkl_is_read_without_running_it(reference_path, tmp_path):
     Z = np.minimum(scaler.transform(X), 10)  # CellTypist's cap
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        clf = LogisticRegression(C=1.0, max_iter=1000).fit(Z, adata.obs["cell_type"].astype(str))
+        clf = LogisticRegression(max_iter=1000).fit(Z, adata.obs["cell_type"].astype(str))
     clf.features = adata.var_names.to_numpy()
     path = tmp_path / "model.pkl"
     with open(path, "wb") as fh:
         pickle.dump({"Model": clf, "Scaler_": scaler, "description": {"details": "test"}}, fh)
     model = cxm_de_logistic.LogisticClassifier.from_celltypist(path)
     assert list(model.classes) == list(clf.classes_) and list(model.genes) == list(adata.var_names)
+    assert model.C == 1.0  # scikit-learn's default, which 1.10 stores as 'deprecated'
     np.testing.assert_allclose(model.decision_function(adata.X, adata.var_names), clf.decision_function(Z),
                                atol=1e-10)
     query = adata.copy()

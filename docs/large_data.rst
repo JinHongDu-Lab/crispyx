@@ -114,7 +114,11 @@ scattered (under half of a perturbation's cells contiguous), write a copy
 sorted by perturbation next to the input (``<name>_sorted.h5ad``, the
 controls first) in one streaming pass, and run on that. The step is printed
 when ``verbose`` is on; the copy is reused by later runs on the same input,
-and passing it as the input skips the check. Sort once up front with
+and passing it as the input skips the check. The copy is crispyx's: it is
+written again when the input or the sort changes, so keep any edits in a
+file of another name. Anything else at that name, without crispyx's mark of
+a sorted copy (``uns["crispyx"]``), is not replaced: the test raises a
+``FileExistsError`` naming it, to be moved or renamed. Sort once up front with
 ``crispyx.io.subset.sort_by_perturbation`` for a file under those thresholds that is
 still slow (a smaller screen on a network filesystem), or for a script of
 your own that reads the cells of each perturbation. When the file goes
@@ -134,16 +138,23 @@ NB-GLM then streams the CSR file:
   O(n_control × n_genes).
 * With covariates, the control cells are held in memory.
 
-After each streaming phase,
-``drop_file_cache()`` evicts file data from the kernel page cache so that
-cgroup-limited environments (e.g. SLURM) do not count cached pages toward the
-memory limit. Streaming reads, and files being written -- a DE result as it is
-filled, QC's chunk cache and its filtered output, sorted and converted copies
--- are evicted the same way every gigabyte or checkpoint. This happens only
-when page cache counts against a limit: a cgroup memory limit is visible, or
-the process runs in a Slurm job. On a personal machine the kernel manages
-the cache on its own and nothing is evicted, so a second pass over a file
-still reads from memory.
+In a job with a memory limit (a cgroup, as Slurm and containers set), pages in
+the kernel's page cache count toward the limit. crispyx keeps a file it reads
+cached when the file fits in the memory the job has left, so a second pass over
+it reads from memory; a larger one it evicts every gigabyte and after each
+streaming phase. A file being written -- a DE result as it is filled, QC's chunk
+cache and its filtered output, sorted and converted copies -- is evicted every
+gigabyte or checkpoint whatever its size. In a Slurm job that cannot see its
+limit every file is evicted. On a personal machine nothing is.
+
+``nb_offset_test`` and ``nb_glm_test`` read the whole file once for the library
+sizes and again for the fits. For a file too large to stay cached, save the
+first read by passing each cell's total count over the file's genes:
+``size_factors=cx.load_obs(path)["total_counts"]`` after
+``cx.pp.calculate_qc_metrics``. The result is the same.
+
+To see what a call read from disk rather than from the cache on Linux, compare
+``read_bytes`` in ``/proc/self/io`` before and after it.
 
 .. note::
 
@@ -200,11 +211,14 @@ What the limit covers:
   as the allocation.
 * **Sizes that identify a result take the limit as given**: PCA's method and
   chunk, and a resumable run's chunks, so the same limit gives the same
-  result on any machine. PCA's are capped by the job's whole allocation; when
-  data the job holds leaves less free, they are chosen again with the same
+  result on any machine. Both are capped by the job's whole allocation. When
+  data the job holds leaves less free, PCA's are chosen again with the same
   headroom (a lower chunk, or IncrementalPCA for ``method="auto"``, which
   warns that its result changes), and a method whose smallest chunk does not
-  fit in what is free raises ``MemoryError`` before the passes.
+  fit in what is free raises ``MemoryError`` before the passes;
+  ``wilcoxon_test``'s gene chunk is chosen again from what is free only when
+  it no longer fits there, and a checkpoint written in the other chunk is
+  then discarded.
 
 Peak memory by function
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -318,12 +332,20 @@ B batches or strata, k principal components.
        memory-mapped scratch file.
      - Chunk size, sums in memory or on disk
    * - ``compute_normalized_effects``
-     - Up to five P × g float64 result arrays in memory, written at the end.
-     - Chunk size, pair sums in memory or on disk
+     - Up to five P × g float64 result arrays in memory, written at the end,
+       counted in the budget with the blocks they are finalised in (as many
+       (perturbation, batch) pairs as the budget leaves, 7 float64
+       temporaries per pair and gene, 10 with ``"mean_log1p"``); raises
+       ``MemoryError`` up front when the result and one perturbation's
+       block do not fit. The pair sums stay in memory when they fit in half
+       the budget and, beside those, in all of it.
+     - Chunk size, pair sums in memory or on disk, finalisation block, the
+       check
    * - ``t_test``
      - P × g sums, sums of squares and counts (20 bytes per entry:
-       12.6 GB at 18,000 perturbations × 35,000 genes).
-     - Cell chunk size
+       12.6 GB at 18,000 perturbations × 35,000 genes), counted in the
+       budget; raises ``MemoryError`` up front when they do not fit.
+     - Cell chunk size, the check
    * - ``wilcoxon_test``
      - A dense n × c block of genes and two copies; c is at least 32, so at
        least 32 × n × 12 bytes whatever the budget. On a CSR file, also a
@@ -337,8 +359,11 @@ B batches or strata, k principal components.
        block of at least 64 genes per fit.
      - Worker count, gene block
    * - ``nb_offset_test``
-     - Without covariates: B × g baselines. With covariates: the control
-       cells, sparse, and an n × covariates design.
+     - Without covariates: B × g baselines, with 48 bytes more for each
+       while they are formed. With covariates: the control
+       cells, sparse, an n × covariates design and the controls'
+       information, g × columns² float64, held for the run (raises
+       ``MemoryError`` up front when it alone would pass 90% of the budget).
      - Gene and cell blocks
    * - ``residual_effects``
      - Three P × g float64 arrays; raises ``MemoryError`` up front when they
@@ -546,8 +571,8 @@ Disk space
 
 crispyx's memory savings come from streaming, but several operations trade
 RAM for **disk**: the per-``(perturbation, batch)`` accumulator described
-above, the result file of ``cx.tl.t_test`` / ``cx.tl.wilcoxon_test`` /
-``cx.tl.nb_glm_test`` as it is filled, QC's chunk cache, and whole-file
+above, the result file of ``cx.t_test`` / ``cx.wilcoxon_test`` /
+``cx.nb_glm_test`` as it is filled, QC's chunk cache, and whole-file
 CSR↔CSC conversions. The DE functions fill their result file beside the output
 (in a hidden ``.<output name>.resume`` directory, moved to the output on
 success) rather than in ``$TMPDIR``, so an interrupted run continues where it
@@ -577,15 +602,22 @@ pass:
    cx.estimate_disk_usage(
        "compute_normalized_effects", "screen.h5ad",
        perturbation_column="guide_target", batch_column="gem_group",
+       memory_limit_gb=4, output_path="results/effects.h5ad",
    )
    # {'tempdir': 4.1 GB required, 812.3 GB free at /tmp [OK],
-   #  'output': 0.3 GB required, 812.3 GB free at /tmp [OK]}
+   #  'output': 300.0 MB required, 2.4 TB free at results [OK]}
 
-The result is keyed by filesystem location: ``"tempdir"`` for disk-backed
-intermediate accumulators (usually ``$TMPDIR``), ``"output"`` for the final
-result file, and ``"scratch"`` for the temporary fast-axis copy that a
-converting ``format_mismatch_policy`` writes *beside the output file* (pass
-``output_path`` to have it assessed at that location). Under the default
+The result is keyed by filesystem location: ``"tempdir"`` for scratch files
+(accumulators too large for the memory budget; intermediate files such as
+``cx.pb.effects``' profiles, CSC copies and QC's chunk cache) in ``$TMPDIR``
+when it is on disk with room, else beside the output, the files a call places
+together in one scratch folder counted as one; ``"output"`` for the final
+result file; ``"bulk_output"`` for the profiles ``cx.pb.effects`` keeps at
+``bulk_output_path``, assessed at that path's folder; and ``"scratch"`` for
+the temporary fast-axis copy that a converting ``format_mismatch_policy``
+writes *beside the output file*. ``"output"`` and ``"scratch"`` are assessed
+where the call will write: pass the ``output_path`` you will pass to it
+(without one, the input file's folder). Under the default
 ``"auto"`` policy the ``"scratch"`` entry appears when the real call would
 convert, which the estimate decides exactly as the call does -- including the
 bounded 64 MB probe read that decision needs, the one case where the query
@@ -603,7 +635,9 @@ the list of its files. Where the size is known only once the call has read the
 data (the cells QC keeps, a subset, thinned or recovered counts, the genes
 ``copykat`` keeps, the cells ``concat_h5ad`` finds shared), the estimate is an
 upper bound: the input's values. ``read_csv`` and ``read_text`` have none, as
-a text table's non-zeros are known only once it is read (the call warns then).
+a text table's non-zeros are known only once it is read (the call warns then),
+and no estimate counts the temporary copy a function makes of an in-memory
+``AnnData``, which ``estimate_disk_usage`` does not take.
 
 Every scratch file goes to the temporary directory (``$TMPDIR``) when that is
 on disk and has room for it, else beside the output; a RAM-backed ``$TMPDIR``
@@ -613,7 +647,8 @@ the default is too small. A scratch file is named
 ``.cx_<function>_<pid>-<host>_*`` and a partial output
 ``.<name>.<pid>-<host>.partial``: a run removes its own when it ends or fails,
 and the next crispyx call that writes to the same folder removes those a
-killed run left once they are a day old. Whole-file conversions (:func:`crispyx.pp.convert_to_csc`,
+killed run left once they have gone a day untouched (a run touches what it
+holds every hour). Whole-file conversions (:func:`crispyx.pp.convert_to_csc`,
 :func:`crispyx.pp.convert_to_csr`, and a converting ``format_mismatch_policy`` in
 ``batch_process``, or in ``wilcoxon_test`` when the copy does not fit in
 memory, on a CSR source) temporarily need roughly 2× the source file's size,
@@ -692,8 +727,8 @@ Messaging and verbosity
 ``verbose`` defaults to ``True`` (equivalent to ``1``) across crispyx, so a
 first-time call already reports what it did without any extra argument.
 Pass ``verbose=False`` (or ``0``) to silence it completely. A handful of
-differential-expression functions (``cx.tl.t_test``, ``cx.tl.nb_glm_test``,
-``cx.tl.wilcoxon_test``) additionally accept ``verbose=2`` for a per-
+differential-expression functions (``cx.t_test``, ``cx.nb_glm_test``,
+``cx.wilcoxon_test``) additionally accept ``verbose=2`` for a per-
 perturbation progress line; every other function currently stops at level 1.
 
 crispyx separates feedback into three channels with different visibility
@@ -723,7 +758,7 @@ A run with the defaults touches most of this in one pass, for example
    [cx] pb.aggregate: chunk_size=4096 (auto)
    [cx] pb.aggregate: estimated disk usage: 0.8 GB (812.3 GB free)
    [cx] pb.aggregate: 18 perturbations × 2000 genes
-   [cx] pb.aggregate: Saving → screen_pseudobulk_mean_log1p.h5ad
+   [cx] pb.aggregate: Saving → screen_cx_pseudobulk_mean_log1p.h5ad
 
 Coverage added beyond the basic Reading/Saving/Done triad:
 
@@ -758,7 +793,7 @@ notebook and script reruns instant:
 
 .. code-block:: python
 
-   # First call — runs the full analysis and writes crispyx_wilcoxon.h5ad
+   # First call — runs the full analysis and writes data_cx_wilcoxon.h5ad
    result = cx.wilcoxon_test(
        "data.h5ad",
        perturbation_column="perturbation",
@@ -771,7 +806,7 @@ notebook and script reruns instant:
        perturbation_column="perturbation",
        verbose=True,
    )
-   # [cx] Loading existing result: data/crispyx_wilcoxon.h5ad
+   # [cx] Loading existing result: data_cx_wilcoxon.h5ad
    # [cx] Pass force=True to rerun the analysis.
 
 Each output records in ``uns['crispyx']`` the input file (path, size and
@@ -784,7 +819,7 @@ invalidate it. Pass ``force=True`` to recompute regardless.
 Resume and checkpointing
 ------------------------
 
-``cx.tl.t_test``, ``cx.tl.wilcoxon_test``, ``cx.tl.nb_glm_test`` and
+``cx.t_test``, ``cx.wilcoxon_test``, ``cx.nb_glm_test`` and
 ``cx.tl.nb_offset_test`` resume an interrupted run by default: rerun the same call and the perturbations (or gene
 chunks) it had finished are skipped. A checkpoint is used only when it comes
 from the same crispyx version, input file and result-affecting arguments;
@@ -795,7 +830,7 @@ starts over.
 
 .. code-block:: python
 
-   result = cx.tl.nb_glm_test(
+   result = cx.nb_glm_test(
        "screen.h5ad",
        perturbation_column="perturbation",
        checkpoint_interval=10,  # save progress every 10 perturbations
@@ -810,5 +845,9 @@ work that was lost.
 parameters, with ``resume=False`` by default. Its unit of resumable progress is a *gene chunk* rather than a
 perturbation, since a chunk's result depends on every group and batch having
 been swept once, not on one group alone; if the checkpoint file is itself
-missing or corrupted, it falls back to scanning the (already partially
-written) output file to detect the last completed chunk.
+missing, unreadable or written for another output (a run marks its output
+and its checkpoints with one id), it falls back to scanning the (already
+partially written) output file to detect the last completed chunk. Unlike
+the DE tests, ``force=True`` with ``resume=True`` still continues an
+unfinished output (it passes over a finished one only), so after changing a
+reducer, start over with ``force=True`` and ``resume=False``.

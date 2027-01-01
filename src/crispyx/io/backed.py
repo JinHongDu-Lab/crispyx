@@ -7,6 +7,7 @@ import functools
 import inspect
 import logging
 import os as _os
+import weakref
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
 
@@ -136,10 +137,12 @@ class _LazyUnsMapping(Mapping[str, _LazyUnsEntry]):
         self._cache: dict[str, _LazyUnsEntry] = {}
 
     def _keys(self) -> list[str]:
-        try:
-            return list(self._parent.backed.uns.keys())
-        except AttributeError:
-            return []
+        # The names alone: the backed AnnData would read every entry, and
+        # obsm, varm, obsp and varp, to list them.
+        path = self._parent._reading()
+        _finish_interrupted_swaps(path)
+        with h5py.File(path, "r") as handle:
+            return list(handle["uns"]) if "uns" in handle else []
 
     def __getitem__(self, key: str) -> _LazyUnsEntry:
         keys = self._keys()
@@ -169,7 +172,32 @@ class _LazyUnsMapping(Mapping[str, _LazyUnsEntry]):
         return repr(previews)
 
 
-class AnnData:
+class _FileAt:
+    """An object that reads the file at ``path`` when it is used: the file
+    the path named when the object was made, whatever the working directory
+    is by then."""
+
+    def _name_file(self, path: str | Path) -> None:
+        self._given = Path(path)
+        self._absolute = _os.path.abspath(path)
+
+    @property
+    def path(self) -> Path:
+        """The file: the path as given while that names it, so that messages
+        keep the caller's shape, else the absolute one."""
+        return self._given if _os.path.abspath(self._given) == self._absolute else Path(self._absolute)
+
+    def __getstate__(self) -> dict:
+        """A pickle names the file by ``path``, from wherever it is loaded."""
+        state = {key: value for key, value in self.__dict__.items() if key != "_absolute"}
+        return {**state, "_given": self.path}
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self._name_file(self._given)
+
+
+class AnnData(_FileAt):
     """An ``.h5ad`` file, opened when first read: what crispyx's functions
     return, and take as well as a path.
 
@@ -187,12 +215,11 @@ class AnnData:
     """
 
     def __init__(self, path: str | Path, *, mode: str = "r") -> None:
-        self.path = Path(path)
+        self._name_file(path)
         self._mode = mode
         self._backed: ad.AnnData | None = None
         # The absolute path of the file this wrapper holds an open handle or
-        # a table of, None while it holds nothing: a relative path names
-        # another file once the working directory changes.
+        # a table of, None while it holds nothing.
         self._held: str | None = None
         self._obs_view: _LazyFrameAccessor | None = None
         self._var_view: _LazyFrameAccessor | None = None
@@ -225,7 +252,7 @@ class AnnData:
         something of (see :func:`_close_wrappers_on`). Reads go through the
         caller's path so that what crispyx echoes keeps its shape."""
         if self._held is None:
-            self._held = _os.path.abspath(self.path)
+            self._held = self._absolute
         return self.path
 
     def close(self) -> None:
@@ -289,7 +316,7 @@ class AnnData:
 
     def __setstate__(self, state: dict) -> None:
         """Restore from pickle; file handle will be reopened lazily on next access."""
-        self.path = state["path"]
+        self._name_file(state["path"])
         self._mode = state["_mode"]
         self._backed = None
         self._held = None
@@ -309,6 +336,46 @@ class AnnData:
             pass
 
 
+def _write_with_layers(adata: ad.AnnData) -> None:
+    """Make ``adata``'s ``write_h5ad`` and ``copy`` read its layers first:
+    anndata closes the file they are on before it writes them, and into that
+    same file deletes them before that. It deletes ``raw`` there too, which
+    it can read from nowhere else, so that is refused.
+
+    Set on the object, as anndata picks an element's writer by its exact
+    class, and through a weak reference, so that dropping the object still
+    closes its file at once."""
+    held = weakref.ref(adata)
+
+    def ready(filename: "str | Path | None") -> ad.AnnData:
+        self = held()
+        if self is None:
+            raise ReferenceError("keep what read_backed returns in a variable to write it")
+        if self.isbacked:
+            own = filename is None or (_os.path.exists(filename) and _os.path.samefile(filename, self.filename))
+            if own and self.raw is not None:
+                raise ValueError(
+                    f"{self.filename} holds raw, which anndata deletes as it writes a backed object into its own file. "
+                    "Write to another file, or change obs, var or a layer in place (cx.write_obs, cx.write_var, h5py)."
+                )
+            for key in list(self.layers):
+                layer = None if key is None else self.layers[key]  # None: X, to anndata 0.14
+                if isinstance(layer, h5py.Dataset):
+                    self.layers[key] = layer[()]
+                elif hasattr(layer, "to_memory"):  # a sparse_dataset
+                    self.layers[key] = layer.to_memory()
+        return self
+
+    def write_h5ad(filename: "str | Path | None" = None, *args, **kwargs) -> None:
+        ad.AnnData.write_h5ad(ready(filename), filename, *args, **kwargs)
+
+    def copy(filename: "str | Path | None" = None) -> ad.AnnData:
+        return ad.AnnData.copy(held() if filename is None else ready(filename), filename)
+
+    adata.write_h5ad = adata.write = write_h5ad
+    adata.copy = copy
+
+
 def read_backed(path: str | Path, mode: Literal["r", "r+"] = "r") -> ad.AnnData:
     """Open an ``.h5ad`` file in backed mode, its matrices left on disk.
 
@@ -316,7 +383,10 @@ def read_backed(path: str | Path, mode: Literal["r", "r+"] = "r") -> ad.AnnData:
     sliced; ``obs``, ``var``, ``uns``, ``obsm``, ``varm``, ``obsp``,
     ``varp`` and ``.raw``'s ``var`` are read into memory. This is
     ``anndata.read_h5ad(path, backed=mode)`` except for the layers, which
-    anndata reads into memory in full -- each as large as ``X``.
+    anndata reads into memory in full -- each as large as ``X``; writing
+    the object (``write_h5ad``, ``copy(filename)``) reads them too. Writing
+    it into its own file raises when the file has ``raw``, which anndata
+    would delete.
 
     Close the file with ``adata.file.close()``; the layers, like ``X``,
     cannot be read after that. ``adata.to_memory()`` loads everything.
@@ -343,19 +413,29 @@ def read_backed(path: str | Path, mode: Literal["r", "r+"] = "r") -> ad.AnnData:
         raw = handle["raw"] if "raw" in handle else {}
         slots["raw"] = {key: read_elem(raw[key]) for key in ("var", "varm") if key in raw}
     adata = ad.AnnData(**slots, filename=path, filemode=mode)
-    layers = adata.file["layers"] if "layers" in adata.file._file else {}
-    for key in layers:
-        adata.layers[key] = _lazy_matrix(layers[key])
+    try:
+        layers = adata.file["layers"] if "layers" in adata.file._file else {}
+        for key in layers:
+            adata.layers[key] = _lazy_matrix(layers[key])
+        if len(layers) or adata.raw is not None:
+            _write_with_layers(adata)
+    except BaseException:  # a layer that does not fit (its obs or var lost, say): leave no handle open
+        adata.file.close()
+        raise
     return adata
 
 
-def _rows_as_slice(rows: np.ndarray) -> "slice | np.ndarray":
-    """``rows`` as a slice when they are consecutive ascending indices, else
-    as given. A slice of a backed CSR matrix is one read of its ``data`` and
-    ``indices``; an index array (anndata's ``get_compressed_vectors``) is
-    two or three reads per row, minutes of overhead over a million cells."""
+def _rows_as_slice(rows: np.ndarray, n_rows: int) -> "slice | np.ndarray":
+    """``rows`` of a matrix of ``n_rows`` as a slice when they are
+    consecutive ascending indices of its rows, else as given: ``[-1, 0]``
+    (the last row, then the first) is no slice, and rows past the last raise
+    when indexed, where a slice would stop short. A slice of a backed CSR
+    matrix is one read of its ``data`` and ``indices``; an index array
+    (anndata's ``get_compressed_vectors``) is two or three reads per row,
+    minutes of overhead over a million cells."""
     rows = np.asarray(rows)
-    if rows.ndim == 1 and rows.size and rows.dtype.kind in "iu" and bool((np.diff(rows) == 1).all()):
+    if (rows.ndim == 1 and rows.size and rows.dtype.kind in "iu" and rows[0] >= 0 and rows[-1] < n_rows
+            and bool((np.diff(rows) == 1).all())):
         return slice(int(rows[0]), int(rows[-1]) + 1)
     return rows
 
@@ -391,7 +471,7 @@ def _copy_slots_unchanged(
     through here. Layers are copied as HDF5 objects, so no value is
     re-serialised."""
     if layer_keys:
-        evict = _EvictEvery(dest, source_path)
+        evict = _EvictEvery(dest, read=[source_path])
         with h5py.File(source_path, "r") as src, h5py.File(dest, "r+") as dst:
             dst_layers = dst.require_group("layers")
             for key in layer_keys:
@@ -453,6 +533,8 @@ def resolve_data_path(
     ------
     TypeError
         If data is an in-memory (non-backed) AnnData or unsupported type.
+    ValueError
+        If data is a view of a backed AnnData.
     FileNotFoundError
         If require_exists is True and the path does not exist.
 
@@ -468,6 +550,12 @@ def resolve_data_path(
         result = data.path
     elif isinstance(data, ad.AnnData):
         filename = getattr(data, "filename", None)
+        if filename and data.is_view:
+            raise ValueError(
+                "This AnnData is a view of a backed one, but crispyx streams the whole file: the cells and genes "
+                "left out would be used too. Write the subset first with crispyx.write_filtered_subset, or pass "
+                "view.to_memory() where the function takes an AnnData in memory."
+            )
         if filename:
             result = Path(filename)
         else:
@@ -641,7 +729,8 @@ def resolve_output_path(
     """Construct an informative output path for an intermediate ``.h5ad`` file.
 
     Output names follow the pattern ``{stem}_cx_{suffix}.h5ad`` where *stem*
-    is the input file's stem (or ``data_name`` when provided).  The ``_cx_``
+    is the input file's stem (or ``data_name`` when provided; a ``data_name``
+    that already ends with ``_cx_{suffix}`` is the name as it is).  The ``_cx_``
     token sits between the input identity and the processing step so that:
 
     * filenames sort naturally by input first, then by operation;
@@ -674,16 +763,8 @@ def _compose_output_path(
     parent = input_path.parent
 
     if data_name:
-        # If the provided name already encodes ``_cx_{suffix}``, use it as-is.
-        # If it ends with ``_{suffix}`` (old-style, no cx marker), insert _cx.
-        # Otherwise append ``_cx_{suffix}``.
-        _cx_suffix = f"_cx_{suffix}"
-        if data_name.endswith(_cx_suffix):
-            base = data_name
-        elif data_name.endswith(f"_{suffix}"):
-            base = data_name[: -len(f"_{suffix}")] + _cx_suffix
-        else:
-            base = f"{data_name}{_cx_suffix}"
+        cx_suffix = f"_cx_{suffix}"
+        base = data_name if data_name.endswith(cx_suffix) else f"{data_name}{cx_suffix}"
         return parent / f"{base}.h5ad"
 
     stem = input_path.stem

@@ -161,3 +161,36 @@ def test_rank_genes_groups_passes_every_option_of_the_method_through(screen, tmp
     assert "rank_genes_groups" in strict.uns and "rank_genes_groups" not in loose.uns
     with pytest.raises(TypeError, match="nb_glm_test takes no batch_column"):
         cx.tl.rank_genes_groups(screen / "counts.h5ad", output_path=tmp_path / "x.h5ad", batch_column="b", **common)
+
+
+@pytest.mark.parametrize("method", ["stats", "full"])
+def test_shrinking_a_scanpy_format_result_shrinks_scanpys_copy(screen, tmp_path, method):
+    cxm_de_nb_glm.nb_glm_test(screen / "counts.h5ad", perturbation_column="perturbation", control_label="control",
+                              scanpy_format=True, output_path=tmp_path / "nb.h5ad", verbose=False)
+    shrunk = cx.tl.shrink_lfc(tmp_path / "nb.h5ad", method=method, output_path=tmp_path / "shrunk.h5ad", verbose=False)
+    for group in ("A", "B"):
+        table = cx.pl.rank_genes_groups_df(tmp_path / "shrunk.h5ad", group).set_index("names")
+        np.testing.assert_array_equal(table.loc[list(shrunk[group].genes), "logfoldchanges"], shrunk[group].logfoldchanges)
+
+
+def test_scanpy_format_takes_a_name_outside_ascii(screen, tmp_path):
+    adata = ad.read_h5ad(screen / "norm.h5ad")
+    adata.obs["perturbation"] = adata.obs["perturbation"].astype(str).replace({"A": "TGFβ"})
+    adata.write_h5ad(tmp_path / "norm.h5ad")
+    result = cxm_de_t_test.t_test(tmp_path / "norm.h5ad", perturbation_column="perturbation", control_label="control",
+                                  scanpy_format=True, output_path=tmp_path / "de.h5ad", verbose=False)
+    table = cx.pl.rank_genes_groups_df(tmp_path / "de.h5ad", "TGFβ").set_index("names")
+    np.testing.assert_array_equal(table.loc[list(result["TGFβ"].genes), "logfoldchanges"], result["TGFβ"].logfoldchanges)
+    names = cx.pl.materialize_rank_genes_groups(tmp_path / "de.h5ad", n_genes=5).uns["rank_genes_groups"]["names"]
+    assert set(names.dtype.names) == {"TGFβ", "B"}
+
+
+def test_rankings_of_other_genes_than_the_files_raise(screen, tmp_path):
+    """Subsetting a result's genes leaves uns as it was: its columns would be read under other genes' names."""
+    cxm_de_t_test.t_test(screen / "norm.h5ad", perturbation_column="perturbation", control_label="control",
+                         scanpy_format=True, output_path=tmp_path / "de.h5ad", verbose=False)
+    ad.read_h5ad(tmp_path / "de.h5ad")[:, 5:].copy().write_h5ad(tmp_path / "part.h5ad")
+    for read in (lambda: cx.pl.rank_genes_groups_df(tmp_path / "part.h5ad", "A", n_genes=3),
+                 lambda: cx.pl.materialize_rank_genes_groups(tmp_path / "part.h5ad", n_genes=3)):
+        with pytest.raises(ValueError, match="genes were subset after the test"):
+            read()

@@ -7,7 +7,9 @@ import os as _os
 import re as _re
 import shutil
 import socket as _socket
+import sys
 import tempfile
+import threading
 import time as _time
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,11 +22,17 @@ from .._core.budget import (
 )
 
 #: A temporary copy is only removed once it has gone this long untouched. A
-#: conversion in progress rewrites its copy continuously, so an untouched day
-#: means no live run owns it -- which is what makes the sweep safe even for a
-#: copy whose PID belongs to another machine, and stops a recycled PID from
-#: making a live run's copy look abandoned.
+#: live run touches every such file it holds far more often
+#: (:func:`_kept_fresh`), even one it only reads, so an untouched day means no
+#: live run owns it -- which is what makes the sweep safe even for a copy
+#: whose PID belongs to another machine, and stops a recycled PID from making
+#: a live run's copy look abandoned.
 _STALE_SCRATCH_SECONDS = 24 * 60 * 60
+#: How often :func:`_kept_fresh` touches a held file.
+_FRESHEN_SECONDS = 60 * 60
+#: How long the end of a :func:`_kept_fresh` block waits for a touch under
+#: way to finish: a touch takes far less, unless the filesystem is stuck.
+_LAST_TOUCH_SECONDS = 5.0
 #: Identifies the machine -- and, under containers, the PID namespace -- that
 #: wrote a copy. ``scratch_dir`` is the *output* directory, which on a cluster
 #: is shared between nodes and in a Nextflow/Snakemake pipeline between
@@ -54,7 +62,7 @@ def _process_is_alive(pid: int) -> bool:
 #: (:func:`scratch`), and a partial output, ".{output}.{pid}-{host}.partial"
 #: or ".{input}.{slot}.{pid}-{host}.partial" (:func:`partial_name`).
 _OWNED_NAME = _re.compile(
-    rf"^(?:{_re.escape(_messages.SCRATCH_PREFIX)}.+?_(\d+)-([0-9a-z]+)_|\..+\.(\d+)-([0-9a-z]+)\.partial$)"
+    rf"^(?:{_messages.SCRATCH_NAME_PATTERN}|\..+\.(\d+)-([0-9a-z]+)\.partial$)"
 )
 
 
@@ -89,9 +97,10 @@ def _sweep_stale_scratch_copies(
     directory, which a cluster job array shares across nodes, so the owning
     PID may belong to another machine entirely and say nothing about liveness
     here. Hence the age guard below, which is the load-bearing one -- a
-    run rewrites its files continuously, so an untouched day rules out
-    every live owner, local or remote. The PID check only refines that for
-    files this host wrote.
+    live run touches every file it holds at least hourly
+    (:func:`_kept_fresh`), one it only reads as much as one it writes, so an
+    untouched day rules out every live owner, local or remote. The PID check
+    only refines that for files this host wrote.
     """
     try:
         entries = [entry for entry in scratch_dir.iterdir() if entry.name.startswith(".")]
@@ -136,6 +145,44 @@ def _sweep_stale_scratch_copies(
         )
 
 
+@contextmanager
+def _kept_fresh(path: Path) -> Iterator[None]:
+    """Touch ``path`` every :data:`_FRESHEN_SECONDS` until the block exits.
+
+    The sweep (:func:`_sweep_stale_scratch_copies`) takes a file untouched
+    for a day to be abandoned, and for a file another host wrote that is all
+    it can go on. A file written once and then only read -- a fast-axis copy,
+    an in-memory input's copy -- would otherwise look abandoned a day into a
+    run that still reads it. A ``path`` that does not exist (not written
+    yet, or already removed) is passed over.
+
+    The block's exit stops the touches and waits for one under way, so the
+    caller's removal, rename or check of ``path`` after it does not meet
+    one: on Windows a touch holds the file open, which would make any of
+    them fail. It waits up to :data:`_LAST_TOUCH_SECONDS`, so a touch stuck
+    on a slow filesystem cannot hold up the run, and not at all during
+    interpreter shutdown -- a block still open at exit, an H5adWriter never
+    closed -- where waiting for the thread would hang.
+    """
+    stop = threading.Event()
+
+    def touch() -> None:
+        while not stop.wait(_FRESHEN_SECONDS):
+            try:
+                _os.utime(path)
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=touch, name="crispyx-keep-fresh", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        if not sys.is_finalizing():
+            thread.join(_LAST_TOUCH_SECONDS)
+
+
 def _file_identity(path: Path) -> dict:
     stat = path.stat()
     return {"path": str(path.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
@@ -170,7 +217,11 @@ def scratch(
     ``.cx_{name}_{pid}-{host}_…{suffix}``, lets a later run's
     :func:`_sweep_stale_scratch_copies` remove it when a kill skips the
     removal here; that sweep runs on the chosen directory first, reporting
-    as ``name``.
+    as ``name``. Until exit the file or folder is touched every hour
+    (:func:`_kept_fresh`), so a sweep never takes it for abandoned while
+    this run still reads it. The path is in the directory as given, relative
+    when ``near`` is (:mod:`tempfile` makes it absolute), so a message
+    naming its folder echoes the caller's path.
     """
     where = Path(near) if nbytes is None else _scratch_root(nbytes, Path(near))
     where.mkdir(parents=True, exist_ok=True)
@@ -178,13 +229,14 @@ def scratch(
     tag = _re.sub(r"[^\w.-]+", "_", name)  # a matrix's name, "fn (layers/counts)", has "/" and spaces
     prefix = f"{_messages.SCRATCH_PREFIX}{tag}_{_os.getpid()}-{_HOST_TAG}_"
     if directory:
-        path = Path(tempfile.mkdtemp(prefix=prefix, suffix=suffix, dir=where))
+        path = where / Path(tempfile.mkdtemp(prefix=prefix, suffix=suffix, dir=where)).name
     else:
         handle, filename = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=where)
         _os.close(handle)
-        path = Path(filename)
+        path = where / Path(filename).name
     try:
-        yield path
+        with _kept_fresh(path):
+            yield path
     finally:
         if directory:
             shutil.rmtree(path, ignore_errors=True)

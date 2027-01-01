@@ -67,6 +67,49 @@ def test_the_link_survives_moving_source_and_cache_together(raw, tmp_path):
         backed.file.close()
 
 
+def test_the_link_reaches_the_source_from_a_folder_reached_through_a_symlink(raw, tmp_path):
+    """Results in a folder that is a symlink into a deeper one: the link
+    climbs from where the folder really is, as the operating system resolves
+    its "..", so the file opens by either name."""
+    path, source = raw
+    real = tmp_path / "deep" / "a" / "b"
+    real.mkdir(parents=True)
+    (tmp_path / "results").symlink_to(real)
+    std = _standardize(path, tmp_path / "results")
+    for name in (std, real / std.relative_to(tmp_path / "results")):
+        backed = read_backed(name)
+        try:
+            assert (backed.X[:5] != source.X[:5]).nnz == 0
+        finally:
+            backed.file.close()
+
+
+def test_a_source_that_is_a_symlink_is_linked_by_the_file_it_points_to(raw, tmp_path):
+    """data/raw.h5ad is a symlink to one version in shared storage: the
+    standardized file links that version, so repointing the symlink to
+    another does not pair its metadata with the other's matrices."""
+    path, source = raw
+    store = tmp_path / "store"
+    (store / "v1").mkdir(parents=True)
+    (store / "v2").mkdir()
+    shutil.move(path, store / "v1" / "raw.h5ad")
+    other = source.copy()
+    other.X = source.X * 2
+    other.write(store / "v2" / "raw.h5ad")
+    try:
+        path.symlink_to(store / "v1" / "raw.h5ad")
+    except OSError:  # pragma: no cover - Windows without the right to make symlinks
+        pytest.skip("symlinks cannot be made here")
+    std = _standardize(path, tmp_path / "results")
+    path.unlink()
+    path.symlink_to(store / "v2" / "raw.h5ad")
+    backed = read_backed(std)
+    try:
+        assert (backed.X[:5] != source.X[:5]).nnz == 0
+    finally:
+        backed.file.close()
+
+
 def test_writes_into_the_standardized_file_never_reach_the_source(raw, tmp_path):
     path, _ = raw
     before = path.read_bytes()
@@ -101,3 +144,16 @@ def test_qc_on_a_standardized_file_sizes_from_the_linked_matrix(raw, tmp_path, m
                                min_genes=1, min_cells_per_perturbation=1, min_cells_per_gene=1,
                                output_path=tmp_path / "qc.h5ad", verbose=False)
     assert seen and seen[0] >= h5py.File(path, "r")["X/data"].id.get_storage_size()
+
+
+def test_a_gene_without_a_symbol_keeps_its_var_name(raw, tmp_path):
+    """And a DataFrame in ``varm`` is indexed by the new names, as anndata 0.12 requires."""
+    path, _ = raw
+    adata = ad.read_h5ad(path)
+    adata.var["symbol"] = [None, *(f"S{i}" for i in range(1, 19)), None]
+    adata.varm["scores"] = pd.DataFrame({"s": np.arange(20.0)}, index=adata.var_names)
+    adata.write_h5ad(path)
+    out = ad.read_h5ad(standardize_dataset(path, "gene_target", "Non-Targeting", "symbol", tmp_path / "out"))
+    assert list(out.var_names) == ["g0", *(f"S{i}" for i in range(1, 19)), "g19"]
+    assert list(out.varm["scores"].index) == list(out.var_names)
+    np.testing.assert_array_equal(out.varm["scores"]["s"], np.arange(20.0))

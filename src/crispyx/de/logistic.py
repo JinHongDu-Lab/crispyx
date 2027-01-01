@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Iterator, Sequence
 
 import anndata as ad
-import numba
 import numba as nb
 import numpy as np
 import pandas as pd
@@ -500,6 +499,12 @@ class _Rows:
             pass  # removed on close instead
         self.file.truncate(8 * self.nnz)
 
+    def shown(self) -> str:
+        """Where the matrix is, as a message has it."""
+        if self.where is None:
+            return "in memory"
+        return f"in a scratch file in {_messages.shown_path(self.where)}"
+
     def close(self) -> None:
         if self.file is not None:
             self.file.close()
@@ -688,7 +693,7 @@ def _train_once(
                                      "memory budget; the coefficients differ by rounding from a run on more threads")
             fixed_bytes = 24.0 * n_train + threads * gradient_bytes + 28 * gradient_bytes
             on_disk = 8.0 * nnz + fixed_bytes > _BUDGET_FRACTION * budget
-            rows = _Rows(indptr, (path.parent if path is not None else Path.cwd()) if on_disk else None)
+            rows = _Rows(indptr, (path.parent if path is not None else Path(".")) if on_disk else None)
             try:
                 # Pass 2: the labelled cells' kept genes, capped, into the compact copy.
                 for slc, block in _row_chunks(matrix, chunk_size, "labelled cells", verbose):
@@ -706,8 +711,7 @@ def _train_once(
                 _messages.vprint(
                     verbose, name,
                     f"fitting {n_classes} classes ({multi_class}) on {n_train:,} cells x {n_genes:,} genes, "
-                    f"{nnz:,} values {'in a scratch file in ' + _messages.shown_path(rows.where) if on_disk else 'in memory'}, "
-                    f"{threads} threads",
+                    f"{nnz:,} values {rows.shown()}, {threads} threads",
                 )
                 warm = {}
                 if fixed is not None:  # from the model; a new class from 0
@@ -828,7 +832,7 @@ def _objective(rows: _Rows, y, w, mean, sd, C, multinomial, threads, l2: float =
         G, gb, losses = buffers[n_classes]
         # numba's thread count belongs to the calling thread; a one-vs-rest
         # round is evaluated on whichever run's thread completes it.
-        numba.set_num_threads(threads)
+        nb.set_num_threads(threads)
         V = np.ascontiguousarray(W / sd[:, None])
         b = c - centre @ W
         G.fill(0.0)
@@ -1005,9 +1009,12 @@ def _read_celltypist(path) -> "LogisticClassifier":
     sd = np.asarray(scaler.scale_, dtype=np.float64) if getattr(scaler, "scale_", None) is not None \
         else np.ones(genes.size)
     multi = str(getattr(clf, "multi_class", "ovr"))
+    C = getattr(clf, "C", 1.0)
+    if C == "deprecated":  # scikit-learn 1.10's own default, its strength given by alpha = 1 / C
+        C = 1.0 / clf.alpha if clf.alpha else np.inf
     return LogisticClassifier(
         classes=classes, genes=genes, coef_=np.asarray(coef, dtype=np.float64),
         intercept_=np.asarray(intercept, dtype=np.float64), mean=mean, sd=sd,
-        multi_class="multinomial" if multi == "multinomial" else "ovr", C=float(getattr(clf, "C", 1.0)),
+        multi_class="multinomial" if multi == "multinomial" else "ovr", C=float(C),
         n_iter=int(np.max(getattr(clf, "n_iter_", 0))), converged=True, version=f"CellTypist model ({path})",
     )

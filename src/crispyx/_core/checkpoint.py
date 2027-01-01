@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import hashlib
 import json
 import logging
 import os
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Callable
 
@@ -47,7 +49,7 @@ def _write_checkpoint_atomic(
     tmp_path = checkpoint_path.with_suffix(".tmp")
     try:
         with open(tmp_path, "w") as f:
-            json.dump(data, f, indent=2)
+            json.dump(data, f, indent=2, default=_jsonable)
         os.replace(tmp_path, checkpoint_path)  # atomic, and overwrites on Windows too
     except Exception:
         # Clean up temp file on error
@@ -57,6 +59,15 @@ def _write_checkpoint_atomic(
             except Exception:
                 pass
         raise
+
+
+def raise_if_interrupt(error: Exception) -> None:
+    """Raise the ``KeyboardInterrupt`` that ``error`` stands for, if any: a
+    Ctrl-C that arrives in a compiled function comes out of it as a
+    ``SystemError`` caused by the interrupt, which a handler that records a
+    failed perturbation and goes on would take for one."""
+    if isinstance(error, SystemError) and isinstance(error.__cause__, KeyboardInterrupt):
+        raise error.__cause__
 
 
 def _read_checkpoint(
@@ -153,6 +164,9 @@ def _find_last_completed_gene_chunk(
     Known limitation: a group with zero cells for every gene in a chunk has
     a legitimately-zero weight there and looks indistinguishable from
     "not yet written".
+
+    A file another process holds open for writing raises
+    :func:`held_elsewhere`, rather than reading as one with nothing done.
     """
     if not h5ad_path.exists():
         return -1
@@ -172,6 +186,8 @@ def _find_last_completed_gene_chunk(
                 else:
                     break
             return last
+    except BlockingIOError as error:  # held open by another process: not damaged
+        raise held_elsewhere(h5ad_path, error) from error
     except Exception as e:
         logger.warning(f"Failed to scan h5ad for completed gene chunks: {e}")
         return -1
@@ -203,18 +219,26 @@ def _get_checkpoint_interval(n_perturbations: int, checkpoint_interval: int | No
         return 50
 
 
+#: The source a fingerprint records for an in-memory AnnData's scratch copy.
+IN_MEMORY_SOURCE = "an in-memory AnnData"
+
+
 def run_fingerprint(source_path: Path, **items) -> dict:
     """Identity of a call, for deciding whether a checkpoint belongs to it.
 
     Covers the source file (resolved path, so any spelling of it matches;
     size; modification time) and every item passed -- the parameters that
     shape the results -- normalised through JSON so a fingerprint read back
-    from a checkpoint compares equal.
+    from a checkpoint compares equal. A scratch copy, the file an in-memory
+    AnnData is written to for the call, is recorded as such
+    (:data:`IN_MEMORY_SOURCE`) rather than by its path, which names the
+    machine and is gone once the call returns; no such fingerprint is ever
+    the same call as another (:func:`fingerprint_difference`).
     """
     source_path = Path(source_path).resolve()
     stat = source_path.stat()
     fingerprint = {
-        "source": str(source_path),
+        "source": IN_MEMORY_SOURCE if _messages.in_scratch(source_path) else str(source_path),
         "source_size": stat.st_size,
         "source_mtime_ns": stat.st_mtime_ns,
         **items,
@@ -233,8 +257,15 @@ def fingerprint_difference(previous: dict, current: dict) -> str | None:
     ``None``-valued params are ignored: an argument left at ``None`` and one
     that does not exist mean the same call, so adding or removing a
     ``None``-default parameter does not orphan every existing result and
-    checkpoint.
+    checkpoint. A call on an in-memory AnnData is never the same call as
+    another (:data:`IN_MEMORY_SOURCE`).
     """
+    # An in-memory AnnData is copied anew for each call: the copy's size and
+    # time cannot tell one object, or one state of it, from another.
+    if current.get("source") == IN_MEMORY_SOURCE:
+        return "this call's input is an in-memory AnnData"
+    if previous.get("source") == IN_MEMORY_SOURCE:
+        return "it was computed from an in-memory AnnData"
     previous, current = _without_none_params(previous), _without_none_params(current)
     if previous == current:
         return None
@@ -370,6 +401,34 @@ def _column_block_chunks(n_groups: int, n_genes: int, chunk_size: int) -> tuple[
     return rows, width
 
 
+def held_elsewhere(path: Path, error: OSError) -> BlockingIOError:
+    """h5py's "unable to lock file" for ``path``, naming the file and what
+    likely holds it (raised ``from`` h5py's error)."""
+    return BlockingIOError(
+        error.errno or errno.EAGAIN,
+        f"{_messages.shown_path(path)} is held open by another process (another run of this call, or a "
+        "session using it), so it was left as it is: close it there, or let that run finish, and call again",
+    )
+
+
+def refuse_if_held(path: Path) -> None:
+    """Raise :func:`held_elsewhere` if another process holds the h5 file at
+    ``path`` open at all, before a call writes over it or removes it.
+
+    HDF5 truncates a file it creates before it takes the file's lock, so a
+    write over a file another process holds open destroys it and then
+    fails. Only HDF5's file locks reveal a holder: with
+    ``HDF5_USE_FILE_LOCKING=FALSE`` nothing does. An absent file, or one
+    that does not open as HDF5, passes: the call replaces it.
+    """
+    try:
+        h5py.File(path, "r+").close()
+    except BlockingIOError as error:
+        raise held_elsewhere(path, error) from error
+    except OSError:
+        pass
+
+
 class ResumableRun:
     """A result file filled in place, and a progress checkpoint, that outlive
     an interruption.
@@ -395,7 +454,10 @@ class ResumableRun:
     opens with every dataset in ``datasets`` at its expected shape and dtype.
     Otherwise the stale checkpoint and directory are discarded and the run
     starts fresh, so a checkpoint can never be paired with another run's
-    data; a resume that throws away a checkpoint warns and says why.
+    data; a resume that throws away a checkpoint warns and says why. A work
+    file another process holds open (another run of the call, a job
+    submitted twice, say) raises :func:`held_elsewhere` instead: resuming
+    into it or discarding it would mix the two runs' results.
     """
 
     def __init__(
@@ -413,6 +475,7 @@ class ResumableRun:
         self.directory = output_path.with_name(f".{output_path.name}.resume")
         self.work_path = self.directory / "result.h5ad"
         self.file: h5py.File | None = None
+        refuse_if_held(self.work_path)
         checkpoint = _read_checkpoint(checkpoint_path, required_keys=("fingerprint",)) if resume else None
         mismatch = (
             fingerprint_difference(checkpoint["fingerprint"], fingerprint)
@@ -475,7 +538,9 @@ class ResumableRun:
 
 def _has_datasets(path: Path, datasets: dict) -> bool:
     """Whether the h5 file at ``path`` opens and holds every dataset in
-    ``datasets`` with its ``(shape, dtype)``."""
+    ``datasets`` with its ``(shape, dtype)``. A file another process holds
+    open for writing raises :func:`held_elsewhere`: it is in use, not
+    damaged."""
     try:
         with h5py.File(path, "r") as handle:
             return all(
@@ -484,6 +549,8 @@ def _has_datasets(path: Path, datasets: dict) -> bool:
                 and handle[name].dtype == np.dtype(dtype)
                 for name, (shape, dtype) in datasets.items()
             )
+    except BlockingIOError as error:  # h5py's "unable to lock file": held open by another process
+        raise held_elsewhere(path, error) from error
     except (OSError, KeyError):  # absent, or a kill mid-write left it unreadable
         return False
 
@@ -579,9 +646,19 @@ def _decode(value):
     return value
 
 
+def without_stamp(uns: Mapping) -> dict:
+    """``uns`` for a file derived from another: a copy without the source's
+    provenance stamp, which describes the source, not the derived file. A
+    filtered or transformed sorted copy that kept it would pass for that
+    copy."""
+    return {key: value for key, value in uns.items() if key != KEY}
+
+
 def read_stamp(path: Path) -> dict | None:
     """``uns["crispyx"]`` of the h5ad at ``path``, or ``None`` if it has none
-    (or cannot be opened)."""
+    (or cannot be opened). A file another process holds open for writing
+    raises :func:`held_elsewhere` rather than reading as one without a
+    stamp."""
     try:
         with h5py.File(path, "r") as handle:
             group = handle.get(f"uns/{KEY}")
@@ -592,6 +669,8 @@ def read_stamp(path: Path) -> dict | None:
                 for name, obj in group.items()
                 if isinstance(obj, h5py.Dataset) and obj.shape == ()
             }
+    except BlockingIOError as error:  # h5py's "unable to lock file": held open by another process
+        raise held_elsewhere(path, error) from error
     except OSError:
         return None
 

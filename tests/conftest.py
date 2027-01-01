@@ -48,6 +48,43 @@ def _empty_process(monkeypatch):
 
 
 @pytest.fixture
+def held_by_another_process():
+    """A context manager holding an h5 file open in another process, for
+    writing as a run elsewhere would (``mode="r+"``) or for reading as a
+    session would (``mode="r"``); skips the test where HDF5 takes no file
+    locks (``HDF5_USE_FILE_LOCKING=FALSE``, say)."""
+    import contextlib
+    import subprocess
+    import sys
+
+    import h5py
+
+    @contextlib.contextmanager
+    def hold(path, mode="r+"):
+        holder = subprocess.Popen(
+            [sys.executable, "-c", "import sys, h5py\nf = h5py.File(sys.argv[1], sys.argv[2])\n"
+             "print('held', flush=True)\nsys.stdin.read()\nf.close()", str(path), mode],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        try:
+            # Skip what the interpreter prints first (a BLAS notice, say).
+            assert any(line.strip() == "held" for line in holder.stdout), "the other process could not open the file"
+            try:  # a reader's lock keeps out a writer, a writer's anyone
+                h5py.File(path, "r+" if mode == "r" else "r").close()
+            except BlockingIOError:
+                pass
+            else:
+                pytest.skip("HDF5 takes no file locks here")
+            yield
+        finally:
+            holder.stdin.close()
+            holder.wait(timeout=60)
+            holder.stdout.close()
+
+    return hold
+
+
+@pytest.fixture
 def pydeseq2_helper():
     """Look up one of PyDESeq2's GLM helpers by name (skipping the test
     without PyDESeq2). 0.6.0 moved ``irls_solver``, ``fit_lin_mu`` and

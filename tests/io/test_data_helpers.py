@@ -6,6 +6,7 @@ import h5py
 import numpy as np
 import pandas as pd
 import pytest
+from anndata.io import write_elem
 
 from crispyx.de.overlap import OverlapResult, compute_overlap
 from crispyx.effects.pseudobulk import compute_normalized_effects
@@ -374,6 +375,17 @@ class TestAutoDetect:
         col = detect_perturbation_column(path, control_label="ctrl", verbose=False)
         assert col == "pert"
 
+    def test_detect_perturbation_column_takes_plain_text_as_text(self, tmp_path):
+        """pandas 3 reads it as ``str``, not ``object``."""
+        obs = pd.DataFrame({"batch": pd.Categorical(["b1", "b2"] * 3),
+                            "my_label": ["non-targeting", "KO1", "KO2"] * 2}, index=list("abcdef"))
+        path = tmp_path / "text.h5ad"
+        ad.AnnData(np.ones((6, 2), dtype=np.float32), obs=obs[["batch"]]).write(path)
+        with h5py.File(path, "r+") as handle:  # not by anndata, which makes repeated text categorical
+            write_elem(handle["obs"], "my_label", obs["my_label"].to_numpy(dtype=object))
+            handle["obs"].attrs["column-order"] = ["batch", "my_label"]
+        assert detect_perturbation_column(path, control_label="non-targeting", verbose=False) == "my_label"
+
     def test_detect_gene_symbol_column(self, tmp_path):
         path = _create_full_dataset(tmp_path)
         col = detect_gene_symbol_column(path, verbose=False)
@@ -518,10 +530,20 @@ def test_chunk_starts_rejects_a_mask_of_the_wrong_length():
 def test_rows_as_slice_turns_consecutive_rows_into_one_slice():
     from crispyx.io.backed import _rows_as_slice
 
-    assert _rows_as_slice(np.arange(10, 15)) == slice(10, 15)
-    assert _rows_as_slice(np.array([7])) == slice(7, 8)
-    for rows in (np.array([1, 2, 4]), np.array([3, 2, 1]), np.array([], dtype=np.int64), np.array([True, False])):
-        assert not isinstance(_rows_as_slice(rows), slice) and np.array_equal(_rows_as_slice(rows), rows)
+    assert _rows_as_slice(np.arange(10, 15), 15) == slice(10, 15)
+    assert _rows_as_slice(np.array([7]), 15) == slice(7, 8)
+    for rows in (np.array([1, 2, 4]), np.array([3, 2, 1]), np.array([], dtype=np.int64), np.array([True, False]),
+                 np.array([-1, 0]), np.array([-3, -2, -1]),  # slice(-1, 1) and slice(-3, 0) select nothing
+                 np.array([14, 15]), np.array([15])):  # slice(14, 16) of 15 rows selects one
+        assert not isinstance(_rows_as_slice(rows, 15), slice) and np.array_equal(_rows_as_slice(rows, 15), rows)
+
+
+def test_a_data_name_takes_the_cx_suffix_unless_it_ends_with_it(tmp_path):
+    from crispyx.io.backed import resolve_output_path
+
+    source = tmp_path / "screen.h5ad"
+    for data_name, name in (("run", "run_cx_qc"), ("run_qc", "run_qc_cx_qc"), ("run_cx_qc", "run_cx_qc")):
+        assert resolve_output_path(source, suffix="qc", data_name=data_name) == tmp_path / f"{name}.h5ad"
 
 
 def test_inplace_label_rewrite_through_an_open_wrapper(tmp_path):

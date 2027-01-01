@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -273,6 +274,173 @@ def test_verifier_detects_differences(tmp_path, sc_pair, mutate):
         mutate(f)
     with h5py.File(src, "r") as fs, h5py.File(dst, "r") as fd, pytest.raises(ValueError):
         _h5codec.verify_tree(fs, fd)
+
+
+def test_verifier_compares_the_file_an_external_link_reaches(tmp_path):
+    """Not the link's text: the same text names another file from another
+    folder, and other text can name the same one."""
+    for folder in ("a", "b"):
+        (tmp_path / folder).mkdir()
+        with h5py.File(tmp_path / folder / "data.h5", "w") as f:
+            f["x"] = np.arange(3)
+    for path, target in (("a/src.h5", "data.h5"), ("b/same.h5", "../a/data.h5"), ("b/other.h5", "data.h5")):
+        with h5py.File(tmp_path / path, "w") as f:
+            f["x"] = h5py.ExternalLink(target, "/x")
+    with h5py.File(tmp_path / "a" / "src.h5", "r") as fs:
+        with h5py.File(tmp_path / "b" / "same.h5", "r") as fd:
+            _h5codec.verify_tree(fs, fd)
+        with h5py.File(tmp_path / "b" / "other.h5", "r") as fd, pytest.raises(ValueError, match="external link"):
+            _h5codec.verify_tree(fs, fd)
+
+
+@pytest.mark.parametrize("raw_beside", ["the symlink", "its target only"])
+def test_a_linked_file_opened_through_a_symlink_keeps_reaching_the_file_hdf5_opens(tmp_path, monkeypatch, raw_beside):
+    """HDF5 looks for a relative link's file in the folder of the name the
+    linking file was opened by -- a symlink's own -- and only when none
+    opens there (nor in the working directory) in the folder of the file
+    the symlink points to. The copy reaches the file HDF5 opened through the
+    symlink, and the verification compares that file, not the one beside
+    the symlink's target."""
+    from crispyx.io.convert import _write_linked_h5ad
+
+    monkeypatch.chdir(tmp_path)
+    store, project, archive = tmp_path / "store", tmp_path / "project", tmp_path / "archive"
+    store.mkdir()
+    project.mkdir()
+    adata = _single_cell(n_obs=100, n_vars=30)
+    adata.write(store / "raw.h5ad")
+    _write_linked_h5ad(store / "raw.h5ad", store / "linked.h5ad", obs=adata.obs, var=adata.var, uns={})
+    try:
+        (project / "linked.h5ad").symlink_to(store / "linked.h5ad")
+    except OSError:  # pragma: no cover - Windows without the right to make symlinks
+        pytest.skip("symlinks cannot be made here")
+    reached = adata
+    if raw_beside == "the symlink":
+        reached = _single_cell(n_obs=100, n_vars=30, seed=1)
+        reached.write(project / "raw.h5ad")
+    compress_h5ad(project / "linked.h5ad", archive / "linked.gz.h5ad")
+    result = ad.read_h5ad(archive / "linked.gz.h5ad")
+    assert (result.X != reached.X).nnz == 0
+    assert (result.layers["counts"] != reached.layers["counts"]).nnz == 0
+    if raw_beside == "the symlink":
+        # A copy linked to the file beside the symlink's target fails the check.
+        wrong = archive / "wrong.h5ad"
+        shutil.copyfile(archive / "linked.gz.h5ad", wrong)
+        with h5py.File(wrong, "r+") as f:
+            del f["X"]
+            f["X"] = h5py.ExternalLink("../store/raw.h5ad", "/X")
+        with h5py.File(project / "linked.h5ad", "r") as fs, h5py.File(wrong, "r") as fd:
+            with pytest.raises(ValueError, match="/X: external link target differs"):
+                _h5codec.verify_tree(fs, fd)
+
+
+def test_a_chain_of_links_is_relinked_to_the_object_it_ends_at(tmp_path, monkeypatch):
+    """a:/foo links to b:/bar, itself a link to r:/baz; r also holds a
+    different /bar. The copy links to r:/baz, which it reads, not to the
+    first link's path in the last file; and the check compares the objects
+    the links read, so a copy reading r:/bar fails it."""
+    monkeypatch.chdir(tmp_path)
+    for folder in ("a", "b", "r", "out"):
+        (tmp_path / folder).mkdir()
+    with h5py.File("r/r.h5", "w") as f:
+        f["baz"] = np.arange(5)
+        f["bar"] = np.arange(5) * 100
+    with h5py.File("b/b.h5", "w") as f:
+        f["bar"] = h5py.ExternalLink("../r/r.h5", "/baz")
+    with h5py.File("a/a.h5", "w") as f:
+        f["foo"] = h5py.ExternalLink("../b/b.h5", "/bar")
+        f["absolute"] = h5py.ExternalLink(str(tmp_path / "b" / "b.h5"), "/bar")
+    compress_h5ad("a/a.h5", "out/a.h5")
+    with h5py.File("out/a.h5", "r") as f:
+        link = f.get("foo", getlink=True)
+        assert (link.filename, link.path) == ("../r/r.h5", "/baz")
+        np.testing.assert_array_equal(f["foo"][()], np.arange(5))
+        # an absolute link stays absolute, so the copy reads it wherever it moves
+        link = f.get("absolute", getlink=True)
+        assert (link.filename, link.path) == (Path(os.path.realpath("r/r.h5")).as_posix(), "/baz")
+    with h5py.File("out/a.h5", "r+") as f:
+        del f["foo"]
+        f["foo"] = h5py.ExternalLink("../r/r.h5", "/bar")
+    with h5py.File("a/a.h5", "r") as fs, h5py.File("out/a.h5", "r") as fd:
+        with pytest.raises(ValueError, match="/foo: external link target differs"):
+            _h5codec.verify_tree(fs, fd)
+
+
+def test_a_link_through_a_symlink_names_the_file_it_reads(tmp_path, monkeypatch):
+    """A file linked through a symlink is linked, in the copy, by the file
+    the symlink points to, relatively or, by an absolute link, absolutely:
+    repointing the symlink to another version later does not change what
+    the copy reads."""
+    monkeypatch.chdir(tmp_path)
+    for folder in ("store", "data", "linked", "archive"):
+        (tmp_path / folder).mkdir()
+    for version, values in (("v1", np.arange(4)), ("v2", np.arange(4) * 10)):
+        with h5py.File(f"store/{version}.h5", "w") as f:
+            f["x"] = values
+    try:
+        (tmp_path / "data" / "raw.h5").symlink_to(tmp_path / "store" / "v1.h5")
+    except OSError:  # pragma: no cover - Windows without the right to make symlinks
+        pytest.skip("symlinks cannot be made here")
+    with h5py.File("linked/l.h5", "w") as f:
+        f["x"] = h5py.ExternalLink("../data/raw.h5", "/x")
+        f["absolute"] = h5py.ExternalLink(str(tmp_path / "data" / "raw.h5"), "/x")
+    compress_h5ad("linked/l.h5", "archive/l.h5")
+    with h5py.File("archive/l.h5", "r") as f:
+        assert f.get("x", getlink=True).filename == "../store/v1.h5"
+        assert f.get("absolute", getlink=True).filename == Path(os.path.realpath(tmp_path / "store" / "v1.h5")).as_posix()
+    (tmp_path / "data" / "raw.h5").unlink()
+    (tmp_path / "data" / "raw.h5").symlink_to(tmp_path / "store" / "v2.h5")
+    with h5py.File("archive/l.h5", "r") as f:
+        np.testing.assert_array_equal(f["x"][()], np.arange(4))
+        np.testing.assert_array_equal(f["absolute"][()], np.arange(4))
+
+
+def test_a_chain_through_a_soft_link_is_relinked_to_the_object_it_ends_at(tmp_path, monkeypatch):
+    """b:/s is a soft link to /grp/x, where /grp is a link to r:/g: HDF5
+    names the object a:/viasoft reaches "/s", the soft link's path in b, not
+    one in r. The copy links to r:/g/x, which it reads, and passes the check."""
+    monkeypatch.chdir(tmp_path)
+    for folder in ("a", "b", "r", "out"):
+        (tmp_path / folder).mkdir()
+    with h5py.File("r/r.h5", "w") as f:
+        f.create_group("g")["x"] = np.arange(3)
+    with h5py.File("b/b.h5", "w") as f:
+        f["grp"] = h5py.ExternalLink("../r/r.h5", "/g")
+        f["s"] = h5py.SoftLink("/grp/x")
+    with h5py.File("a/a.h5", "w") as f:
+        f["viasoft"] = h5py.ExternalLink("../b/b.h5", "/s")
+    compress_h5ad("a/a.h5", "out/a.h5")
+    with h5py.File("out/a.h5", "r") as f:
+        link = f.get("viasoft", getlink=True)
+        assert (link.filename, link.path) == ("../r/r.h5", "/g/x")
+        np.testing.assert_array_equal(f["viasoft"][()], np.arange(3))
+
+
+def test_a_linked_file_compressed_into_another_folder_still_reaches_its_source(tmp_path, monkeypatch):
+    """A standardized file links its matrices into its source by a name
+    relative to its own folder: written to another folder, each link is
+    renamed to reach the same file from there; beside the source, the links
+    are kept as they are."""
+    from crispyx.io.convert import _write_linked_h5ad
+
+    monkeypatch.chdir(tmp_path)  # HDF5 also looks from the working directory: it must not rescue a broken link
+    adata = _single_cell(n_obs=200, n_vars=50)
+    source = tmp_path / "data" / "raw.h5ad"
+    source.parent.mkdir()
+    adata.write(source)
+    linked = tmp_path / "data" / "linked.h5ad"
+    _write_linked_h5ad(source, linked, obs=adata.obs, var=adata.var, uns={})
+    archived, beside = tmp_path / "archive" / "linked.gz.h5ad", tmp_path / "data" / "linked.gz.h5ad"
+    compress_h5ad(linked, archived)
+    compress_h5ad(linked, beside)
+    with h5py.File(archived, "r") as a, h5py.File(beside, "r") as b:
+        assert a.get("X", getlink=True).filename == "../data/raw.h5ad"
+        assert a["layers"].get("counts", getlink=True).filename == "../data/raw.h5ad"
+        assert b.get("X", getlink=True).filename == "raw.h5ad"
+    for path in (archived, beside):
+        result = ad.read_h5ad(path)
+        assert (result.X != adata.X).nnz == 0
+        assert (result.layers["counts"] != adata.layers["counts"]).nnz == 0
 
 
 def test_rejects_bad_arguments(tmp_path):

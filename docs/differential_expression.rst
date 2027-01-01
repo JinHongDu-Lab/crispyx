@@ -48,7 +48,8 @@ they differ in the data they take, what they assume and what they cost.
      - One pass to aggregate; P × B profiles
 
 P perturbations, g genes, n cells, c genes per chunk, B batches or strata;
-:ref:`memory-model` gives each function's peak.
+:ref:`memory-model` gives each function's peak. The two tests on counts fit the
+same model: see :ref:`nb-glm-or-offset`.
 
 The first three also run through :func:`crispyx.tl.rank_genes_groups`, which
 takes Scanpy's arguments: ``method="t-test"``, ``"wilcoxon"`` (the default) or
@@ -56,7 +57,9 @@ takes Scanpy's arguments: ``method="t-test"``, ``"wilcoxon"`` (the default) or
 writes its results to a file; :func:`crispyx.pl.rank_genes_groups_df` reads a
 group's table from it, and ``scanpy_format=True`` also writes
 ``uns["rank_genes_groups"]`` for Scanpy's own plots. A missing
-``control_label`` is inferred as in QC.
+``control_label`` is inferred as in QC, except by ``method="logreg"``,
+which compares each group with the rest when neither ``control_label`` nor
+``reference`` is given.
 
 Scanpy-compatible parameter aliases
 -----------------------------------
@@ -95,8 +98,8 @@ Markers: each group against the rest
 ------------------------------------
 
 ``reference="rest"`` compares each group with every other labelled cell, as
-Scanpy does for cluster markers. It works with ``method="wilcoxon"`` and
-``method="t-test"``:
+Scanpy does for cluster markers. It works with ``method="wilcoxon"``,
+``method="t-test"`` and ``method="logreg"`` (its default there):
 
 .. code-block:: python
 
@@ -142,7 +145,7 @@ per-stratum U statistics are summed, removing batch-driven rank inflation.
 
 .. code-block:: python
 
-   result = cx.tl.wilcoxon_test(
+   result = cx.wilcoxon_test(
        adata_csc,
        perturbation_column="perturbation",
        batch_column="batch",          # column in adata.obs
@@ -193,7 +196,7 @@ factor of about 1.5 of the permutation p-value, pooled or with
 
 .. code-block:: python
 
-   result = cx.tl.wilcoxon_test(
+   result = cx.wilcoxon_test(
        "screen_csc.h5ad", perturbation_column="perturbation", control_label="control",
        distribution="hypergeometric",
    )
@@ -215,7 +218,7 @@ by cell, so a label-permutation null needs no relabelled copy of the file:
    rng = np.random.default_rng(0)
    for i in range(100):
        shuffled = pd.Series(rng.permutation(labels.to_numpy()), index=labels.index, name="shuffle")
-       null = cx.tl.wilcoxon_test(
+       null = cx.wilcoxon_test(
            "screen_csc.h5ad", perturbation_column=shuffled, control_label="control",
            output_path=f"null/shuffle_{i}.h5ad",
        )

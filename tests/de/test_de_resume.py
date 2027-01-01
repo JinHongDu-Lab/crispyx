@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import pickle
 from pathlib import Path
 
 import anndata as ad
@@ -14,11 +15,13 @@ import scipy.sparse as sp
 
 import crispyx._core.checkpoint as cxm__core_checkpoint
 import crispyx.de.driver as cxm_de_driver
+import crispyx.de.glm as cxm_de_glm
 import crispyx.de.nb_glm as cxm_de_nb_glm
 import crispyx.de.nb_offset as cxm_de_nb_offset
 import crispyx.de.result as cxm_de_result
 import crispyx.de.t_test as cxm_de_t_test
 import crispyx.de.wilcoxon as cxm_de_wilcoxon
+import crispyx.plotting as cxm_plotting
 from crispyx._core.checkpoint import ResumableRun
 
 
@@ -181,6 +184,32 @@ def test_interrupted_run_resumes_to_the_uninterrupted_result(screen, reference_o
     assert not checkpoint.exists() and not _resume_dir(out).exists()
 
 
+@pytest.mark.parametrize("method", ["nb_glm", "nb_offset"])
+def test_a_resumed_result_records_the_sorted_copy_it_read_last(screen, tmp_path, monkeypatch, method):
+    """The copy of a scattered input may be deleted and made again before the
+    resume: ``shrink_lfc(method="full")`` finds the counts by the last one's
+    size and modification time, and refused the first one's."""
+    counts = tmp_path / "counts.h5ad"
+    source = ad.read_h5ad(screen / "counts.h5ad")
+    source[np.random.default_rng(1).permutation(source.n_obs)].write_h5ad(counts)
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *args, **kwargs: True)
+    out = tmp_path / "result.h5ad"
+    with monkeypatch.context() as m:
+        _interrupt_after(m, 2)
+        with pytest.raises(Interrupted):
+            _run(method, tmp_path, out)
+    (first,) = tmp_path.glob("*sorted*.h5ad")
+    first.unlink()
+
+    runs = _record_runs(monkeypatch)
+    _run(method, tmp_path, out)
+    assert runs[-1].resumed
+    (copy,) = tmp_path.glob("*sorted*.h5ad")
+    with h5py.File(out, "r") as f:
+        assert cxm_de_result._recorded_counts_identity(f["uns"]) == cxm_de_result._size_and_mtime(copy)
+        assert cxm_de_result._recorded_counts_path(f["uns"], out).samefile(copy)
+
+
 @pytest.mark.parametrize("method", CASES)
 def test_killed_while_finishing_leaves_no_output_and_resumes(screen, reference_of, tmp_path, monkeypatch, method):
     reference = reference_of(method)
@@ -249,6 +278,28 @@ def test_resume_false_or_force_discards_a_checkpoint(screen, tmp_path, monkeypat
     _run("wilcoxon", screen, out, **start_over)
     assert not runs[-1].resumed
     assert not out.with_suffix(".progress.json").exists() and not _resume_dir(out).exists()
+
+
+@pytest.mark.parametrize("call", [{}, {"resume": False}, {"force": True}], ids=["resume", "resume=False", "force"])
+def test_a_work_file_another_process_holds_is_neither_resumed_into_nor_discarded(
+    screen, tmp_path, monkeypatch, held_by_another_process, call,
+):
+    """A second run of a call on one output (a job submitted twice, say)
+    raises while the first holds its work file, rather than discarding the
+    first's work or resuming into it: either mixed the two runs' rows."""
+    out = tmp_path / "result.h5ad"
+    with monkeypatch.context() as m:
+        _interrupt_after(m, 2)
+        with pytest.raises(Interrupted):
+            _run("wilcoxon", screen, out)
+    checkpoint = out.with_suffix(".progress.json").read_bytes()
+    work = _resume_dir(out) / "result.h5ad"
+    with held_by_another_process(work), pytest.raises(BlockingIOError, match=r"result\.h5ad is held open by another"):
+        _run("wilcoxon", screen, out, **call)
+    assert out.with_suffix(".progress.json").read_bytes() == checkpoint and not out.exists()
+    runs = _record_runs(monkeypatch)
+    _run("wilcoxon", screen, out)
+    assert runs[-1].resumed  # released, the first run's work is all there
 
 
 def test_a_checkpoint_from_another_crispyx_version_starts_over(screen, tmp_path, monkeypatch):
@@ -413,17 +464,41 @@ def test_checkpoint_interval(n_perturbations, requested, expected):
 @pytest.mark.parametrize("in_memory", [True, False], ids=["small-in-memory", "large-from-file"])
 def test_result_reads_a_replaced_output_afresh(screen, tmp_path, monkeypatch, in_memory):
     """Whether a result keeps its matrices in memory (small) or reads the
-    file per access (large), it reports the file now at its path."""
+    file per access (large), it reads what the same call wrote again, and
+    raises where another call's result took the file: its groups are not
+    that one's."""
     monkeypatch.setattr(cxm_de_result, "_IN_MEMORY_LAYER_FRACTION", 1.0 if in_memory else 0.0)
     out = tmp_path / "result.h5ad"
     first = _run("t_test", screen, out)
     before = first.pvalues[0]
-    _run("t_test", screen, out, perturbations=["P3", "P4"])  # rewrites out, another row 0
-    second = cxm_de_result.RankGenesGroupsResult(out)
+    _run("t_test", screen, out, force=True)
+    with h5py.File(out, "r+") as f:
+        f["layers/pvalue"][0] = 0.5
+    np.testing.assert_array_equal(first.pvalues[0], np.full(before.shape, 0.5))
+    second = _run("t_test", screen, out, perturbations=["P3", "P4"])  # rewrites out, another row 0
     with h5py.File(out, "r") as f:
         np.testing.assert_array_equal(second.pvalues[0], f["layers/pvalue"][0])
-        np.testing.assert_array_equal(first.pvalues[0], f["layers/pvalue"][0])
-    assert not np.array_equal(before, first.pvalues[0], equal_nan=True)
+    for read in (lambda: first.pvalues[0], lambda: np.asarray(first.pvalues), lambda: first[first.groups[0]],
+                 lambda: cxm_plotting.rank_genes_groups_df(first, "P3")):
+        with pytest.raises(RuntimeError, match="now holds the result of another call"):
+            read()
+
+
+def test_a_result_reads_its_own_file_after_the_working_directory_changes(screen, tmp_path, monkeypatch):
+    """With another project's file of the same name in the new folder; and
+    its path keeps the caller's shape where that names the file."""
+    results = {}
+    for project, perturbation in (("a", "P1"), ("b", "P3")):
+        (tmp_path / project).mkdir()
+        monkeypatch.chdir(tmp_path / project)
+        results[project] = _run("t_test", screen, "out.h5ad", perturbations=[perturbation])
+    assert results["b"].path == results["b"].result.path == Path("out.h5ad")
+    first, held = results["a"], pickle.loads(pickle.dumps(results["a"]))
+    truth = ad.read_h5ad(tmp_path / "a" / "out.h5ad")
+    for result in (first, held):
+        assert result.path == tmp_path / "a" / "out.h5ad"
+        np.testing.assert_array_equal(result.pvalues[0], truth.layers["pvalue"][0])
+    assert list(first.result.obs_names) == list(first.result.to_memory().obs_names) == ["P1"]
 
 
 @pytest.mark.parametrize("in_memory", [True, False], ids=["small-in-memory", "large-from-file"])
@@ -436,6 +511,25 @@ def test_a_used_result_leaves_its_file_writable(screen, tmp_path, monkeypatch, i
     _ = result.pvalues[0], result[result.groups[1]].statistic, np.asarray(result.order)
     with h5py.File(out, "r+") as f:
         f["uns"].attrs["note"] = "edited"
+
+
+@pytest.mark.parametrize("module, step, method, options", [
+    (cxm_de_glm, "_structured_nb_irls", "nb_glm", {"covariates": ["batch"]}),
+    (cxm_de_nb_offset, "_fit_offset_group", "nb_offset", {}),
+])
+def test_an_interrupt_in_compiled_code_stops_the_run(screen, tmp_path, monkeypatch, module, step, method, options):
+    """Ctrl-C there comes out as a SystemError it caused: no failed
+    perturbation, whose row of NaN a finished result would keep."""
+    def interrupted(*args, **kwargs):
+        raise SystemError("returned a result with an exception set") from KeyboardInterrupt()
+
+    with monkeypatch.context() as m:
+        m.setattr(module, step, interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            _run(method, screen, tmp_path / "out.h5ad", **options)
+    assert not (tmp_path / "out.h5ad").exists()
+    result = _run(method, screen, tmp_path / "out.h5ad", **options)
+    assert np.isfinite(result.pvalues[0]).any()
 
 
 @pytest.mark.parametrize("method", ["wilcoxon", "wilcoxon_stratified"])

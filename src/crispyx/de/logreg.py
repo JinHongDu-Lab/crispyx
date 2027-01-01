@@ -56,9 +56,11 @@ def logreg_test(
     ``reference="rest"`` (the default, Scanpy's) fits the groups against one
     another; a control label adds the control as one more class, and the
     groups are scored against it. There are no p-values (``pvalues`` and
-    ``pvalues_adj`` are NaN, as Scanpy gives none); ``logfoldchanges`` and
-    ``pts`` are those of :func:`~crispyx.t_test`, from one more pass of the groups'
-    sums. The other arguments are as for :func:`~crispyx.t_test`.
+    ``pvalues_adj`` are NaN, as Scanpy gives none); ``logfoldchanges``,
+    ``pts`` and ``pts_rest`` are those of :func:`~crispyx.t_test`, from one
+    more pass of the groups' sums: against the rest, every other labelled
+    cell, those of groups left out of ``perturbations`` too, which the model
+    is not fitted on. The other arguments are as for :func:`~crispyx.t_test`.
 
     Returns
     -------
@@ -66,6 +68,8 @@ def logreg_test(
         ``statistics`` (and ``X``) the coefficients; genes without counts in
         the fitted cells score 0.
     """
+    if perturbations is not None:
+        perturbations = [str(p) for p in perturbations]
     call_args = dict(locals())  # for the result fingerprint, before any other local
     from .._core.grouping import _group_moments_csr
     from ..io.h5 import load_obs
@@ -111,24 +115,29 @@ def logreg_test(
         name="logreg_test", standardize=False,
     )
 
-    # Each class's sums and stored values (and the total, for the rest), in one pass.
+    # Each class's sums and stored values, in one pass. Against the rest, as
+    # in t_test, the labelled cells of no class (groups left out of
+    # perturbations) are a last row: part of every group's rest, though not
+    # of the fit.
     code_of = {c: i for i, c in enumerate(classes)}
-    codes = np.array([code_of.get(c, -1) if c is not None else -1 for c in fitted], dtype=np.int64)
+    other = len(classes) if rest else -1
+    codes = np.array([-1 if c is None else code_of.get(c, other) for c in cells], dtype=np.int64)
+    n_rows = len(classes) + int(rest)
     with _expression(path, use_raw=False, layer=None, name="logreg_test") as (matrix, _, var, _):
         n_vars = matrix.shape[1]
-        sums, squares = np.zeros((len(classes), n_vars)), np.zeros((len(classes), n_vars))
-        stored, counts = np.zeros((len(classes), n_vars), dtype=np.int64), np.zeros(len(classes), dtype=np.int64)
+        sums, squares = np.zeros((n_rows, n_vars)), np.zeros((n_rows, n_vars))
+        stored, counts = np.zeros((n_rows, n_vars), dtype=np.int64), np.zeros(n_rows, dtype=np.int64)
         for slc, block in _row_chunks(matrix, chunk_size, "group sums", verbose):
             _group_moments_csr(block.indptr, block.indices, block.data, codes[slc], sums, squares, stored, counts)
         gene_symbols = pd.Index(var[gene_name_column] if gene_name_column else var.index, dtype=object)
         gene_symbols = gene_symbols.where(gene_symbols.notna(), var.index).astype(str)  # none: its var_name
         var_index = pd.Index(var.index.astype(str))
-    n = counts[:, None].astype(np.float64)
-    mean, pts = sums / n, stored / n
+    n = counts[: len(classes), None].astype(np.float64)
+    mean, pts = sums[: len(classes)] / n, stored[: len(classes)] / n
     if rest:
-        others = counts.sum() - counts[:, None]
-        mean_ref = (sums.sum(axis=0) - sums) / np.maximum(others, 1)
-        pts_ref = (stored.sum(axis=0) - stored) / np.maximum(others, 1)
+        others = counts.sum() - counts[: len(classes), None]
+        mean_ref = (sums.sum(axis=0) - sums[: len(classes)]) / np.maximum(others, 1)
+        pts_ref = (stored.sum(axis=0) - stored[: len(classes)]) / np.maximum(others, 1)
     else:
         mean_ref, pts_ref = mean[-1:], pts[-1:]
     lfc = np.log2((np.expm1(mean) + 1e-9) / (np.expm1(mean_ref) + 1e-9))
@@ -146,9 +155,9 @@ def logreg_test(
         resume=False, obs=result_obs, var=result_var,
         uns={"method": "logreg", "control_label": control_label, "perturbation_column": perturbation_column,
              "pvalue_correction": "benjamini-hochberg"},
-        x_dtype=np.float32,
-        layers={"pvalue": np.float64, "pvalue_adj": np.float64, "logfoldchanges": np.float32, "pts": np.float32,
-                **({"pts_rest": np.float32} if rest else {})},
+        matrices={"X": np.float32, "layers/pvalue": np.float64, "layers/pvalue_adj": np.float64,
+                  "layers/logfoldchanges": np.float32, "layers/pts": np.float32,
+                  **({"layers/pts_rest": np.float32} if rest else {})},
     )
     run.file["X"][...] = scores[rows]
     run.file["layers/pvalue"][...] = np.full((len(groups), n_vars), np.nan)

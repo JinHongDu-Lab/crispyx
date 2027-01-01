@@ -15,8 +15,8 @@ import scipy.sparse as sp
 from scipy.stats import t as t_dist
 
 from .._core import messages as _messages
-from .._core.budget import _resolve_n_jobs, estimate_bytes, warn_if_disk_space_low
-from .._core.checkpoint import _create_progress_context, _get_checkpoint_interval
+from .._core.budget import Budget, _resolve_n_jobs, warn_if_disk_space_low
+from .._core.checkpoint import _create_progress_context, _get_checkpoint_interval, raise_if_interrupt
 from .._core.grouping import (
     REST,
     UNLABELLED,
@@ -39,6 +39,7 @@ from .driver import (
     _finish_result,
     _print_de_perturbation_verbose,
     _print_de_summary,
+    _result_disk_bytes,
     _result_obs,
     _resumable_result,
     _start,
@@ -49,14 +50,18 @@ from .statistics import _low_expr_in_both_mask
 logger = logging.getLogger(__name__)
 
 
-def _t_test_disk_bytes(n_groups: int, n_genes: int, rest: bool = False) -> float:
-    """Disk the run needs beside its output: the resumable partial arrays and the
-    final h5ad, which coexist until it finishes. Its low-disk warning and
-    ``estimate_disk_usage`` both use this."""
-    # partial: statistics/pvalues/pvalues_adj/order (8 B) + lfc/effect/pts (4 B)
-    # output: pvalue/pvalue_adj (8 B) + X/z/logfoldchanges/pts (4 B)
-    # + with the rest as reference, the pts_rest layer in each (4 B)
-    return estimate_bytes(n_groups, n_genes, itemsize=8) * 6 + estimate_bytes(n_groups, n_genes, itemsize=4) * (7 + 2 * rest)
+def _t_test_matrices(rest: bool) -> dict[str, "np.typing.DTypeLike"]:
+    """A t-test result's matrices, by key: the difference of means in ``X``,
+    then the layers, with the rest as reference ``pts_rest`` too."""
+    return {
+        "X": np.float32,
+        "layers/z_score": np.float32,  # t-statistic (converges to z for large n)
+        "layers/pvalue": np.float64,
+        "layers/pvalue_adj": np.float64,
+        "layers/logfoldchanges": np.float32,
+        "layers/pts": np.float32,
+        **({"layers/pts_rest": np.float32} if rest else {}),
+    }
 
 
 @accepts_in_memory
@@ -95,11 +100,11 @@ def t_test(
     like a dict: `result[perturbation_label]` returns a DifferentialExpressionResult
     for that perturbation.
 
-    Input data **should already be normalized and log-transformed** (for example
-    using `scanpy.pp.normalize_total` followed by `scanpy.pp.log1p`). To maintain
-    backward compatibility with Scanpy-style workflows, count-like inputs are
-    automatically normalized and log-transformed in streaming fashion, with a
-    warning to encourage explicit preprocessing upstream.
+    Input data **must already be normalised and log-transformed** (for example
+    by :func:`crispyx.pp.normalize_total_log1p`), in a sparse matrix. The first
+    chunk of cells is inspected, and a dense matrix or values that look like
+    raw counts (integers, or floats that are all whole numbers) raise
+    :class:`ValueError`.
 
     A perturbation (or control) with a single cell has no variance estimate,
     so its comparison is left untested (``NaN``), as in scanpy.
@@ -187,10 +192,12 @@ def t_test(
         in addition to the layer-based storage. Adds ~2-6 seconds of I/O overhead
         for large datasets. Default False for performance.
     memory_limit_gb
-        Maximum memory budget in GB. Used for automatic chunk size calculation.
-        When ``None`` (default), detects available system memory via ``psutil``.
-        For HPC environments, set this to your SLURM ``--mem`` value
-        (e.g., ``memory_limit_gb=128``).
+        The memory the whole process may use, in GB, as a job's ``--mem``
+        (:ref:`choose-memory-limit`). Each group's per-gene sums, held for
+        the run (20 bytes per group and gene), are counted against it, and
+        the automatic cell chunk is sized from what they leave; when they
+        alone exceed it, :class:`MemoryError` is raised before the pass.
+        ``None`` (default): the memory available, less a reserve.
     force
         If True, rerun the analysis even when the output h5ad file already
         exists. If False (default), an existing result is loaded instead of
@@ -259,13 +266,6 @@ def t_test(
 
     backed = read_backed(path)
     try:
-        # Calculate adaptive chunk_size if not provided
-        if cell_chunk_size is None:
-            cell_chunk_size = calculate_optimal_chunk_size(
-                backed.n_obs, backed.n_vars,
-                available_memory_gb=memory_limit_gb,
-            )
-            _messages.vprint(verbose, "t_test", f"cell_chunk_size={cell_chunk_size} (auto)")
         gene_symbols = ensure_gene_symbol_column(backed, gene_name_column)
         if perturbation_column not in backed.obs.columns:
             raise KeyError(
@@ -282,7 +282,7 @@ def t_test(
         # With the rest as reference, every other labelled cell goes in a last group.
         groups = candidates + [REST] if rest else [control_label] + candidates
         group_index = {label: idx for idx, label in enumerate(groups)}
-        label_codes = pd.Categorical(labels, categories=groups).codes
+        label_codes = pd.Index(groups).get_indexer(labels)  # -1: a cell in no group
         if rest:
             label_codes = np.where((label_codes < 0) & (labels != UNLABELLED), len(candidates), label_codes)
 
@@ -309,6 +309,25 @@ def t_test(
             break  # Only check the first chunk
 
         n_groups_total = len(groups)
+        # The per-group sums and squares (float64) and expressing cells
+        # (int32) are held for the run; the cell chunk is sized from what
+        # they leave of the budget.
+        budget = Budget(memory_limit_gb, "t_test")
+        accumulators = 20.0 * n_groups_total * n_genes
+        if accumulators > budget.total:
+            raise MemoryError(
+                f"t_test: the sums of {n_groups_total:,} groups x {n_genes:,} genes, held for the run, need "
+                f"{_messages.format_bytes(accumulators)}, more than the memory budget of "
+                f"{_messages.format_bytes(budget.total)}: raise memory_limit_gb, or test fewer perturbations "
+                "at a time (perturbations=)"
+            )
+        budget.take(accumulators, f"the sums of {n_groups_total} groups x {n_genes} genes, held for the run")
+        if cell_chunk_size is None:
+            cell_chunk_size = calculate_optimal_chunk_size(
+                backed.n_obs, backed.n_vars, available_memory_gb=budget.left / 1e9,
+            )
+            _messages.vprint(verbose, "t_test", f"cell_chunk_size={cell_chunk_size} (auto)")
+        budget.report(verbose)
         # Use float64 for accumulation to maintain numerical precision
         sums = np.zeros((n_groups_total, n_genes), dtype=np.float64)
         sumsq = np.zeros((n_groups_total, n_genes), dtype=np.float64)
@@ -371,8 +390,9 @@ def t_test(
         {} if rest else {"pts_rest": (control[3] / control[2]).astype(np.float32)}, index=gene_symbols,
     )
 
+    matrices = _t_test_matrices(rest)
     _t_test_disk_estimate = warn_if_disk_space_low(
-        _t_test_disk_bytes(*shape, rest=rest),
+        _result_disk_bytes(*shape, matrices, method="t_test", scanpy_format=scanpy_format),
         output_path,
         context="t_test",
     )
@@ -393,15 +413,7 @@ def t_test(
             "perturbation_column": perturbation_column,
             "pvalue_correction": corr_method,
         },
-        x_dtype=np.float32,  # the difference of means
-        layers={
-            "z_score": np.float32,  # t-statistic (converges to z for large n)
-            "pvalue": np.float64,
-            "pvalue_adj": np.float64,
-            "logfoldchanges": np.float32,
-            "pts": np.float32,
-            **({"pts_rest": np.float32} if rest else {}),
-        },
+        matrices=matrices,
     )
     # Earlier failures are retried, so only completions carry over.
     completed_labels: list[str] = run.progress.get("completed", [])
@@ -554,6 +566,7 @@ def t_test(
                     try:
                         compute_perturbation(label, local_idx)
                     except Exception as e:
+                        raise_if_interrupt(e)
                         logger.error(f"Failed perturbation {label}: {e}")
                         newly_failed.append(label)
                         # NaN, not the file's zeros: a p-value of 0 would
@@ -611,6 +624,7 @@ def _estimate_shape_for_t_test(
     control_label: str | None = None,
     reference: str | None = None,
     perturbations: Iterable[str] | None = None,
+    scanpy_format: bool = False,
     **_ignored,
 ) -> dict[str, float]:
     """``estimate_disk_usage``'s resolver: the obs-only preamble the call runs
@@ -630,4 +644,6 @@ def _estimate_shape_for_t_test(
     finally:
         backed.file.close()
     n_groups = len(candidates)
-    return {"output": _t_test_disk_bytes(n_groups, n_genes, rest=control_label == REST)}
+    return {"output": _result_disk_bytes(
+        n_groups, n_genes, _t_test_matrices(control_label == REST), method="t_test", scanpy_format=scanpy_format,
+    )}

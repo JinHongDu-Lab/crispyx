@@ -30,6 +30,7 @@ from .._core.checkpoint import (
     stamp,
 )
 from .._core.grouping import (
+    UNLABELLED,
     _group_seed,
     as_text,
     canonical_call_args,
@@ -51,10 +52,11 @@ from ..io.backed import (
 )
 from ..io.convert import _convert_layout, _replace_on_success
 from ..io.files import scratch
-from ..io.h5 import get_matrix_storage_format
+from ..io.h5 import get_matrix_storage_format, load_obs
 from ..io.stream import (
     _x_copy_bytes,
     calculate_optimal_chunk_size,
+    chunk_starts,
     iter_matrix_chunks,
     read_matrix_rows,
     read_rows_csc,
@@ -96,29 +98,90 @@ class _StratifiedEffects(NamedTuple):
     standard_error_robust: np.ndarray | None
 
 
-#: Bytes of each per-pair temporary while finalising a block of perturbations.
+#: The most bytes of each block-sized temporary while finalising a block of perturbations.
 _FINALISE_BLOCK_BYTES = 256 << 20
+
+#: Block-sized float64 temporaries the finalisation holds at once, per pair
+#: of a block, without and with standard errors: measured with tracemalloc
+#: where each perturbation has one pair, the most (a block of pairs is then
+#: as many perturbations).
+_FINALISE_TEMPORARIES = (7, 10)
+
+
+class _NormalizedEffectsMemory(NamedTuple):
+    """What :func:`_normalized_effects_memory` sizes, in bytes."""
+
+    accumulators: float
+    result: float
+    per_pair: float  # the finalisation's temporaries, per pair of a block
+    on_disk: bool
+
+
+def _normalized_effects_memory(
+    n_pairs: int, n_candidates: int, n_genes: int, most_pairs: int, *, standard_errors: bool,
+    matched_profile: bool, budget: float,
+) -> _NormalizedEffectsMemory:
+    """The bytes of :func:`compute_normalized_effects`' accumulators (the
+    per-(perturbation, batch) sums, and their squares with standard errors),
+    of its result's matrices (the effect and the profile, the matched
+    control with batches, two standard errors), float64 each, and of the
+    temporaries finalising a block of the result takes per pair; and whether
+    the accumulators go to scratch files. The smallest block is one
+    perturbation's pairs, ``most_pairs`` at most. The accumulators stay in
+    memory when they fit in half the memory budget and, beside the result
+    and the smallest block, in all of it.
+
+    Raises
+    ------
+    MemoryError
+        When the result and the smallest block alone exceed the budget.
+    """
+    matrices = 2 + int(matched_profile) + 2 * int(standard_errors)
+    accumulators = estimate_bytes(max(n_pairs, 1), n_genes, 2 if standard_errors else 1)
+    result = estimate_bytes(n_candidates, n_genes, matrices)
+    per_pair = estimate_bytes(n_genes, _FINALISE_TEMPORARIES[standard_errors])
+    smallest = most_pairs * per_pair
+    if result + smallest > budget:
+        if estimate_bytes(1, n_genes, matrices) + smallest <= budget:  # it fits alone
+            advice = "Pass fewer perturbations, or raise memory_limit_gb."
+        elif most_pairs > 1:
+            advice = (f"The perturbation in the most batches ({most_pairs:,}), finalised in one block, does not fit "
+                      "even alone: pass a coarser batch_column, or raise memory_limit_gb.")
+        else:
+            advice = "Raise memory_limit_gb."
+        raise MemoryError(
+            f"pb.normalized_effects: the result's matrices of {n_candidates:,} perturbations x {n_genes:,} genes "
+            f"need {_messages.format_bytes(result)}, and finalising them one perturbation at a time "
+            f"{_messages.format_bytes(smallest)} more; the budget is {_messages.format_bytes(budget)}. {advice}"
+        )
+    on_disk = accumulators > 0.5 * budget or accumulators + result + smallest > budget
+    return _NormalizedEffectsMemory(accumulators, result, per_pair, on_disk)
 
 
 @contextmanager
-def _accumulator(
-    n_rows: int, n_genes: int, *, on_disk: bool, name: str, near: Path, verbose: int | bool = False,
-) -> Iterator[np.ndarray]:
-    """A zeroed ``(n_rows, n_genes)`` float64 accumulator: in memory, or
-    mapped from a scratch file (:func:`~crispyx.io.files.scratch`) that is
-    removed on exit. A new file reads as zeros, so it is never filled."""
+def _accumulators(
+    count: int, n_rows: int, n_genes: int, *, on_disk: bool, name: str, near: Path, reserved: bool = False,
+    verbose: int | bool = False,
+) -> Iterator[list[np.ndarray]]:
+    """``count`` zeroed ``(n_rows, n_genes)`` float64 accumulators: in
+    memory, or mapped from files in one scratch folder
+    (:func:`~crispyx.io.files.scratch`), placed with room for them all and
+    removed on exit. With ``reserved``, ``near`` is a scratch folder whose
+    room already counts them, and they go there. A new file reads as zeros,
+    so it is never filled."""
     shape = (max(n_rows, 1), n_genes)
     if not on_disk:
-        yield np.zeros(shape, dtype=np.float64)
+        yield [np.zeros(shape, dtype=np.float64) for _ in range(count)]
         return
-    size = estimate_bytes(*shape)
-    with scratch(name, near, nbytes=size, suffix=".dat", verbose=verbose) as path:
-        warn_if_disk_space_low(size, path, context=f"{name} accumulator")
-        array = np.memmap(path, dtype=np.float64, mode="w+", shape=shape)
+    size = count * estimate_bytes(*shape)
+    with scratch(name, near, nbytes=None if reserved else size, directory=True, verbose=verbose) as folder:
+        warn_if_disk_space_low(size, folder, context=f"{name} accumulator")
+        arrays = [np.memmap(folder / f"{i}.dat", dtype=np.float64, mode="w+", shape=shape) for i in range(count)]
         try:
-            yield array
+            yield arrays
         finally:
-            array._mmap.close()  # type: ignore[attr-defined]
+            for array in arrays:
+                array._mmap.close()  # type: ignore[attr-defined]
 
 
 def _add_by_sorted_group(out: np.ndarray, groups: np.ndarray, values: np.ndarray) -> None:
@@ -148,25 +211,32 @@ def _streaming_batch_corrected(
     candidates: list[str],
     control_label: str,
     n_genes: int,
-    chunk_size: int,
+    chunk_size: int | None,
     block_fn: Callable[[object], np.ndarray],
     transform: Callable[[np.ndarray, np.ndarray], np.ndarray],
     standard_errors: bool,
     matched_profile: bool,
     scratch_near: Path,
     memory_limit_gb: float | None = None,
+    verbose: int | bool = False,
 ) -> _StratifiedEffects:
     """Batch-corrected effects, and optionally their standard errors, in one
     bounded-memory pass over the matrix.
 
     The per-``(perturbation, batch)`` accumulators -- the only quantities that
     scale with the number of batches, ``pairs x genes`` each -- are kept in
-    memory when together they fit in half the memory budget, and are
-    otherwise spilled to disk-backed ``np.memmap`` scratch files (in the
-    temporary directory, else in ``scratch_near``), so that peak RAM
-    stays ``O(chunk_size x n_genes + n_batches x n_genes + n_candidates x
-    n_genes)`` however many batches there are. Control per-batch accumulators
-    are small and kept in RAM.
+    memory when together they fit in half the memory budget, and beside the
+    result's ``candidates x genes`` matrices and the smallest block of the
+    finalisation in all of it (:func:`_normalized_effects_memory`), and are
+    otherwise spilled to disk-backed ``np.memmap`` files in one scratch
+    folder (in the temporary directory when it has room for them all, else
+    in ``scratch_near``), so that peak RAM stays ``O(chunk_size x n_genes +
+    n_batches x n_genes + n_candidates x n_genes)`` however many batches
+    there are. Control per-batch accumulators are small and kept in RAM.
+    Without ``chunk_size``, the chunks are sized from what the accumulators
+    held in memory leave of the budget. The result is then finalised a
+    block of perturbations at a time, as many as the budget holds beside
+    the result and the accumulators held in memory.
 
     For every ``(perturbation, batch)`` pair with cells on both sides the
     within-batch effect is ``d_b = transform(pert_sum, n_p) -
@@ -192,6 +262,9 @@ def _streaming_batch_corrected(
 
     Raises
     ------
+    MemoryError
+        Before the pass, if the result's matrices and the finalisation's
+        smallest block (one perturbation's pairs) exceed the memory budget.
     ValueError
         If a candidate perturbation has no cells, or shares no batch with the
         control group (so no batch-corrected effect can be formed).
@@ -220,19 +293,27 @@ def _streaming_batch_corrected(
     ctrl_counts = np.zeros(n_batches, dtype=np.int64)
     pair_counts = np.zeros(n_pairs, dtype=np.int64)
 
-    n_accumulators = 2 if standard_errors else 1
-    on_disk = (
-        n_accumulators * max(n_pairs, 1) * n_genes * 8 > 0.5 * _resolve_memory_limit_bytes(memory_limit_gb, "pb.normalized_effects")
+    budget = _resolve_memory_limit_bytes(memory_limit_gb, "pb.normalized_effects")
+    memory = _normalized_effects_memory(
+        n_pairs, n_candidates, n_genes, int(np.bincount(pert_of_pair, minlength=1).max()),
+        standard_errors=standard_errors, matched_profile=matched_profile, budget=budget,
     )
+    on_disk = memory.on_disk
+    held = 0.0 if on_disk else memory.accumulators
+    if chunk_size is None:
+        # The chunks take what the accumulators leave, as pb.aggregate's.
+        chunk_size = calculate_optimal_chunk_size(
+            backed.n_obs, n_genes, available_memory_gb=(budget - held) / 1e9,
+        )
+        _messages.vprint(verbose, "pb.normalized_effects", f"chunk_size={chunk_size} (auto)")
     cleanup = ExitStack()
     try:
-        def accumulator() -> np.ndarray:
-            return cleanup.enter_context(
-                _accumulator(n_pairs, n_genes, on_disk=on_disk, name="pb.normalized_effects", near=scratch_near)
-            )
-
-        pair_sums = accumulator()
-        pair_sqsums = accumulator() if standard_errors else None
+        accumulators = cleanup.enter_context(_accumulators(
+            2 if standard_errors else 1, n_pairs, n_genes, on_disk=on_disk, name="pb.normalized_effects",
+            near=scratch_near, verbose=verbose,
+        ))
+        pair_sums = accumulators[0]
+        pair_sqsums = accumulators[1] if standard_errors else None
         for slc, block in iter_matrix_chunks(backed, axis=0, chunk_size=chunk_size):
             acc = block_fn(block)
             bc = batch_code[slc]
@@ -246,6 +327,7 @@ def _streaming_batch_corrected(
                 ctrl_counts[ub] += n
                 if standard_errors:
                     ctrl_sqsums[ub] += sqsums
+                del sums, sqsums
 
             # Perturbation cells -> per-(pert, batch) sums.
             pm = pc >= 0
@@ -257,6 +339,10 @@ def _streaming_batch_corrected(
                 pair_counts[us] += n
                 if standard_errors:
                     pair_sqsums[us] = pair_sqsums[us] + sqsums
+                del keys, slots, sums, sqsums
+            # not held while the next chunk is read, or into the finalisation,
+            # whose blocks take all the budget leaves beside the result
+            del block, acc
 
         pooled_ctrl_sum = ctrl_sums.sum(axis=0)
         pooled_ctrl_count = int(ctrl_counts.sum())
@@ -292,7 +378,12 @@ def _streaming_batch_corrected(
         se = np.empty_like(effect_matrix) if standard_errors else None
         se_robust = np.empty_like(effect_matrix) if standard_errors else None
         pair_bounds = np.searchsorted(pert_of_pair, np.arange(n_candidates + 1))
-        rows_per_block = max(1, _FINALISE_BLOCK_BYTES // (8 * max(n_genes, 1)))
+        # A block's pairs take what the result and the accumulators held in
+        # memory leave, each temporary at most _FINALISE_BLOCK_BYTES.
+        rows_per_block = max(1, int(min(
+            _FINALISE_BLOCK_BYTES // (8 * max(n_genes, 1)),
+            (budget - memory.result - held) // max(memory.per_pair, 1.0),
+        )))
         c0 = 0
         while c0 < n_candidates:
             # At least one perturbation, then as many as keep the block's
@@ -439,13 +530,22 @@ def compute_normalized_effects(
         is computed. There is no flag to disable the correction: supplying the
         column is the request for it.
     chunk_size
-        Cells streamed per chunk. Auto-selected when omitted.
+        Cells streamed per chunk. Sized from what the accumulators leave of
+        the memory budget when omitted.
     memory_limit_gb
-        Soft memory budget. It sizes the chunk, and decides whether the
-        per-(perturbation, batch) accumulators (``pairs x genes`` float64 each;
-        two with standard errors) stay in memory, which they do when they fit
-        in half of it, or go to temporary files on disk. Results are identical
-        regardless.
+        Memory limit of the process in GB; ``None`` uses the memory detected
+        as available. The result is built in memory, ``perturbations x
+        genes`` float64 for each of its matrices (two; one more with
+        ``batch_column``, two more with ``"mean_log1p"``), and finalised a
+        block of perturbations at a time, as many as the budget holds beside
+        it: a budget the result and one perturbation's block exceed raises
+        :class:`MemoryError` before the matrix is read. The
+        per-(perturbation, batch) accumulators (``pairs x genes`` float64
+        each; two with standard errors) stay in memory when they fit in half
+        of it and, beside the result and that block, in all of it, else go
+        to temporary files on disk, and the chunks are sized from what they
+        leave.
+        Results are identical regardless.
     data_name
         Custom stem for the output filename.
     output_path
@@ -543,11 +643,6 @@ def compute_normalized_effects(
     backed = read_backed(path)
     use_batch = batch_column is not None
     try:
-        if chunk_size is None:
-            chunk_size = calculate_optimal_chunk_size(
-                backed.n_obs, backed.n_vars, available_memory_gb=memory_limit_gb,
-            )
-            _messages.vprint(verbose, log_name, f"chunk_size={chunk_size} (auto)")
         gene_symbols = pd.Index(ensure_gene_symbol_column(backed, gene_name_column)).astype(str)
         label_series, label_name = cell_labels(backed.obs, perturbation_column)
         if use_batch:
@@ -576,6 +671,7 @@ def compute_normalized_effects(
             matched_profile=use_batch,
             scratch_near=resolved_output.parent,
             memory_limit_gb=memory_limit_gb,
+            verbose=verbose,
         )
     finally:
         backed.file.close()
@@ -634,13 +730,23 @@ def _validate_expression_block(block, *, context: str) -> bool:
 #: mtime instead.
 _OPERATIONAL_ARGS = frozenset({
     "data", "chunk_size", "memory_limit_gb", "bulk_output_path", "data_name",
-    "output_path", "verbose", "force",
+    "output_path", "verbose", "force", "profiles_folder",
 })
 
 
 #: obs columns aggregate_pseudobulk writes itself; a source column of the
 #: same name is not carried over.
 _PROFILE_COLUMNS = ("n_cells", "n_cells_aggregated", "sampled_with_replacement")
+
+
+def _check_grouping_columns(obs: pd.DataFrame, columns: Sequence[str]) -> None:
+    """Raise unless every grouping column is in ``obs``."""
+    missing = [column for column in columns if column not in obs.columns]
+    if missing:
+        raise KeyError(
+            f"Grouping column(s) {missing} were not found in adata.obs. "
+            f"Available columns: {list(obs.columns)}"
+        )
 
 
 def _profile_names(keys: list[tuple[str, ...]]) -> pd.Index:
@@ -819,10 +925,13 @@ def aggregate_pseudobulk(
     random_state
         Seed for bootstrap sampling and for thinning.
     chunk_size
-        Number of cells read per streaming block. Automatically selected when
-        omitted.
+        Number of cells read per streaming block. Sized from what the
+        profiles leave of the memory budget when omitted.
     memory_limit_gb
-        Soft memory budget used for automatic chunk sizing.
+        Memory limit of the process in GB; ``None`` uses the memory detected
+        as available. The profiles (``profiles x genes`` float64) stay in
+        memory while they are summed when they fit in half of it, else go to
+        a scratch file, and the chunks are sized from what they leave.
     data_name, output_path
         Output naming controls. ``output_path`` takes precedence.
     verbose
@@ -847,6 +956,20 @@ def aggregate_pseudobulk(
         cell type. ``uns['crispyx_pseudobulk']`` describes the aggregation and
         ``uns['crispyx']`` is the provenance stamp.
     """
+    return _aggregate_pseudobulk(**locals())
+
+
+def _aggregate_pseudobulk(
+    data, *, groupby, method, layer, gene_name_column, perturbations, cell_mask, gene_mask, min_cells,
+    bootstrap_size, counts_per_cell, random_state, chunk_size, memory_limit_gb, data_name, output_path, verbose,
+    force, profiles_folder: Path | None = None,
+) -> AnnData:
+    """:func:`aggregate_pseudobulk`. With ``profiles_folder``, a scratch
+    folder whose room counts the profiles (:func:`compute_pseudobulk_effects`
+    from cells reserves one for all it writes there), the profiles are
+    summed in a file there rather than placed by the memory budget."""
+    if perturbations is not None:
+        perturbations = [str(p) for p in perturbations]
     call_args = dict(locals())  # for the result fingerprint, before any other local
     _check_method(
         method, PseudobulkMethod, "aggregate_pseudobulk",
@@ -879,12 +1002,7 @@ def aggregate_pseudobulk(
         return AnnData(resolved_output)
     backed = read_backed(path)
     try:
-        missing_columns = [column for column in columns if column not in backed.obs.columns]
-        if missing_columns:
-            raise KeyError(
-                f"Grouping column(s) {missing_columns} were not found in adata.obs. "
-                f"Available columns: {list(backed.obs.columns)}"
-            )
+        _check_grouping_columns(backed.obs, columns)
         if layer is not None and layer not in backed.layers:
             raise KeyError(
                 f"Layer '{layer}' was not found. Available layers: {[k for k in backed.layers.keys() if k is not None]}"
@@ -964,11 +1082,11 @@ def aggregate_pseudobulk(
                 multiplicity[unique_draws] = draw_counts
             aggregated_counts = np.full(len(keys), bootstrap_size, dtype=np.int64)
 
-        # The profiles stay in memory when they fit in half the budget, as
-        # pb.normalized_effects' accumulators; the chunks take what is left.
+        # The profiles stay in memory when they fit in half the budget; the
+        # chunks take what is left.
         profile_bytes = estimate_bytes(max(len(keys), 1), n_genes)
         budget = _resolve_memory_limit_bytes(memory_limit_gb, "pb.aggregate")
-        profiles_on_disk = profile_bytes > 0.5 * budget
+        profiles_on_disk = profiles_folder is not None or profile_bytes > 0.5 * budget
         if chunk_size is None:
             chunk_size = calculate_optimal_chunk_size(
                 backed.n_obs,
@@ -980,48 +1098,12 @@ def aggregate_pseudobulk(
             raise ValueError("chunk_size must be positive")
 
         context = "X" if layer is None else f"layer '{layer}'"
-
-        def chunk_is_integer(start: int) -> bool:
-            # In a function, as add_chunk below: no block outlives its chunk.
-            end = min(start + chunk_size, backed.n_obs)
-            local = multiplicity[start:end] > 0
-            return not local.any() or _validate_expression_block(block_of(start, end, local), context=context)
-
-        all_integer = all([chunk_is_integer(start) for start in _releasing(range(0, backed.n_obs, chunk_size))])
-        if method == "sum" and not all_integer:
-            raise ValueError(
-                "method='sum' requires raw non-negative integer counts; the selected "
-                f"{context} contains continuous values. Supply a raw-count layer."
-            )
-        if counts_per_cell is not None and not all_integer:
-            raise ValueError(
-                f"counts_per_cell thins raw counts, but the selected {context} contains continuous values. "
-                "Supply a raw-count layer."
-            )
         seeds = None
         if counts_per_cell is not None and cell_mask is None:
             seeds = _row_seeds(int(random_state), backed.n_obs)
         elif counts_per_cell is not None:  # a kept cell's row in the subset file, as downsample_counts there
             seeds = np.zeros(backed.n_obs, dtype=np.uint64)
             seeds[cell_mask] = _row_seeds(int(random_state), int(cell_mask.sum()))
-        input_scale = "counts" if all_integer else "log1p"
-        if method == "mean_log1p" and all_integer and int(verbose) >= 1:
-            print("[cx] pb.aggregate: detected count data; applying log1p before averaging")
-
-        metadata = {
-            "is_pseudobulk": True,
-            "groupby": columns,
-            "method": method,
-            "source_layer": "X" if layer is None else str(layer),
-            "input_scale": input_scale,
-            "min_cells": int(min_cells),
-            "sampling": "none" if bootstrap_size is None else "bootstrap_with_replacement",
-            "bootstrap_size": -1 if bootstrap_size is None else int(bootstrap_size),
-            "counts_per_cell": -1 if counts_per_cell is None else int(counts_per_cell),
-            "random_state": int(random_state),
-            "n_input_cells": int(backed.n_obs if cell_mask is None else cell_mask.sum()),
-            "n_profiles": int(len(keys)),
-        }
 
         resolved_output.parent.mkdir(parents=True, exist_ok=True)
         _output_disk_estimate = warn_if_disk_space_low(
@@ -1029,26 +1111,31 @@ def aggregate_pseudobulk(
             context="pb.aggregate",
         )
         _messages.print_disk_estimate(verbose, "pb.aggregate", _output_disk_estimate)
-        with _accumulator(len(keys), n_genes, on_disk=profiles_on_disk, name="pb.aggregate",
-                          near=resolved_output.parent, verbose=verbose) as profiles:
-            n_chunks = (backed.n_obs + chunk_size - 1) // chunk_size
-            def add_chunk(start: int) -> None:
+        with _accumulators(1, len(keys), n_genes, on_disk=profiles_on_disk, name="pb.aggregate",
+                           near=profiles_folder or resolved_output.parent, reserved=profiles_folder is not None,
+                           verbose=verbose) as (profiles,):
+            starts = chunk_starts(backed.n_obs, chunk_size)
+
+            def add_chunk(start: int, as_counts: bool) -> bool:
                 # In a function, so that a chunk's dense block is dropped
-                # before the next is read and none outlives the pass.
+                # before the next is read and none outlives the pass. False,
+                # and nothing added, for continuous values read as_counts.
                 end = min(start + chunk_size, backed.n_obs)
                 local_codes = group_codes[start:end]
                 local_mult = multiplicity[start:end]
                 local = (local_codes >= 0) & (local_mult > 0)
                 if not local.any():
-                    return
+                    return True
                 block = block_of(start, end, local)
+                if not _validate_expression_block(block, context=context) and as_counts:
+                    return False
                 if seeds is not None:
                     block = sparse.csr_matrix(block)
                     thinned = np.rint(block.data).astype(np.int64)
                     _thin_csr_chunk(block.indptr, thinned, int(counts_per_cell), seeds[start:end][local])
                     block = sparse.csr_matrix((thinned, block.indices, block.indptr), shape=block.shape)
                 block = _densify_block(block)
-                if method == "mean_log1p" and all_integer:
+                if method == "mean_log1p" and as_counts:
                     np.log1p(block, out=block)
                 codes = local_codes[local]
                 weights = local_mult[local].astype(np.float64)
@@ -1058,11 +1145,39 @@ def aggregate_pseudobulk(
                     shape=(unique_codes.size, codes.size),
                 )
                 profiles[unique_codes] = profiles[unique_codes] + indicator @ block
+                return True
 
-            with _create_progress_context(n_chunks, "pb.aggregate", verbose, unit="chunk") as pbar:
-                for start in _releasing(range(0, backed.n_obs, chunk_size)):
-                    add_chunk(start)
-                    pbar.update(1)
+            # One pass, which reads the values as counts until a chunk shows
+            # they are not: the first one, in a log-normalised matrix.
+            with _create_progress_context(len(starts), "pb.aggregate", verbose, unit="chunk") as pbar:
+
+                def add_all(as_counts: bool) -> int:
+                    # The chunks added: all, or those before the first with continuous values.
+                    for done, start in enumerate(_releasing(starts)):
+                        if not add_chunk(start, as_counts):
+                            return done
+                        pbar.update(1)
+                    return len(starts)
+
+                done = add_all(as_counts=True)
+                is_counts = done == len(starts)
+                if not is_counts:
+                    if method == "sum":
+                        raise ValueError(
+                            "method='sum' requires raw non-negative integer counts; the selected "
+                            f"{context} contains continuous values. Supply a raw-count layer."
+                        )
+                    if counts_per_cell is not None:
+                        raise ValueError(
+                            f"counts_per_cell thins raw counts, but the selected {context} contains continuous "
+                            "values. Supply a raw-count layer."
+                        )
+                    if done:
+                        profiles[:] = 0.0
+                        pbar.update(-done)
+                    add_all(as_counts=False)
+            if method == "mean_log1p" and is_counts and int(verbose) >= 1:
+                print("[cx] pb.aggregate: detected count data; applying log1p before averaging")
             if method == "mean_log1p" and len(keys):
                 profiles[: len(keys)] /= aggregated_counts[:, None]
 
@@ -1087,6 +1202,20 @@ def aggregate_pseudobulk(
             # rename, not name=: name=None would keep the symbol column's name, which
             # anndata refuses to write beside that column
             var.index = pd.Index(gene_symbols).rename(backed.var_names.name)
+            metadata = {
+                "is_pseudobulk": True,
+                "groupby": columns,
+                "method": method,
+                "source_layer": "X" if layer is None else str(layer),
+                "input_scale": "counts" if is_counts else "log1p",
+                "min_cells": int(min_cells),
+                "sampling": "none" if bootstrap_size is None else "bootstrap_with_replacement",
+                "bootstrap_size": -1 if bootstrap_size is None else int(bootstrap_size),
+                "counts_per_cell": -1 if counts_per_cell is None else int(counts_per_cell),
+                "random_state": int(random_state),
+                "n_input_cells": int(backed.n_obs if cell_mask is None else cell_mask.sum()),
+                "n_profiles": int(len(keys)),
+            }
             uns = {"crispyx_pseudobulk": metadata, _PROVENANCE_KEY: stamp("pseudobulk", fingerprint)}
             with _replace_on_success(resolved_output) as partial:
                 ad.AnnData(obs=obs, var=var, uns=uns).write(partial)
@@ -1113,28 +1242,59 @@ def _has_pseudobulk_marker(path: Path) -> bool:
         backed.file.close()
 
 
+def _csc_copy_bytes(path: Path, memory_limit_gb: float | None) -> float:
+    """Disk the scratch CSC copy of the CSR pseudo-bulk file ``path`` takes
+    (:func:`_profiles_by_column`): none when its non-zeros, 12 bytes each,
+    fit in half the memory budget, since they are read into memory then."""
+    with h5py.File(path, "r") as handle:
+        nnz = int(handle["X/data"].shape[0])
+    if nnz * 12 <= 0.5 * _resolve_memory_limit_bytes(memory_limit_gb, "pb.effects"):
+        return 0.0
+    return _x_copy_bytes(path)
+
+
+def _held_beside_the_profiles(n_profiles: int, n_genes: int, memory_limit_gb: float | None) -> tuple[float, float]:
+    """What :func:`compute_pseudobulk_effects` from cells writes beside the
+    file of ``n_profiles`` profiles, in turn, each ``0.0`` when it is not
+    written: the profiles themselves while they are summed, when they do not
+    fit in half the memory budget, then the file's CSC copy. The file is CSR
+    only with at most half its values non-zero, and copied (24 bytes a
+    non-zero) only when those do not fit, at 12 bytes each, in half the
+    budget: at most 1.5 times the profiles' dense size, and only once 0.75
+    times it does not fit."""
+    profiles = estimate_bytes(max(n_profiles, 1), n_genes)
+    budget = _resolve_memory_limit_bytes(memory_limit_gb, "pb.effects")
+    return (
+        profiles if profiles > 0.5 * budget else 0.0,
+        1.5 * profiles if 0.75 * profiles > 0.5 * budget else 0.0,
+    )
+
+
 @contextmanager
-def _profiles_by_column(bulk: ad.AnnData, path: Path, memory_limit_gb: float | None, verbose: int | bool):
+def _profiles_by_column(
+    bulk: ad.AnnData, path: Path, near: Path, memory_limit_gb: float | None, verbose: int | bool, *,
+    reserved: bool = False,
+):
     """``bulk``'s profiles as a matrix whose column slices are cheap.
 
     The backed matrix itself when the file is dense or CSC. A CSR file
     (:func:`~crispyx.pb.aggregate` writes mostly-zero profiles as CSR, and a
     column slice of a backed CSR matrix reads the whole file) is read into
     memory as CSC when its non-zeros fit half the budget, else converted
-    to a scratch CSC file (:func:`~crispyx.io.files.scratch`) for the
-    duration of the block.
+    to a scratch CSC file (:func:`~crispyx.io.files.scratch`: in the
+    temporary directory, else in ``near``, the output's folder; in ``near``
+    when ``reserved`` says it is a scratch folder whose room counts the
+    copy) for the duration of the block.
     """
     if get_matrix_storage_format(path) != "csr":
         yield bulk.X
         return
-    with h5py.File(path, "r") as handle:
-        nnz = int(handle["X/data"].shape[0])
-    if nnz * 12 <= 0.5 * _resolve_memory_limit_bytes(memory_limit_gb, "pb.effects"):
+    size = _csc_copy_bytes(path, memory_limit_gb)
+    if not size:
         _messages.vprint(verbose, "pb.effects", f"reading the {bulk.n_obs} CSR profiles into memory by column")
         yield read_rows_csc(path, np.arange(bulk.n_obs))
         return
-    size = _x_copy_bytes(path)
-    with scratch("pb.effects", path.parent, nbytes=size, directory=True, verbose=verbose) as folder:
+    with scratch("pb.effects", near, nbytes=None if reserved else size, directory=True, verbose=verbose) as folder:
         csc_path = folder / "profiles_csc.h5ad"
         _messages.vprint(verbose, "pb.effects", f"the {bulk.n_obs} CSR profiles exceed the memory budget; "
                                                 "writing a temporary CSC copy")
@@ -1211,7 +1371,11 @@ def compute_pseudobulk_effects(
         Only these perturbations' effects.
     bulk_output_path
         Keep the pseudo-bulk profiles of cell-level input there; else they go
-        to a scratch file, removed when the call ends.
+        to a scratch file, removed when the call ends. The scratch files of
+        cell-level input (that file; the profiles while they are summed,
+        when they do not fit in half the memory budget; a CSC copy of the
+        file, when it is CSR and too large for memory) share one scratch
+        folder, placed with room for them all.
     data_name, output_path
         Output naming controls. ``output_path`` takes precedence.
     verbose
@@ -1239,6 +1403,8 @@ def compute_pseudobulk_effects(
     ... )
     >>> effects.obs[["perturbation", "lane", "n_cells_target"]]  # one row per perturbation and lane
     """
+    if perturbations is not None:
+        perturbations = [str(p) for p in perturbations]
     call_args = dict(locals())  # for the result fingerprint, before any other local
     _check_method(method, PseudobulkMethod, "compute_pseudobulk_effects")
     perturbation_column, control_label = resolve_group_reference_aliases(
@@ -1255,6 +1421,11 @@ def compute_pseudobulk_effects(
         data_name=data_name,
         output_path=output_path,
     )
+    if bulk_output_path is not None and Path(bulk_output_path).resolve() == resolved_output.resolve():
+        raise ValueError(
+            f"compute_pseudobulk_effects: bulk_output_path and output_path are both {resolved_output}; "
+            "the effects would replace the profiles"
+        )
     # Identified by the caller's input, so a cell-level input's intermediate
     # pseudo-bulk file is an implementation detail of this call; checked
     # before that aggregation streams the matrix.
@@ -1265,9 +1436,19 @@ def compute_pseudobulk_effects(
     )
     if not force and reusable(resolved_output, "pseudobulk_effects", fingerprint, verbose):
         return AnnData(resolved_output)
+    if perturbations:
+        obs = load_obs(source_path)
+        if perturbation_column in obs.columns:  # a missing column is reported below
+            present = set(label_strings(obs[perturbation_column])) | {UNLABELLED}
+            missing = [p for p in perturbations if p not in present]
+            if missing:
+                raise ValueError(f"Requested perturbation(s) not found: {missing[:5]}")
     input_is_bulk = _has_pseudobulk_marker(source_path)
 
-    def _run_from_bulk(bulk_path: Path) -> AnnData:
+    def _run_from_bulk(bulk_path: Path, copy_folder: Path | None) -> AnnData:
+        """The effects from the pseudo-bulk file ``bulk_path``; a CSC copy of
+        it goes in ``copy_folder`` when given, a scratch folder whose room
+        counts one."""
         bulk = read_backed(bulk_path)
         try:
             marker = bulk.uns.get("crispyx_pseudobulk", {})
@@ -1309,7 +1490,8 @@ def compute_pseudobulk_effects(
             labels = bulk.obs[perturbation_column].astype(str).to_numpy()
             batches = bulk.obs[local_batch_column].astype(str).to_numpy()
             resolved_control = resolve_control_label(labels, control_label)
-            requested = None if perturbations is None else {str(x) for x in perturbations}
+            # No group but the control raises, as in the DE functions.
+            candidates = set(perturbation_candidates(labels, resolved_control, perturbations))
             control_by_batch: dict[str, int] = {}
             for index in np.flatnonzero(labels == resolved_control):
                 batch = batches[index]
@@ -1318,11 +1500,13 @@ def compute_pseudobulk_effects(
                         f"Pseudo-bulk input contains multiple control profiles for batch '{batch}'."
                     )
                 control_by_batch[batch] = int(index)
+            if not control_by_batch:
+                raise ValueError(f"No profile in '{perturbation_column}' is labelled '{resolved_control}', the control.")
             target_rows: list[int] = []
             control_rows: list[int] = []
             missing_batches: set[str] = set()
             for index, (label, batch) in enumerate(zip(labels, batches)):
-                if label == resolved_control or (requested is not None and label not in requested):
+                if label not in candidates:
                     continue
                 control_index = control_by_batch.get(batch)
                 if control_index is None:
@@ -1330,6 +1514,11 @@ def compute_pseudobulk_effects(
                     continue
                 target_rows.append(index)
                 control_rows.append(control_index)
+            if not target_rows:
+                raise ValueError(
+                    f"No batch in '{local_batch_column}' holds both the control '{resolved_control}' and a tested "
+                    "perturbation, so there is nothing to compare."
+                )
             if missing_batches:
                 _messages.warn(
                     "pb.effects",
@@ -1420,8 +1609,10 @@ def compute_pseudobulk_effects(
             gene_chunk = min(512, max(bulk.n_vars, 1))
             # Each block of genes goes straight into the output's (rows,
             # gene block) HDF5 chunks, so no step holds a whole matrix.
-            with _replace_on_success(resolved_output) as partial, \
-                    _profiles_by_column(bulk, bulk_path, memory_limit_gb, verbose) as profiles:
+            with _replace_on_success(resolved_output) as partial, _profiles_by_column(
+                bulk, bulk_path, copy_folder or resolved_output.parent, memory_limit_gb, verbose,
+                reserved=copy_folder is not None,
+            ) as profiles:
                 ad.AnnData(obs=obs, var=bulk.var.copy(), uns=uns).write(partial)
                 with h5py.File(partial, "r+") as handle:
                     shape = (n_output, bulk.n_vars)
@@ -1453,64 +1644,48 @@ def compute_pseudobulk_effects(
         return AnnData(resolved_output)
 
     if input_is_bulk:
-        return _run_from_bulk(source_path)
+        return _run_from_bulk(source_path, None)
     if batch_column is None:
         raise TypeError("batch_column is required for cell-level input")
-    if bulk_output_path is not None:
-        bulk_result = aggregate_pseudobulk(
-            source_path,
-            groupby=[perturbation_column, batch_column],
-            method=method,
-            layer=layer,
-            gene_name_column=gene_name_column,
-            perturbations=None,
-            min_cells=min_cells,
-            bootstrap_size=bootstrap_size,
-            random_state=random_state,
-            chunk_size=chunk_size,
-            memory_limit_gb=memory_limit_gb,
-            output_path=bulk_output_path,
-            verbose=verbose,
-            force=force,
-        )
-        bulk_result.close()
-        return _run_from_bulk(Path(bulk_output_path))
-    size = _estimate_shape_for_aggregate_pseudobulk(
-        source_path, groupby=[perturbation_column, batch_column], min_cells=min_cells,
-    )["output"]
-    with scratch("pb.effects", resolved_output.parent, nbytes=size, directory=True, verbose=verbose) as folder:
-        temporary_bulk = folder / "pseudobulk.h5ad"
-        bulk_result = aggregate_pseudobulk(
-            source_path,
-            groupby=[perturbation_column, batch_column],
-            method=method,
-            layer=layer,
-            gene_name_column=gene_name_column,
-            min_cells=min_cells,
-            bootstrap_size=bootstrap_size,
-            random_state=random_state,
-            chunk_size=chunk_size,
-            memory_limit_gb=memory_limit_gb,
-            output_path=temporary_bulk,
-            verbose=verbose,
-            force=True,
-        )
-        bulk_result.close()
-        return _run_from_bulk(temporary_bulk)
+    grouping = [perturbation_column, batch_column]
+    keys, n_genes = _kept_profiles(source_path, grouping, min_cells, None)
+    # What the profiles would raise (no group but the control, perturbations
+    # naming only it or a group twice), raised from obs before the passes
+    # over the matrix, as in the DE functions.
+    _effect_rows(np.asarray([key[0] for key in keys], dtype=object), control_label, perturbations, aggregate_batches)
+    # One scratch folder for all that is written beside the profiles, placed
+    # with room for it all: their file (unless kept at bulk_output_path), and
+    # in turn the profiles while they are summed and the file's CSC copy.
+    spilled, copied = _held_beside_the_profiles(len(keys), n_genes, memory_limit_gb)
+    bulk = 0.0 if bulk_output_path is not None else estimate_bytes(max(len(keys), 1), n_genes, overhead=1.10)
+    room = bulk + max(spilled, copied)
+    with ExitStack() as stack:
+        folder = stack.enter_context(
+            scratch("pb.effects", resolved_output.parent, nbytes=room, directory=True, verbose=verbose)
+        ) if bulk_output_path is None or room else None
+        bulk_path = folder / "pseudobulk.h5ad" if bulk_output_path is None else Path(bulk_output_path)
+        _aggregate_pseudobulk(
+            source_path, groupby=grouping, method=method, layer=layer, gene_name_column=gene_name_column,
+            perturbations=None, cell_mask=None, gene_mask=None, min_cells=min_cells, bootstrap_size=bootstrap_size,
+            counts_per_cell=None, random_state=random_state, chunk_size=chunk_size, memory_limit_gb=memory_limit_gb,
+            data_name=None, output_path=bulk_path, verbose=verbose, force=force or bulk_output_path is None,
+            profiles_folder=folder if spilled else None,
+        ).close()
+        return _run_from_bulk(bulk_path, folder if copied else None)
 
 
 # ---------------------------------------------------------------------------
-# Disk-usage resolvers for crispyx.estimate_disk_usage() (see _preflight.py).
+# Disk-usage resolvers for crispyx.estimate_disk_usage() (crispyx._namespaces).
 #
 # Each resolver reads only cheap obs/uns metadata (backed mode; never streams
 # X) to reproduce the same group/batch counts the real function computes in
-# its own preamble, then feeds them into the same _disk.estimate_bytes
-# formulas used by the automatic warnings above. This is intentionally a
-# second read of the counting logic rather than a shared call, since the
-# real functions already have these values in scope from their own preamble
-# and re-deriving them via a second backed open would be wasted I/O; the
-# requirement is one implementation of the counting *logic*, reproduced
-# here, not one call site.
+# its own preamble, then feeds them into the same estimate_bytes formulas
+# used by the automatic warnings above, and decides as the run does whether
+# a scratch file is written at all. This is intentionally a second read of
+# the counting logic rather than a shared call, since the real functions
+# already have these values in scope from their own preamble and re-deriving
+# them via a second backed open would be wasted I/O; the requirement is one
+# implementation of the counting *logic*, reproduced here, not one call site.
 # ---------------------------------------------------------------------------
 
 
@@ -1524,8 +1699,14 @@ def _estimate_shape_for_normalized_effects(
     batch_column: str | None = None,
     perturbations: Iterable[str] | None = None,
     method: NormalizedEffectMethod = "mean_log1p",
+    memory_limit_gb: float | None = None,
     **_ignored,
 ) -> dict[str, float]:
+    """The result (``"output"``), and the per-(perturbation, batch)
+    accumulators when they go to scratch files, in one folder (``"tempdir"``):
+    when they do not fit in half the memory budget, or in all of it beside
+    the result's matrices and the finalisation's smallest block. Raises the
+    call's :class:`MemoryError` when those two exceed the budget."""
     perturbation_column, control_label = resolve_group_reference_aliases(
         perturbation_column=perturbation_column,
         groupby=groupby,
@@ -1544,27 +1725,58 @@ def _estimate_shape_for_normalized_effects(
         if batch_column is not None:
             batch_series, _ = cell_labels(backed.obs, batch_column)
             label_series = label_series.where(batch_series.notna())
+            batch_labels = as_text(batch_series).to_numpy()
+        else:
+            batch_labels = np.zeros(backed.n_obs, dtype=np.int8)  # one batch
         labels = label_strings(label_series)
         control_label = resolve_control_label(labels[label_series.notna().to_numpy()], control_label)
         candidates = perturbation_candidates(labels, control_label, perturbations)
         n_genes = backed.n_vars
-        n_outputs = (3 if batch_column is not None else 2) + (2 if with_se else 0)
-        if batch_column is None:
-            return {
-                "tempdir": estimate_bytes(max(len(candidates), 1), n_genes, 2 if with_se else 1),
-                "output": estimate_bytes(len(candidates), n_genes, n_outputs, overhead=1.10),
-            }
-        batch_labels = as_text(batch_series).to_numpy()
-        pert_code = pd.Index(candidates).get_indexer(pd.Index(labels))
-        batch_code, batch_uniques = pd.factorize(batch_labels, sort=False)
-        n_batches = len(batch_uniques)
-        cand_cell = pert_code >= 0
-        pair_key_all = pert_code[cand_cell].astype(np.int64) * n_batches + batch_code[cand_cell]
-        n_pairs = int(np.unique(pair_key_all).shape[0]) if cand_cell.any() else 0
-        return {
-            "tempdir": estimate_bytes(max(n_pairs, 1), n_genes, 2 if with_se else 1),
-            "output": estimate_bytes(len(candidates), n_genes, n_outputs, overhead=1.10),
-        }
+    finally:
+        backed.file.close()
+    # The pairs as _streaming_batch_corrected enumerates them.
+    pert_code = pd.Index(candidates).get_indexer(pd.Index(labels))
+    batch_code, batch_uniques = pd.factorize(batch_labels, sort=False)
+    cand_cell = pert_code >= 0
+    pairs = np.unique(pert_code[cand_cell].astype(np.int64) * len(batch_uniques) + batch_code[cand_cell])
+    memory = _normalized_effects_memory(
+        pairs.size, len(candidates), n_genes, int(np.bincount(pairs // len(batch_uniques), minlength=1).max()),
+        standard_errors=with_se, matched_profile=batch_column is not None,
+        budget=_resolve_memory_limit_bytes(memory_limit_gb, "pb.normalized_effects"),
+    )
+    # The file holds the result's matrices, with HDF5's overhead.
+    return {**({"tempdir": memory.accumulators} if memory.on_disk else {}), "output": 1.10 * memory.result}
+
+
+def _kept_profiles(
+    path: Path, groupby: str | Sequence[str], min_cells: int, perturbations: Iterable[str] | None,
+    cell_mask: np.ndarray | None = None,
+) -> tuple[list[tuple[str, ...]], int]:
+    """The group keys of the profiles :func:`aggregate_pseudobulk` keeps (of
+    the cells in ``cell_mask``, a resolved boolean mask), found from ``obs``
+    as it finds them, and the file's genes."""
+    columns = groupby_columns(groupby)
+    if not columns:
+        raise ValueError("groupby must name at least one obs column")
+    backed = read_backed(path)
+    try:
+        _check_grouping_columns(backed.obs, columns)
+        grouping = backed.obs[columns]
+        usable = ~grouping.isna().any(axis=1).to_numpy()
+        if cell_mask is not None:
+            usable &= cell_mask
+        if not usable.any():
+            return [], backed.n_vars
+        multi = pd.MultiIndex.from_frame(grouping.iloc[np.flatnonzero(usable)].astype(str))
+        codes, uniques = pd.factorize(multi, sort=False)
+        counts = np.bincount(codes, minlength=len(uniques))
+        requested = None if perturbations is None else {str(x) for x in perturbations}
+        keys = [tuple(str(value) for value in key) for key in uniques.tolist()]
+        kept = [
+            key for key, count in zip(keys, counts)
+            if count >= min_cells and (requested is None or not requested.isdisjoint(key))
+        ]
+        return kept, backed.n_vars
     finally:
         backed.file.close()
 
@@ -1575,34 +1787,39 @@ def _estimate_shape_for_aggregate_pseudobulk(
     groupby: str | Sequence[str],
     min_cells: int = 5,
     perturbations: Iterable[str] | None = None,
+    cell_mask: "np.ndarray | Sequence[str] | None" = None,
+    gene_mask: "np.ndarray | Sequence[str] | None" = None,
+    memory_limit_gb: float | None = None,
     **_ignored,
 ) -> dict[str, float]:
-    columns = groupby_columns(groupby)
-    if not columns:
-        raise ValueError("groupby must name at least one obs column")
-    backed = read_backed(path)
-    try:
-        n_vars = backed.n_vars
-        grouping = backed.obs[columns]
-        usable = ~grouping.isna().any(axis=1).to_numpy()
-        if not usable.any():
-            return {"tempdir": estimate_bytes(1, n_vars), "output": estimate_bytes(1, n_vars, overhead=1.10)}
-        multi = pd.MultiIndex.from_frame(grouping.iloc[np.flatnonzero(usable)].astype(str))
-        codes, uniques = pd.factorize(multi, sort=False)
-        counts = np.bincount(codes, minlength=len(uniques))
-        raw_keys = [tuple(str(value) for value in key) for key in uniques.tolist()]
-        requested = None if perturbations is None else {str(x) for x in perturbations}
-        n_keep = sum(
-            1
-            for index, key in enumerate(raw_keys)
-            if counts[index] >= min_cells and (requested is None or not requested.isdisjoint(key))
-        )
-        return {
-            "tempdir": estimate_bytes(max(n_keep, 1), n_vars),
-            "output": estimate_bytes(max(n_keep, 1), n_vars, overhead=1.10),
-        }
-    finally:
-        backed.file.close()
+    """The profiles of the cells in ``cell_mask`` over the genes in
+    ``gene_mask``, written dense at most (``"output"``), and held in a
+    scratch file while they are summed when they do not fit in half the
+    memory budget (``"tempdir"``)."""
+    cell_mask = _resolve_axis_mask(cell_mask, path, "obs", name="cell_mask")
+    gene_mask = _resolve_axis_mask(gene_mask, path, "var", name="gene_mask")
+    keys, n_vars = _kept_profiles(path, groupby, min_cells, perturbations, cell_mask)
+    n_genes = n_vars if gene_mask is None else int(gene_mask.sum())
+    profiles = estimate_bytes(max(len(keys), 1), n_genes)
+    on_disk = profiles > 0.5 * _resolve_memory_limit_bytes(memory_limit_gb, "pb.aggregate")
+    return {
+        **({"tempdir": profiles} if on_disk else {}),
+        "output": estimate_bytes(max(len(keys), 1), n_genes, overhead=1.10),
+    }
+
+
+def _effect_rows(
+    labels: np.ndarray, control_label: str | None, perturbations: Iterable[str] | None, aggregate_batches: bool,
+) -> int:
+    """At most the rows :func:`compute_pseudobulk_effects` writes from
+    profiles of ``labels``: one per profile of a tested perturbation (none
+    for a batch without a control profile), or one per tested perturbation
+    with ``aggregate_batches``. No group but the control, or
+    ``perturbations`` naming only it or a group twice, raises: the call
+    checks cell-level input so before it aggregates."""
+    control_label = resolve_control_label(labels, control_label, verbose=False)
+    tested = pd.Index(labels).isin(perturbation_candidates(labels, control_label, perturbations))
+    return pd.unique(labels[tested]).size if aggregate_batches else int(tested.sum())
 
 
 def _estimate_shape_for_pseudobulk_effects(
@@ -1616,41 +1833,52 @@ def _estimate_shape_for_pseudobulk_effects(
     aggregate_batches: bool = False,
     min_cells: int = 5,
     perturbations: Iterable[str] | None = None,
+    memory_limit_gb: float | None = None,
+    bulk_output_path: str | Path | None = None,
     **_ignored,
 ) -> dict[str, float]:
-    perturbation_column = groupby if groupby is not None else perturbation_column
-    control_label = reference if reference is not None else control_label
-    if perturbation_column is None:
-        raise TypeError(
-            "estimate_disk_usage('compute_pseudobulk_effects', ...) requires "
-            "'perturbation_column' or 'groupby'."
-        )
-    backed = read_backed(path)
-    try:
-        n_vars = backed.n_vars
-        is_bulk = bool(backed.uns.get("crispyx_pseudobulk", {}).get("is_pseudobulk", False))
-        if is_bulk:
+    """The effects, ``X`` and two layers, beside the output (``"output"``).
+
+    A pseudo-bulk file is read through a scratch CSC copy when it is CSR and
+    its non-zeros do not fit in half the memory budget (``"tempdir"``).
+    Cell-level input is aggregated first, into ``bulk_output_path``
+    (``"bulk_output"``) or a scratch file; its profiles are held in a
+    scratch file while they are summed when they do not fit in half the
+    budget, and the file of them is then read through a CSC copy when it
+    is CSR and too large for memory. Those scratch files share one scratch
+    folder, placed with room for them all (``"tempdir"``).
+    """
+    perturbation_column, control_label = resolve_group_reference_aliases(
+        perturbation_column=perturbation_column,
+        groupby=groupby,
+        control_label=control_label,
+        reference=reference,
+        fn_name="compute_pseudobulk_effects",
+    )
+    if _has_pseudobulk_marker(path):
+        backed = read_backed(path)
+        try:
+            n_vars = backed.n_vars
             labels = backed.obs[perturbation_column].astype(str).to_numpy()
-            resolved_control = resolve_control_label(labels, control_label)
-            target_mask = labels != resolved_control
-            n_target = int(target_mask.sum())
-            n_output = len(set(labels[target_mask].tolist())) if aggregate_batches else n_target
-            return {"tempdir": estimate_bytes(max(n_output, 1), n_vars, 3)}
-    finally:
-        backed.file.close()
+        finally:
+            backed.file.close()
+        rows = _effect_rows(labels, control_label, perturbations, aggregate_batches)
+        copy = _csc_copy_bytes(path, memory_limit_gb) if get_matrix_storage_format(path) == "csr" else 0.0
+        return {**({"tempdir": copy} if copy else {}), "output": estimate_bytes(max(rows, 1), n_vars, 3)}
     if batch_column is None:
         raise TypeError(
             "estimate_disk_usage('compute_pseudobulk_effects', ...) requires "
             "'batch_column' for cell-level input."
         )
-    # Cell-level input runs aggregate_pseudobulk into an intermediate file
-    # first (usually the dominant cost), then a smaller effects pass.
-    return _estimate_shape_for_aggregate_pseudobulk(
-        path,
-        groupby=[perturbation_column, batch_column],
-        min_cells=min_cells,
-        perturbations=perturbations,
-    )
+    keys, n_vars = _kept_profiles(path, [perturbation_column, batch_column], min_cells, None)
+    rows = _effect_rows(np.asarray([key[0] for key in keys], dtype=object), control_label, perturbations,
+                        aggregate_batches)
+    effects = estimate_bytes(max(rows, 1), n_vars, 3)
+    bulk = estimate_bytes(max(len(keys), 1), n_vars, overhead=1.10)  # the file of profiles, dense at most
+    held = max(_held_beside_the_profiles(len(keys), n_vars, memory_limit_gb))
+    if bulk_output_path is not None:
+        return {**({"tempdir": held} if held else {}), "bulk_output": bulk, "output": effects}
+    return {"tempdir": bulk + held, "output": effects}
 
 
 # docs/api.rst documents this module with ``automodule :members:``, which follows

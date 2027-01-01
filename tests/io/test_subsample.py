@@ -73,6 +73,47 @@ def _make_h5ad(
 # Validation
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("name", ["write_filtered_subset", "subsample", "downsample_counts", "recover_counts",
+                                  "collapse_genes"])
+def test_the_estimate_counts_the_widths_each_writer_stores(tmp_path, monkeypatch, name):
+    """Five writers share one upper bound, the input's non-zeros, but each
+    stores its own widths: the input's float64 values or float32, and int32
+    indices or int64 from 2**31 non-zeros (a stand-in threshold here). The
+    estimate counts what the writer stores, not the widest of them."""
+    import h5py
+
+    from crispyx._core.budget import estimate_sparse_output_bytes
+    from crispyx.io import stream
+    from crispyx.preprocessing import normalize
+
+    monkeypatch.setattr(normalize, "_index_dtype", lambda nnz, shape: np.int64)
+    monkeypatch.setattr(stream, "_index_dtype", lambda nnz, shape: np.int64)
+    rng = np.random.default_rng(3)
+    counts = rng.poisson(2.0, (40, 12)).astype(np.float64)
+    counts[np.arange(40), np.arange(40) % 12] = 1  # no empty cell; a 1 in each, as recover_counts needs
+    if name == "recover_counts":  # log-normalised input
+        counts = np.log1p(counts / counts.sum(axis=1, keepdims=True) * 1e4)
+    var = pd.DataFrame({"symbol": [f"G{j}" for j in range(12)]}, index=[f"g{j}" for j in range(12)])
+    obs = pd.DataFrame({"group": ["a", "b"] * 20}, index=[f"c{i}" for i in range(40)])
+    path = tmp_path / "input.h5ad"
+    ad.AnnData(sp.csr_matrix(counts), obs=obs, var=var).write(path)
+    out = tmp_path / "out.h5ad"
+    run = {
+        "write_filtered_subset": lambda: write_filtered_subset(path, cell_mask=np.ones(40, bool),
+                                                               gene_mask=np.ones(12, bool), output_path=out),
+        "subsample": lambda: cx.pp.subsample(path, frac=1.0, output_path=out),
+        "downsample_counts": lambda: cx.pp.downsample_counts(path, out, counts_per_cell=10**6, verbose=False),
+        "recover_counts": lambda: cx.pp.recover_counts(path, output_path=out, verbose=False),
+        "collapse_genes": lambda: cx.pp.collapse_genes(path, output_path=out, by="symbol", verbose=False),
+    }[name]
+    run()
+    with h5py.File(out, "r") as f:
+        stored = f["X/data"].dtype.itemsize, f["X/indices"].dtype.itemsize
+    nnz = sp.csr_matrix(counts).nnz
+    expected = estimate_sparse_output_bytes(nnz, value_itemsize=stored[0], index_itemsize=stored[1])
+    assert cx.estimate_disk_usage(name, path, output_path=out)["output"].required_bytes == expected
+
+
 def test_requires_exactly_one_of_n_or_frac(tmp_path):
     path = _make_h5ad(tmp_path, n_cells_per_group={"A": 10, "control": 10})
     with pytest.raises(TypeError):
@@ -389,6 +430,26 @@ def test_write_filtered_subset_skips_unselected_chunks(tmp_path, all_genes):
     assert all(np.all(np.diff(row) > 0) for row in rows)  # anndata expects sorted rows
 
 
+def test_write_filtered_subset_disk_warning_counts_values_at_their_width(tmp_path, monkeypatch):
+    """The space checked for bounds what is written: float64 values take 8
+    bytes each, not the 4 of float32. ``estimate_disk_usage`` counts them
+    so for every call that writes through it."""
+    import h5py
+
+    path = tmp_path / "f64.h5ad"
+    ad.AnnData(sp.random(300, 40, density=0.3, format="csr", dtype=np.float64, random_state=0)).write(path)
+    asked = []
+    monkeypatch.setattr(cxm_io_subset, "warn_if_disk_space_low", lambda required, *args, **kwargs: asked.append(required))
+    out = tmp_path / "out.h5ad"
+    write_filtered_subset(path, cell_mask=np.ones(300, bool), gene_mask=np.ones(40, bool), output_path=out)
+    with h5py.File(out, "r") as f:
+        assert f["X/data"].dtype == np.float64
+        written = f["X/data"].nbytes + f["X/indices"].nbytes
+    assert len(asked) == 1 and written <= asked[0]
+    for name in ("write_filtered_subset", "subsample", "qc_summary"):
+        assert cx.estimate_disk_usage(name, path)["output"].required_bytes == asked[0], name
+
+
 def test_write_filtered_subset_subsets_varp_by_gene_mask(tmp_path):
     """varp is gene-by-gene, so it must be subset along gene_mask, not cell_mask."""
     path = _make_h5ad(
@@ -425,3 +486,41 @@ def test_write_filtered_subset_warns_and_drops_raw(tmp_path):
 
     out_mem = ad.read_h5ad(out_path)
     assert out_mem.raw is None
+
+
+def test_sparse_and_table_embeddings_follow_the_kept_rows(tmp_path):
+    """``obsm``/``varm`` entries that are sparse matrices or DataFrames are
+    subset in their own kind, columns' names and types included."""
+    rng = np.random.default_rng(0)
+    cells, genes = [f"c{i}" for i in range(12)], [f"g{i}" for i in range(5)]
+    adata = ad.AnnData(sp.csr_matrix(rng.poisson(2.0, (12, 5)).astype(np.float32)),
+                       obs=pd.DataFrame(index=cells), var=pd.DataFrame(index=genes))
+    adata.obsm["sparse"] = sp.csr_matrix(rng.poisson(0.5, (12, 4)).astype(np.float32))
+    adata.obsm["table"] = pd.DataFrame({"score": rng.normal(size=12), "kind": pd.Categorical(["a", "b"] * 6)},
+                                       index=cells)
+    adata.varm["table"] = pd.DataFrame({"weight": np.arange(5.0), "name": list("vwxyz")}, index=genes)
+    path, out = tmp_path / "in.h5ad", tmp_path / "out.h5ad"
+    adata.write_h5ad(path)
+    keep_cells, keep_genes = np.arange(12) % 3 != 0, np.array([True, False, True, True, False])
+    write_filtered_subset(path, cell_mask=keep_cells, gene_mask=keep_genes, output_path=out)
+    expected, written = ad.read_h5ad(path)[keep_cells, keep_genes].copy(), ad.read_h5ad(out)
+    assert sp.issparse(written.obsm["sparse"])
+    np.testing.assert_array_equal(written.obsm["sparse"].toarray(), expected.obsm["sparse"].toarray())
+    pd.testing.assert_frame_equal(written.obsm["table"], expected.obsm["table"])
+    pd.testing.assert_frame_equal(written.varm["table"], expected.varm["table"])
+
+
+def test_a_dropped_category_takes_its_colour_along(tmp_path):
+    adata = ad.AnnData(sp.csr_matrix(np.eye(4, dtype=np.float32)))
+    adata.obs["cluster"] = pd.Categorical(list("abcb"))
+    adata.uns["cluster_colors"] = ["red", "green", "blue"]
+    adata.obs["line"] = pd.Categorical(["K562"] * 4)
+    adata.uns["line_colors"] = {"K562": "red"}  # not as Scanpy stores them: left as it is
+    adata.write_h5ad(tmp_path / "a.h5ad")
+    keep = np.array([False, True, True, True])
+    write_filtered_subset(tmp_path / "a.h5ad", cell_mask=keep, gene_mask=np.ones(4, dtype=bool),
+                          output_path=tmp_path / "s.h5ad")
+    written = ad.read_h5ad(tmp_path / "s.h5ad")
+    assert list(written.obs["cluster"].cat.categories) == ["b", "c"]
+    assert list(written.uns["cluster_colors"]) == ["green", "blue"]
+    assert dict(written.uns["line_colors"]) == {"K562": "red"}

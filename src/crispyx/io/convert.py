@@ -31,18 +31,30 @@ from .._core.checkpoint import KEY as _PROVENANCE_KEY
 from .._core.checkpoint import _create_progress_context
 from .._core.messages import format_bytes
 from .backed import AnnData, _refuse_overwriting_input, read_backed, resolve_data_path, resolve_output_path
-from .files import _reserve_open_files, _spill_dir, _sweep_stale_scratch_copies, partial_name, scratch
-from .h5 import _copy_h5_object, _element_format, _finish_interrupted_swaps, _table_name, get_matrix_storage_format
+from .files import _kept_fresh, _reserve_open_files, _spill_dir, _sweep_stale_scratch_copies, partial_name, scratch
+from .h5 import (
+    _copy_h5_object,
+    _element_format,
+    _finish_interrupted_swaps,
+    _rename_dataframes,
+    _repoint_references,
+    _table_name,
+    get_matrix_storage_format,
+)
 from .stream import (
     _SLOW_AXIS_BLOCK_BYTES,
     _contiguous_bands,
+    _copied_layers_bytes,
     _ensure_csr,
     _matrix_shape_and_nbytes,
     _open_matrix,
     _scatter_band,
+    _subset_output_bytes,
     _warn_slow_axis,
     _x_copy_bytes,
+    _x_output_bytes,
     calculate_optimal_chunk_size,
+    chunk_starts,
     iter_matrix_chunks,
     other_layout_bytes,
     read_in_other_layout,
@@ -499,25 +511,32 @@ def _replace_on_success(output_path: Path) -> Iterator[Path]:
 
     Before the rename, :func:`check_sparse_layout` reads the file's
     compressed-sparse ``X`` pointers: a write that stopped short of the
-    pointers' last entry is refused here rather than returned.
+    pointers' last entry is refused here rather than returned, the error
+    naming ``output_path``.
 
     A kill skips the removal; the sweep at the start of the next write to
-    the same directory removes such a partial once it is a day old.
+    the same directory removes such a partial once it is a day old. While
+    the block runs, the partial is touched every hour
+    (:func:`~crispyx.io.files._kept_fresh`), so a writer that only reads
+    for a while -- a counting pass, a band's pass over the source, the
+    verification of :func:`compress_h5ad` -- does not look killed to
+    another host's sweep.
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
     _sweep_stale_scratch_copies(output_path.parent, fn_name=output_path.name)
     partial = partial_name(output_path)
     try:
-        yield partial
-        check_sparse_layout(partial)
+        with _kept_fresh(partial):
+            yield partial
+        check_sparse_layout(partial, shown_as=output_path)
+        partial.replace(output_path)  # a refused rename, too, leaves no partial
     except BaseException:
         if partial.exists():
             partial.unlink()
         raise
-    partial.replace(output_path)
 
 
-def check_sparse_layout(path: str | Path) -> None:
+def check_sparse_layout(path: str | Path, *, shown_as: str | Path | None = None) -> None:
     """Raise ``ValueError`` if the compressed-sparse ``X`` of the h5ad at
     ``path`` has inconsistent pointers.
 
@@ -526,7 +545,9 @@ def check_sparse_layout(path: str | Path) -> None:
     absent ``X`` passes. The checks are the ones a truncated or interleaved
     write fails: ``indptr`` has ``shape[0] + 1`` (CSR) or ``shape[1] + 1``
     (CSC) entries, starts at zero, never decreases, and ends at the length
-    of ``data``, which equals the length of ``indices``.
+    of ``data``, which equals the length of ``indices``. The error names the
+    file ``shown_as``, by default ``path``'s name: a partial output is
+    named by the output it is written for.
     """
     path = Path(path)
     with h5py.File(path, "r") as handle:
@@ -554,8 +575,8 @@ def check_sparse_layout(path: str | Path) -> None:
         problems.append(f"data has {n_data} values but indices has {n_indices}")
     if problems:
         raise ValueError(
-            f"{path.name}: the {encoding} X is inconsistent ({'; '.join(problems)}); "
-            "the file was not written completely"
+            f"{path.name if shown_as is None else shown_as}: the {encoding} X is inconsistent "
+            f"({'; '.join(problems)}); the file was not written completely"
         )
 
 
@@ -675,7 +696,7 @@ def _source_chunks(
             major0 += chunk.shape[axis]
 
 
-#: Spilled triples read back per call when a band is rebuilt from its files.
+#: The most spilled records read back per call when a band is rebuilt from its files.
 _SPILL_READ_ITEMS = 1 << 25
 
 
@@ -706,12 +727,13 @@ def _transpose_in_bands(
     With one band the source is read once. With several, each band reads
     the source again -- except where page cache counts against a memory
     limit (:func:`~crispyx._core.budget._page_cache_is_charged`, e.g. a Slurm
-    job). There a re-read cannot come from cache, since the source's pages
-    are evicted, so the source is read once where :func:`_spill_dir` finds
+    job). There a re-read may not come from cache, since the source stays in
+    it only where the job has room, so the source is read once where :func:`_spill_dir` finds
     somewhere worth spilling to: the first band is built in memory while the
     others' non-zeros are appended to one spill file per band, each then
-    read back to build its band. Elsewhere a re-read is served from cache
-    and spilling would only add disk traffic. All paths give the same bytes.
+    read back to build its band, in pieces taking no more memory than the
+    band's buffers. Elsewhere a re-read is served from cache and spilling
+    would only add disk traffic. All paths give the same bytes.
     """
     minor_dtype = np.dtype(minor_dtype)
     n_keys = indptr.shape[0] - 1
@@ -798,6 +820,8 @@ def _transpose_in_bands(
                             for b in range(1, n_bands):
                                 handles[b - 1].write(records[starts[b]:starts[b + 1]])
                             spill_evict(int(chunk.nnz - starts[1]) * record_dtype.itemsize)
+                            del records, first  # not held beside the next chunk, or into the bands below
+                        del chunk
                         pbar.update(1)
                 finally:
                     for handle in handles:
@@ -808,12 +832,17 @@ def _transpose_in_bands(
                     lo, hi = bands[b]
                     base, band_vals, band_minor, offset = band_buffers(lo, hi)
                     remaining = band_vals.shape[0]
+                    # A piece takes no more memory than the band's buffers: the
+                    # budget's other half, which held the pass's chunks.
+                    piece = max(1, min(_SPILL_READ_ITEMS,
+                                       (band_vals.nbytes + band_minor.nbytes) // record_dtype.itemsize))
                     with open(paths[b], "rb") as handle:
                         while remaining:
-                            n = min(remaining, _SPILL_READ_ITEMS)
+                            n = min(remaining, piece)
                             records = np.fromfile(handle, dtype=record_dtype, count=n)
                             _scatter_coo(records["key"], records["minor"], records["value"], lo,
                                          offset, band_vals, band_minor)
+                            del records  # not held beside the next piece or band
                             spill_evict(n * record_dtype.itemsize)
                             remaining -= n
                     paths[b].unlink()
@@ -854,7 +883,7 @@ def _convert_layout(
     n_obs, n_vars = len(obs), len(var)
     with _replace_on_success(output_path) as partial:
         ad.AnnData(obs=obs, var=var).write(partial)
-        evict = _EvictEvery(partial, source_path)
+        evict = _EvictEvery(partial, read=[source_path])
         for key in keys:
             if formats[key] == target:
                 with h5py.File(source_path, "r") as src, h5py.File(partial, "r+") as dest:
@@ -873,6 +902,7 @@ def _convert_layout(
                         del dest[slot]
                     if slot in src:
                         _copy_h5_object(src[slot], dest, slot, evict)
+                _repoint_references(src, dest)
                 if _PROVENANCE_KEY in dest.get("uns", {}):  # the source's stamp is not this file's
                     del dest["uns"][_PROVENANCE_KEY]
     return n_obs, n_vars
@@ -908,7 +938,7 @@ def _convert_matrix(
         )
         _messages.vprint(verbose, label, f"chunk_size={chunk_size} {'rows' if read_axis == 0 else 'columns'} (auto)")
     n_major, n_minor = (n_obs, n_vars) if by_rows else (n_vars, n_obs)
-    n_chunks = -(-(n_obs if read_axis == 0 else n_vars) // chunk_size)
+    n_chunks = len(chunk_starts(n_obs if read_axis == 0 else n_vars, chunk_size))
     major_nnz = np.zeros(n_major, dtype=np.int64)
     total_nnz = 0
     with _open_matrix(source_path, key) as matrix, _create_progress_context(
@@ -1165,10 +1195,14 @@ def compress_h5ad(
     layout, layers, obsm/varm/obsp/varp, dataframe columns, ``uns`` arrays --
     is rewritten with HDF5's built-in shuffle and deflate filters in ~1 MiB
     chunks. Nothing else changes: the same groups, datasets, dtypes, shapes,
-    sparse layout, links and attributes (values, types and order). The walk
-    is independent of AnnData, so it applies to any ``.h5ad`` layout,
-    including entries AnnData itself would not round-trip. Small datasets
-    and variable-length strings are copied as they are.
+    sparse layout, links and attributes (values, types and order), except
+    that an external link naming its file relative to ``src``'s folder (a
+    standardized file's matrices, linked into its source) is renamed
+    relative to ``dst``'s when that is another, so it still reaches the
+    file. The walk is independent of AnnData, so it applies to any
+    ``.h5ad`` layout, including entries AnnData itself would not
+    round-trip. Small datasets and variable-length strings are copied as
+    they are.
 
     Any HDF5 reader decodes the result without plugins: anndata/scanpy
     (in memory and ``backed="r"``), crispyx, R (rhdf5, zellkonverter,
@@ -1199,8 +1233,9 @@ def compress_h5ad(
         Deflate level, 1-9.
     verify
         Re-read both files through h5py and compare every group, attribute
-        and dataset bit for bit before the destination is put in place. Costs
-        roughly one extra read of both files.
+        and dataset bit for bit, and the file and object each external link
+        reaches, before the destination is put in place. Costs roughly one
+        extra read of both files.
     n_jobs
         Compression threads; ``-1`` uses every core.
     overwrite
@@ -1258,6 +1293,7 @@ def compress_h5ad(
 
             with _h5codec.open_source(src) as fsrc, h5py.File(partial, "w", track_order=tracks_order) as fdst:
                 _h5codec.copy_tree(fsrc, fdst, level=level, n_threads=n_threads, on_bytes=on_bytes)
+                _repoint_references(fsrc, fdst)
             if verify:
                 with _h5codec.open_source(src) as fsrc, h5py.File(partial, "r") as fdst:
                     _h5codec.verify_tree(fsrc, fdst, on_bytes=on_bytes)
@@ -1272,7 +1308,7 @@ def compress_h5ad(
 
 
 # ---------------------------------------------------------------------------
-# Disk-usage resolvers for crispyx.estimate_disk_usage() (see _preflight.py).
+# Disk-usage resolvers for crispyx.estimate_disk_usage() (see _namespaces.py).
 # ---------------------------------------------------------------------------
 
 
@@ -1306,6 +1342,42 @@ def _estimate_shape_for_normalize_total_log1p(
     return {} if scratch is None else {"scratch": scratch}
 
 
+def _with_csr_copy(path: Path, output: float, *, policy: str, chunk_size: int) -> dict[str, float]:
+    """``output``, and the temporary CSR copy (``"scratch"``) of a CSC input
+    that the call streams by rows, when it makes one."""
+    copy = scratch_copy_bytes(path, axis=0, policy=policy, chunk_size=chunk_size)
+    return {"output": output} if copy is None else {"output": output, "scratch": copy}
+
+
+def _estimate_shape_for_a_subset_of_the_input(
+    path: Path, *, format_mismatch_policy: str = "auto", chunk_size: int = 4096, **_ignored,
+) -> dict[str, float]:
+    """``write_filtered_subset`` and ``subsample``: ``X`` and the layers, at most whole."""
+    return _with_csr_copy(path, _subset_output_bytes(path), policy=format_mismatch_policy, chunk_size=chunk_size)
+
+
+def _estimate_shape_for_thinned_counts(path: Path, **_ignored) -> dict[str, float]:
+    """``downsample_counts``: at most the input's values, and its layers unchanged."""
+    return {"output": _x_output_bytes(path, wide_indices=True) + _copied_layers_bytes(path)}
+
+
+def _estimate_shape_for_recovered_counts(
+    path: Path, *, format_mismatch_policy: str = "auto", chunk_size: int = 4096, **_ignored,
+) -> dict[str, float]:
+    """``recover_counts``: float32 counts, and the input's layers unchanged."""
+    output = _x_output_bytes(path, float32_values=True, wide_indices=True) + _copied_layers_bytes(path)
+    return _with_csr_copy(path, output, policy=format_mismatch_policy, chunk_size=chunk_size)
+
+
+def _estimate_shape_for_summed_genes(
+    path: Path, *, format_mismatch_policy: str = "auto", chunk_size: int = 4096, **_ignored,
+) -> dict[str, float]:
+    """``collapse_genes``: float32 sums; the layers are dropped."""
+    return _with_csr_copy(
+        path, _x_output_bytes(path, float32_values=True), policy=format_mismatch_policy, chunk_size=chunk_size,
+    )
+
+
 def _estimate_shape_for_compress_h5ad(path: Path, **_ignored) -> dict[str, float]:
     """At worst the compressed file is as large as the source, beside it."""
     return {"output": float(Path(path).stat().st_size)}
@@ -1331,7 +1403,14 @@ def _write_linked_h5ad(source: Path, dest: Path, *, obs: pd.DataFrame, var: pd.D
     filesystem has been seen to return short without raising). The links
     name ``source`` relative to ``dest``'s directory, which is where HDF5
     resolves them, so the pair can move together (an absolute path when no
-    relative one exists, across Windows drives). Everything else is copied:
+    relative one exists, across Windows drives). Both paths have their
+    symlinks resolved: the operating system climbs a link's ``..`` from where
+    the directory really is, not from the name it was reached by, and a
+    ``source`` that is itself a symlink is linked by the file it points to,
+    so repointing the symlink to another version later does not pair this
+    file's metadata with that version's matrices; moving the file away from
+    that one breaks the links (``standardize_dataset(force=True)`` writes
+    them again). Everything else is copied:
     a later write into the file -- a new layer, an ``obsm`` entry -- lands
     in ``dest``, never in ``source``. anndata and h5py read the links
     transparently; the file stays readable while ``source`` is where the link
@@ -1339,9 +1418,9 @@ def _write_linked_h5ad(source: Path, dest: Path, *, obs: pd.DataFrame, var: pd.D
     """
     ad.AnnData(obs=obs, var=var, uns=uns).write(dest)
     try:
-        target = _os.path.relpath(_os.path.abspath(source), _os.path.abspath(Path(dest).parent))
+        target = _os.path.relpath(_os.path.realpath(source), _os.path.realpath(Path(dest).parent))
     except ValueError:  # different drives on Windows: no relative path exists
-        target = _os.path.abspath(source)
+        target = _os.path.realpath(source)
     # HDF5 accepts '/' on every platform, so the file reads the same anywhere.
     target = PurePath(target).as_posix()
     with h5py.File(source, "r") as src, h5py.File(dest, "r+") as out:
@@ -1363,6 +1442,9 @@ def _write_linked_h5ad(source: Path, dest: Path, *, obs: pd.DataFrame, var: pd.D
                         src.copy(src[key][name], group, name)
             else:
                 src.copy(src[key], out, key)
+        _repoint_references(src, out)
+        for key, table in (("obs", obs), ("var", var)):
+            _rename_dataframes(out, key, np.asarray(table.index.astype(str), dtype=object))
 
 
 def _update_h5ad_dataframe(h5file: h5py.File, group_name: str, df: pd.DataFrame) -> None:

@@ -104,3 +104,24 @@ def test_stored_zeros_are_not_taken_for_a_cells_smallest_value(tmp_path):
     got = ad.read_h5ad(out.filename).X
     assert got.nnz == np.count_nonzero(counts) and np.isfinite(got.data).all()
     np.testing.assert_array_equal(got.toarray(), counts)
+
+
+def test_disk_warning_counts_int64_indices(tmp_path, monkeypatch):
+    """From 2**31 non-zeros (a stand-in threshold here) the indices are
+    int64: the disk warning counts 8 bytes each, beside the 4 of a float32
+    value."""
+    import h5py
+
+    from crispyx._core.budget import estimate_sparse_output_bytes
+    from crispyx.preprocessing import normalize
+
+    counts = _counts()
+    src = _write_log1p(tmp_path / "log.h5ad", counts)
+    monkeypatch.setattr(normalize, "_index_dtype", lambda nnz, shape: np.int64)
+    asked = []
+    monkeypatch.setattr(normalize, "warn_if_disk_space_low", lambda required, *args, **kwargs: asked.append(required))
+    out = tmp_path / "counts.h5ad"
+    cx.pp.recover_counts(src, output_path=out, verbose=False)
+    with h5py.File(out, "r") as f:
+        assert f["X/data"].dtype == np.float32 and f["X/indices"].dtype == np.int64
+    assert asked == [estimate_sparse_output_bytes(np.count_nonzero(counts), value_itemsize=4, index_itemsize=8)]

@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import inspect
 import logging
+import warnings
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Iterator, Mapping, Sequence
 
 import anndata as ad
 import h5py
@@ -18,9 +20,10 @@ import pandas as pd
 import scipy.sparse as sp
 from anndata.io import read_elem
 
-from ._core.grouping import UNLABELLED, label_strings
+from ._core.grouping import REST, UNLABELLED, label_strings
+from .de.result import RankGenesGroupsResult
 from .de.statistics import _rank_order
-from .io.backed import AnnData, read_backed, resolve_data_path
+from .io.backed import AnnData, ensure_gene_symbol_column, read_backed, resolve_data_path
 from .io.h5 import load_obs, load_var
 from .io.stream import _expression_source, _open_matrix, _selected_columns, iter_matrix_chunks, read_matrix_rows
 from .preprocessing.normalize import normalize_total_block
@@ -28,7 +31,7 @@ from .preprocessing.qc import QualityControlResult
 
 logger = logging.getLogger(__name__)
 
-PlotInput = str | Path | AnnData | ad.AnnData
+PlotInput = str | Path | AnnData | ad.AnnData | RankGenesGroupsResult
 
 
 # -----------------------------------------------------------------------------
@@ -58,7 +61,35 @@ def _decode_scalar(value):
 
 
 def _resolve_path(data: PlotInput) -> Path:
+    if isinstance(data, RankGenesGroupsResult):
+        data.check_file()
+        return data.path
     return resolve_data_path(data)
+
+
+@contextmanager
+def _opened(data: PlotInput) -> Iterator[ad.AnnData]:
+    """``data`` itself when it is an AnnData, which may hold more than its
+    file, or its file open while the block runs: left open, by a call that
+    failed say, it would refuse the next write to it."""
+    if isinstance(data, ad.AnnData):
+        yield data
+        return
+    backed = read_backed(_resolve_path(data))
+    try:
+        yield backed
+    finally:
+        backed.file.close()
+
+
+def _rows_of_group(de_df: pd.DataFrame, group: str) -> pd.DataFrame:
+    """The rows of ``de_df`` for ``group``, when it says whose each row is."""
+    if "group" not in de_df.columns:
+        return de_df
+    rows = de_df[de_df["group"].astype(str) == str(group)]
+    if rows.empty and not de_df.empty:
+        raise KeyError(f"group {group!r} not found in de_df")
+    return rows
 
 
 def _read_uns_scalar(path: Path, key: str):
@@ -138,6 +169,17 @@ def _to_recarray(arrays: list[np.ndarray], names: Sequence[str]) -> np.recarray:
     return np.rec.fromarrays(arrays, names=[str(name) for name in names])
 
 
+def _check_ranked_genes(full: h5py.Group, genes: np.ndarray) -> None:
+    """Raise where the rankings are of other genes than the file's, as in a
+    copy of a result whose genes were subset: ``uns`` is not."""
+    for metric in full:
+        if full[metric].shape[1] != len(genes):
+            raise ValueError(
+                f"uns['rank_genes_groups'] ranks {full[metric].shape[1]:,} genes and the file has {len(genes):,}: its "
+                "genes were subset after the test. Delete that entry to read the layers, which were subset with them."
+            )
+
+
 def _build_rgg_from_full(
     rgg: h5py.Group,
     groups: list[str],
@@ -148,6 +190,7 @@ def _build_rgg_from_full(
     full = rgg["full"]
     if "scores" not in full:
         raise KeyError("rank_genes_groups/full is missing required 'scores' dataset")
+    _check_ranked_genes(full, genes)
 
     order_ds = rgg.get("order")
     metrics = [
@@ -361,7 +404,7 @@ def materialize_rank_genes_groups(
     Parameters
     ----------
     data
-        A DE result: its path, or the AnnData a test returned.
+        A DE result: its path, or what a test returned.
     key
         ``uns`` key to write the results under.
     groups
@@ -431,7 +474,7 @@ def rank_genes_groups(
     Parameters
     ----------
     data
-        A DE result: its path, or the AnnData a test returned.
+        A DE result: its path, or what a test returned.
     groups
         The groups to plot; every group when ``None``.
     n_genes
@@ -490,7 +533,7 @@ def rank_genes_groups_df(
     Parameters
     ----------
     data
-        A DE result: its path, or the AnnData a test returned.
+        A DE result: its path, or what a test returned.
     group
         A group, or several.
     key
@@ -549,6 +592,7 @@ def rank_genes_groups_df(
         rgg = handle[rgg_path]
         if "full" in rgg:
             full = rgg["full"]
+            _check_ranked_genes(full, genes)
             order_ds = rgg.get("order")
             for group_name in groups:
                 if group_name not in group_names:
@@ -675,6 +719,7 @@ def plot_volcano(
             group = str(de_df["group"].iloc[0])
         else:
             group = ""
+    de_df = _rows_of_group(de_df, group)
 
     if "pvals_adj" in de_df.columns:
         pvals = de_df["pvals_adj"].to_numpy()
@@ -773,11 +818,7 @@ def plot_top_genes_bar(
     if "scores" not in de_df.columns:
         raise KeyError("scores not found in de_df")
 
-    if "group" in de_df.columns:
-        de_df = de_df[de_df["group"].astype(str) == str(group)]
-        if de_df.empty:
-            raise KeyError(f"group {group!r} not found in de_df")
-    df = de_df.head(topn).iloc[::-1]
+    df = _rows_of_group(de_df, group).head(topn).iloc[::-1]
     if "logfoldchanges" in df.columns:
         colors = np.where(df["logfoldchanges"].to_numpy() > 0, "tab:red", "tab:blue")
     else:
@@ -786,7 +827,9 @@ def plot_top_genes_bar(
     if ax is None:
         _, ax = plt.subplots(figsize=(7, 5))
 
-    ax.barh(df["names"], df["scores"], color=colors)
+    rows = np.arange(len(df))  # not the names: two genes of one name are two bars
+    ax.barh(rows, df["scores"], color=colors)
+    ax.set_yticks(rows, df["names"])
     ax.set_title(f"Top {topn} genes: {group}")
     ax.set_xlabel("score")
 
@@ -867,6 +910,7 @@ def plot_ma(
     perturbation_column: str | None = None,
     key: str = "rank_genes_groups",
     de_df: pd.DataFrame | None = None,
+    gene_name_column: str | None = None,
     mean_mode: str = "raw",
     target_sum: float = 1e4,
     n_genes: int | None = None,
@@ -890,12 +934,16 @@ def plot_ma(
         The group to plot.
     reference, perturbation_column
         The reference group and the ``obs`` column of labels; the result's
-        own when ``None``.
+        own when ``None``. With ``"rest"`` (a result tested against the
+        rest), the reference is every other labelled cell.
     key
         The result's ``uns`` key.
     de_df
         A table as :func:`~crispyx.pl.rank_genes_groups_df` returns it, read
         from ``de_result`` when ``None``.
+    gene_name_column
+        The ``var`` column of ``data`` the test took its gene names from;
+        ``var_names`` when ``None``.
     mean_mode
         ``"raw"``: ``log1p`` of the mean count; ``"log1p"``: the mean of
         ``log1p`` counts normalised to ``target_sum``.
@@ -932,6 +980,7 @@ def plot_ma(
 
     if de_df is None:
         de_df = rank_genes_groups_df(de_result, group=group, key=key, n_genes=n_genes)
+    de_df = _rows_of_group(de_df, group)
 
     if "logfoldchanges" not in de_df.columns:
         raise KeyError("logfoldchanges not found in de_df")
@@ -939,7 +988,9 @@ def plot_ma(
     path = _resolve_path(data)
     backed = read_backed(path)
     try:
-        var_names = backed.var_names.astype(str)
+        var_names = (
+            backed.var_names if gene_name_column is None else ensure_gene_symbol_column(backed, gene_name_column)
+        ).astype(str)
         if perturbation_column is None:
             params = _infer_rgg_params(_resolve_path(de_result), key)
             perturbation_column = str(params.get("groupby", "group"))
@@ -955,11 +1006,24 @@ def plot_ma(
         backed.file.close()
 
     genes = de_df["names"].astype(str).to_numpy()
-    gene_indexer = pd.Index(var_names).get_indexer(genes)
+    repeated = var_names.duplicated(keep=False)
+    if repeated.any():
+        warnings.warn(
+            f"pl.ma: {len(var_names[repeated].unique())} gene names are repeated in the data, so their fold changes "
+            "cannot be paired with a mean; those genes are left out.", stacklevel=2,
+        )
+    kept = np.flatnonzero(~repeated)
+    found = var_names[kept].get_indexer(genes)
+    gene_indexer = np.full(len(genes), -1)
+    gene_indexer[found >= 0] = kept[found[found >= 0]]
     valid_mask = gene_indexer >= 0
 
     if not np.any(valid_mask):
-        raise ValueError("None of the DE genes were found in the data var_names")
+        raise ValueError(
+            "None of the DE genes were found in the data "
+            + ("var_names; if the test took a gene_name_column, pass it here too" if gene_name_column is None
+               else f"var[{gene_name_column!r}]")
+        )
 
     genes = genes[valid_mask]
     gene_indexer = gene_indexer[valid_mask]
@@ -973,7 +1037,8 @@ def plot_ma(
     backed = read_backed(path)
     try:
         group_mask = labels == group
-        ref_mask = labels == reference
+        # Against the rest, the test compared the group with every other labelled cell.
+        ref_mask = (~group_mask & (labels != UNLABELLED)) if reference == REST else labels == reference
 
         mean_group, mean_ref = _mean_expression_by_group(
             backed,
@@ -1244,37 +1309,13 @@ def plot_pca(
     except ImportError as exc:
         raise ImportError("scanpy is required for PCA plotting") from exc
 
-    # Handle both backed and in-memory AnnData
-    if isinstance(data, ad.AnnData) and not hasattr(data, 'path'):
-        # In-memory AnnData: use directly
-        adata = data
-    else:
-        # Backed data: resolve path and load
-        path = _resolve_path(data)
-        adata = read_backed(path)
-    
-    # Check X_pca exists
-    if "X_pca" not in adata.obsm:
-        raise ValueError(
-            "X_pca not found in adata.obsm. Run cx.pp.pca() first."
-        )
-    
-    # Load into memory for plotting (just embeddings + obs)
-    adata_plot = ad.AnnData(
-        X=sp.csr_matrix((adata.n_obs, adata.n_vars), dtype=np.float32),
-        obs=adata.obs.copy() if hasattr(adata.obs, 'copy') else pd.DataFrame(adata.obs),
+    adata = _embedding_adata(
+        data, color, basis="X_pca", key="pca", step="cx.pp.pca()", use_raw=use_raw, layer=layer,
+        gene_symbols=kwargs.get("gene_symbols"),
     )
-    adata_plot.obsm["X_pca"] = np.asarray(adata.obsm["X_pca"])
-    
-    # Copy uns['pca'] if present
-    if "pca" in adata.uns:
-        adata_plot.uns["pca"] = dict(adata.uns["pca"])
-    
     return sc.pl.pca(
-        adata_plot,
+        adata,
         color=color,
-        use_raw=use_raw,
-        layer=layer,
         sort_order=sort_order,
         groups=groups,
         projection=projection,
@@ -1335,23 +1376,13 @@ def plot_pca_variance_ratio(
     except ImportError as exc:
         raise ImportError("scanpy is required for PCA plotting") from exc
 
-    # Handle both backed and in-memory AnnData
-    if isinstance(data, ad.AnnData) and not hasattr(data, 'path'):
-        adata = data
-    else:
-        path = _resolve_path(data)
-        adata = read_backed(path)
-    
-    if "pca" not in adata.uns or "variance_ratio" not in adata.uns["pca"]:
-        raise ValueError(
-            "PCA variance info not found. Run cx.pp.pca() first."
-        )
-    
-    # Create minimal AnnData with just PCA uns
-    adata_plot = ad.AnnData(
-        X=sp.csr_matrix((1, 1), dtype=np.float32),
-    )
-    adata_plot.uns["pca"] = dict(adata.uns["pca"])
+    adata_plot = ad.AnnData(sp.csr_matrix((1, 1), dtype=np.float32))
+    with _opened(data) as adata:
+        if "pca" not in adata.uns or "variance_ratio" not in adata.uns["pca"]:
+            raise ValueError(
+                "PCA variance info not found. Run cx.pp.pca() first."
+            )
+        adata_plot.uns["pca"] = dict(adata.uns["pca"])
     
     # Only pass n_pcs if specified, otherwise let scanpy use its default
     kwargs = {"log": log, "show": show, "save": save}
@@ -1364,7 +1395,7 @@ def plot_pca_variance_ratio(
 def plot_pca_loadings(
     data: PlotInput,
     *,
-    components: int | str | Sequence[int] | None = None,
+    components: str | Sequence[int] | None = None,
     include_lowest: bool = True,
     show: bool | None = None,
     save: str | bool | None = None,
@@ -1378,7 +1409,8 @@ def plot_pca_loadings(
     data
         Path to h5ad, crispyx.AnnData, or backed anndata.AnnData with PCA computed.
     components
-        Which PCs to plot loadings for. e.g. [1, 2, 3] or '1,2,3'.
+        Which PCs to plot loadings for, two or more (Scanpy draws no single
+        one): e.g. [1, 2, 3] or '1,2,3'.
         Default shows first few components.
     include_lowest
         Show genes with lowest loadings (most negative) as well.
@@ -1396,28 +1428,16 @@ def plot_pca_loadings(
     except ImportError as exc:
         raise ImportError("scanpy is required for PCA plotting") from exc
 
-    # Handle both backed and in-memory AnnData
-    if isinstance(data, ad.AnnData) and not hasattr(data, 'path'):
-        adata = data
-    else:
-        path = _resolve_path(data)
-        adata = read_backed(path)
-    
-    if "PCs" not in adata.varm:
-        raise ValueError(
-            "PCA loadings (varm['PCs']) not found. Run cx.pp.pca() first."
-        )
-    
-    # Load var and PCs for plotting
-    adata_plot = ad.AnnData(
-        X=sp.csr_matrix((1, adata.n_vars), dtype=np.float32),
-        var=adata.var.copy() if hasattr(adata.var, 'copy') else pd.DataFrame(adata.var),
-    )
-    adata_plot.varm["PCs"] = np.asarray(adata.varm["PCs"])
-    
-    if "pca" in adata.uns:
-        adata_plot.uns["pca"] = dict(adata.uns["pca"])
-    
+    with _opened(data) as adata:
+        if "PCs" not in adata.varm:
+            raise ValueError(
+                "PCA loadings (varm['PCs']) not found. Run cx.pp.pca() first."
+            )
+        adata_plot = ad.AnnData(sp.csr_matrix((1, adata.n_vars), dtype=np.float32), var=adata.var.copy())
+        adata_plot.varm["PCs"] = np.asarray(adata.varm["PCs"])
+        if "pca" in adata.uns:
+            adata_plot.uns["pca"] = dict(adata.uns["pca"])
+
     return sc.pl.pca_loadings(
         adata_plot,
         components=components,
@@ -1514,42 +1534,13 @@ def plot_umap(
     except ImportError as exc:
         raise ImportError("scanpy is required for UMAP plotting") from exc
 
-    # Handle both backed and in-memory AnnData
-    opened = None
-    if isinstance(data, ad.AnnData) and not hasattr(data, 'path'):
-        # In-memory AnnData: use directly
-        adata = data
-    else:
-        # Backed data: resolve path and load
-        path = _resolve_path(data)
-        adata = opened = read_backed(path)
-    try:
-        if basis not in adata.obsm:
-            raise ValueError(
-                f"{basis} not found in adata.obsm. Run cx.tl.umap() first."
-            )
-
-        # Load into memory for plotting (just embeddings + obs)
-        adata_plot = ad.AnnData(
-            X=sp.csr_matrix((adata.n_obs, adata.n_vars), dtype=np.float32),
-            obs=adata.obs.copy() if hasattr(adata.obs, 'copy') else pd.DataFrame(adata.obs),
-        )
-        adata_plot.obsm["X_umap"] = np.asarray(adata.obsm[basis])
-
-        # Copy uns['umap'] if present
-        if "umap" in adata.uns:
-            adata_plot.uns["umap"] = dict(adata.uns["umap"])
-    finally:
-        # The file is not left open, least of all by a call that failed:
-        # the next write to it would be refused.
-        if opened is not None:
-            opened.file.close()
-
+    adata = _embedding_adata(
+        data, color, basis=basis, key="umap", step="cx.tl.umap()", use_raw=use_raw, layer=layer,
+        gene_symbols=kwargs.get("gene_symbols"),
+    )
     return sc.pl.umap(
-        adata_plot,
+        adata,
         color=color,
-        use_raw=use_raw,
-        layer=layer,
         sort_order=sort_order,
         groups=groups,
         components=components,
@@ -1573,6 +1564,64 @@ def plot_umap(
         return_fig=return_fig,
         **kwargs,
     )
+
+
+def _embedding_adata(
+    data: PlotInput, color: str | Sequence[str | None] | None, *, basis: str, key: str, step: str,
+    use_raw: bool | None, layer: str | None, gene_symbols: str | None,
+) -> ad.AnnData:
+    """What Scanpy draws ``obsm[basis]`` from as ``X_<key>``: ``obs``, the
+    embedding, ``uns[key]``, the stored colours, and as ``X`` the genes
+    ``color`` names, from the matrix Scanpy would colour by (``raw`` when
+    there is one, unless ``use_raw=False`` or ``layer``). An AnnData gives
+    what it holds, a view its own cells, and is left as it is; a file's
+    genes are read on its fast axis (:func:`_plot_adata`)."""
+    colors = [] if color is None else [color] if isinstance(color, str) else list(color)
+    with _opened(data) as source:
+        if basis not in source.obsm:
+            raise ValueError(f"{basis} not found in adata.obsm. Run {step} first.")
+        embedding = np.asarray(source.obsm[basis])
+        obs, var = source.obs.copy(), source.var
+        entries = [key, *(f"{c}_colors" for c in colors if c in obs.columns)]
+        uns = {entry: source.uns[entry] for entry in entries if entry in source.uns}
+        genes = []
+        for gene in colors:
+            if gene is None or gene in obs.columns:
+                continue
+            if gene_symbols is not None and gene not in var.index:  # a symbol: its first gene, as Scanpy takes
+                named = var.index[(var[gene_symbols] == gene).to_numpy()]
+                if not len(named):
+                    raise KeyError(f"not in var_names or var[{gene_symbols!r}]: {gene}")
+                gene = named[0]
+            genes.append(gene)
+        genes = list(dict.fromkeys(genes))
+        if not genes:
+            X = sp.csr_matrix((len(obs), 0), dtype=np.float32)
+        elif isinstance(data, ad.AnnData):
+            raw = layer is None and data.raw is not None if use_raw is None else use_raw
+            if raw and layer is not None:
+                raise ValueError(f"pl.{key}: pass use_raw=True or layer, not both")
+            if raw and data.raw is None:
+                raise ValueError(f"pl.{key}: use_raw=True, but the AnnData has no raw")
+            held = data.raw if raw else data
+            first = np.flatnonzero(~held.var_names.duplicated())
+            found = held.var_names[first].get_indexer(genes)
+            if (found < 0).any():
+                raise KeyError(f"not in var_names: {', '.join(g for g in genes if g not in held.var_names)}")
+            positions = np.sort(first[found])  # increasing, as h5py takes them
+            genes = list(held.var_names[positions])
+            if data.isbacked and not data.is_view and layer is None:  # anndata would read all of a CSR matrix
+                with _open_matrix(_resolve_path(data), "raw/X" if raw else "X") as matrix:
+                    X = _selected_columns(matrix, positions)
+            else:
+                X = (held.X if layer is None else held.layers[layer])[:, positions]
+        else:
+            X = _plot_adata(data, genes, [], use_raw=use_raw, layer=layer, gene_symbols=None, dendrogram=None,
+                            name=f"pl.{key}").X
+        named = var.loc[~var.index.duplicated()]
+        order = np.argsort(named.index.get_indexer(genes))  # as in var: Scanpy takes a repeated symbol's first gene
+        columns = named.reindex(genes).iloc[order]  # a gene only raw has: no annotations
+    return ad.AnnData(X[:, order], obs=obs, var=columns, obsm={f"X_{key}": embedding}, uns=uns)
 
 
 def _plot_adata(

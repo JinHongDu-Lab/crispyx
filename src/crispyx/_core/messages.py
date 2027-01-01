@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tempfile
 import warnings
@@ -17,18 +18,31 @@ if TYPE_CHECKING:
 #: distinctive enough that the sweep of stale ones can only ever match
 #: crispyx's own.
 SCRATCH_PREFIX = ".cx_"
+#: A scratch file's or folder's name, ".cx_{name}_{pid}-{host}_…": its
+#: process and the host that issued that PID.
+SCRATCH_NAME_PATTERN = rf"{re.escape(SCRATCH_PREFIX)}.+?_(\d+)-([0-9a-z]+)_"
+_SCRATCH_NAME = re.compile(SCRATCH_NAME_PATTERN)
+
+
+def in_scratch(path: str | Path) -> bool:
+    """Whether ``path`` is a scratch file or folder, or lies in one: named as
+    :func:`crispyx.io.files.scratch` names them, not merely starting with
+    :data:`SCRATCH_PREFIX`, so a user's own ``.cx_runs`` folder is not one."""
+    return any(_SCRATCH_NAME.match(part) for part in Path(path).parts)
 
 
 def shown_path(path: str | Path) -> str:
     """A path as a message shows it: a scratch file or folder as one in the
     folder that holds it (its name carries the run's host), the temporary
-    directory by that name (its path is particular to the machine and user),
-    any other as the caller gave it."""
+    directory and the working directory by those names (their paths are
+    particular to the machine and user), any other as the caller gave it."""
     path = Path(path)
     for depth, part in enumerate(path.parts):
-        if part.startswith(SCRATCH_PREFIX):
+        if _SCRATCH_NAME.match(part):
             return f"a scratch file in {shown_path(Path(*path.parts[:depth]))}"
-    return "the temporary directory" if path == Path(tempfile.gettempdir()) else str(path)
+    if path == Path(tempfile.gettempdir()):
+        return "the temporary directory"
+    return "the working directory" if path == Path(".") else str(path)
 
 
 def format_bytes(n_bytes: float | None) -> str:

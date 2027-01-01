@@ -24,7 +24,7 @@ from .._core.budget import (
     warn_if_disk_space_low,
 )
 from .._core.checkpoint import KEY as _PROVENANCE_KEY
-from .._core.checkpoint import _create_progress_context, reusable, reuse_mismatch, run_fingerprint, stamp
+from .._core.checkpoint import _create_progress_context, reusable, reuse_mismatch, run_fingerprint, stamp, without_stamp
 from .._core.grouping import contiguous_ranges, label_strings
 from .._core.messages import format_bytes
 from .backed import (
@@ -46,7 +46,15 @@ from .convert import (
     stream_on_fast_axis,
 )
 from .files import _file_identity
-from .h5 import _attr_str, _copy_extra_slots, _element_format, _h5_index_length, _H5Slots, _table_name
+from .h5 import (
+    _attr_str,
+    _copy_extra_slots,
+    _element_format,
+    _h5_index_length,
+    _H5Slots,
+    _table_name,
+    load_obs,
+)
 from .stream import (
     _contiguous_bands,
     _ensure_csr,
@@ -55,6 +63,7 @@ from .stream import (
     _segment_blocks,
     _segment_row_nnz,
     calculate_optimal_chunk_size,
+    chunk_starts,
     h5ad_data_bytes,
 )
 
@@ -122,7 +131,7 @@ def _stream_write_matrix_subset(
         data_dtype = np.result_type(*dtypes) if dtypes else np.dtype(np.float32)
 
     warn_if_disk_space_low(
-        estimate_sparse_output_bytes(total_nnz), output_path,
+        estimate_sparse_output_bytes(total_nnz, value_itemsize=np.dtype(data_dtype).itemsize), output_path,
         context=context,
     )
 
@@ -168,7 +177,7 @@ def _stream_write_matrix_subset(
             data_buffer: list[np.ndarray] = []
             indices_buffer: list[np.ndarray] = []
             buffer_nnz = 0
-            evict = _EvictEvery(output_path, *{segment.source_path for segment in segments})
+            evict = _EvictEvery(output_path, read={segment.source_path for segment in segments})
 
             def flush() -> None:
                 nonlocal offset, data_buffer, indices_buffer, buffer_nnz
@@ -315,7 +324,10 @@ def write_filtered_subset(
     memory (they are small relative to ``X`` — dense embeddings, sparse
     cell-cell/gene-gene graphs, or global metadata) and subset on whichever
     axis applies (``obsm``/``obsp`` by ``cell_mask``, ``varm``/``varp`` by
-    ``gene_mask``). A source ``.raw`` is not copied — a warning is emitted
+    ``gene_mask``). ``uns`` is copied without the source's provenance stamp
+    (``uns["crispyx"]``), which describes the source, not the subset, and
+    with its ``sorting_metadata`` kept, trimmed or dropped as the subset's
+    order requires. A source ``.raw`` is not copied — a warning is emitted
     instead, since regenerating it from the source is the caller's
     responsibility.
 
@@ -414,10 +426,16 @@ def _write_filtered_subset(
     obs.index = obs.index.astype(str)
     var.index = var.index.astype(str)
     # Drop stale categories so downstream tools (e.g. scanpy) only see
-    # groups that have at least one cell in the filtered subset.
+    # groups that have at least one cell in the filtered subset, and their
+    # stored colours with them.
+    colours = {}
     for _col in obs.columns:
         if isinstance(obs[_col].dtype, pd.CategoricalDtype):
+            before = obs[_col].cat.categories
             obs[_col] = obs[_col].cat.remove_unused_categories()
+            stored = meta["uns"].get(f"{_col}_colors")
+            if isinstance(stored, np.ndarray) and len(stored) == len(before):
+                colours[f"{_col}_colors"] = stored[before.isin(obs[_col].cat.categories)]
     if var_assignments:
         for key, values in var_assignments.items():
             if len(values) != var.shape[0]:
@@ -429,6 +447,7 @@ def _write_filtered_subset(
         uns = filtered_sorting_metadata(meta["uns"], obs)
     else:  # the caller records the new order
         uns = {k: v for k, v in meta["uns"].items() if k != "sorting_metadata"}
+    uns = without_stamp(uns) | colours  # the source's provenance is not this file's
     layer_keys, obsm_keys, varm_keys, obsp_keys, varp_keys = (
         meta[slot] for slot in ("layers", "obsm", "varm", "obsp", "varp")
     )
@@ -808,7 +827,7 @@ def concat_h5ad(
             "var_names": var_names,
             "layers": meta["layers"],
             "obsm": obsm,
-            "uns": {k: v for k, v in meta["uns"].items() if k != _PROVENANCE_KEY},
+            "uns": without_stamp(meta["uns"]),
             "extra": [slot for slot in ("obsp", "varm", "varp") if meta[slot]]
             + (["raw"] if meta["has_raw"] else []),
         })
@@ -1240,13 +1259,18 @@ def sort_by_perturbation(
         Column in obs containing perturbation labels.
     control_label
         Label for control cells. If None, auto-detected from common patterns.
+        A label that names no cell raises a :class:`ValueError` before
+        anything is written.
     output_path
         Path for output sorted file. If None, appends '_sorted' to input name.
     chunk_size
-        Rows (or, from a CSC source, columns) read per chunk.
+        Rows (or, from a CSC source, columns) read per chunk. From a CSC
+        source, fewer columns when that many would hold more non-zeros than
+        their half of ``memory_limit_gb`` allows.
     memory_limit_gb
         Bounds the sorted rows held before they are written: half of it
-        (``None``: of the memory available). A larger output is written in
+        (``None``: of the memory available); from a CSC source, the columns
+        read at a time take the other half. A larger output is written in
         row bands, each reading the source once more; for a sparse source
         where page cache counts against the memory limit (a Slurm job), the
         source is instead read once and the later bands spilled to disk.
@@ -1295,6 +1319,25 @@ def sort_by_perturbation(
         output_path = Path(output_path)
     _refuse_overwriting_input([path], output_path)
 
+    # The labels first, from obs alone, for the control label that orders
+    # the copy, found when not given: a copy is known by it, so a call naming
+    # the label the default finds reuses the copy rather than writes it again
+    # (which would also turn away every result computed from it, in
+    # shrink_lfc's method='full'), and one that names no cell, a typo, writes
+    # nothing. Read as the table, which anndata decodes in each layout it has
+    # written since 0.7 (categorical codes, say), and through an interrupted
+    # rewrite (load_obs); the matrices and embeddings are not read.
+    table = load_obs(path)
+    if perturbation_column not in table.columns:
+        raise KeyError(f"Perturbation column '{perturbation_column}' not found. Available: {list(table.columns)}")
+    labels = label_strings(table[perturbation_column])
+    del table
+    control_label = resolve_control_label(labels, control_label, verbose=verbose)
+    if not (labels == control_label).any():
+        raise ValueError(
+            f"{name}: control_label {control_label!r} names no cell in obs column {perturbation_column!r}"
+        )
+
     # Reuse an existing sorted copy only when it was made from this exact
     # source: a copy of an older version of the input would silently feed
     # its cells to every analysis that sorts first.
@@ -1314,20 +1357,6 @@ def sort_by_perturbation(
     backed = read_backed(path)
     try:
         n_cells = backed.n_obs
-        
-        # Get perturbation labels
-        if perturbation_column not in backed.obs.columns:
-            raise KeyError(
-                f"Perturbation column '{perturbation_column}' not found. "
-                f"Available: {list(backed.obs.columns)}"
-            )
-        
-        labels = label_strings(backed.obs[perturbation_column])
-        
-        # Detect control label if not specified
-        if control_label is None:
-            control_label = resolve_control_label(labels, None)
-        
         sort_indices = perturbation_sort_order(labels, control_label)
         label_order = [control_label] + sorted(set(labels) - {control_label})
         obs, var = backed.obs.copy(), backed.var.copy()
@@ -1341,7 +1370,7 @@ def sort_by_perturbation(
         backed.file.close()
     del backed
     shell = ad.AnnData(obs=obs, var=var, **slots)[sort_indices].copy()
-    shell.obs = obs.iloc[sort_indices]  # subsetting the AnnData would drop unused categories
+    shell.obs, shell.var = obs.iloc[sort_indices], var  # subsetting the AnnData would drop unused categories
     del slots
     if has_raw:
         _messages.warn(
@@ -1426,13 +1455,13 @@ def _write_sorted_dense(
                                    chunks=(max(1, min(chunk_size, n_cells)), n_genes) if n_cells else None)
         x_out.attrs["encoding-type"] = "array"
         x_out.attrs["encoding-version"] = "0.2.0"
-        evict = _EvictEvery(output_path, source_path)
+        evict = _EvictEvery(output_path, read=[source_path])
         n_chunks = -(-n_cells // chunk_size)
         label = fn_name if key == "X" else f"{fn_name} ({key})"
         with _create_progress_context(n_chunks * len(bands), label, verbose, unit="chunk") as pbar:
             for lo, hi in bands:
                 band = np.empty((hi - lo, n_genes), dtype=dtype)
-                for start in _releasing(range(0, n_cells, chunk_size)):
+                for start in _releasing(chunk_starts(n_cells, chunk_size)):
                     rows = dest[start:start + chunk_size]
                     inside = (rows >= lo) & (rows < hi)
                     if inside.any():
@@ -1459,6 +1488,18 @@ def _keyed_by_destination(chunks, dest: np.ndarray, axis: int, n_out: int):
             yield major0, sp.csc_matrix((chunk.data, dest[chunk.indices], chunk.indptr), shape=(n_out, chunk.shape[1]))
 
 
+def _columns_per_chunk(indptr: np.ndarray, chunk_size: int, *, per_entry_bytes: int, budget_bytes: float) -> int:
+    """Columns of a CSC matrix with pointers ``indptr`` to read per chunk:
+    ``chunk_size``, halved until no run of that many consecutive columns
+    holds more non-zeros than ``budget_bytes`` takes at ``per_entry_bytes``
+    each; at least one, which cannot be split."""
+    max_entries = max(1, int(budget_bytes // per_entry_bytes))
+    size = max(1, min(chunk_size, indptr.size - 1))
+    while size > 1 and int(np.max(indptr[size:] - indptr[:-size])) > max_entries:
+        size //= 2
+    return size
+
+
 def _write_sorted_sparse(
     source_path: Path,
     output_path: Path,
@@ -1481,21 +1522,37 @@ def _write_sorted_sparse(
     memory limit, one pass spilling the later bands to disk, as the format
     converters do. Gathering each output chunk's scattered rows instead read
     a compressed source many times over.
+
+    A CSC source is read ``chunk_size`` columns at a time, or fewer where
+    that many hold more non-zeros than the other half of ``memory_limit_gb``
+    takes (:func:`_columns_per_chunk`): a column holds up to one non-zero
+    per cell.
     """
     with h5py.File(source_path, "r") as handle:
         group = handle[key]
         encoding = group.attrs.get("encoding-type")
         encoding = encoding.decode() if isinstance(encoding, bytes) else str(encoding)
         value_dtype = group["data"].dtype
+        index_dtype = group["indices"].dtype
         n_cells, n_genes = (int(n) for n in group.attrs["shape"])
-        source_indptr = group["indptr"][...] if encoding == "csr_matrix" else None
+        source_indptr = group["indptr"][...]
     axis = 0 if encoding == "csr_matrix" else 1
+    budget_bytes = _conversion_buffer_budget_bytes(memory_limit_gb, fn_name)
     if axis == 0:
         row_nnz = np.diff(source_indptr)
     else:
+        # Per non-zero of a chunk, the pass holds its value, index and 8-byte
+        # output row (_keyed_by_destination) for the chunk being placed and
+        # for the next as it is read, plus transients (a spilled chunk's
+        # records); three of each covers them.
+        chunk_size = _columns_per_chunk(
+            source_indptr, chunk_size, per_entry_bytes=3 * (value_dtype.itemsize + index_dtype.itemsize + 8),
+            budget_bytes=budget_bytes,
+        )
         row_nnz = np.zeros(n_cells, dtype=np.int64)
         for _major0, chunk in _source_chunks(source_path, 1, chunk_size, key):
             row_nnz += np.bincount(chunk.indices, minlength=n_cells)
+            del chunk  # not held through the passes below
     out_nnz = row_nnz[sort_indices]
     indptr = np.zeros(n_cells + 1, dtype=np.int64)
     np.cumsum(out_nnz, out=indptr[1:])
@@ -1503,8 +1560,7 @@ def _write_sorted_sparse(
     dest[sort_indices] = np.arange(n_cells)
     minor_dtype = np.dtype(np.int32)
     bands = _contiguous_bands(
-        out_nnz, per_item_bytes=value_dtype.itemsize + minor_dtype.itemsize,
-        budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb, fn_name),
+        out_nnz, per_item_bytes=value_dtype.itemsize + minor_dtype.itemsize, budget_bytes=budget_bytes,
     )
     with h5py.File(output_path, "r+") as dest_file:
         _presized_sparse(
@@ -1522,4 +1578,4 @@ def _write_sorted_sparse(
 
 def _estimate_shape_for_sort_by_perturbation(path: Path, **_ignored) -> dict[str, float]:
     """The sorted copy holds the source's data, written uncompressed."""
-    return {"output": 1.1 * float(h5ad_data_bytes(path))}
+    return {"output": 1.1 * float(h5ad_data_bytes(path, uncompressed=True))}

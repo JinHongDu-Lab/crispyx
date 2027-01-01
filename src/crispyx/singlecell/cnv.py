@@ -29,7 +29,7 @@ from ..io.backed import (
     resolve_data_path,
     resolve_path_to_update,
 )
-from ..io.files import _sweep_stale_scratch_copies, partial_name, scratch
+from ..io.files import _kept_fresh, _sweep_stale_scratch_copies, partial_name, scratch
 from ..io.h5 import (
     _close_wrappers_on,
     _h5_index_length,
@@ -40,7 +40,7 @@ from ..io.h5 import (
     write_var_columns,
 )
 from ..io.readers import _append_sparse_block
-from ..io.stream import _open_matrix, iter_matrix_chunks, read_matrix_rows
+from ..io.stream import _open_matrix, chunk_starts, iter_matrix_chunks, read_matrix_rows
 
 #: GTF lines parsed per block.
 _GTF_BLOCK_LINES = 200_000
@@ -466,6 +466,9 @@ def infercnv(
     cleanup = ExitStack()
     parts = []
     try:
+        if inplace:  # the partial is touched while held, and removed once the touches stop
+            cleanup.callback(partial.unlink, missing_ok=True)
+            cleanup.enter_context(_kept_fresh(partial))
         key = "X" if layer is None else f"layers/{layer}"
         with h5py.File(path, "r") as handle:
             if key not in handle:
@@ -648,7 +651,7 @@ def infercnv(
                 def read_back():
                     with h5py.File(unthresholded, "r") as store, \
                             _create_progress_context(n_chunks, "threshold", verbose, unit="chunk") as bar:
-                        for start in _releasing(range(0, n_obs, chunk_size)):
+                        for start in _releasing(chunk_starts(n_obs, chunk_size)):
                             slc = slice(start, min(start + chunk_size, n_obs))
                             values = store["profiles"][slc]
                             evict(values.nbytes)
@@ -688,7 +691,6 @@ def infercnv(
                 del group[key_added]
             write_elem(group, key_added, uns)
     finally:
-        partial.unlink(missing_ok=True)
         cleanup.close()
     return None
 

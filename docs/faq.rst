@@ -138,8 +138,9 @@ crispyx mitigates this for you:
   are hidden files named ``.cx_<function>_<pid>-<host>_*`` if you want to
   clear them by hand sooner. The day-long grace period is what makes this
   safe when the output directory is shared by several nodes of a cluster job
-  array, where a PID from another node cannot be checked -- a copy still
-  being written is never a day old.
+  array, where a PID from another node cannot be checked -- a run touches
+  every file it holds each hour, so a copy still in use, even one it only
+  reads, never goes a day untouched.
 * **The copy lasts for one call only.** That is the right trade for a run
   that finishes in one go, and the wrong one for a run that does not: with
   ``resume=True``, every restart rebuilds the whole copy before any new work
@@ -281,8 +282,9 @@ HPC / SLURM tips
 * Set ``memory_limit_gb`` to your SLURM ``--mem`` allocation.
 * A preempted DE job continues where it stopped when resubmitted (``resume``
   is on by default); ``checkpoint_interval=10`` saves progress more often.
-* ``drop_file_cache()`` is called automatically to prevent cgroup-cached
-  pages from counting toward memory limits.
+* A file crispyx reads stays in the page cache for the next pass when it fits in
+  the memory the job has left. A larger one, and any file being written, is
+  evicted as it goes, since cached pages count toward the job's limit.
 
 Can I pass an in-memory ``AnnData``?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -311,8 +313,8 @@ into place only once the write is complete and the sparse ``X`` pointers are
 consistent (``crispyx.io.convert.check_sparse_layout``). A run that fails or is
 interrupted removes its partial file; a run killed outright (``SIGKILL``, an
 out-of-memory kill, a scheduler timeout) cannot. The next crispyx call that
-writes to the same folder removes it once it is a day old and its process is
-gone, as it does a killed run's scratch files (``.cx_<function>_<pid>-<host>_*``;
+writes to the same folder removes it once it has gone a day untouched and its
+process is gone, as it does a killed run's scratch files (``.cx_<function>_<pid>-<host>_*``;
 see :ref:`disk-space`). Either way, whatever was at the output path before is
 still there. The
 resumable functions (``t_test``, ``wilcoxon_test``, ``nb_glm_test``,
@@ -348,7 +350,8 @@ Arguments that only change how a run is carried out (``chunk_size``,
 ``memory_limit_gb``, ``n_jobs``, ``verbose``, ...) do not invalidate a
 result.  Pass ``force=True`` to recompute regardless, for example after
 changing a ``batch_process`` reducer without changing its
-``statistic_name``.
+``statistic_name`` (with ``resume=False``: a resume continues an unfinished
+output, keeping the gene chunks the old reducer wrote).
 
 Can I pickle / serialise a ``RankGenesGroupsResult``?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

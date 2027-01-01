@@ -63,3 +63,18 @@ def test_marked_examples_run(page, tmp_path, monkeypatch):
             exec(compile(block, page, "exec"), namespace)
     finally:
         plt.close("all")
+
+
+def test_every_function_the_docs_name_exists():
+    """``cx.<name>`` and ``cx.<namespace>.<name>`` in the pages, the changelog
+    aside, which also names what a version removed."""
+    import crispyx as cx
+
+    missing = set()
+    for page in [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.rst"))]:
+        if page.name == "changelog.rst":
+            continue
+        for namespace, name in re.findall(r"\bcx\.(?:(pp|pb|tl|pl)\.)?([A-Za-z]\w*)", page.read_text(encoding="utf-8")):
+            if not hasattr(getattr(cx, namespace) if namespace else cx, name):
+                missing.add(f"{page.name}: cx.{namespace + '.' if namespace else ''}{name}")
+    assert not missing

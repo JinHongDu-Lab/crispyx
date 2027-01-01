@@ -28,9 +28,15 @@ from .._core.budget import _releasing, _resolve_memory_limit_bytes, _resolve_n_j
 from .._core.checkpoint import _create_progress_context
 from .._core.grouping import _add_group_moments
 from ..io.backed import AnnData, read_backed, resolve_data_path
-from ..io.convert import stream_on_fast_axis, validate_format_mismatch_policy
+from ..io.convert import scratch_copy_bytes, stream_on_fast_axis, validate_format_mismatch_policy
 from ..io.h5 import load_obs, load_var
-from ..io.stream import _ensure_csr, calculate_optimal_chunk_size, chunk_starts, iter_matrix_chunks
+from ..io.stream import (
+    _ensure_csr,
+    _matrix_shape_and_nbytes,
+    calculate_optimal_chunk_size,
+    chunk_starts,
+    iter_matrix_chunks,
+)
 
 #: Iterations over which the loss's decrease is measured for the stopping rule.
 _WINDOW = 10
@@ -530,6 +536,18 @@ def nmf_programs(
     _messages.print_done(verbose, name, f"{table['program'].nunique():,} programmes of {n_samples:,} sample(s), "
                                         f"ranks {', '.join(map(str, ranks))}")
     return table
+
+
+def _estimate_shape_for_nmf_programs(
+    path: Path, *, chunk_size: int | None = None, format_mismatch_policy: str = "auto", **_ignored,
+) -> dict[str, float]:
+    """No file but the temporary CSR copy of a CSC file that
+    :func:`nmf_programs` reads through, when ``format_mismatch_policy``
+    makes one (``"scratch"``, beside the input)."""
+    if chunk_size is None:
+        chunk_size = calculate_optimal_chunk_size(*_matrix_shape_and_nbytes(path)[0])  # as nmf_programs sizes it
+    copy = scratch_copy_bytes(path, axis=0, policy=format_mismatch_policy, chunk_size=chunk_size)
+    return {} if copy is None else {"scratch": copy}
 
 
 def _overlaps(sets: list[frozenset], others: list[frozenset] | None = None) -> np.ndarray:

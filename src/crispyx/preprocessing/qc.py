@@ -26,11 +26,10 @@ from .._core.budget import (
     _resolve_memory_limit_bytes,
     drop_file_cache,
     estimate_bytes,
-    estimate_sparse_output_bytes,
     release_freed_memory,
     warn_if_disk_space_low,
 )
-from .._core.checkpoint import _create_progress_context
+from .._core.checkpoint import _create_progress_context, without_stamp
 from .._core.grouping import UNLABELLED, label_strings
 from ..io.backed import (
     AnnData,
@@ -42,7 +41,7 @@ from ..io.backed import (
     resolve_output_path,
     resolve_path_to_update,
 )
-from ..io.convert import _replace_on_success, check_sparse_layout
+from ..io.convert import _estimate_shape_for_a_subset_of_the_input, _replace_on_success, check_sparse_layout
 from ..io.files import scratch
 from ..io.h5 import (
     get_matrix_storage_format,
@@ -56,11 +55,14 @@ from ..io.h5 import (
 from ..io.stream import (
     _detect_backed_sparse_format,
     _ensure_csr,
+    _matrix_shape_and_nbytes,
     _open_matrix,
     _selected_columns,
+    _stored_dtype,
     _stored_values,
     calculate_optimal_chunk_size,
     calculate_optimal_gene_chunk_size,
+    chunk_starts,
     h5ad_data_bytes,
     iter_matrix_chunks,
     read_matrix_rows,
@@ -226,15 +228,18 @@ class _DiskChunkCache:
         self.output_path = Path(output_path)
         self._data_dtype = np.dtype(data_dtype)
         size = estimate_bytes(estimated_nnz, itemsize=self._data_dtype.itemsize + 4)
-        self._cleanup = ExitStack()
-        self._cache_dir = self._cleanup.enter_context(
-            scratch("qc_summary", self.output_path.parent, nbytes=size, directory=True)
-        )
-        warn_if_disk_space_low(size, self._cache_dir, context="qc chunk cache")
-        self._data_path = self._cache_dir / "data.bin"
-        self._indices_path = self._cache_dir / "indices.bin"
-        self._data_file = open(self._data_path, "wb")
-        self._indices_file = open(self._indices_path, "wb")
+        # A failure before the cache is built closes what it opened and
+        # removes the folder: no caller holds the cache yet to clean it up.
+        with ExitStack() as stack:
+            self._cache_dir = stack.enter_context(
+                scratch("qc_summary", self.output_path.parent, nbytes=size, directory=True)
+            )
+            warn_if_disk_space_low(size, self._cache_dir, context="qc chunk cache")
+            self._data_path = self._cache_dir / "data.bin"
+            self._indices_path = self._cache_dir / "indices.bin"
+            self._data_file = stack.enter_context(open(self._data_path, "wb"))
+            self._indices_file = stack.enter_context(open(self._indices_path, "wb"))
+            self._cleanup = stack.pop_all()
         # Track chunk boundaries: list of (start, end, indptr_diff)
         self._chunk_info: list[tuple[int, int, np.ndarray]] = []
         self._current_offset = 0
@@ -311,10 +316,7 @@ class _DiskChunkCache:
                 yield data[keep_mask].astype(data_dtype, copy=False), new_indices[keep_mask], n_cells
 
     def cleanup(self) -> None:
-        """Delete the cache files and their directory."""
-        for handle in (self._data_file, self._indices_file):
-            if handle is not None:
-                handle.close()
+        """Close the cache files, and delete them and their directory."""
         self._data_file = self._indices_file = None
         self._cleanup.close()
 
@@ -1123,22 +1125,17 @@ def _filter_genes_with_cache(
     finally:
         backed.file.close()
     
-    # Create cache based on mode
     chunk_cache: _ChunkCacheType = None
-    if output_path is not None and cache_mode != 'none':
-        if cache_mode == 'memory':
-            chunk_cache = _ChunkCache(output_path)
-        elif cache_mode == 'disk':
-            # Detect data dtype from file for the cache
-            backed = read_backed(path)
-            try:
-                data_dtype_hint = backed.X.dtype
-            finally:
-                backed.file.close()
-            chunk_cache = _DiskChunkCache(output_path, estimated_nnz, data_dtype_hint)
-    
     backed = read_backed(path)
     try:
+        # The cache is built once the source is open, and inside the cleanup
+        # below: a source that fails to open leaves none behind.
+        if output_path is not None and cache_mode != 'none':
+            if cache_mode == 'memory':
+                chunk_cache = _ChunkCache(output_path)
+            elif cache_mode == 'disk':
+                chunk_cache = _DiskChunkCache(output_path, estimated_nnz, backed.X.dtype)
+
         row_nnz = np.zeros(n_filtered_cells, dtype=np.int64)
         total_nnz = 0
         data_dtype: np.dtype | None = None
@@ -1361,8 +1358,6 @@ def _qc_in_memory(
     
     # Load entire dataset
     adata = ad.read_h5ad(path)
-    original_n_vars = adata.n_vars
-    
     # Convert to CSR if needed (handles CSC)
     if sp.issparse(adata.X) and not sp.isspmatrix_csr(adata.X):
         adata.X = adata.X.tocsr()
@@ -1412,6 +1407,7 @@ def _qc_in_memory(
         adata_filtered.uns["sorting_metadata"] = sorting_metadata(
             perturbation_column=perturbation_column, control_label=control_label, original_path=Path(path),
         )
+    adata_filtered.uns = without_stamp(adata_filtered.uns)  # the source's provenance is not this file's
     
     # Free original data immediately
     del adata
@@ -1430,10 +1426,6 @@ def _qc_in_memory(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with _replace_on_success(output_path) as partial:
         adata_filtered.write(partial)
-    
-    # Expand gene_cell_counts to original size
-    gene_cell_counts_full = np.zeros(original_n_vars, dtype=np.int64)
-    gene_cell_counts_full[gene_mask] = gene_cell_counts[gene_mask]
     
     # Build perturbation_keep dict from filtered data
     filtered_labels = pd.Series(label_strings(adata_filtered.obs[perturbation_column]))
@@ -1454,7 +1446,7 @@ def _qc_in_memory(
         perturbation_keep=perturbation_keep,
         filtered=filtered_adata_view,
         cell_gene_counts=gene_counts_per_cell,
-        gene_cell_counts=gene_cell_counts_full,
+        gene_cell_counts=gene_cell_counts,
     )
 
 
@@ -1526,7 +1518,7 @@ def _qc_column_oriented(
     backed = read_backed(path)
     try:
         with _create_progress_context(n_col_chunks, "pp.qc_summary (pass 1)", verbose, unit="chunk") as pbar:
-            for col_start in _releasing(range(0, n_vars, chunk_size)):
+            for col_start in _releasing(chunk_starts(n_vars, chunk_size)):
                 col_end = min(col_start + chunk_size, n_vars)
                 # Column slice is O(1) for CSC
                 block = backed.X[:, col_start:col_end]
@@ -1551,15 +1543,13 @@ def _qc_column_oriented(
     # Perturbation filtering (metadata only)
     combined_cell_mask, _ = _perturbation_mask(labels, cell_mask, control_label, min_cells_per_perturbation)
     
-    # Recompute cells_per_gene for filtered cells if needed
-    # (only if perturbation filtering removed cells)
-    removed_cells = cell_mask & ~combined_cell_mask
+    # Take the cells either filter removed out of cells_per_gene
+    removed_cells = ~combined_cell_mask
     if removed_cells.any():
-        # Subtract counts from removed cells using column-oriented pass
         backed = read_backed(path)
         try:
             with _create_progress_context(n_col_chunks, "pp.qc_summary (pass 2)", verbose, unit="chunk") as pbar:
-                for col_start in _releasing(range(0, n_vars, chunk_size)):
+                for col_start in _releasing(chunk_starts(n_vars, chunk_size)):
                     col_end = min(col_start + chunk_size, n_vars)
                     block = backed.X[:, col_start:col_end]
                     selected = block[removed_cells]
@@ -1695,7 +1685,7 @@ def _qc_row_oriented(
     combined_cell_mask = cell_mask & perturbation_mask
     
     # Compute gene counts for filtered cells using delta adjustment
-    removed_cell_mask = cell_mask & ~perturbation_mask
+    removed_cell_mask = ~combined_cell_mask
     n_removed = int(removed_cell_mask.sum())
     n_filtered = int(combined_cell_mask.sum())
     
@@ -1759,11 +1749,12 @@ def _qc_row_oriented(
             verbose=verbose,
         )
         chunk_cache = gene_filter_result.chunk_cache
-    
-    gene_mask = gene_filter_result.gene_mask
-    
-    order = _kept_order(labels, combined_cell_mask, control_label, sort_by_perturbation)
+
+    # From here the cache is removed however the call ends: ordering the
+    # kept cells sorts millions of labels, which can fail as well as the write.
     try:
+        gene_mask = gene_filter_result.gene_mask
+        order = _kept_order(labels, combined_cell_mask, control_label, sort_by_perturbation)
         write_filtered_subset(
             path,
             cell_mask=combined_cell_mask,
@@ -1859,7 +1850,7 @@ def _qc_masks_only_column_oriented(
 
     backed = read_backed(path)
     try:
-        for col_start in _releasing(range(0, n_vars, chunk_size)):
+        for col_start in _releasing(chunk_starts(n_vars, chunk_size)):
             col_end = min(col_start + chunk_size, n_vars)
             # Column slice is O(1) for CSC.
             block = backed.X[:, col_start:col_end]
@@ -1880,13 +1871,13 @@ def _qc_masks_only_column_oriented(
     # Perturbation filtering (metadata only)
     combined_cell_mask, _ = _perturbation_mask(labels, cell_mask, control_label, min_cells_per_perturbation)
 
-    # Recompute cells_per_gene for filtered cells if perturbation filtering
-    # removed any cells (column-oriented pass, fast for CSC).
-    removed_cells = cell_mask & ~combined_cell_mask
+    # Take the cells either filter removed out of cells_per_gene
+    # (column-oriented pass, fast for CSC).
+    removed_cells = ~combined_cell_mask
     if removed_cells.any():
         backed = read_backed(path)
         try:
-            for col_start in _releasing(range(0, n_vars, chunk_size)):
+            for col_start in _releasing(chunk_starts(n_vars, chunk_size)):
                 col_end = min(col_start + chunk_size, n_vars)
                 block = backed.X[:, col_start:col_end]
                 selected = block[removed_cells]
@@ -2016,7 +2007,7 @@ def _qc_masks_only(
     combined_cell_mask = cell_mask & perturbation_mask
     
     # Compute gene counts for filtered cells using delta adjustment
-    removed_cell_mask = cell_mask & ~perturbation_mask
+    removed_cell_mask = ~combined_cell_mask
     n_removed = int(removed_cell_mask.sum())
     n_filtered = int(combined_cell_mask.sum())
     
@@ -2063,19 +2054,22 @@ def _qc_masks_only(
 
 
 def _estimate_shape_for_quality_control_summary(
-    path: Path, *, cache_mode: str = "disk", **_ignored,
+    path: Path, *, cache_mode: str = "disk", chunk_size: int | None = None, memory_limit_gb: float | None = None,
+    **_ignored,
 ) -> dict[str, float]:
-    """The filtered file keeps at most the input's values; with
+    """The filtered file keeps at most the input's values and layers, in
+    their dtypes, and is written through a temporary CSR copy (``"scratch"``)
+    of a CSC input when :func:`~crispyx.io.subset.write_filtered_subset`
+    makes one; with
     ``cache_mode="disk"`` the streaming strategy also caches the kept rows'
     values and indices in a scratch file ("tempdir"), which a file small
     enough to be filtered in memory does not need."""
-    nnz = _stored_values(path)
-    estimates = {"output": estimate_sparse_output_bytes(nnz)}
+    if chunk_size is None:  # as the call sizes it
+        budget_gb = _resolve_memory_limit_bytes(memory_limit_gb, "pp.qc_summary") / 1e9
+        chunk_size = calculate_optimal_chunk_size(*_matrix_shape_and_nbytes(path)[0], available_memory_gb=budget_gb)
+    estimates = _estimate_shape_for_a_subset_of_the_input(path, chunk_size=chunk_size)
     if cache_mode == "disk":
-        with h5py.File(path, "r") as f:
-            x = f["X"]
-            itemsize = (x["data"] if isinstance(x, h5py.Group) else x).dtype.itemsize
-        estimates["tempdir"] = estimate_bytes(nnz, itemsize=itemsize + 4)
+        estimates["tempdir"] = estimate_bytes(_stored_values(path), itemsize=_stored_dtype(path).itemsize + 4)
     return estimates
 
 
@@ -2575,7 +2569,7 @@ def control_guide_correlation(
     sums = np.zeros((len(names), len(load_var(path))))
     backed = read_backed(path)
     try:
-        for start in _releasing(range(0, rows.size, chunk_size)):
+        for start in _releasing(chunk_starts(rows.size, chunk_size)):
             block_rows = rows[start:start + chunk_size]
             block = sp.csr_matrix(read_matrix_rows(backed.X, block_rows), dtype=np.float64)
             member = sp.csr_matrix((np.ones(block_rows.size), (code[block_rows], np.arange(block_rows.size))),
@@ -2738,7 +2732,7 @@ def assign_guides(
         if sp.issparse(matrix) and matrix.format == "csc":  # a row slice of CSC scans every non-zero
             matrix, columns = (matrix if columns is None else matrix[:, columns]).tocsr(), None
         calls = np.empty(matrix.shape[0], dtype=np.int64)
-        for start in _releasing(range(0, matrix.shape[0], chunk_size)):
+        for start in _releasing(chunk_starts(matrix.shape[0], chunk_size)):
             block = matrix[start:start + chunk_size]
             calls[start:start + block.shape[0]] = rule(block if columns is None else block[:, columns])
 
@@ -3073,139 +3067,6 @@ def raise_on_errors(issues: "Iterable[Issue]", *, context: str = "check_perturba
     errors = [issue for issue in issues if issue.level == "error"]
     if errors:
         raise ValueError(f"{context}: {len(errors)} error(s):\n" + "\n".join(f"- {e.message}" for e in errors))
-
-
-def calculate_adaptive_qc_thresholds(
-    adata: ad.AnnData,
-    perturbation_column: str,
-    mode: str = "conservative",
-    sample_size: int = 10000,
-    chunk_size: int | None = None,
-) -> dict:
-    """Calculate adaptive QC thresholds based on data distribution.
-    
-    Uses percentile-based approach to determine appropriate QC parameters
-    that retain most of the data while filtering outliers.
-    
-    Parameters
-    ----------
-    adata
-        AnnData object (can be backed).
-    perturbation_column
-        Column in adata.obs containing perturbation labels.
-    mode
-        'conservative' (10th percentile, retains ~90%) or 
-        'aggressive' (5th percentile, retains ~95%).
-    sample_size
-        Maximum number of cells to sample for gene expression analysis.
-    chunk_size
-        Optional fixed chunk size to use. If None, calculated adaptively.
-    
-    Returns
-    -------
-    dict
-        Dictionary with keys: min_genes, min_cells_per_perturbation,
-        min_cells_per_gene, chunk_size.
-    
-    Examples
-    --------
-    >>> adata = ad.read_h5ad("data.h5ad", backed='r')
-    >>> thresholds = calculate_adaptive_qc_thresholds(adata, "perturbation")
-    >>> adata.file.close()
-    """
-    percentile = 10.0 if mode == "conservative" else 5.0
-    
-    # Analyze perturbation sizes
-    if perturbation_column not in adata.obs.columns:
-        raise KeyError(
-            f"Perturbation column '{perturbation_column}' not found in adata.obs. "
-            f"Available columns: {list(adata.obs.columns)}"
-        )
-    
-    pert_counts = adata.obs[perturbation_column].value_counts()
-    p_percentile = pert_counts.quantile(percentile / 100.0)
-    min_cells_per_pert = int(max(5, min(50, p_percentile)))
-    
-    # Analyze gene expression (sample if dataset is large)
-    n_sample = min(sample_size, adata.n_obs)
-    if n_sample < adata.n_obs:
-        sample_idx = np.random.choice(adata.n_obs, n_sample, replace=False)
-        sample_idx = np.sort(sample_idx)  # Sort for efficient backed access
-    else:
-        sample_idx = None
-    
-    # Calculate cells per gene and genes per cell efficiently
-    # Use chunked processing to handle backed datasets
-    cells_per_gene = np.zeros(adata.n_vars, dtype=np.int64)
-    genes_per_cell = np.zeros(n_sample if sample_idx is not None else adata.n_obs, dtype=np.int64)
-    
-    if chunk_size is None:
-        chunk_size = calculate_optimal_chunk_size(adata.n_obs, adata.n_vars)
-    cell_idx = 0
-    
-    for chunk_start in range(0, adata.n_obs, chunk_size):
-        chunk_end = min(chunk_start + chunk_size, adata.n_obs)
-        
-        # Get the chunk indices
-        if sample_idx is not None:
-            # Get indices that fall in this chunk
-            mask = (sample_idx >= chunk_start) & (sample_idx < chunk_end)
-            if not mask.any():
-                continue
-            chunk_indices = sample_idx[mask] - chunk_start
-            X_chunk = read_matrix_rows(adata.X, slice(chunk_start, chunk_end))[chunk_indices]
-        else:
-            X_chunk = read_matrix_rows(adata.X, slice(chunk_start, chunk_end))
-        
-        # Process chunk (works with both sparse and dense)
-        if sp.issparse(X_chunk):
-            # Count non-zeros per gene (column)
-            cells_per_gene += np.asarray(np.diff(X_chunk.tocsc().indptr))
-            # Count non-zeros per cell (row)
-            chunk_genes_per_cell = np.asarray(np.diff(X_chunk.tocsr().indptr))
-        else:
-            # Dense matrix
-            X_chunk_bool = X_chunk > 0
-            cells_per_gene += np.asarray(X_chunk_bool.sum(axis=0)).ravel()
-            chunk_genes_per_cell = np.asarray(X_chunk_bool.sum(axis=1)).ravel()
-        
-        # Store genes per cell for this chunk
-        n_cells_in_chunk = chunk_genes_per_cell.shape[0]
-        genes_per_cell[cell_idx:cell_idx + n_cells_in_chunk] = chunk_genes_per_cell
-        cell_idx += n_cells_in_chunk
-    
-    # Trim genes_per_cell if we didn't fill it completely
-    genes_per_cell = genes_per_cell[:cell_idx]
-    
-    # Calculate thresholds from the collected statistics
-    gene_percentile = np.percentile(cells_per_gene, percentile)
-    min_cells_per_gene = int(max(5, min(100, gene_percentile)))
-    
-    median_genes = int(np.median(genes_per_cell))
-    min_genes = max(5, min(50, median_genes // 10))  # 10% of median
-    
-    # Calculate optimal chunk size if not provided
-    if chunk_size is None:
-        chunk_size = calculate_optimal_chunk_size(adata.n_obs, adata.n_vars)
-    
-    thresholds = {
-        "min_genes": min_genes,
-        "min_cells_per_perturbation": min_cells_per_pert,
-        "min_cells_per_gene": min_cells_per_gene,
-        "chunk_size": chunk_size,
-    }
-    
-    logger.info(
-        f"Adaptive QC thresholds ({mode} mode):\n"
-        f"  - min_genes: {min_genes}\n"
-        f"  - min_cells_per_perturbation: {min_cells_per_pert} "
-        f"({percentile}th percentile: {p_percentile:.1f})\n"
-        f"  - min_cells_per_gene: {min_cells_per_gene} "
-        f"({percentile}th percentile: {gene_percentile:.1f})\n"
-        f"  - chunk_size: {chunk_size}"
-    )
-    
-    return thresholds
 
 
 # =============================================================================

@@ -17,7 +17,7 @@ from .._core.budget import (
     estimate_sparse_output_bytes,
     warn_if_disk_space_low,
 )
-from .._core.checkpoint import _create_progress_context
+from .._core.checkpoint import _create_progress_context, without_stamp
 from ..io.backed import (
     AnnData,
     _copy_slots_unchanged,
@@ -30,7 +30,14 @@ from ..io.backed import (
 )
 from ..io.convert import _replace_on_success, stream_on_fast_axis, validate_format_mismatch_policy
 from ..io.h5 import _copy_extra_slots, _H5Slots, get_matrix_storage_format
-from ..io.stream import _ensure_csr, _looks_like_counts, _to_dense, _validate_counts_chunk, iter_matrix_chunks
+from ..io.stream import (
+    _ensure_csr,
+    _index_dtype,
+    _looks_like_counts,
+    _to_dense,
+    _validate_counts_chunk,
+    iter_matrix_chunks,
+)
 
 
 def normalize_total_block(
@@ -110,7 +117,8 @@ def normalize_total_log1p(
 
     Only ``X`` is transformed. ``layers``/``obsm``/``varm``/``obsp``/``varp``/
     ``uns`` are carried through unchanged (cell/gene identity, order, and
-    count never change here), same as :func:`~crispyx.write_filtered_subset` and
+    count never change here), but for the source's provenance stamp
+    (``uns["crispyx"]``), same as :func:`~crispyx.write_filtered_subset` and
     :func:`downsample_counts`; a source ``.raw`` is dropped with a warning.
 
     Parameters
@@ -242,7 +250,7 @@ def _normalize_total_log1p_impl(
         var = backed.var.copy()
         obs.index = obs.index.astype(str)
         var.index = var.index.astype(str)
-        uns = dict(backed.uns)
+        uns = without_stamp(backed.uns)  # the source's provenance is not this file's
         # anndata >= 0.13 exposes X itself as layers[None]; only real,
         # named layers should be streamed/copied here.
         layer_keys = [key for key in backed.layers.keys() if key is not None]
@@ -340,7 +348,7 @@ def _normalize_total_log1p_impl(
             backed = read_backed(stream_path)
             try:
                 offset = 0
-                evict = _EvictEvery(partial, stream_path)
+                evict = _EvictEvery(partial, read=[stream_path])
                 for _, block in iter_matrix_chunks(
                     backed, axis=0, chunk_size=chunk_size, convert_to_dense=False,
                     warn_slow_axis=False,
@@ -467,7 +475,8 @@ def downsample_counts(
     Only ``X`` is thinned, matching ``scanpy.pp.downsample_counts``.
     ``layers``/``obsm``/``varm``/``obsp``/``varp``/``uns`` are carried
     through unchanged (cell/gene identity, order, and count never change
-    here, only the values in ``X``); a source ``.raw`` is dropped with a
+    here, only the values in ``X``), but for the source's provenance stamp
+    (``uns["crispyx"]``); a source ``.raw`` is dropped with a
     warning, same as :func:`~crispyx.write_filtered_subset`. ``X`` must hold
     non-negative integer counts.
 
@@ -513,7 +522,7 @@ def downsample_counts(
         var = backed.var.copy()
         obs.index = obs.index.astype(str)
         var.index = var.index.astype(str)
-        uns = dict(backed.uns)
+        uns = without_stamp(backed.uns)  # the source's provenance is not this file's
         # anndata >= 0.13 exposes X itself as layers[None]; only real,
         # named layers should be streamed/copied here.
         layer_keys = [key for key in backed.layers.keys() if key is not None]
@@ -558,10 +567,14 @@ def downsample_counts(
 
         n_thinned = 0
         if total_nnz_bound != 0:
+            idx_dtype = _index_dtype(total_nnz_bound, (n_obs, n_vars))
             warn_if_disk_space_low(
-                estimate_sparse_output_bytes(total_nnz_bound), partial, context="pp.downsample_counts",
+                estimate_sparse_output_bytes(
+                    total_nnz_bound, value_itemsize=np.dtype(src_dtype).itemsize,
+                    index_itemsize=np.dtype(idx_dtype).itemsize,
+                ),
+                partial, context="pp.downsample_counts",
             )
-            idx_dtype = np.int32 if total_nnz_bound <= np.iinfo(np.int32).max else np.int64
             hdf5_chunk_size = min(262144, max(8192, total_nnz_bound // 16))
             seeds = _row_seeds(random_state, n_obs)
             row_nnz = np.zeros(n_obs, dtype=np.int64)
@@ -591,7 +604,7 @@ def downsample_counts(
                 try:
                     offset = 0
                     row_offset = 0
-                    evict = _EvictEvery(partial, source_path)
+                    evict = _EvictEvery(partial, read=[source_path])
                     n_chunks = (n_obs + chunk_size - 1) // chunk_size
                     with _create_progress_context(n_chunks, "pp.downsample_counts", verbose, unit="chunk") as pbar:
                         for _, block in iter_matrix_chunks(backed, axis=0, chunk_size=chunk_size, convert_to_dense=False):
@@ -717,7 +730,8 @@ def recover_counts(
 
     ``X`` is written as float32 CSR with the source's sparsity pattern, less
     any stored zeros. ``layers``/``obsm``/``varm``/``obsp``/``varp``/``uns`` are carried
-    through unchanged; a source ``.raw`` is dropped with a warning.
+    through unchanged, but for the source's provenance stamp
+    (``uns["crispyx"]``); a source ``.raw`` is dropped with a warning.
     ``uns["crispyx_recover_counts"]`` records how the factor was found.
 
     Parameters
@@ -761,7 +775,7 @@ def recover_counts(
         var = backed.var.copy()
         obs.index = obs.index.astype(str)
         var.index = var.index.astype(str)
-        uns = dict(backed.uns)
+        uns = without_stamp(backed.uns)  # the source's provenance is not this file's
         layer_keys = [key for key in backed.layers.keys() if key is not None]
         obsm_keys = list(backed.obsm.keys())
         varm_keys = list(backed.varm.keys())
@@ -819,11 +833,14 @@ def recover_counts(
         finally:
             backed.file.close()
         total_nnz = int(row_nnz.sum())
-        idx_dtype = np.int32 if total_nnz <= np.iinfo(np.int32).max else np.int64
+        idx_dtype = _index_dtype(total_nnz, (n_obs, n_vars))
         indptr = np.zeros(n_obs + 1, dtype=idx_dtype)
         np.cumsum(row_nnz, out=indptr[1:])
         hdf5_chunk_size = min(262144, max(8192, total_nnz // 16))
-        warn_if_disk_space_low(estimate_sparse_output_bytes(total_nnz), output_path, context=name)
+        warn_if_disk_space_low(
+            estimate_sparse_output_bytes(total_nnz, index_itemsize=np.dtype(idx_dtype).itemsize), output_path,
+            context=name,
+        )
 
         with _replace_on_success(output_path) as partial:
             placeholder = sp.csr_matrix((n_obs, n_vars), dtype=np.float32)
@@ -844,7 +861,7 @@ def recover_counts(
                 try:
                     offset = 0
                     row = 0
-                    evict = _EvictEvery(partial, stream_path)
+                    evict = _EvictEvery(partial, read=[stream_path])
                     n_chunks = (n_obs + chunk_size - 1) // chunk_size
                     with _create_progress_context(n_chunks, name, verbose, unit="chunk") as pbar:
                         for _, block in iter_matrix_chunks(
@@ -953,7 +970,8 @@ def collapse_genes(
     appear, a ``n_source_genes`` column, and every source ``var`` column that
     takes a single value within each group (a column that differs between the
     rows of a gene is dropped). ``X`` is written as float32 CSR; ``obs``,
-    ``obsm``, ``obsp`` and ``uns`` are carried through, while ``layers``,
+    ``obsm``, ``obsp`` and ``uns`` (but for the source's provenance stamp,
+    ``uns["crispyx"]``) are carried through, while ``layers``,
     ``varm``, ``varp`` and ``.raw``, which are per source gene, are dropped
     with a warning. ``uns["crispyx_collapse_genes"]`` records the counts.
 
@@ -994,7 +1012,8 @@ def collapse_genes(
     _messages.print_saving(verbose, name, output_path)
 
     meta = _read_h5ad_metadata(source_path)
-    obs, var, uns = meta["obs"], meta["var"], dict(meta["uns"])
+    obs, var = meta["obs"], meta["var"]
+    uns = without_stamp(meta["uns"])  # the source's provenance is not this file's
     obs.index = obs.index.astype(str)
     var.index = var.index.astype(str)
     n_obs, n_vars = len(obs), len(var)
@@ -1057,7 +1076,7 @@ def collapse_genes(
                 try:
                     offset = 0
                     row = 0
-                    evict = _EvictEvery(partial, stream_path)
+                    evict = _EvictEvery(partial, read=[stream_path])
                     n_chunks = (n_obs + chunk_size - 1) // chunk_size
                     with _create_progress_context(n_chunks, name, verbose, unit="chunk") as pbar:
                         for _, block in iter_matrix_chunks(

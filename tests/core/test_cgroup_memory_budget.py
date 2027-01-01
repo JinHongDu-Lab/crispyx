@@ -144,13 +144,26 @@ def test_reclaimable_page_cache_does_not_count_as_held(cgroup):
     assert _memory._cgroup_available_bytes() == pytest.approx(180 * GIB)
 
 
+def test_page_cache_read_twice_does_not_count_as_held(cgroup):
+    """The kernel moves pages read twice to its active list, and reclaims
+    them too: a counts file two calls read must not shrink the third's budget."""
+    cgroup.proc_says("0::/")
+    cgroup.write(
+        cgroup.v2,
+        memory_max=str(200 * GIB),
+        memory_current=str(160 * GIB),
+        memory_stat=f"anon {20 * GIB}\ninactive_file {30 * GIB}\nactive_file {110 * GIB}\n",
+    )
+    assert _memory._cgroup_available_bytes() == pytest.approx(180 * GIB)
+
+
 def test_v1_reclaimable_page_cache_uses_the_v1_stat_key(cgroup):
     cgroup.proc_says("7:memory:/")
     cgroup.write(
         cgroup.v1,
         memory_limit_in_bytes=str(200 * GIB),
         memory_usage_in_bytes=str(160 * GIB),
-        memory_stat=f"total_inactive_file {140 * GIB}\n",
+        memory_stat=f"total_inactive_file {100 * GIB}\ntotal_active_file {40 * GIB}\n",
     )
     assert _memory._cgroup_available_bytes() == pytest.approx(180 * GIB)
 
@@ -408,31 +421,97 @@ def test_outside_slurm_nothing_is_granted_or_warned(no_slurm, recwarn):
     assert not recwarn
 
 
-@pytest.mark.parametrize(
-    "cgroup_limit, slurm, charged",
-    [(None, False, False), (float(64 * GIB), False, True), (None, True, True)],
-    ids=["personal-machine", "cgroup-limit", "slurm-job"],
-)
-def test_page_cache_is_evicted_only_under_a_memory_limit(no_slurm, tmp_path, cgroup_limit, slurm, charged):
-    """On a machine without a memory limit the kernel manages page cache on
-    its own; evicting would only make a second read of the file slower."""
+@pytest.fixture
+def evictions(monkeypatch):
+    """The sizes of the files evicted, on any platform."""
     import os
 
-    no_slurm.setattr(_memory, "_cgroup_available_bytes", lambda: cgroup_limit)
+    # decided once per process: decided again under the test's limit
+    monkeypatch.setattr(_memory, "_page_cache_is_charged", _memory._page_cache_is_charged.__wrapped__)
+    sizes = []
+    monkeypatch.setattr(os, "posix_fadvise", lambda fd, *args: sizes.append(os.fstat(fd).st_size), raising=False)
+    monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
+    return sizes
+
+
+@pytest.mark.parametrize(
+    "headroom, slurm, evicted",
+    [(None, False, False), (10.0, False, False), (9.0, False, True), (10.0, True, False), (None, True, True)],
+    ids=["personal-machine", "fits-the-job", "exceeds-the-job", "slurm-fits", "slurm-limit-hidden"],
+)
+def test_a_file_read_is_evicted_only_when_the_job_has_no_room_for_it(
+    no_slurm, tmp_path, evictions, headroom, slurm, evicted,
+):
+    """A file that fits is kept, so a second pass over it reads from memory;
+    without a memory limit the kernel manages page cache on its own."""
+    no_slurm.setattr(_memory, "_cgroup_available_bytes", lambda: headroom)
     if slurm:
         no_slurm.setenv("SLURM_JOB_ID", "42")
         no_slurm.setenv("SLURM_MEM_PER_NODE", "1024")
-    _memory._page_cache_is_charged.cache_clear()
-    calls = []
-    no_slurm.setattr(os, "posix_fadvise", lambda *args: calls.append(args), raising=False)
-    no_slurm.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
     path = tmp_path / "f.bin"
     path.write_bytes(b"x" * 10)
-    try:
-        _memory.drop_file_cache(path)
-    finally:
-        _memory._page_cache_is_charged.cache_clear()
-    assert bool(calls) is charged
+    _memory.drop_read_cache(path)
+    assert evictions == ([10] if evicted else [])
+
+
+@pytest.mark.parametrize("high, evicted", [("max", False), (130, False), (120, True), (90, True)])
+def test_memory_high_bounds_what_stays_cached_and_no_budget(
+    cgroup, tmp_path, monkeypatch, evictions, high, evicted,
+):
+    """Past memory.high the kernel slows a job down: a file that would take it
+    there is evicted. A job can stay past it (100 held, 90 allowed), so no
+    budget comes from it: a call would get nothing to work with."""
+    path = tmp_path / "f.bin"
+    path.write_bytes(b"x" * 25)
+    cgroup.proc_says("0::/")
+    cgroup.write(cgroup.v2, memory_max="200", memory_high=str(high), memory_current="140",
+                 memory_stat="anon 100\ninactive_file 30\nactive_file 10\n")
+    assert _memory._cgroup_available_bytes() == 100 and _memory._cgroup_limit_bytes() == 200
+    _memory.drop_read_cache(path)
+    assert evictions == ([25] if evicted else [])
+
+
+@pytest.mark.parametrize("headroom, evicted", [(15.0, [3, 10, 6]), (16.0, [3])], ids=["exceed-together", "fit-together"])
+def test_a_pass_evicts_what_it_writes_and_keeps_what_it_reads_if_all_of_it_fits(
+    no_slurm, tmp_path, evictions, headroom, evicted,
+):
+    """Files read are weighed together, as each may fit alone; a file being
+    written is evicted whatever its size, as dirty pages cannot be reclaimed."""
+    no_slurm.setattr(_memory, "_cgroup_available_bytes", lambda: headroom)
+    paths = {}
+    for name, size in {"written": 3, "a": 10, "b": 6}.items():
+        paths[name] = tmp_path / name
+        paths[name].write_bytes(b"x" * size)
+    evict = _memory._EvictEvery(paths["written"], read=[paths["a"], paths["b"]], nbytes=100)
+    evict(99)
+    assert evictions == []
+    evict(1)
+    assert evictions == evicted
+
+
+@pytest.mark.parametrize("fits", [True, False])
+def test_nb_offset_test_keeps_the_counts_it_reads_again(cgroup, tmp_path, monkeypatch, evictions, fits):
+    """Its size-factor pass and its controls' pass each evicted the counts
+    under any memory limit, so the fits read them from disk again."""
+    import anndata as ad
+    import pandas as pd
+
+    import crispyx as cx
+
+    rng = np.random.default_rng(0)
+    labels = np.repeat(["ctrl", "A", "B"], 40)
+    path = tmp_path / "counts.h5ad"
+    ad.AnnData(rng.poisson(3.0, (120, 20)).astype(np.float32),
+               obs=pd.DataFrame({"perturbation": labels}, index=[f"c{i}" for i in range(120)])).write_h5ad(path)
+    size = path.stat().st_size
+    monkeypatch.setitem(_memory._EvictEvery.__init__.__kwdefaults__, "nbytes", 1)  # at every chunk
+    held = 100 * GIB - (size if fits else size - 1)
+    cgroup.proc_says("0::/")
+    cgroup.write(cgroup.v2, memory_max=str(100 * GIB), memory_current=str(held))
+    monkeypatch.setattr(_memory, "_resolve_memory_limit_bytes", lambda limit, name=None: 1e9)
+    cx.nb_offset_test(path, perturbation_column="perturbation", control_label="ctrl",
+                      output_path=tmp_path / "out.h5ad", verbose=False)
+    assert evictions.count(size) == (0 if fits else 2)
 
 
 def test_a_budget_books_what_a_call_holds_and_shares_out_what_is_left(monkeypatch, capsys):

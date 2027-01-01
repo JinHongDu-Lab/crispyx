@@ -46,9 +46,10 @@ def standardize_dataset(
     standardized file's ``X``, layers and ``raw.X`` are HDF5 external links
     into ``dataset_path`` (named relative to the cache directory), which
     anndata and crispyx read transparently. It therefore costs megabytes, not
-    a copy of the counts, and needs ``dataset_path`` to stay where it is;
-    a changed source is detected by the cache's fingerprint and
-    re-standardized.
+    a copy of the counts, and needs ``dataset_path`` (the file it points to,
+    if it is a symlink) to stay where it is relative to the cache directory:
+    after a move that separates them, pass ``force=True``. A changed source
+    is detected by the cache's fingerprint and re-standardized.
     
     Standardized files are cached in {output_dir}/.cache/ and reused
     unless force=True.
@@ -154,7 +155,8 @@ def standardize_dataset(
     if gene_name_column is not None:
         if gene_name_column in var_df.columns:
             if not (var_df.index == var_df[gene_name_column]).all():
-                var_df.index = var_df[gene_name_column].values
+                names = pd.Index(var_df[gene_name_column], dtype=object).rename(None)  # none: the gene keeps its var_name
+                var_df.index = names.where(names.notna(), var_df.index).astype(str)
                 metadata["column_mappings"]["var.index"] = gene_name_column
                 logger.info(f"  - Set var.index from '{gene_name_column}'")
         else:
@@ -502,7 +504,7 @@ def detect_perturbation_column(
         if col.lower() in _PERTURBATION_COL_ALIASES:
             score += 3
         dtype = obs[col].dtype
-        if isinstance(dtype, pd.CategoricalDtype) or dtype == object:
+        if isinstance(dtype, (pd.CategoricalDtype, pd.StringDtype)) or dtype == object:
             score += 2
         try:
             n_unique = int(obs[col].nunique())

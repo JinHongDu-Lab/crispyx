@@ -1,13 +1,17 @@
 import logging
+import os
+import shutil
 from pathlib import Path
 
 import anndata as ad
+import h5py
 import joblib
 import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sp
 import statsmodels.api as sm
+from packaging.version import Version
 
 try:  # Optional benchmark dependency for validation comparisons
     from pydeseq2.dds import DeseqDataSet
@@ -19,9 +23,12 @@ except ModuleNotFoundError:  # pragma: no cover - executed when benchmarks unava
 
 
 import crispyx.de.driver as cxm_de_driver
+import crispyx.de.nb_glm as cxm_de_nb_glm
+import crispyx.de.shrink as cxm_de_shrink
 from crispyx.de.glm import NBGLMBatchFitter, build_design_matrix
 from crispyx.de.nb_glm import nb_glm_test
-from crispyx.de.shrink import shrink_lfc
+from crispyx.de.shrink import shrink_lfc, shrink_lfc_arrays
+from crispyx.io.h5 import write_obs_columns
 
 
 def _generate_nb_counts(rng, mu, alpha):
@@ -204,16 +211,14 @@ def test_nb_glm_fixed_dispersion_is_used(tmp_path, covariates, shrink_dispersion
 
 
 def test_shrink_lfc_matches_pydeseq2_lfcshrink(tmp_path):
-    """Test that shrink_lfc produces effect sizes matching PyDESeq2 lfcShrink.
-    
-    This regression test ensures the LFC shrinkage implementation uses the
-    correct fitted intercept from the NB-GLM model, not a naive estimate.
-    """
+    """shrink_lfc(method="full", prior_scale_mode="per_comparison") writes
+    PyDESeq2's lfc_shrink fold changes, PyDESeq2 run on each perturbation and
+    the controls with the same size factors and mean floor (nb_glm_test's
+    Notes)."""
     if DeseqDataSet is None or DeseqStats is None:
         pytest.skip("pydeseq2 is not installed")
-    
-    from crispyx.de.shrink import shrink_lfc
-    
+    import pydeseq2
+
     rng = np.random.default_rng(20260102)
     n_cells = 200
     n_genes = 10
@@ -243,109 +248,46 @@ def test_shrink_lfc_matches_pydeseq2_lfcshrink(tmp_path):
             p = r / (r + mu)
             counts[i, j] = rng.negative_binomial(r, p)
     
-    # Create and save AnnData
-    obs = pd.DataFrame({"perturbation": perturbations})
-    var = pd.DataFrame(index=[f"gene{j}" for j in range(n_genes)])
-    adata = ad.AnnData(counts, obs=obs, var=var)
-    input_path = tmp_path / "shrink_test.h5ad"
-    adata.write(input_path)
-    
-    # Run CRISPYx nb_glm_test
-    result = nb_glm_test(
-        input_path,
-        perturbation_column="perturbation",
-        control_label="control",
-        min_cells_expressed=0,
-        n_jobs=1,
-    )
-    
-    # Apply shrinkage with full method
-    # shrink_lfc reads perturbation_column and control_label from uns metadata
-    shrink_lfc(
-        result.result_path,
-        method="full",
-        n_jobs=1,
-    )
-    
-    # Load shrunk results
-    shrunk_adata = ad.read_h5ad(result.result_path)
-    crispyx_lfc = shrunk_adata.X  # (n_groups, n_genes)
-    
-    # Run PyDESeq2 with lfcShrink for each perturbation
+    # One set of size factors for both: PyDESeq2's deseq2() would compute its
+    # own on each comparison's cells, crispyx one set for every cell.
     sample_names = [f"cell_{i}" for i in range(n_cells)]
     gene_names = [f"gene{j}" for j in range(n_genes)]
-    
-    correlations = []
-    max_diffs = []
-    # One process: worker start-up would cost more than this whole fit.
+    counts_df = pd.DataFrame(counts, index=sample_names, columns=gene_names)
+    library_size = counts.sum(axis=1)
+    size_factors = library_size / np.exp(np.log(library_size).mean())
+    input_path = tmp_path / "shrink_test.h5ad"
+    ad.AnnData(counts, obs=pd.DataFrame({"perturbation": perturbations}, index=sample_names),
+               var=pd.DataFrame(index=gene_names)).write(input_path)
+    result = nb_glm_test(input_path, perturbation_column="perturbation", control_label="control",
+                         size_factors=size_factors, min_mu=0.5, n_jobs=1, verbose=False)
+    shrunk = ad.read_h5ad(shrink_lfc(result.result_path, method="full", prior_scale_mode="per_comparison", n_jobs=1,
+                                     verbose=False).result_path)
+    assert list(shrunk.obs_names) == ["pert_A", "pert_B"] and np.isfinite(shrunk.X).all()
+
+    # PyDESeq2 before 0.7 stops L-BFGS-B at ftol=1e-8 (0.7 at 1e-12), short
+    # of the mode: by up to 3e-4 here, where its objective is higher than at
+    # crispyx's fold changes. With 1e-12 it agrees to 3e-7, as 0.7 does.
+    atol = 1e-5 if Version(pydeseq2.__version__) >= Version("0.7") else 1e-3
+    # One process: worker start-up would cost more than these fits.
     inference = DefaultInference(n_cpus=1)
-    
-    for pert_idx, pert_label in enumerate(["pert_A", "pert_B"]):
-        # Create binary condition for this perturbation vs control
-        condition_mask = (perturbations == "control") | (perturbations == pert_label)
-        subset_indices = [i for i in range(n_cells) if condition_mask[i]]
-        subset_samples = [sample_names[i] for i in subset_indices]
-        subset_counts = counts[subset_indices, :]  # (n_subset, n_genes)
-        
-        counts_df = pd.DataFrame(subset_counts, index=subset_samples, columns=gene_names)
-        
-        clinical = pd.DataFrame(
-            {
-                "condition": pd.Categorical(
-                    [
-                        "treated" if perturbations[i] == pert_label else "control"
-                        for i in subset_indices
-                    ],
-                    categories=["control", "treated"],
-                )
-            },
-            index=subset_samples,
-        )
-        
-        dds = DeseqDataSet(
-            counts=counts_df,
-            metadata=clinical,
-            design="~condition",
-            refit_cooks=False,
-            inference=inference,
-        )
-        dds.deseq2()
-        stats = DeseqStats(
-            dds,
-            contrast=("condition", "treated", "control"),
-            cooks_filter=False,
-            alpha=0.05,
-            inference=inference,
-        )
+    for i, pert in enumerate(shrunk.obs_names):
+        cells = (perturbations == "control") | (perturbations == pert)
+        condition = pd.DataFrame({"condition": np.where(perturbations[cells] == pert, "treated", "control")},
+                                 index=counts_df.index[cells])
+        dds = DeseqDataSet(counts=counts_df[cells], metadata=condition, design="~condition", refit_cooks=False,
+                           quiet=True, inference=inference)
+        # deseq2()'s steps after the size factors, at the ones crispyx used.
+        dds.obs["size_factors"] = size_factors[cells]
+        dds.layers["normed_counts"] = dds.X / size_factors[cells, None]
+        dds.var["_normed_means"] = dds.layers["normed_counts"].mean(0)
+        for step in ("fit_genewise_dispersions", "fit_dispersion_trend", "fit_dispersion_prior",
+                     "fit_MAP_dispersions", "fit_LFC"):
+            getattr(dds, step)()
+        stats = DeseqStats(dds, contrast=["condition", "treated", "control"], cooks_filter=False, quiet=True,
+                           inference=inference)
         stats.summary()
-        
-        # Get shrunk LFC from PyDESeq2 (convert log2 to ln)
-        pydeseq2_lfc = stats.results_df["log2FoldChange"].to_numpy() * np.log(2.0)
-        
-        # Get CRISPYx shrunk LFC for this perturbation
-        crispyx_lfc_pert = crispyx_lfc[pert_idx, :]
-        
-        # Compute correlation
-        valid_mask = np.isfinite(pydeseq2_lfc) & np.isfinite(crispyx_lfc_pert)
-        if valid_mask.sum() < 3:
-            continue
-            
-        corr = np.corrcoef(pydeseq2_lfc[valid_mask], crispyx_lfc_pert[valid_mask])[0, 1]
-        max_diff = np.max(np.abs(pydeseq2_lfc[valid_mask] - crispyx_lfc_pert[valid_mask]))
-        
-        correlations.append(corr)
-        max_diffs.append(max_diff)
-    
-    # Assert accuracy thresholds
-    mean_corr = np.mean(correlations)
-    mean_max_diff = np.mean(max_diffs)
-    
-    assert mean_corr > 0.90, (
-        f"LFC shrinkage correlation with PyDESeq2 too low: {mean_corr:.3f} (expected >0.90)"
-    )
-    assert mean_max_diff < 2.0, (
-        f"LFC shrinkage max diff too high: {mean_max_diff:.3f} (expected <2.0)"
-    )
+        stats.lfc_shrink(coeff=stats.LFC.columns[1])
+        np.testing.assert_allclose(shrunk.X[i], stats.results_df["log2FoldChange"], rtol=0, atol=atol)
 
 
 def test_nb_glm_profiling_output(tmp_path):
@@ -414,54 +356,36 @@ def test_nb_glm_n_jobs_parallelization(tmp_path):
 
 
 def test_shrink_lfc_prior_scale_mode(tmp_path):
-    """Test that prior_scale_mode options work."""
-    from crispyx.de.shrink import shrink_lfc
-    
+    """"global" shrinks every perturbation with one prior scale, estimated
+    from them all; "per_comparison" each with its own, from its fold changes
+    alone, as PyDESeq2 run on one perturbation does."""
     rng = np.random.default_rng(444)
     n_cells = 80
     n_genes = 5
     perturbations = np.array(["control"] * 40 + ["g1"] * 20 + ["g2"] * 20)
     counts = rng.poisson(15, size=(n_cells, n_genes))
-    obs = pd.DataFrame({"perturbation": perturbations})
+    obs = pd.DataFrame({"perturbation": perturbations}, index=[f"cell{i}" for i in range(n_cells)])
     adata = ad.AnnData(counts, obs=obs, var=pd.DataFrame(index=[f"gene{i}" for i in range(n_genes)]))
     path = tmp_path / "prior_scale_test.h5ad"
     adata.write(path)
 
-    result = nb_glm_test(
-        path,
-        perturbation_column="perturbation",
-        control_label="control",
-        data_name="prior",
-    )
-
-    # Test global prior scale mode
-    shrink_lfc(
-        result.result_path,
-        prior_scale_mode="global",
-    )
-    global_adata = ad.read_h5ad(result.result_path)
-    global_lfc = global_adata.X.copy()
-
-    # Re-run with per_comparison mode
-    # First, re-run nb_glm_test to reset
-    result2 = nb_glm_test(
-        path,
-        perturbation_column="perturbation",
-        control_label="control",
-        data_name="prior2",
-    )
-    shrink_lfc(
-        result2.result_path,
-        prior_scale_mode="per_comparison",
-    )
-    per_comp_adata = ad.read_h5ad(result2.result_path)
-    per_comp_lfc = per_comp_adata.X.copy()
-
-    # Both should produce valid results
-    assert global_lfc.shape == per_comp_lfc.shape
-    # Results may differ between modes
-    assert np.all(np.isfinite(global_lfc) | (global_lfc == 0))
-    assert np.all(np.isfinite(per_comp_lfc) | (per_comp_lfc == 0))
+    result = nb_glm_test(path, perturbation_column="perturbation", control_label="control", verbose=False)
+    mle = ad.read_h5ad(result.result_path)
+    ln, se = mle.X * np.log(2), mle.layers["standard_error"] * np.log(2)
+    shrunk = {
+        mode: ad.read_h5ad(shrink_lfc(result.result_path, prior_scale_mode=mode, data_name=mode, verbose=False)
+                           .result_path)
+        for mode in ("global", "per_comparison")
+    }
+    for mode, out in shrunk.items():
+        assert out.uns["prior_scale_mode"] == mode
+        np.testing.assert_array_equal(out.layers["logfoldchange_raw"], mle.X)
+    np.testing.assert_allclose(shrunk["global"].X * np.log(2), shrink_lfc_arrays(ln, se).lfc, rtol=1e-10)
+    for i in range(ln.shape[0]):
+        np.testing.assert_allclose(shrunk["per_comparison"].X[i] * np.log(2), shrink_lfc_arrays(ln[i], se[i]).lfc,
+                                   rtol=1e-10)
+    # g1's fold changes alone call for a wider prior than the two together.
+    assert np.all(np.abs(shrunk["per_comparison"].X[0]) > np.abs(shrunk["global"].X[0]))
 
 
 #: Counts per group below which an NB GLM coefficient is not meaningfully
@@ -1059,6 +983,33 @@ def test_shrinking_an_apeglm_result_again_starts_from_its_mle(tmp_path, lfc_base
                                equal_nan=True)
 
 
+@pytest.mark.parametrize("rewritten", [False, True], ids=["as tested", "written again since"])
+@pytest.mark.parametrize("name", ["output_path", "data_name"])
+def test_shrink_lfc_never_writes_over_the_counts(tmp_path, name, rewritten):
+    path, _ = _dense_screen(tmp_path / "s.h5ad", ["ctrl"] * 60 + ["P1"] * 30)
+    mle = nb_glm_test(path, output_path=tmp_path / "mle.h5ad", **_NB_KW).result_path
+    if rewritten:
+        write_obs_columns(path, {"added": np.arange(90)})
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="is the input file"):
+        shrink_lfc(mle, verbose=False, **{name: path if name == "output_path" else "s"})
+    assert path.read_bytes() == before
+
+
+def test_shrink_lfc_refuses_a_result_crispyx_0_2_shrank(tmp_path):
+    """0.2 kept the MLE's standard errors of a shrunk result as
+    ``standard_error_ln``; reading its ``standard_error``, the posterior's,
+    for them would shrink the fold changes twice."""
+    path, _ = _dense_screen(tmp_path / "s.h5ad", ["ctrl"] * 60 + ["P1"] * 30 + ["P2"] * 30)
+    mle = nb_glm_test(path, output_path=tmp_path / "mle.h5ad", **_NB_KW)
+    shrunk = shrink_lfc(mle.result_path, output_path=tmp_path / "shrunk.h5ad", verbose=False).result_path
+    with h5py.File(shrunk, "r+") as f:
+        f.move("layers/standard_error_raw", "layers/standard_error_ln")
+    with pytest.raises(ValueError, match="shrunk by crispyx before 0.3.0"):
+        shrink_lfc(shrunk, output_path=tmp_path / "again.h5ad", verbose=False)
+    assert not (tmp_path / "again.h5ad").exists()
+
+
 @pytest.mark.parametrize("lam, given, expected", [
     (0.3, None, 1e-6),   # mostly zeros: single cells
     (20.0, None, 0.5),   # mostly non-zero: pseudo-bulk / bulk
@@ -1155,6 +1106,34 @@ def test_a_confounded_perturbation_does_not_stop_a_parallel_run(tmp_path, caplog
         assert np.isfinite(result[f"KD{k}"].statistic).any()
 
 
+@pytest.mark.parametrize("column", ["donor", "depth"], ids=["categorical", "numeric"])
+def test_a_fitted_cell_without_a_covariate_raises_and_an_unfitted_one_is_ignored(tmp_path, column):
+    """A control's or a tested cell's missing covariate sat silently in the
+    reference level (a categorical: its one-hot row is all zeros) or put NaN
+    in the design (a numeric: every fit failed). It raises, as in
+    nb_offset_test, on pandas 2 and 3. A cell no fit reads (unlabelled, or of
+    a perturbation not tested) may lack one: the result is as if it had one."""
+    path = _covariate_screen(tmp_path)
+    adata = ad.read_h5ad(path)
+    original = adata.obs.copy()
+    kw = dict(perturbation_column="perturbation", control_label="control", covariates=["depth", "donor"],
+              perturbations=["g1"], n_jobs=1, verbose=False)
+    adata.obs.loc[adata.obs_names[[0, 60]], column] = np.nan  # a control and a cell of g1
+    adata.write(path)
+    with pytest.raises(ValueError, match=rf"obs\['{column}'\] is missing for 2 cells used as controls or tested"):
+        nb_glm_test(path, output_path=tmp_path / "x.h5ad", **kw)
+    adata.obs = original.copy()
+    adata.obs.loc[adata.obs_names[0], "perturbation"] = np.nan  # in no group
+    adata.obs.loc[adata.obs_names[[0, 120]], column] = np.nan  # that cell, and one of g2, which is not tested
+    adata.write(path)
+    got = ad.read_h5ad(nb_glm_test(path, output_path=tmp_path / "got.h5ad", **kw).result_path)
+    adata.obs[column] = original[column]
+    adata.write(path)
+    want = ad.read_h5ad(nb_glm_test(path, output_path=tmp_path / "want.h5ad", **kw).result_path)
+    assert np.isfinite(want.X).any()
+    np.testing.assert_allclose(got.X, want.X, rtol=1e-10, equal_nan=True)
+
+
 @pytest.mark.skipif(joblib.cpu_count() < 4, reason="the worker limit only shows with 4 cores to limit")
 def test_the_worker_limit_log_names_the_cap_that_binds(tmp_path, caplog, monkeypatch):
     """Four perturbations in fits of two on four cores: the two fits cap the
@@ -1226,3 +1205,255 @@ def test_shrink_lfc_full_refuses_a_result_fitted_with_covariates(tmp_path):
     assert significant.sum() >= 15
     mle, posterior = shrunk.layers["logfoldchange_raw"].ravel(), np.asarray(shrunk.X).ravel()
     assert (np.sign(mle) == np.sign(posterior))[significant].all()
+
+
+def test_shrink_lfc_finds_the_counts_from_any_working_directory(tmp_path, monkeypatch):
+    """The result names its counts relative to its own folder: shrink_lfc
+    from another working directory, holding a file of the same name, refits
+    on the result's counts, and so does a later shrink of a result written
+    to a third folder. The name was the caller's, read from the working
+    directory, so the refit used whatever file had it there."""
+    groups = ["ctrl"] * 40 + ["P1"] * 20
+    for folder in ("a", "b", "c"):
+        (tmp_path / folder).mkdir()
+    _dense_screen(tmp_path / "a" / "screen.h5ad", groups)
+    _dense_screen(tmp_path / "b" / "screen.h5ad", groups, seed=1)  # another screen of the same name
+    monkeypatch.chdir(tmp_path / "a")
+    nb_glm_test("screen.h5ad", output_path="de.h5ad", **_NB_KW)
+    assert ad.read_h5ad("de.h5ad").uns["original_dataset_path"] == "screen.h5ad"
+    here = ad.read_h5ad(shrink_lfc("de.h5ad", method="full", output_path="here.h5ad", verbose=False).result_path)
+    monkeypatch.chdir(tmp_path / "b")
+    there = shrink_lfc("../a/de.h5ad", method="full", output_path="../c/there.h5ad", verbose=False)
+    assert ad.read_h5ad(there.result_path).uns["original_dataset_path"] == "../a/screen.h5ad"
+    again = shrink_lfc(there.result_path, method="full", output_path="again.h5ad", verbose=False)
+    for result in (there, again):
+        np.testing.assert_array_equal(ad.read_h5ad(result.result_path).X, here.X)
+
+
+def test_shrink_lfc_finds_the_counts_of_a_result_reached_through_a_symlink(tmp_path, monkeypatch):
+    """A result linked from a folder at another depth is read against its
+    own folder, where its counts are named from."""
+    (tmp_path / "proj" / "data").mkdir(parents=True)
+    (tmp_path / "proj" / "results" / "run").mkdir(parents=True)
+    (tmp_path / "a" / "b" / "work").mkdir(parents=True)
+    _dense_screen(tmp_path / "proj" / "data" / "screen.h5ad", ["ctrl"] * 40 + ["P1"] * 20)
+    result = tmp_path / "proj" / "results" / "run" / "de.h5ad"
+    nb_glm_test(tmp_path / "proj" / "data" / "screen.h5ad", output_path=result, **_NB_KW)
+    expected = ad.read_h5ad(shrink_lfc(result, method="full", output_path=tmp_path / "direct.h5ad",
+                                       verbose=False).result_path).X
+    try:
+        (tmp_path / "a" / "b" / "work" / "de.h5ad").symlink_to(result)
+    except OSError:  # pragma: no cover - Windows without the right to make symlinks
+        pytest.skip("symlinks cannot be made here")
+    monkeypatch.chdir(tmp_path / "a" / "b" / "work")
+    linked = shrink_lfc("de.h5ad", method="full", output_path="shrunk.h5ad", verbose=False)
+    np.testing.assert_array_equal(ad.read_h5ad(linked.result_path).X, expected)
+    assert ad.read_h5ad("shrunk.h5ad").uns["original_dataset_path"] == "../../../proj/data/screen.h5ad"
+
+
+def _fails(message: str):
+    def fail(*args, **kwargs):
+        raise AssertionError(message)
+    return fail
+
+
+def test_shrink_lfc_finds_the_counts_of_a_result_moved_into_a_store(tmp_path):
+    """A store such as git-annex moves the result away and leaves a link in
+    its place: the counts are named from the link's folder, which is tried,
+    as is that of every link on the way to the result (a second link to the
+    first), here after the tree moved, so their absolute path is stale."""
+    for folder in ("proj/data", "proj/results", "proj/store/k1", "analysis", "moved"):
+        (tmp_path / folder).mkdir(parents=True)
+    _dense_screen(tmp_path / "proj" / "data" / "screen.h5ad", ["ctrl"] * 40 + ["P1"] * 20)
+    result = tmp_path / "proj" / "results" / "de.h5ad"
+    nb_glm_test(tmp_path / "proj" / "data" / "screen.h5ad", output_path=result, **_NB_KW)
+    expected = ad.read_h5ad(shrink_lfc(result, method="full", output_path=tmp_path / "direct.h5ad",
+                                       verbose=False).result_path).X
+    os.replace(result, tmp_path / "proj" / "store" / "k1" / "de.h5ad")
+    try:
+        result.symlink_to(Path("..", "store", "k1", "de.h5ad"))
+        (tmp_path / "analysis" / "latest.h5ad").symlink_to(Path("..", "proj", "results", "de.h5ad"))
+    except OSError:  # pragma: no cover - Windows without the right to make symlinks
+        pytest.skip("symlinks cannot be made here")
+    for folder in ("proj", "analysis"):
+        os.replace(tmp_path / folder, tmp_path / "moved" / folder)
+    for reached in ("proj/results/de.h5ad", "analysis/latest.h5ad"):
+        shrunk = shrink_lfc(tmp_path / "moved" / reached, method="full", output_path=tmp_path / "shrunk.h5ad",
+                            verbose=False)
+        np.testing.assert_array_equal(ad.read_h5ad(shrunk.result_path).X, expected)
+
+
+def test_shrink_lfc_finds_counts_kept_apart_from_a_moved_result(tmp_path):
+    """Counts kept outside the project, in a shared folder, are found by
+    their absolute path once the project moves deeper, and recorded again
+    from the output's folder."""
+    for folder in ("shared", "home/proj/results", "home/archive/2026"):
+        (tmp_path / folder).mkdir(parents=True)
+    counts, _ = _dense_screen(tmp_path / "shared" / "screen.h5ad", ["ctrl"] * 40 + ["P1"] * 20)
+    result = tmp_path / "home" / "proj" / "results" / "de.h5ad"
+    nb_glm_test(counts, output_path=result, **_NB_KW)
+    expected = ad.read_h5ad(shrink_lfc(result, method="full", output_path=tmp_path / "direct.h5ad",
+                                       verbose=False).result_path).X
+    os.replace(tmp_path / "home" / "proj", tmp_path / "home" / "archive" / "2026" / "proj")
+    shrunk = shrink_lfc(tmp_path / "home" / "archive" / "2026" / "proj" / "results" / "de.h5ad", method="full",
+                        output_path=tmp_path / "home" / "shrunk.h5ad", verbose=False)
+    got = ad.read_h5ad(shrunk.result_path)
+    np.testing.assert_array_equal(got.X, expected)
+    assert got.uns["original_dataset_path"] == "../shared/screen.h5ad"
+    assert got.uns["original_dataset_absolute_path"] == Path(os.path.realpath(counts)).as_posix()
+
+
+def test_naming_the_control_label_found_keeps_the_sorted_copy_a_result_refits_on(tmp_path, monkeypatch):
+    """A later run naming the control label an earlier one left to be found
+    reuses the perturbation-sorted copy, not writes it again, so the earlier
+    result's counts stay the file it records."""
+    monkeypatch.setattr(cxm_de_nb_glm, "needs_sorting_for_nbglm", lambda *args, **kwargs: True)
+    counts, _ = _dense_screen(tmp_path / "screen.h5ad", ["ctrl"] * 40 + ["P1"] * 20)
+    found = nb_glm_test(counts, output_path=tmp_path / "found.h5ad", **{**_NB_KW, "control_label": None})
+    assert ad.read_h5ad(found.result_path).uns["original_dataset_path"] == "screen_sorted.h5ad"
+    nb_glm_test(counts, output_path=tmp_path / "named.h5ad", **_NB_KW)
+    shrink_lfc(found.result_path, method="full", output_path=tmp_path / "full.h5ad", verbose=False)
+
+
+def test_shrink_lfc_refuses_a_result_that_names_its_counts_by_path_alone(tmp_path):
+    """A result written before 0.3.0 records no size or modification time of
+    its counts: method='full' refuses it, saying so; method='stats' needs
+    no counts."""
+    counts, _ = _dense_screen(tmp_path / "screen.h5ad", ["ctrl"] * 40 + ["P1"] * 20)
+    result = nb_glm_test(counts, output_path=tmp_path / "de.h5ad", **_NB_KW).result_path
+    with h5py.File(result, "r+") as handle:
+        for key in ("original_dataset_absolute_path", "original_dataset_size", "original_dataset_mtime_ns"):
+            del handle["uns"][key]
+    with pytest.raises(ValueError, match="written before crispyx 0.3.0"):
+        shrink_lfc(result, method="full", output_path=tmp_path / "full.h5ad", verbose=False)
+    shrink_lfc(result, method="stats", output_path=tmp_path / "stats.h5ad", verbose=False)
+
+
+@pytest.mark.parametrize("change", ["copied beside other counts", "counts rewritten"])
+def test_shrink_lfc_refuses_counts_the_result_was_not_computed_from(tmp_path, monkeypatch, change):
+    """The counts are named by path and identified by size and modification
+    time: a result copied into a tree of the same layout refits on its own
+    counts, found by their absolute path, and once they are gone is refused,
+    not refitted on that tree's; counts written again since are refused."""
+    groups = ["ctrl"] * 40 + ["P1"] * 20
+    for tree in ("v1", "v2"):
+        (tmp_path / tree / "results").mkdir(parents=True)
+        (tmp_path / tree / "data").mkdir()
+    counts, _ = _dense_screen(tmp_path / "v1" / "data" / "screen.h5ad", groups)
+    _dense_screen(tmp_path / "v2" / "data" / "screen.h5ad", groups, seed=1)
+    result = tmp_path / "v1" / "results" / "de.h5ad"
+    nb_glm_test(counts, output_path=result, **_NB_KW)
+    if change == "copied beside other counts":
+        own = shrink_lfc(result, method="full", output_path=tmp_path / "own.h5ad", verbose=False)
+        result = Path(shutil.copy(result, tmp_path / "v2" / "results" / "de.h5ad"))
+        copied = shrink_lfc(result, method="full", output_path=tmp_path / "copied.h5ad", verbose=False)
+        np.testing.assert_array_equal(ad.read_h5ad(copied.result_path).X, ad.read_h5ad(own.result_path).X)
+        counts.unlink()
+    else:
+        os.utime(counts, ns=(1, 1))
+    with monkeypatch.context() as patched:  # refused before the prior is fitted from every fold change
+        patched.setattr(cxm_de_shrink, "_apeglm_prior_scale_from_blocks", _fails("fitted the prior first"))
+        with pytest.raises(FileNotFoundError, match="is a file of their size and modification time"):
+            shrink_lfc(result, method="full", output_path=tmp_path / "full.h5ad", verbose=False)
+    assert not (tmp_path / "full.h5ad").exists()
+    shrink_lfc(result, method="stats", output_path=tmp_path / "stats.h5ad", verbose=False)  # needs no counts
+
+
+@pytest.mark.parametrize(("method", "change"), [("stats", "rewritten"), ("stats", "deleted"), ("full", "rewritten")])
+def test_counts_written_again_while_shrink_lfc_runs_are_not_vouched_for(tmp_path, monkeypatch, method, change):
+    """Counts written again while shrink_lfc runs, here as it fits the prior:
+    method='full' refuses the file it opened, which is not the one it
+    checked; method='stats', which reads none, still writes its output, with
+    the size and time it checked, not the new file's, or, deleted, none."""
+    counts, _ = _dense_screen(tmp_path / "screen.h5ad", ["ctrl"] * 40 + ["P1"] * 20)
+    result = nb_glm_test(counts, output_path=tmp_path / "de.h5ad", **_NB_KW).result_path
+    checked = ad.read_h5ad(result).uns["original_dataset_mtime_ns"]
+    fit = cxm_de_shrink._apeglm_prior_scale_from_blocks
+
+    def fit_while_written(*args, **kwargs):
+        os.utime(counts, ns=(1, 1)) if change == "rewritten" else counts.unlink()
+        return fit(*args, **kwargs)
+
+    monkeypatch.setattr(cxm_de_shrink, "_apeglm_prior_scale_from_blocks", fit_while_written)
+    if method == "full":
+        with pytest.raises(FileNotFoundError, match="written again while shrink_lfc ran"):
+            shrink_lfc(result, method="full", output_path=tmp_path / "out.h5ad", verbose=False)
+        assert not (tmp_path / "out.h5ad").exists()
+    else:
+        out = shrink_lfc(result, method="stats", output_path=tmp_path / "out.h5ad", verbose=False)
+        assert ad.read_h5ad(out.result_path).uns["original_dataset_mtime_ns"] == checked
+
+
+def test_a_result_of_in_memory_data_names_no_file_of_counts(tmp_path):
+    """An in-memory AnnData is read from a scratch copy, removed when the call
+    returns: the result named that copy, an absolute temporary path, and
+    shrink_lfc(method="full") then asked for it to be moved back. Now the
+    result names no file, and method="full" says it needs a result computed
+    from one; method="stats" needs none."""
+    path, _ = _dense_screen(tmp_path / "s.h5ad", ["ctrl"] * 40 + ["P1"] * 20)
+    from_file = nb_glm_test(path, output_path=tmp_path / "file.h5ad", **_NB_KW)
+    assert ad.read_h5ad(from_file.result_path).uns["original_dataset_path"] == "s.h5ad"
+    from_memory = nb_glm_test(ad.read_h5ad(path), output_path=tmp_path / "memory.h5ad", **_NB_KW)
+    assert "original_dataset_path" not in ad.read_h5ad(from_memory.result_path).uns
+    with pytest.raises(ValueError, match="needs a result computed from a file"):
+        shrink_lfc(from_memory.result_path, method="full", output_path=tmp_path / "full.h5ad", verbose=False)
+    assert not (tmp_path / "full.h5ad").exists()
+    shrunk = shrink_lfc(from_memory.result_path, output_path=tmp_path / "stats.h5ad", verbose=False)
+    assert np.isfinite(ad.read_h5ad(shrunk.result_path).X).all()
+
+
+@pytest.mark.parametrize("kwargs, message", [
+    (dict(method="Full"), "method must be 'stats' or 'full', got 'Full'"),
+    (dict(prior_scale_mode="per-comparison"), "prior_scale_mode must be 'global' or 'per_comparison'"),
+    (dict(method="full", prior_scale_mode="per-comparison"), "prior_scale_mode must be 'global' or 'per_comparison'"),
+])
+def test_shrink_lfc_refuses_an_unknown_method_or_prior_scale_mode(tmp_path, kwargs, message):
+    """Before any work: method="Full" copied the result, then failed on a
+    missing 'intercept'; prior_scale_mode="per-comparison" shrank each
+    comparison by its own prior with method="stats", and by the global one
+    with "full"."""
+    path, _ = _dense_screen(tmp_path / "s.h5ad", ["ctrl"] * 40 + ["P1"] * 20)
+    result = nb_glm_test(path, output_path=tmp_path / "de.h5ad", **_NB_KW)
+    with pytest.raises(ValueError, match=message):
+        shrink_lfc(result.result_path, output_path=tmp_path / "shrunk.h5ad", verbose=False, **kwargs)
+    assert not (tmp_path / "shrunk.h5ad").exists()
+
+
+def test_reused_worker_processes_reach_a_relative_input_from_another_directory(tmp_path, monkeypatch):
+    """A worker process keeps the working directory it started in: a later
+    call from another directory, on a relative path (as an in-memory
+    AnnData's scratch copy beside a relative output is), still reaches its
+    input and gives the same result."""
+    rng = np.random.default_rng(0)
+    labels = np.repeat(["control"] + [f"p{i}" for i in range(4)], [60] + [25] * 4)
+    adata = ad.AnnData(
+        sp.csr_matrix(rng.poisson(3, (labels.size, 12)).astype(np.float32)),
+        obs=pd.DataFrame({"perturbation": labels}, index=[f"c{i}" for i in range(labels.size)]),
+        var=pd.DataFrame(index=[f"g{j}" for j in range(12)]),
+    )
+    kwargs = dict(perturbation_column="perturbation", control_label="control", targets_per_fit=2, n_jobs=2,
+                  verbose=False)
+    pvalues = []
+    for folder, name in (("first", "warmup.h5ad"), ("second", "screen.h5ad")):  # no screen.h5ad in "first"
+        (tmp_path / folder).mkdir()
+        monkeypatch.chdir(tmp_path / folder)
+        adata.write_h5ad(name)
+        result = nb_glm_test(name, output_path="de.h5ad", **kwargs)
+        pvalues.append(ad.read_h5ad(result.result_path).layers["pvalue"])
+    assert np.isfinite(pvalues[0]).any()
+    np.testing.assert_array_equal(pvalues[1], pvalues[0])
+
+
+@pytest.mark.parametrize("test, option, value", [
+    ("nb_glm_test", "lfc_shrinkage_type", "apeGLM"), ("nb_glm_test", "lfc_base", "LN"),
+    ("nb_offset_test", "lfc_base", "LN"),
+])
+def test_an_unknown_choice_is_refused(tmp_path, test, option, value):
+    """Not taken for another choice."""
+    import crispyx as cx
+
+    path = tmp_path / "s.h5ad"
+    ad.AnnData(np.ones((4, 2), dtype=np.float32), obs=pd.DataFrame({"g": ["control", "control", "p", "p"]},
+               index=list("abcd"))).write_h5ad(path)
+    with pytest.raises(ValueError, match=f"{option} must be .*{value}"):
+        getattr(cx, test)(path, perturbation_column="g", **{option: value})

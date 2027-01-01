@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
 from collections.abc import Iterable, Sequence
 
 import numba as nb
@@ -147,8 +148,9 @@ def contiguous_ranges(labels: np.ndarray) -> dict[str, slice]:
 @nb.njit(cache=True, nogil=True)
 def _group_moments_csr(indptr, indices, data, codes, sums, sumsq, expr_counts, counts):
     """Add each group's per-gene sum and sum of squares (in float64), its
-    stored-entry count and its cell count over CSR rows into the
-    accumulators; row ``i`` is in group ``codes[i]``, ``-1`` rows left out.
+    count of non-zero values (not of zeros stored explicitly) and its cell
+    count over CSR rows into the accumulators; row ``i`` is in group
+    ``codes[i]``, ``-1`` rows left out.
 
     One pass over the stored entries whatever the row order, and each group
     summed in row order -- the same on a file sorted by group as unsorted."""
@@ -162,7 +164,7 @@ def _group_moments_csr(indptr, indices, data, codes, sums, sumsq, expr_counts, c
             value = np.float64(data[entry])
             sums[code, gene] += value
             sumsq[code, gene] += value * value
-            expr_counts[code, gene] += 1
+            expr_counts[code, gene] += value != 0
 
 
 def _add_group_moments(
@@ -173,7 +175,7 @@ def _add_group_moments(
     expr_counts: np.ndarray,
     counts: np.ndarray,
 ) -> None:
-    """Add each group's per-gene sum, sum of squares and stored-entry count,
+    """Add each group's per-gene sum, sum of squares and non-zero count,
     and its cell count, over the rows of ``block`` (group ``codes[i]`` for
     row ``i``; ``-1`` rows are left out) into the accumulators, in place.
 
@@ -189,8 +191,9 @@ def _add_group_moments(
 def perturbation_candidates(labels: np.ndarray, control_label: str, perturbations: Iterable[str] | None) -> list[str]:
     """The perturbation groups a call computes: ``perturbations`` (as text), or every label of ``labels`` in order
     of appearance, less the control label and unlabelled cells. An empty selection gives none, so a caller that
-    splits perturbations between calls needs no guard. A file with no group but the control, or a selection
-    naming only the control or unlabelled cells, raises."""
+    splits perturbations between calls needs no guard. A file with no group but the control, a selection naming
+    only the control or unlabelled cells, or one naming a group more than once (a result has a row per group)
+    raises."""
     if perturbations is None:
         candidates = [label for label in pd.Index(labels).unique().tolist() if label not in (control_label, UNLABELLED)]
         if not candidates:
@@ -202,6 +205,12 @@ def perturbation_candidates(labels: np.ndarray, control_label: str, perturbation
         raise ValueError(
             f"No perturbation groups available: the requested perturbations {requested[:5]} are only the control "
             f"label '{control_label}' or unlabelled cells"
+        )
+    repeated = [label for label, times in Counter(candidates).items() if times > 1]
+    if repeated:
+        raise ValueError(
+            f"perturbations names {repeated[:5]}{'...' if len(repeated) > 5 else ''} more than once: name each "
+            "group once"
         )
     return candidates
 

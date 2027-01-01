@@ -414,7 +414,7 @@ def _read_table(
             with open(path, "rb") as raw, _text_stream(raw) as handle, h5py.File(work, "w") as h5, \
                     _create_progress_context(max(1, path.stat().st_size >> 20), name, verbose, unit="MB") as pbar:
                 h5.attrs["encoding-type"], h5.attrs["encoding-version"] = "anndata", "0.1.0"
-                evict = _EvictEvery(work, path)
+                evict = _EvictEvery(work, read=[path])
                 comments: list[str] = []
                 col_names: list[str] | None = None
                 row_names: list[str] = []
@@ -555,13 +555,20 @@ def _mtx_header(handle, name: str, path: Path) -> tuple[int, int, int, str]:
     raise ValueError(f"{name}: {path} has no 'rows columns entries' line")
 
 
+# pandas 3.1 parses every float correctly rounded and deprecates choosing a
+# converter (float_precision, which pandas 4 removes); before 3.1 the
+# correctly rounded one is "round_trip". Drop once crispyx requires pandas 3.1.
+_EXACT_FLOATS = {"float_precision": "round_trip"} if tuple(map(int, pd.__version__.split(".")[:2])) < (3, 1) else {}
+
+
 def _mtx_blocks(handle, name: str, path: Path, dtype: np.dtype, block_entries: int, exact: bool):
     """``(rows, columns, values)`` of the entries left in ``handle``, a block
     at a time: one-based int64 indices as written, values as ``dtype``.
     Raises on a line that is not three numbers and on a value ``dtype``
     cannot hold. ``exact`` parses decimal values with correct rounding, as
-    ``scipy.io.mmread`` does; pandas' default converter is a third faster and
-    can be one unit in the last place off, which integers never are."""
+    ``scipy.io.mmread`` does; before pandas 3.1, whose one converter rounds
+    correctly, the default converter is a third faster and can be one unit in
+    the last place off, which integers never are."""
     # pandas casts to a narrower integer by wrapping around, so integers are
     # parsed as int64 and checked. A fourth name with index_col=False keeps a
     # line's fields in place: without them, pandas takes the first field of a
@@ -573,7 +580,7 @@ def _mtx_blocks(handle, name: str, path: Path, dtype: np.dtype, block_entries: i
     reader = pd.read_csv(
         handle, sep=r"\s+", header=None, names=names, index_col=False,
         dtype={"row": np.int64, "col": np.int64, "value": np.int64 if integer else dtype}, chunksize=block_entries,
-        float_precision="round_trip" if exact else None, keep_default_na=False, na_values={name: [""] for name in names},
+        keep_default_na=False, na_values={name: [""] for name in names}, **(_EXACT_FLOATS if exact else {}),
     )
     while True:
         try:
@@ -784,7 +791,7 @@ def _read_mtx(
                 for band in bands:
                     band.touch()
 
-                evict = _EvictEvery(path, *bands)
+                evict = _EvictEvery(*bands, read=[path])
                 n_read, read_mb = 0, 0
                 with _create_progress_context(max(1, path.stat().st_size >> 20), name, verbose, unit="MB") as pbar:
                     for rows, cols, values in _mtx_blocks(handle, name, path, dtype, block_entries, field == "real"):
@@ -974,9 +981,10 @@ def read_10x_mtx(
         :func:`~crispyx.pp.collapse_genes` when they are one gene.
     gex_only
         Keep only the rows whose feature type (the table's third column,
-        stored as ``var["feature_types"]``) is ``Gene Expression``. With
-        False, the other rows -- guide capture, antibody capture -- stay as
-        genes; split them off with :func:`write_filtered_subset`.
+        stored as ``var["feature_types"]``) is ``Gene Expression``; a table
+        without one raises. With False, the other rows -- guide capture,
+        antibody capture -- stay as genes; split them off with
+        :func:`write_filtered_subset`.
     prefix
         Text before each of the three file names, as in
         ``<prefix>matrix.mtx.gz``.
@@ -993,6 +1001,7 @@ def read_10x_mtx(
     folder = Path(path)
     matrix, barcode_file, feature_file = _10x_mtx_files(folder, prefix, name)
     params = {"var_names": var_names, "make_unique": bool(make_unique), "gex_only": bool(gex_only)}
+    _refuse_overwriting_input([barcode_file, feature_file], output_path)
     fingerprint = run_fingerprint(
         matrix, params=params, inputs=[_file_identity(barcode_file), _file_identity(feature_file)],
     )
@@ -1011,6 +1020,10 @@ def read_10x_mtx(
             var["feature_types"] = features[2].to_numpy()
             if gex_only:
                 keep_genes = (features[2] == "Gene Expression").to_numpy()
+                if not keep_genes.any():
+                    raise ValueError(
+                        f"{name}: {feature_file} has no 'Gene Expression' features; gex_only=False keeps the others"
+                    )
         return obs, var, keep_genes
 
     return _read_mtx(
@@ -1205,7 +1218,7 @@ def read_10x_h5(
         bands = _contiguous_bands(row_nnz, per_item_bytes=per_item,
                                   budget_bytes=_conversion_buffer_budget_bytes(memory_limit_gb, name))
         del row_nnz
-        evict = _EvictEvery(path, partial)
+        evict = _EvictEvery(partial, read=[path])
         with h5py.File(partial, "w") as h5, _create_progress_context(len(bands), name, verbose, unit="band") as pbar:
             h5.attrs["encoding-type"], h5.attrs["encoding-version"] = "anndata", "0.1.0"
             for lo, hi in _releasing(bands):

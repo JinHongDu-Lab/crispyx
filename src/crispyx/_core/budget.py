@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,13 +30,13 @@ def _safe_resolve(path: str | Path) -> Path:
     """Absolute form of *path* for the free-space lookup; never raises.
 
     Falls back to the unresolved path if resolution itself fails (e.g. a
-    broken symlink or an inaccessible network mount) -- this is only a
-    starting point for the free-space walk-up below, never a correctness
-    requirement.
+    broken symlink, an inaccessible network mount, or a loop of links, which
+    raises ``RuntimeError`` before Python 3.13) -- this is only a starting
+    point for the free-space walk-up below, never a correctness requirement.
     """
     try:
         return Path(path).resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return Path(path)
 
 
@@ -90,6 +91,13 @@ def estimate_sparse_output_bytes(
     return nnz * (value_itemsize + index_itemsize) * overhead
 
 
+#: The share of a filesystem's free space a write must leave unused, or
+#: :attr:`DiskEstimate.sufficient` is false and the disk warning fires.
+_MIN_FREE_FRACTION = 0.10
+#: A write larger than this warns whatever the free space.
+_LARGE_WRITE_BYTES = 20e9
+
+
 @dataclass(frozen=True)
 class DiskEstimate:
     """Required vs. free space at one filesystem location.
@@ -120,7 +128,7 @@ class DiskEstimate:
     def sufficient(self) -> bool:
         # Fail open: an unknown free-space reading should never claim a
         # shortfall it has no evidence for.
-        return self.free_bytes is None or self.required_bytes <= self.free_bytes * 0.90
+        return self.free_bytes is None or self.required_bytes <= self.free_bytes * (1 - _MIN_FREE_FRACTION)
 
     def __str__(self) -> str:
         required = format_bytes(self.required_bytes)
@@ -146,22 +154,22 @@ def warn_if_disk_space_low(
     required_bytes: float,
     output_path: str | Path,
     *,
-    min_free_fraction: float = 0.10,
-    large_file_gb: float = 20.0,
     context: str = "",
+    in_place: bool = False,
 ) -> DiskEstimate:
     """Warn (never raises) if *output_path*'s filesystem looks too tight.
 
     Free space is always auto-detected from the real filesystem via
     ``shutil.disk_usage`` -- there is no override parameter, since this is a
-    feasibility heads-up, not a configurable resource budget. Two
-    independent triggers:
+    feasibility heads-up, not a configurable resource budget, and its two
+    thresholds are fixed. Two independent triggers:
 
-    1. Insufficient headroom: projected usage would leave less than
-       ``min_free_fraction`` of free space unused on the target filesystem.
-    2. Large output: ``required_bytes`` alone exceeds ``large_file_gb``,
-       regardless of how much free space exists, so users on a shared or
-       quota'd volume get a heads-up before a multi-hour write starts.
+    1. Insufficient headroom: projected usage would leave less than 10% of
+       the free space on the target filesystem unused
+       (:attr:`DiskEstimate.sufficient`).
+    2. Large output: ``required_bytes`` alone exceeds 20 GB, regardless of
+       how much free space exists, so users on a shared or quota'd volume
+       get a heads-up before a multi-hour write starts.
 
     Behaves identically on macOS, Linux, and Windows (``shutil.disk_usage``
     is cross-platform). If free space cannot be determined at all -- an
@@ -172,20 +180,31 @@ def warn_if_disk_space_low(
     Returns the computed :class:`DiskEstimate` so callers can print a
     ``verbose``-gated confirmation alongside this unconditional warning
     without re-running the free-space lookup.
+
+    The free space is that of the folder holding *output_path*, as in
+    ``estimate_disk_usage``: an output is written there and replaces what is
+    at its path, a link included, rather than writing through it. An output
+    filled in place instead (``in_place=True``: ``tl.batch_process``, so that
+    a killed run can resume) is written where its path leads, through a link
+    or a mount there, and that place is measured.
     """
 
-    estimate = assess_bytes(required_bytes, output_path)
+    estimate = DiskEstimate(
+        required_bytes=required_bytes,
+        free_bytes=_free_bytes_at(output_path if in_place else Path(output_path).parent),
+        path=Path(output_path),
+    )
     label = f"{context}: " if context else ""
 
     if estimate.free_bytes is not None and not estimate.sufficient:
         _messages.emit(
             f"{label}estimated disk usage ({format_bytes(estimate.required_bytes)}) "
-            f"leaves less than {min_free_fraction:.0%} free space at {_messages.shown_path(estimate.path)} "
+            f"leaves less than {_MIN_FREE_FRACTION:.0%} of the free space at {_messages.shown_path(estimate.path)} "
             f"({format_bytes(estimate.free_bytes)} currently free). The operation may fail "
             "with 'No space left on device'. Free up space or point output_path/TMPDIR at a "
             "volume with more room before rerunning.",
         )
-    elif estimate.required_gb > large_file_gb:
+    elif estimate.required_bytes > _LARGE_WRITE_BYTES:
         _messages.emit(
             f"{label}this operation will write approximately "
             f"{format_bytes(estimate.required_bytes)} to disk. "
@@ -288,6 +307,34 @@ def drop_file_cache(path: str | Path) -> None:
         pass
 
 
+def drop_read_cache(*paths: str | Path) -> None:
+    """:func:`drop_file_cache` files that were only read, unless they fit
+    together in what the job's memory limit leaves, and below any
+    ``memory.high`` set under that limit, past which the kernel slows the job
+    down (:func:`_unthrottled_bytes`). With ``memory.high`` alone nothing is
+    evicted, as without a limit (:func:`_page_cache_is_charged`).
+
+    Their pages are clean, so the kernel reclaims them before the job runs
+    out: keeping files that fit costs nothing, and the next pass over them
+    reads from memory. Files that do not fit would only fill the job with
+    pages that are gone before they are read again. A file being written is
+    evicted as it goes whatever its size (:func:`drop_file_cache`), since
+    its pages cannot be reclaimed until they are on the disk. In a Slurm job
+    that cannot see its limit every file is evicted.
+    """
+    if not _page_cache_is_charged():
+        return
+    headroom = _cgroup_available_bytes()
+    if headroom is not None:
+        try:
+            if sum(os.path.getsize(path) for path in paths) <= min(headroom, _unthrottled_bytes()):
+                return
+        except OSError:
+            pass
+    for path in paths:
+        drop_file_cache(path)
+
+
 @functools.lru_cache(maxsize=None)
 def _allocator_release():
     """The C allocator's call that hands freed memory back to the system:
@@ -352,7 +399,9 @@ def _warn_if_swapping(start: float | None) -> None:
     """Warn, once per process, when the swap in use has grown by more than
     ``_SWAP_GROWTH_BYTES`` since ``start``: the system is writing memory
     to disk -- on macOS to files on the boot SSD -- which slows the run many
-    times over and wears the drive."""
+    times over and wears the drive. The swap is the whole machine's, as a
+    process's own is not reported everywhere, so the message says that
+    another program may have grown it."""
     global _warned_swap
     if _warned_swap or start is None:
         return
@@ -360,9 +409,9 @@ def _warn_if_swapping(start: float | None) -> None:
     if now is not None and now - start > _SWAP_GROWTH_BYTES:
         _warned_swap = True
         _messages.emit(
-            f"crispyx: the system moved {format_bytes(now - start)} of memory to swap during this pass. "
-            "Memory is short for this call or for another program; pass a lower memory_limit_gb, or close "
-            "other programs, so the run does not page to disk."
+            f"crispyx: the machine's swap grew by {format_bytes(now - start)} during this pass. Another "
+            "program may have caused it; if crispyx did, pass a lower memory_limit_gb so the run does not "
+            "page to disk."
         )
 
 
@@ -408,23 +457,27 @@ def _releasing(chunks):
 
 class _EvictEvery:
     """Count the bytes a streaming pass moves through some files and, every
-    ``nbytes`` of them, :func:`drop_file_cache` each file, so a pass over
-    hundreds of GB keeps about ``nbytes`` of their pages resident rather
-    than all of them.
+    ``nbytes`` of them, evict the files ``written``
+    (:func:`drop_file_cache`), so a pass over hundreds of GB keeps about
+    ``nbytes`` of their pages resident rather than all of them, and the
+    files ``read``, unless the job has room for them
+    (:func:`drop_read_cache`).
 
     Call it with the size of each block read or written.
     """
 
-    def __init__(self, *paths: str | Path, nbytes: int = 1 << 30) -> None:
-        self.paths = paths
+    def __init__(self, *written: str | Path, read: Iterable[str | Path] = (), nbytes: int = 1 << 30) -> None:
+        self.written = written
+        self.read = tuple(read)
         self.nbytes = nbytes
         self._pending = 0
 
     def __call__(self, moved: int) -> None:
         self._pending += int(moved)
         if self._pending >= self.nbytes:
-            for path in self.paths:
+            for path in self.written:
                 drop_file_cache(path)
+            drop_read_cache(*self.read)
             self._pending = 0
 
 
@@ -531,17 +584,19 @@ def _read_cgroup_int(path: Path) -> int | None:
         return None
 
 
-def _read_cgroup_stat(path: Path, key: str) -> int | None:
-    """The value of one ``key value`` line of a cgroup ``memory.stat``."""
+def _read_cgroup_stat(path: Path, *keys: str) -> int:
+    """The sum of the ``key value`` lines ``keys`` of a cgroup
+    ``memory.stat``; 0 for those that cannot be read."""
+    total = 0
     try:
         with open(path) as handle:
             for line in handle:
                 name, _, value = line.partition(" ")
-                if name == key:
-                    return int(value)
+                if name in keys:
+                    total += int(value)
     except (OSError, ValueError):
-        return None
-    return None
+        pass
+    return total
 
 
 def _cgroup_memory_dirs() -> list[Path]:
@@ -616,10 +671,11 @@ def _cgroup_available_bytes() -> float | None:
     granted in total, not what is left to allocate: a job holding 150 GB of
     its 200 GB allocation has 50 GB for the next buffer, and budgeting 200
     would OOM exactly as budgeting the host's free memory does. Usage counts
-    only the working set (``memory.current`` less ``inactive_file``), since
-    page cache charged to the cgroup by streaming an h5ad is reclaimed under
-    pressure rather than causing it -- subtracting it whole would collapse
-    every chunk size as soon as a large file had been read once.
+    leaves out the page cache of files (``inactive_file`` and
+    ``active_file``, where pages read twice go), since what streaming an
+    h5ad charges to the cgroup is reclaimed under pressure rather than
+    causing it -- counting it would collapse every chunk size as soon as a
+    large file had been read.
     """
     frees = [max(0.0, limit - working_set) for limit, working_set in _cgroup_limits()]
     return min(frees) if frees else None
@@ -633,22 +689,36 @@ def _cgroup_limit_bytes() -> float | None:
 
 
 def _cgroup_limits():
-    """``(ceiling, working set)`` of each cgroup on this process's chain
-    that sets a memory ceiling."""
+    """``(ceiling, memory held)`` of each cgroup on this process's chain that
+    sets a memory ceiling, the page cache of files left out."""
     for directory in _cgroup_memory_dirs():
         limit = _read_cgroup_int(directory / "memory.max")
         if limit is not None:  # cgroup v2
             usage = _read_cgroup_int(directory / "memory.current")
-            reclaimable = _read_cgroup_stat(directory / "memory.stat", "inactive_file")
+            reclaimable = _read_cgroup_stat(directory / "memory.stat", "inactive_file", "active_file")
         else:  # cgroup v1
             limit = _read_cgroup_int(directory / "memory.limit_in_bytes")
             usage = _read_cgroup_int(directory / "memory.usage_in_bytes")
-            reclaimable = _read_cgroup_stat(
-                directory / "memory.stat", "total_inactive_file"
-            )
+            reclaimable = _read_cgroup_stat(directory / "memory.stat", "total_inactive_file", "total_active_file")
         if limit is None or not 0 < limit < _CGROUP_UNLIMITED:
             continue
-        yield float(limit), max(0.0, float(usage or 0) - float(reclaimable or 0))
+        yield float(limit), max(0.0, float(usage or 0) - reclaimable)
+
+
+def _unthrottled_bytes() -> float:
+    """What this process's cgroups can take before the lowest ``memory.high``
+    on the chain (cgroup v2; systemd's ``MemoryHigh=``), or infinity without
+    one. Past it the kernel slows a job down rather than killing it, and a
+    job can stay past it: it says when to stop caching files, not how much a
+    call may allocate."""
+    free = float("inf")
+    for directory in _cgroup_memory_dirs():
+        high = _read_cgroup_int(directory / "memory.high")
+        if high is not None:
+            held = (_read_cgroup_int(directory / "memory.current") or 0) - _read_cgroup_stat(
+                directory / "memory.stat", "inactive_file", "active_file")
+            free = min(free, high - max(0, held))
+    return free
 
 
 def _slurm_allocation_bytes() -> float | None:

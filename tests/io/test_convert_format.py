@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import types
+import weakref
 from pathlib import Path
 
 import anndata as ad
@@ -26,6 +27,7 @@ import crispyx.preprocessing.qc as cxm_qc
 from crispyx.io.convert import _conversion_buffer_budget_bytes, convert_to_csc, convert_to_csr
 from crispyx.io.h5 import get_matrix_storage_format
 from crispyx.io.stream import _contiguous_bands
+from crispyx.preprocessing.metadata import standardize_dataset
 
 CONVERT = {"csc": convert_to_csc, "csr": convert_to_csr}
 OTHER = {"csc": "csr", "csr": "csc"}
@@ -114,8 +116,8 @@ def test_conversion_evicts_its_output_as_it_writes(tmp_path, monkeypatch, target
     reported = []
 
     class Recorder:
-        def __init__(self, *paths, nbytes=0):
-            self.names = [Path(p).name for p in paths]
+        def __init__(self, *written, read=(), nbytes=0):
+            self.names = [Path(p).name for p in (*written, *read)]
 
         def __call__(self, moved):
             reported.extend((name, moved) for name in self.names)
@@ -265,6 +267,34 @@ def test_spill_files_are_removed_when_a_conversion_fails(tmp_path, monkeypatch, 
     with pytest.raises(KeyboardInterrupt):
         CONVERT[target](src, output_path=tmp_path / "out.h5ad", memory_limit_gb=1e-6, verbose=False)
     assert list((tmp_path / "tmp").iterdir()) == []
+
+
+@targets
+def test_a_spilled_band_is_read_back_within_the_budget(tmp_path, monkeypatch, target):
+    """Each band's spill file is read back in pieces no larger than the
+    band's buffers (half the budget), each dropped before the next is read,
+    so a band and one piece fit the budget. A whole band's records are
+    larger than its buffers (key, index and value against index and value)."""
+    half = 1200  # 100 non-zeros per band: about 5 bands
+    monkeypatch.setattr(cxm_io_convert, "_conversion_buffer_budget_bytes", lambda *args: half)
+    monkeypatch.setattr(cxm_io_convert, "_page_cache_is_charged", lambda: True)
+    monkeypatch.setattr(cxm_io_convert, "_spill_dir", lambda *args: tmp_path)
+    pieces = []
+    real_fromfile = np.fromfile
+
+    def fromfile(*args, **kwargs):
+        assert all(piece() is None for piece in pieces), "a piece is held while the next is read"
+        records = real_fromfile(*args, **kwargs)
+        assert records.nbytes <= half
+        pieces.append(weakref.ref(records))
+        return records
+
+    monkeypatch.setattr(np, "fromfile", fromfile)
+    dense = _dense()
+    src = _write(tmp_path / "src.h5ad", dense, OTHER[target])
+    CONVERT[target](src, output_path=tmp_path / "out.h5ad", verbose=False).close()
+    _assert_canonical(tmp_path / "out.h5ad", dense, target)
+    assert len(pieces) > 4
 
 
 def test_spill_goes_where_there_is_room(tmp_path, monkeypatch):
@@ -508,3 +538,62 @@ def test_a_file_of_layers_without_x_is_reported_as_such(tmp_path, target, capsys
     CONVERT[target](src, output_path=tmp_path / "out.h5ad").close()
     assert f"2 layers as {target.upper()}" in capsys.readouterr().out
     _assert_canonical(tmp_path / "out.h5ad", dense * 2, target, key="layers/b")
+
+
+def _anndata_07(path: Path) -> Path:
+    """An h5ad laid out as anndata 0.7 wrote it: a categorical column of
+    ``obs``, ``raw/var`` and a DataFrame in ``uns`` holds codes, and an
+    attribute refers to its categories elsewhere in the file."""
+    text = h5py.string_dtype()
+
+    def frame(parent, key, index):
+        group = parent.create_group(key)
+        group.attrs.update({"encoding-type": "dataframe", "encoding-version": "0.1.0", "_index": "_index"})
+        group.attrs.create("column-order", np.array(["kind"], dtype=object), dtype=text)
+        group.create_dataset("_index", data=np.array(index, dtype=object), dtype=text)
+        known = group.create_dataset("__categories/kind", data=np.array(["x", "y"], dtype=object), dtype=text)
+        known.attrs["ordered"] = False
+        group.create_dataset("kind", data=(np.arange(len(index)) % 2).astype(np.int8))
+        group["kind"].attrs["categories"] = known.ref
+
+    X = np.random.default_rng(0).poisson(1.0, (20, 6)).astype(np.float32)
+    cells, genes = [f"c{i}" for i in range(20)], [f"g{i}" for i in range(6)]
+    with h5py.File(path, "w") as f:
+        f.attrs.update({"encoding-type": "anndata", "encoding-version": "0.1.0"})
+        f.create_dataset("X", data=X)
+        frame(f, "obs", cells)
+        frame(f, "var", genes)
+        f.create_dataset("raw/X", data=X)
+        frame(f["raw"], "var", genes)
+        frame(f, "uns/table", ["r0", "r1", "r2"])
+    return path
+
+
+@pytest.mark.parametrize("write", [
+    convert_to_csc,
+    convert_to_csr,
+    lambda path, output_path: cx.compress_h5ad(path, output_path),
+    lambda path, output_path: standardize_dataset(path, "kind", "x", None, output_path.parent),
+], ids=["csc", "csr", "compress", "standardize"])
+def test_a_copy_of_an_anndata_07_file_reads_back(tmp_path, write):
+    source = _anndata_07(tmp_path / "old.h5ad")
+    out = tmp_path / "new.h5ad"
+    written = write(source, output_path=out)
+    expected, copied = ad.read_h5ad(source), ad.read_h5ad(out if out.exists() else written)
+    pd.testing.assert_frame_equal(copied.raw.var, expected.raw.var)
+    pd.testing.assert_frame_equal(copied.uns["table"], expected.uns["table"])
+    assert copied.raw.var["kind"].tolist() == ["x", "y"] * 3
+
+
+@pytest.mark.parametrize("chunk_size", [0, -5])
+def test_a_chunk_size_below_one_is_refused(tmp_path, chunk_size):
+    path = _write(tmp_path / "a.h5ad", np.eye(6, dtype=np.float32), "csr")
+    for call in (
+        lambda out: convert_to_csc(path, output_path=out, chunk_size=chunk_size),
+        lambda out: cx.pp.normalize_total_log1p(path, output_path=out, chunk_size=chunk_size),
+        lambda out: cxm_io_subset.write_filtered_subset(
+            path, cell_mask=np.ones(6, bool), gene_mask=np.ones(6, bool), output_path=out, chunk_size=chunk_size),
+    ):
+        with pytest.raises(ValueError, match="chunk_size must be positive"):
+            call(tmp_path / "out.h5ad")
+        assert not (tmp_path / "out.h5ad").exists()

@@ -299,12 +299,47 @@ def _copy_h5_object(obj: h5py.Group | h5py.Dataset, dest: h5py.Group, name: str,
     step = max(1, block_bytes * obj.shape[0] // obj.nbytes)
     if obj.chunks:  # whole chunks: each compressed chunk read and written once
         step = max(obj.chunks[0], step // obj.chunks[0] * obj.chunks[0])
-    linked = _EvictEvery(obj.file.filename)  # the file read, when a link leads out of the source
+    linked = _EvictEvery(read=[obj.file.filename])  # the file read, when a link leads out of the source
     for start in range(0, obj.shape[0], step):
         block = obj[start:start + step]
         out[start:start + step] = block
         evict(block.nbytes)
         linked(block.nbytes)
+
+
+def _repoint_references(src: h5py.File, dest: h5py.File) -> None:
+    """Point the object references copied from ``src`` into ``dest`` at
+    ``dest``'s own objects. anndata 0.7 names a categorical column's
+    categories by such a reference in its attributes, which reaches nothing
+    from another file."""
+    def repoint(name: str, obj: h5py.HLObject) -> None:
+        for key, value in obj.attrs.items():
+            if type(value) is h5py.Reference and value and name in dest and key in dest[name].attrs:
+                target = obj.file[value].name
+                if target in dest:
+                    dest[name].attrs.modify(key, dest[target].ref)
+
+    src.visititems(repoint)
+
+
+def _axis_rows(value: Any, *selections: np.ndarray | None) -> Any:
+    """The rows of an ``obsm``/``varm`` entry that each selection in turn (a
+    mask or positions; ``None``: all) keeps, in the entry's own kind: a
+    DataFrame, a sparse matrix or an array."""
+    if not isinstance(value, pd.DataFrame):
+        value = value.tocsr() if sp.issparse(value) else np.asarray(value)
+    for rows in selections:
+        if rows is not None:
+            value = value.iloc[rows] if isinstance(value, pd.DataFrame) else value[rows]
+    return value
+
+
+def _write_axis_entry(f: h5py.File, slot: str, key: str, value: Any) -> None:
+    """``value`` as ``<slot>/<key>`` (``obsm`` or ``varm``)."""
+    if isinstance(value, np.ndarray):
+        (write_obsm_to_h5ad if slot == "obsm" else write_varm_to_h5ad)(f, key, value)
+    else:
+        write_elem(f.require_group(slot), key, value)
 
 
 def _copy_extra_slots(
@@ -333,17 +368,9 @@ def _copy_extra_slots(
         return
     with h5py.File(output_path, "r+") as f:
         for key in obsm_keys:
-            arr = np.asarray(source.obsm[key])
-            if cell_mask is not None:
-                arr = arr[cell_mask]
-            if row_order is not None:
-                arr = arr[row_order]
-            write_obsm_to_h5ad(f, key, arr)
+            _write_axis_entry(f, "obsm", key, _axis_rows(source.obsm[key], cell_mask, row_order))
         for key in varm_keys:
-            arr = np.asarray(source.varm[key])
-            if gene_mask is not None:
-                arr = arr[gene_mask]
-            write_varm_to_h5ad(f, key, arr)
+            _write_axis_entry(f, "varm", key, _axis_rows(source.varm[key], gene_mask))
         for key in obsp_keys:
             mat = source.obsp[key]
             mat = mat.tocsr() if sp.issparse(mat) else np.asarray(mat)
@@ -594,8 +621,9 @@ def rename_obs_categories(path: str | Path, column: str, mapping: "Mapping[str, 
     Only the column's list of categories is rewritten, so this takes
     milliseconds whatever the number of cells. A mapping that gives two
     categories the same name merges them, which rewrites the column's codes
-    too (one small integer per cell, still not the table). Categories not in
-    ``mapping`` keep their names; the column's order and ``ordered`` flag
+    too (one small integer per cell, still not the table), and of the
+    colours stored for them (``uns["<column>_colors"]``) the first is kept.
+    Categories not in ``mapping`` keep their names; the column's order and ``ordered`` flag
     are kept.
 
     Parameters
@@ -652,6 +680,9 @@ def rename_obs_categories(path: str | Path, column: str, mapping: "Mapping[str, 
             ordered=bool(element.attrs.get("ordered", False)),
         )
         _write_columns(f, group, {column: merged}, unit="cells")
+        colours = f.get(f"uns/{column}_colors")
+        if isinstance(colours, h5py.Dataset) and colours.shape and colours.shape[0] >= renamed.size:
+            _swap_member(f["uns"], f"{column}_colors", np.asarray(read_elem(colours))[np.sort(first)])
 
 
 def _close_wrappers_on(path: Path) -> None:
@@ -760,6 +791,8 @@ def _swap_member(group: h5py.Group, name: str, value, *, order: "list[str] | Non
     except BaseException:
         if tmp in scratch:
             del scratch[tmp]
+        if not len(scratch):  # anndata cannot read a file with a root group it does not know
+            del f[_SWAP_SCRATCH]
         raise
     if name in group:
         group.move(name, old)
@@ -858,6 +891,18 @@ def _swap_dataframe(f: h5py.File, key: str, df: pd.DataFrame, *, unit: str) -> N
     f.move(key, old)
     f.move(new, key)
     del f[old]
+    _rename_dataframes(f, key, np.asarray(getattr(holder, key).index, dtype=object))
+
+
+def _rename_dataframes(f: h5py.File, key: str, names: np.ndarray) -> None:
+    """Give the DataFrames in ``obsm`` (``key`` ``"obs"``) or ``varm`` the
+    row ``names`` of ``key``'s table, where theirs differ: they repeat them,
+    and anndata 0.12 refuses a file whose copies disagree."""
+    for entry in f.get(f"{key}m", {}).values():
+        if _attr_str(entry.attrs, "encoding-type") == "dataframe":
+            index = _attr_str(entry.attrs, "_index", "_index")
+            if not np.array_equal(_read_h5_1d(entry[index]), names):
+                _swap_member(entry, index, names)
 
 
 # Names a table takes while :func:`_replace_dataframe` swaps it.

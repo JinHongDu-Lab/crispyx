@@ -25,6 +25,7 @@ import threading
 import zlib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import PurePath
 from typing import Callable, Iterator
 
 import h5py
@@ -221,18 +222,85 @@ def copy_tree(
     on_bytes: Callable[[int], None] = lambda n: None,
 ) -> None:
     """Copy every link, group, dataset and attribute of *src* into *dst*,
-    re-encoding each large fixed-width dataset with shuffle + gzip."""
+    re-encoding each large fixed-width dataset with shuffle + gzip. An
+    external link keeps reaching the file it reaches from *src*
+    (:func:`_relinked`)."""
     window = 2 * n_threads
     with ThreadPoolExecutor(n_threads) as pool:
         _copy_group(src, dst, level=level, pool=pool, window=window, on_bytes=on_bytes)
+
+
+def _reached(group: h5py.Group, name: str) -> tuple[str, str] | None:
+    """The file HDF5 opens for the external link *name* of *group*, as HDF5
+    names it, and the path there of the object it reaches, through however
+    many links that object is itself; ``None`` when it opens none (no such
+    file or object). HDF5 names an object by the path it was opened by,
+    which past a soft link in a file on the way is that file's path, not
+    one in the object's own: the path is then found from the object's
+    address.
+
+    Asked of HDF5 rather than worked out from the link's text: HDF5 looks
+    for a relative name under each folder of ``HDF5_EXT_PREFIX``, then in
+    the folder of the name *group*'s file was opened by (a symlink's own,
+    not its target's), the working directory, and the folder of the file
+    itself, and takes the first file that opens."""
+    obj = group.get(name)
+    if obj is None:
+        return None
+    path = obj.name
+    found = obj.file.get(path) if path else None
+    if found is None or found.id != obj.id:
+        path = h5py.h5r.get_name(obj.ref, obj.file.id).decode()
+    return obj.file.filename, path
+
+
+def _relinked(link: h5py.ExternalLink, src: h5py.Group, name: str, dst: h5py.Group) -> h5py.ExternalLink:
+    """*link*, the external link *name* of *src*, as *dst* must hold it to
+    reach the object it reaches from *src* (:func:`_reached`): as it is
+    when it reaches none; else to that object, the end of any chain of
+    links, in the file it is really in (a symlink resolved, so repointing
+    one later does not change what the copy reads), named absolutely when
+    *link* is, else relative to the folder *dst*'s file is opened by
+    (absolute when no relative name exists, across Windows drives) -- a
+    standardized file's links name its source relative to its own folder."""
+    reached = _reached(src, name)
+    if reached is None:
+        return link
+    filename, path = reached
+    target = os.path.realpath(filename)
+    if os.path.isabs(link.filename):
+        same = (link.filename, link.path) == (target, path)
+        return link if same else h5py.ExternalLink(PurePath(target).as_posix(), path)
+    # HDF5 joins the name to the folder as the file was opened, and the
+    # system resolves that folder's symlinks before any "..".
+    folder = os.path.realpath(os.path.dirname(dst.file.filename) or os.curdir)
+    try:
+        relative = os.path.relpath(target, folder)
+    except ValueError:  # different drives on Windows: no relative name exists
+        relative = target
+    # HDF5 accepts '/' on every platform, so the file reads the same anywhere.
+    return h5py.ExternalLink(PurePath(relative).as_posix(), path)
+
+
+def _link_identity(group: h5py.Group, name: str, link: h5py.ExternalLink) -> tuple[str, str, str]:
+    """What the external link *name* of *group* reads, for comparing two
+    files: the file HDF5 opens (its real path) and the object's path there
+    (:func:`_reached`), or, when it reaches none, the link's own text."""
+    reached = _reached(group, name)
+    if reached is None:
+        return ("text", link.filename, link.path)
+    return ("object", os.path.realpath(reached[0]), reached[1])
 
 
 def _copy_group(src, dst, *, level, pool, window, on_bytes) -> None:
     _copy_attrs(src, dst)
     for name in src:
         link = src.get(name, getlink=True)
-        if isinstance(link, (h5py.SoftLink, h5py.ExternalLink)):
+        if isinstance(link, h5py.SoftLink):
             dst[name] = link
+            continue
+        if isinstance(link, h5py.ExternalLink):
+            dst[name] = _relinked(link, src, name, dst)
             continue
         obj = src[name]
         if isinstance(obj, h5py.Group):
@@ -277,16 +345,21 @@ def _check_attrs(src, dst, path: str) -> None:
     for name in src.attrs:
         if src.attrs.get_id(name).get_type() != dst.attrs.get_id(name).get_type():
             raise ValueError(f"{path}: attribute {name!r} changed type")
-        if not _values_equal(src.attrs[name], dst.attrs[name]):
+        a, b = src.attrs[name], dst.attrs[name]
+        if type(a) is type(b) is h5py.Reference and a and b:  # what each reaches in its file
+            a, b = src.file[a].name, dst.file[b].name
+        if not _values_equal(a, b):
             raise ValueError(f"{path}: attribute {name!r} changed value")
 
 
 def verify_tree(src: h5py.Group, dst: h5py.Group, on_bytes: Callable[[int], None] = lambda n: None) -> None:
     """Raise ``ValueError`` naming the first difference between two files.
 
-    Compares the full tree: link names and kinds, attribute names, order,
-    HDF5 types and values, and every dataset's shape, HDF5 type and
-    contents, block by block.
+    Compares the full tree: link names and kinds, the object each external
+    link reads through HDF5 (:func:`_link_identity`: its file and path; not
+    the link's text, which :func:`copy_tree` renames for another folder),
+    attribute names, order, HDF5 types and values, and every
+    dataset's shape, HDF5 type and contents, block by block.
     """
     _check_attrs(src, dst, src.name)
     if list(src) != list(dst):
@@ -301,7 +374,7 @@ def verify_tree(src: h5py.Group, dst: h5py.Group, on_bytes: Callable[[int], None
                 raise ValueError(f"{path}: soft link target differs")
             continue
         if isinstance(s_link, h5py.ExternalLink):
-            if (s_link.filename, s_link.path) != (d_link.filename, d_link.path):
+            if _link_identity(src, name, s_link) != _link_identity(dst, name, d_link):
                 raise ValueError(f"{path}: external link target differs")
             continue
         s_obj, d_obj = src[name], dst[name]

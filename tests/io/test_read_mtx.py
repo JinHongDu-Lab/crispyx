@@ -137,6 +137,15 @@ def test_read_10x_mtx_matches_scanpy(tmp_path, var_names, gex_only):
     assert _no_scratch(tmp_path)
 
 
+def test_read_10x_mtx_refuses_an_output_that_is_one_of_its_files(tmp_path):
+    folder = _write_folder(tmp_path / "mex", _counts(), gz=False)
+    for name in ("matrix.mtx", "barcodes.tsv", "features.tsv"):
+        before = (folder / name).read_bytes()
+        with pytest.raises(ValueError, match="is the input file"):
+            cx.read_10x_mtx(folder, output_path=folder / name, verbose=False)
+        assert (folder / name).read_bytes() == before
+
+
 @pytest.mark.parametrize("order", ["column", "row", "shuffled"])
 @pytest.mark.parametrize("memory_limit_gb", [None, 1e-7])
 def test_any_entry_order_blocks_and_bands_give_the_same_matrix(tmp_path, monkeypatch, order, memory_limit_gb):
@@ -245,8 +254,8 @@ def test_integer_dtype_is_stored_or_refused_never_wrapped(tmp_path):
 
 
 def test_real_values_are_parsed_as_scipy_parses_them(tmp_path):
-    """pandas' default float converter can be one unit in the last place
-    off; a 'real' matrix is read with the correctly rounded one."""
+    """Before pandas 3.1 the default float converter can be one unit in the
+    last place off; a 'real' matrix is read with the correctly rounded one."""
     rng = np.random.default_rng(7)
     values = rng.lognormal(0, 3, 4000)
     lines = ["%%MatrixMarket matrix coordinate real general", f"4000 1 {values.size}"]
@@ -403,6 +412,19 @@ def test_folder_errors(tmp_path):
     with pytest.raises(FileNotFoundError, match="features.tsv or genes.tsv"):
         cx.read_10x_mtx(folder, output_path=tmp_path / "x.h5ad", verbose=False)
     assert not (tmp_path / "x.h5ad").exists() and _no_scratch(tmp_path)
+
+
+def test_gex_only_on_a_folder_without_gene_expression_raises(tmp_path):
+    """As read_10x_h5: gex_only writes no file of no genes."""
+    folder = _write_folder(tmp_path / "guides", _counts(6))
+    with gzip.open(folder / "features.tsv.gz", "wt") as f:
+        f.write("".join(f"ID{g}\tG{g}\tCRISPR Guide Capture\n" for g in range(N_GENES)))
+    with pytest.raises(ValueError, match=r"read_10x_mtx: .*features\.tsv\.gz has no 'Gene Expression' features; "
+                                         r"gex_only=False keeps the others"):
+        cx.read_10x_mtx(folder, output_path=tmp_path / "x.h5ad", verbose=False)
+    assert not (tmp_path / "x.h5ad").exists() and _no_scratch(tmp_path)
+    cx.read_10x_mtx(folder, output_path=tmp_path / "x.h5ad", gex_only=False, verbose=False)
+    assert ad.read_h5ad(tmp_path / "x.h5ad").n_vars == N_GENES
 
 
 def test_the_output_is_reused_until_a_file_or_the_call_changes(tmp_path, capsys, monkeypatch):

@@ -14,9 +14,18 @@ import crispyx.de.t_test as cxm_de_t_test
 import crispyx.io.convert as cxm_io_convert
 import crispyx.io.readers as cxm_io_readers
 import crispyx.io.subset as cxm_io_subset
+import crispyx.preprocessing.normalize as cxm_pp_normalize
+import crispyx.preprocessing.qc as cxm_pp_qc
+import crispyx.preprocessing.sample as cxm_pp_sample
 from crispyx._core.checkpoint import read_stamp
 from crispyx.io.backed import resolve_output_path
 from crispyx.io.subset import perturbation_sort_order, sort_by_perturbation
+
+
+def _fails(message: str):
+    def fail(*args, **kwargs):
+        raise AssertionError(message)
+    return fail
 
 
 def _screen(tmp_path, fmt: str):
@@ -67,6 +76,41 @@ def test_sorted_rows_match_the_reference(tmp_path, monkeypatch, fmt, bands):
     assert result.uns["sorting_metadata"]["sorted_by"] == "perturbation"
 
 
+def test_csc_column_chunks_are_sized_from_their_non_zeros():
+    """A column holds up to one non-zero per cell, so chunk_size columns of a
+    CSC screen can hold far more than the budget: the chunk is halved until
+    every run of that many columns fits, down to one column."""
+    from crispyx.io.subset import _columns_per_chunk
+
+    even = np.cumsum([0] + [10] * 16)
+    assert _columns_per_chunk(even, 4096, per_entry_bytes=1, budget_bytes=1e9) == 16
+    assert _columns_per_chunk(even, 8, per_entry_bytes=1, budget_bytes=1e9) == 8
+    assert _columns_per_chunk(even, 4096, per_entry_bytes=1, budget_bytes=45) == 4
+    one_dense = np.cumsum([0] + [10] * 7 + [100] + [10] * 8)
+    assert _columns_per_chunk(one_dense, 4096, per_entry_bytes=1, budget_bytes=125) == 2
+    assert _columns_per_chunk(one_dense, 4096, per_entry_bytes=1, budget_bytes=50) == 1
+
+
+def test_a_csc_source_is_read_in_column_chunks_that_fit_the_budget(tmp_path, monkeypatch):
+    path, counts, labels = _screen(tmp_path, "csc")
+    budget = 20_000
+    monkeypatch.setattr(cxm_io_subset, "_conversion_buffer_budget_bytes", lambda _limit, _name=None: budget)
+    read = []
+    real = cxm_io_subset._source_chunks
+
+    def recording(*args):
+        for major0, chunk in real(*args):
+            read.append(chunk.nnz)
+            yield major0, chunk
+
+    monkeypatch.setattr(cxm_io_subset, "_source_chunks", recording)
+    out = sort_by_perturbation(path, "perturbation", "ctrl", output_path=tmp_path / "sorted.h5ad", verbose=False)
+    # Three chunks' float32 values, int32 indices and 8-byte output rows per non-zero.
+    assert max(read) * 3 * (4 + 4 + 8) <= budget
+    order = perturbation_sort_order(labels, "ctrl")
+    np.testing.assert_array_equal(ad.read_h5ad(out).X.toarray(), counts[order].toarray())
+
+
 def test_contiguous_ranges_keeps_only_single_runs():
     from crispyx._core.grouping import contiguous_ranges
 
@@ -98,6 +142,130 @@ def test_sorted_copy_of_an_older_layout_is_rewritten(tmp_path):
         handle["uns/crispyx/schema"] = 3
     sort_by_perturbation(path, "perturbation", "ctrl", output_path=out, verbose=False)
     assert read_stamp(out)["schema"] == "0.3.0"
+
+
+@pytest.mark.parametrize("derive", [
+    "write_filtered_subset", "subsample", "qc_summary in memory", "qc_summary streamed", "collapse_genes",
+    "normalize_total_log1p", "normalize_total_log1p in memory", "downsample_counts", "recover_counts",
+])
+def test_a_file_derived_from_a_sorted_copy_does_not_pass_for_it(tmp_path, derive):
+    """Its provenance stamp is the copy's, not the derived file's."""
+    path, _, _ = _screen(tmp_path, "csr")
+    copy = sort_by_perturbation(path, "perturbation", "ctrl", output_path=tmp_path / "sorted.h5ad", verbose=False)
+    assert read_stamp(copy)["kind"] == "sorted"
+    out = tmp_path / "derived.h5ad"
+    if derive == "write_filtered_subset":
+        cxm_io_subset.write_filtered_subset(copy, cell_mask=np.arange(500) % 2 == 0, gene_mask=np.ones(40, dtype=bool),
+                                            output_path=out)
+    elif derive == "subsample":
+        cxm_pp_sample.subsample(copy, n=50, output_path=out, verbose=False)
+    elif derive.startswith("qc_summary"):
+        cxm_pp_qc.quality_control_summary(
+            copy, perturbation_column="perturbation", control_label="ctrl", min_genes=1, min_cells_per_perturbation=1,
+            min_cells_per_gene=1, output_path=out, force_streaming=derive.endswith("streamed"), verbose=False,
+        )
+    elif derive == "collapse_genes":
+        cxm_pp_normalize.collapse_genes(copy, out, by=[f"G{i // 2}" for i in range(40)], verbose=False)
+    elif derive.startswith("normalize_total_log1p"):
+        source = ad.read_h5ad(copy) if derive.endswith("in memory") else copy
+        cxm_pp_normalize.normalize_total_log1p(source, out, verbose=False)
+    elif derive == "downsample_counts":
+        cxm_pp_normalize.downsample_counts(copy, out, counts_per_cell=5, verbose=False)
+    else:  # from normalised counts that carry the copy's stamp
+        normalised = tmp_path / "normalised.h5ad"
+        cxm_pp_normalize.normalize_total_log1p(copy, normalised, verbose=False)
+        adata, counts = ad.read_h5ad(normalised), ad.read_h5ad(copy)
+        adata.obs["n_counts"] = np.asarray(counts.X.sum(axis=1)).ravel()
+        adata.uns["crispyx"] = counts.uns["crispyx"]
+        adata.write_h5ad(normalised)
+        cxm_pp_normalize.recover_counts(normalised, out, n_counts_column="n_counts", verbose=False)
+    assert out.exists() and read_stamp(out) is None
+
+
+def test_a_copy_is_known_by_the_control_label_that_orders_it(tmp_path, monkeypatch, capsys):
+    """A copy sorted with the control label left to be found is reused by a
+    call that names that label, and the other way round, reading obs alone,
+    not the source's matrices or embeddings, and printing nothing when
+    quiet; another control label writes it again, and one that names no
+    cell writes nothing."""
+    path, _, _ = _screen(tmp_path, "csr")
+    out = tmp_path / "sorted.h5ad"
+    sort_by_perturbation(path, "perturbation", None, output_path=out, verbose=False)
+    real, written = cxm_io_subset._write_sorted_sparse, []
+    monkeypatch.setattr(cxm_io_subset, "_write_sorted_sparse",
+                        lambda *args, **kwargs: (written.append(args[2]), real(*args, **kwargs))[1])
+    capsys.readouterr()
+    with monkeypatch.context() as patched:
+        patched.setattr(cxm_io_subset, "read_backed", _fails("read the whole source to reuse its copy"))
+        sort_by_perturbation(path, "perturbation", "ctrl", output_path=out, verbose=False)
+        sort_by_perturbation(path, "perturbation", None, output_path=out, verbose=False)
+        with pytest.raises(ValueError, match="control_label 'ctlr' names no cell"):
+            sort_by_perturbation(path, "perturbation", "ctlr", output_path=out, verbose=False)
+    assert written == [] and capsys.readouterr().out == ""
+    sort_by_perturbation(path, "perturbation", "A", output_path=out, verbose=False)
+    assert written == ["X"]
+
+
+def _anndata_07_screen(path, labels):
+    """An h5ad as anndata 0.7 wrote it (dataframe encoding 0.1.0), which
+    anndata still reads: a categorical column is integer codes whose
+    ``categories`` attribute refers to ``obs/__categories/<column>``."""
+    import h5py
+
+    text = h5py.string_dtype()
+    categories = np.array(sorted(set(labels)))
+
+    def frame(f, key, index, columns):
+        group = f.create_group(key)
+        group.attrs.update({"encoding-type": "dataframe", "encoding-version": "0.1.0", "_index": "_index"})
+        group.attrs.create("column-order", np.array(list(columns), dtype=object), dtype=text)
+        group.create_dataset("_index", data=np.array(index, dtype=object), dtype=text)
+        for name, values in columns.items():
+            known = group.create_dataset(f"__categories/{name}", data=categories.astype(object), dtype=text)
+            known.attrs["ordered"] = False
+            group.create_dataset(name, data=np.searchsorted(categories, values).astype(np.int8))
+            group[name].attrs["categories"] = known.ref
+
+    with h5py.File(path, "w") as f:
+        f.attrs.update({"encoding-type": "anndata", "encoding-version": "0.1.0"})
+        f.create_dataset("X", data=np.random.default_rng(0).poisson(2, (labels.size, 6)).astype(np.float32))
+        frame(f, "obs", [f"c{i}" for i in range(labels.size)], {"perturbation": labels})
+        frame(f, "var", [f"g{i}" for i in range(6)], {})
+        f.create_group("uns")
+
+
+@pytest.mark.parametrize("layout", ["anndata 0.7", "read-only, its obs rewrite interrupted"])
+def test_the_labels_are_read_as_the_obs_table_decodes_them(tmp_path, layout):
+    """The labels come from obs as its table reader decodes it: codes and
+    categories in anndata 0.7's layout, and the new table of a rewrite
+    killed between its moves, left as it is in a file crispyx cannot write."""
+    import os
+    import stat
+
+    import h5py
+    from anndata.io import write_elem
+
+    from crispyx.io.h5 import load_obs
+
+    labels = np.random.default_rng(1).choice(["ctrl", "A", "B"], 90)
+    path = tmp_path / "screen.h5ad"
+    if layout == "anndata 0.7":
+        _anndata_07_screen(path, labels)
+    else:
+        obs = pd.DataFrame({"perturbation": labels}, index=[f"c{i}" for i in range(labels.size)])
+        ad.AnnData(np.ones((labels.size, 6), dtype=np.float32), obs=obs).write_h5ad(path)
+        with h5py.File(path, "r+") as f:
+            write_elem(f, "obs.__new__", load_obs(path).assign(h=1))
+            f.move("obs", "obs.__old__")
+        os.chmod(path, stat.S_IRUSR)
+    try:
+        for control_label in ("ctrl", None):
+            out = sort_by_perturbation(path, "perturbation", control_label, output_path=tmp_path / "s.h5ad",
+                                       force=True, verbose=False)
+            got = ad.read_h5ad(out).obs["perturbation"].astype(str).to_numpy()
+            np.testing.assert_array_equal(got, labels[perturbation_sort_order(labels, "ctrl")])
+    finally:
+        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
 
 
 def test_filtering_a_file_sorted_by_an_earlier_release_drops_its_row_map():
@@ -225,3 +393,12 @@ def test_unused_categories_are_kept(tmp_path):
     sorted_obs = ad.read_h5ad(out).obs
     assert list(sorted_obs["perturbation"].cat.categories) == ["ctrl", "A", "B", "C"]
     assert list(sorted_obs["perturbation"])[:2] == ["ctrl", "ctrl"]
+
+
+def test_unused_var_categories_are_kept(tmp_path):
+    adata = ad.AnnData(sp.csr_matrix(np.eye(4, dtype=np.float32)), obs=pd.DataFrame({"perturbation": list("baba")},
+                       index=list("wxyz")))
+    adata.var["kind"] = pd.Categorical(["p", "q", "p", "q"], categories=["p", "q", "unused"])
+    adata.write_h5ad(tmp_path / "a.h5ad")
+    out = cxm_io_subset.sort_by_perturbation(tmp_path / "a.h5ad", control_label="a", output_path=tmp_path / "s.h5ad")
+    assert list(ad.read_h5ad(out).var["kind"].cat.categories) == ["p", "q", "unused"]

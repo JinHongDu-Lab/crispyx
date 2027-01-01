@@ -21,6 +21,7 @@ import pytest
 import scanpy as sc
 import scipy.sparse as sp
 
+import crispyx as cx
 import crispyx.de.wilcoxon as cxm_de_wilcoxon
 from crispyx.de.kernels import _compute_ctrl_tie_sums, _presort_control_nonzeros, _wilcoxon_batch_perts_presorted_numba
 from crispyx.de.wilcoxon import wilcoxon_test
@@ -171,7 +172,7 @@ def test_result_does_not_depend_on_the_chunk_width(tmp_path, n_ctrl, n_perts):
     path = _write_log_normalised(tmp_path / "data.h5ad", data, _labels(n_ctrl, n_perts, 10))
     kw = dict(perturbation_column="perturbation", verbose=False)
     wide = wilcoxon_test(path, output_path=tmp_path / "wide.h5ad", **kw)
-    narrow = wilcoxon_test(path, output_path=tmp_path / "narrow.h5ad", chunk_size=7, **kw)
+    narrow = wilcoxon_test(path, output_path=tmp_path / "narrow.h5ad", chunk_size=np.int64(7), **kw)
     _assert_results_agree(wide, narrow)
 
 
@@ -287,3 +288,39 @@ def test_all_zero_gene_is_untested(tmp_path, path_kwargs, tie_correct):
         assert np.isnan(column[:, 0]).all(), field
         assert np.isfinite(column[:, 1:]).all(), field
     assert np.isfinite(result.pts[:, 0]).all()  # the data itself is still described
+
+
+@pytest.mark.parametrize("test", ["t_test", "wilcoxon_test", "stratified"])
+def test_stored_zeros_are_no_expression(tmp_path, test):
+    rng = np.random.default_rng(3)
+    labels = ["control"] * 40 + ["A"] * 40
+    clean = _write_log_normalised(tmp_path / "clean.h5ad", rng.poisson(0.5, (80, 12)).astype(np.float32), labels)
+    adata = ad.read_h5ad(clean)
+    dense = adata.X.toarray()
+    adata.X = sp.csr_matrix((dense.ravel(), np.tile(np.arange(12), 80), np.arange(81) * 12), shape=dense.shape)
+    kwargs = {"perturbation_column": "perturbation", "control_label": "control", "verbose": False}
+    if test == "stratified":
+        adata.obs["batch"] = kwargs["batch_column"] = "batch"
+        plain = ad.read_h5ad(clean)
+        plain.obs["batch"] = "batch"
+        plain.write_h5ad(clean)
+    adata.write_h5ad(tmp_path / "zeros.h5ad")
+    assert ad.read_h5ad(tmp_path / "zeros.h5ad").X.nnz == dense.size
+    run = cx.t_test if test == "t_test" else wilcoxon_test
+    got, want = (run(tmp_path / f"{name}.h5ad", output_path=tmp_path / f"{name}_de.h5ad", **kwargs)
+                 for name in ("zeros", "clean"))
+    for field in ("statistics", "pvalues", "pvalues_adj", "logfoldchanges", "pts", "pts_rest"):
+        np.testing.assert_array_equal(getattr(got, field), getattr(want, field), err_msg=field)
+
+
+@pytest.mark.parametrize("batch_column", [None, "perturbation"])
+def test_negative_values_raise_against_a_control(tmp_path, batch_column):
+    """In any gene chunk: a stored value is ranked above the zeros."""
+    data = np.random.default_rng(4).poisson(1.0, (60, 12)).astype(np.float32)
+    path = _write_log_normalised(tmp_path / "x.h5ad", data, ["control"] * 30 + ["A"] * 30)
+    adata = ad.read_h5ad(path)
+    adata.X.data[adata.X.indices == 11] *= -1
+    adata.write_h5ad(path)
+    with pytest.raises(ValueError, match="holds negative values"):
+        wilcoxon_test(path, perturbation_column="perturbation", control_label="control", chunk_size=5,
+                      batch_column=batch_column, output_path=tmp_path / "de.h5ad", verbose=False)

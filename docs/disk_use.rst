@@ -46,8 +46,9 @@ Scratch files
 What a killed run leaves
    A run killed outright (out of memory, a job's time limit) cannot remove its
    partial and scratch files. The next crispyx call that writes to the same
-   folder removes them once they are a day old and their process is gone, and
-   says how many it removed and their size.
+   folder removes them once they have gone a day untouched (a run touches
+   what it holds every hour) and their process is gone, and says how many it
+   removed and their size.
 
 The steps that write most:
 
@@ -74,7 +75,8 @@ The steps that write most:
      - Perturbations × genes for each statistic they report: about 32
        bytes per perturbation and gene for ``t_test``, 36 for
        ``wilcoxon_test`` and 65 for ``nb_glm_test`` (81 with apeGLM), so
-       13 GB for 10,000 perturbations × 20,000 genes.
+       13 GB for 10,000 perturbations × 20,000 genes. ``scanpy_format=True``
+       adds 40-48 bytes for Scanpy's copy.
 
 Swap
 ----

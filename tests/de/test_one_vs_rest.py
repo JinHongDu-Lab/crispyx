@@ -109,6 +109,29 @@ def test_rest_includes_groups_not_tested(tmp_path):
     np.testing.assert_allclose(np.asarray(result.statistics[0])[tested], want["scores"][tested], rtol=1e-5)
 
 
+def test_logreg_rest_describes_groups_against_the_groups_not_fitted_too(tmp_path):
+    """logreg's model of a selection is fitted on the selected groups only, as
+    Scanpy's, but its logfoldchanges, pts and pts_rest are t_test's: each
+    group against every other labelled cell, those of groups left out too."""
+    adata = _clusters()
+    path = tmp_path / "clusters.h5ad"
+    adata.write_h5ad(path)
+    selected = ["c0", "c1"]
+    logreg = _markers(path, tmp_path / "logreg.h5ad", method="logreg", perturbations=selected)
+    t = _markers(path, tmp_path / "t.h5ad", method="t-test", perturbations=selected, **NO_FILTERS)
+    assert logreg.groups == t.groups == selected
+    tested = np.isfinite(np.asarray(t.logfoldchanges))
+    assert tested[:, :-1].all()  # all but the gene no cell expresses
+    np.testing.assert_allclose(np.asarray(logreg.logfoldchanges)[tested], np.asarray(t.logfoldchanges)[tested],
+                               rtol=1e-5)
+    np.testing.assert_array_equal(np.asarray(logreg.pts_rest), np.asarray(t.pts_rest))
+    np.testing.assert_array_equal(np.asarray(logreg.pts), np.asarray(t.pts))
+    only_selected = tmp_path / "selected.h5ad"
+    adata[adata.obs["cluster"].isin(selected)].copy().write_h5ad(only_selected)
+    fitted = _markers(only_selected, tmp_path / "fitted.h5ad", method="logreg")
+    np.testing.assert_allclose(np.asarray(logreg.statistics), np.asarray(fitted.statistics), rtol=1e-6, atol=1e-9)
+
+
 def test_unlabelled_cells_are_in_no_comparison(tmp_path):
     adata = _clusters()
     labelled = adata.obs["cluster"].to_numpy() != "c3"
@@ -181,14 +204,15 @@ def test_rest_with_one_group_raises(tmp_path, test):
         test(path, groupby="cluster", reference="rest", output_path=tmp_path / "r.h5ad", verbose=False)
 
 
-@pytest.mark.parametrize("name", ["wilcoxon_test", "t_test"])
-def test_rest_disk_estimate_counts_the_pts_rest_layer(tmp_path, name):
-    from crispyx.de.t_test import _t_test_disk_bytes
-    from crispyx.de.wilcoxon import _wilcoxon_disk_bytes
-
-    adata = _clusters()
-    path = tmp_path / "clusters.h5ad"
-    adata.write_h5ad(path)
-    got = cx.estimate_disk_usage(name, path, perturbation_column="cluster", control_label="rest")
-    bytes_for = _wilcoxon_disk_bytes if name == "wilcoxon_test" else _t_test_disk_bytes
-    assert got["output"].required_bytes == bytes_for(4, adata.n_vars, rest=True) > bytes_for(4, adata.n_vars)
+def test_a_marker_of_a_large_group_keeps_its_fold_change(tmp_path):
+    """The rest's sum is what the group's leaves of the total: both in float64."""
+    n = 100_000
+    X = np.full((n + 100, 2), 3.3, dtype=np.float32)
+    X[:, 1] = np.random.default_rng(0).uniform(0.5, 1.5, n + 100)
+    X[n:, 0] = 0
+    X[n, 0] = 0.01
+    obs = pd.DataFrame({"cluster": np.repeat(["big", "small"], [n, 100])}, index=np.arange(n + 100).astype(str))
+    ad.AnnData(sp.csr_matrix(X), obs=obs).write_h5ad(tmp_path / "x.h5ad")
+    got = _markers(tmp_path / "x.h5ad", tmp_path / "de.h5ad", method="wilcoxon", **NO_FILTERS)
+    means = np.expm1([X[:n].mean(axis=0, dtype=np.float64), X[n:].mean(axis=0, dtype=np.float64)]) + 1e-9
+    np.testing.assert_allclose(got["big"].logfoldchanges, np.log2(means[0] / means[1]), rtol=1e-6)

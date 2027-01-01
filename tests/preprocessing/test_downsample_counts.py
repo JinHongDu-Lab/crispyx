@@ -244,3 +244,35 @@ def test_large_values_with_a_fractional_part_are_not_counts(tmp_path, dtype):
 
     with pytest.raises(ValueError, match="non-integer"):
         cx.pp.downsample_counts(path, counts_per_cell=10, output_path=tmp_path / "out.h5ad", verbose=False)
+
+
+@pytest.mark.parametrize("index", ["int32", "int64"])
+@pytest.mark.parametrize("dtype", [np.int64, np.float64])
+def test_disk_warning_and_estimate_count_what_is_written(tmp_path, monkeypatch, dtype, index):
+    """The output keeps the source's dtype, 8 bytes a value for int64 or
+    float64, and int64 indices from 2**31 non-zeros (a stand-in threshold
+    here): the call's disk warning and ``estimate_disk_usage`` count both
+    widths, not 4 bytes each, for a target that thins no cell."""
+    import h5py
+
+    from crispyx._core.budget import estimate_sparse_output_bytes
+    from crispyx.io import stream
+    from crispyx.preprocessing import normalize
+
+    rng = np.random.default_rng(14)
+    path = tmp_path / "counts.h5ad"
+    ad.AnnData(sp.csr_matrix(rng.poisson(2.0, (60, 25)).astype(dtype))).write(path)
+    nnz = ad.read_h5ad(path).X.nnz
+    if index == "int64":
+        monkeypatch.setattr(normalize, "_index_dtype", lambda nnz, shape: np.int64)
+        monkeypatch.setattr(stream, "_index_dtype", lambda nnz, shape: np.int64)
+    asked = []
+    monkeypatch.setattr(normalize, "warn_if_disk_space_low", lambda required, *args, **kwargs: asked.append(required))
+    out = tmp_path / "out.h5ad"
+    cx.pp.downsample_counts(path, out, counts_per_cell=10**6, verbose=False)
+    expected = estimate_sparse_output_bytes(nnz, value_itemsize=8, index_itemsize=np.dtype(index).itemsize)
+    with h5py.File(out, "r") as f:
+        assert f["X/data"].dtype == dtype and f["X/indices"].dtype == np.dtype(index)
+        assert f["X/data"].shape == (nnz,)
+    assert asked == [expected]
+    assert cx.estimate_disk_usage("downsample_counts", path, counts_per_cell=10**6)["output"].required_bytes == expected

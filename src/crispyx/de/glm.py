@@ -52,11 +52,11 @@ _MAX_STEP_HALVINGS = 8
 def _nb_irls_kernel(design, labels, n_groups, offset, counts, alpha, *, ridge, ridge_group, clip_group,
                     max_iter, tol, min_mu):
     """NB IRLS at the fixed dispersions ``alpha`` and its standard errors, one
-    gene per numba thread (``_kernels._structured_nb_irls``): ``design``'s
-    columns plus ``n_groups`` one-hot groups given by ``labels`` (``-1`` for
-    none; ``n_groups`` may be 0), ``ridge`` per design column. Starts from
-    each gene's offset-adjusted mean, carried by the constant column.
-    Returns coef, se, deviance, converged, n_iter."""
+    gene per numba thread (:func:`~crispyx.de.kernels._structured_nb_irls`):
+    ``design``'s columns plus ``n_groups`` one-hot groups given by ``labels``
+    (``-1`` for none; ``n_groups`` may be 0), ``ridge`` per design column.
+    Starts from each gene's offset-adjusted mean, carried by the constant
+    column. Returns coef, se, deviance, converged, n_iter."""
     design = np.ascontiguousarray(design, dtype=np.float64)
     offset = np.asarray(offset, dtype=np.float64)
     constant = np.flatnonzero(np.all(design == design[0], axis=0) & (design[0] != 0.0))
@@ -366,6 +366,11 @@ def _design_csr(design: np.ndarray, protected_columns: Sequence[int] = ()) -> tu
             csr.data.astype(np.float64), int(csr.shape[1]), group, int(block.size))
 
 
+#: The lowest prior variance the estimate returns, PyDESeq2's: the fold
+#: changes vary no more than their standard errors.
+_MIN_PRIOR_VAR = 1e-6
+
+
 def _estimate_apeglm_prior_scale(
     mle_lfc: np.ndarray,
     se: np.ndarray,
@@ -422,7 +427,7 @@ def _apeglm_prior_scale_from_blocks(blocks, init_scale: float = 1.0) -> float:
     # Match PyDESeq2's _fit_prior_var exactly:
     # - If objective(min_var) < 0, return min_var (maximum shrinkage)
     # - Otherwise, find root in [min_var, max_var]
-    min_var, max_var = 1e-6, 400.0
+    min_var, max_var = _MIN_PRIOR_VAR, 400.0
 
     try:
         f_min = objective(min_var)
@@ -517,7 +522,10 @@ def shrink_lfc_apeglm(
     PyDESeq2's ``nbinomGLM``. Where PyDESeq2 runs SciPy's L-BFGS-B on each
     gene from one start, every gene here is fitted in one numba kernel, one
     gene per thread, by Newton's method from the MLE, and also from no effect
-    when the posterior can have a lower mode there
+    when the posterior can have a lower mode there; with a mean floor
+    (``min_mu`` > 0), whose kinks can hold modes away from both starts, also
+    from a scan of the shrunk coefficient and on the floor softened, at tens
+    of times the cost, growing with the cells
     (:func:`~crispyx.de.kernels._apeglm_map`).
 
     Parameters
@@ -559,7 +567,10 @@ def shrink_lfc_apeglm(
     shrunk_coef
         Shrunken coefficient matrix (n_params, n_genes).
     shrunk_se
-        Approximate standard errors from inverse Hessian (n_genes,).
+        Posterior standard errors of the shrunk coefficient (n_genes,): from
+        the inverse of the Hessian at the mode without the floor, the
+        observed information plus the priors' curvature, as PyDESeq2's; NaN
+        where that Hessian is not positive definite.
     converged
         Boolean array indicating convergence for each gene (n_genes,).
     """
@@ -1449,7 +1460,9 @@ class NBGLMBatchFitter:
         floor is far above the counts: at 0.05 counts per cell and a floor of
         0.5 the standard errors come out a quarter smaller than from the
         fitted mean.  That is why sparse counts get a floor of 1e-6 by
-        default (``nb_glm_test``), where no cell is floored.
+        default (``nb_glm_test``), which holds only cells whose fitted mean
+        falls below it: shallow cells, for genes all but absent from their
+        group.
 
         Parameters
         ----------
@@ -2108,9 +2121,10 @@ class StructuredGLMBatchFitter:
 
     def _fit_numba(self, counts: np.ndarray, alpha: np.ndarray) -> StructuredGLMResult:
         """:meth:`_irls` and its standard errors at the fixed dispersions
-        ``alpha``, one gene per numba thread (``_kernels._structured_nb_irls``):
-        the same steps without the batches' ``(cells x genes)`` work arrays,
-        which on many threads wait on the allocator and the GIL."""
+        ``alpha``, one gene per numba thread
+        (:func:`~crispyx.de.kernels._structured_nb_irls`): the same steps
+        without the batches' ``(cells x genes)`` work arrays, which on many
+        threads wait on the allocator and the GIL."""
         coef, se, deviance, converged, n_iter = _nb_irls_kernel(
             self.design, self.groups.labels, self.n_groups, self.offset, counts, alpha,
             ridge=np.full(self.n_features, self.ridge), ridge_group=self.ridge_group, clip_group=self.clip_group,

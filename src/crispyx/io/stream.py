@@ -90,14 +90,15 @@ def read_rows_csc(path: str | Path, rows: np.ndarray, chunk_rows: int = 4096) ->
                 yield start, chunk
 
         counts = np.zeros(n_cols, dtype=np.int64)
-        dtype = None
         for _, chunk in chunks():
             counts += np.bincount(chunk.indices, minlength=n_cols)
-            dtype = chunk.dtype
-        indptr = np.concatenate([[0], np.cumsum(counts)])
-        data = np.empty(int(indptr[-1]), dtype=dtype or np.float64)
-        indices = np.empty(int(indptr[-1]), dtype=np.int32 if rows.size <= np.iinfo(np.int32).max else np.int64)
-        offset = indptr[:-1].copy()
+        nnz = int(counts.sum())
+        # indices and indptr in one dtype, which scipy keeps without a copy
+        index = _index_dtype(nnz, (rows.size, n_cols))
+        indptr = np.zeros(n_cols + 1, dtype=index)
+        np.cumsum(counts, out=indptr[1:])
+        data, indices = np.empty(nnz, dtype=backed.X.dtype), np.empty(nnz, dtype=index)
+        offset = indptr[:-1].astype(np.int64)
         for start, chunk in chunks():
             _scatter_band(chunk.indptr, chunk.indices, chunk.data, start, 0, n_cols, offset, data, indices)
     finally:
@@ -132,7 +133,7 @@ def _warn_slow_axis(fmt: str, axis: int) -> None:
     logger.warning(
         "Backed X is stored as %s but is being streamed by %s slices, which is "
         "O(total_nnz) per chunk and can be ~100x slower. Consider running "
-        "cx.data.%s(path) once to store the matrix on its fast axis.",
+        "cx.pp.%s(path) once to store the matrix on its fast axis.",
         fmt.upper(), access, remedy,
     )
 
@@ -155,12 +156,46 @@ def _stored_values(path: str | Path, key: str = "X") -> int:
         return int(x["data"].shape[0]) if isinstance(x, h5py.Group) else int(np.prod(x.shape))
 
 
-def _estimate_shape_for_a_subset_of_the_input(path: Path, **_ignored) -> dict[str, float]:
-    """Disk for an output that keeps at most the input's values, as a sparse
-    file: an upper bound for the writers whose kept values are known only
-    once they have read them (a subset, thinned or recovered counts, genes
-    summed into fewer)."""
-    return {"output": estimate_sparse_output_bytes(_stored_values(path))}
+def _stored_dtype(path: str | Path, key: str = "X") -> np.dtype:
+    """The dtype of the values the matrix at ``key`` stores."""
+    with h5py.File(path, "r") as f:
+        x = f[key]
+        return (x["data"] if isinstance(x, h5py.Group) else x).dtype
+
+
+def _x_output_bytes(path: str | Path, *, float32_values: bool = False, wide_indices: bool = False) -> float:
+    """Disk for an ``X`` that keeps at most the input's values, as a sparse
+    matrix: an upper bound for the writers whose kept values are known only
+    once they have read them, at the widths the writer stores -- the
+    input's values or float32, and int32 indices or, with ``wide_indices``,
+    int64 from 2**31 non-zeros (:func:`_index_dtype`) -- as its own disk
+    warning counts them."""
+    nnz = _stored_values(path)
+    shape, _ = _matrix_shape_and_nbytes(Path(path))
+    return estimate_sparse_output_bytes(
+        nnz, value_itemsize=4 if float32_values else _stored_dtype(path).itemsize,
+        index_itemsize=np.dtype(_index_dtype(nnz, shape)).itemsize if wide_indices else 4,
+    )
+
+
+def _layer_keys(path: str | Path) -> list[str]:
+    """``layers/<name>`` of each layer of ``path``."""
+    with h5py.File(path, "r") as f:
+        return [f"layers/{name}" for name in f.get("layers", {})]
+
+
+def _subset_output_bytes(path: str | Path) -> float:
+    """Disk ``write_filtered_subset`` needs at most: ``X`` and every layer,
+    each rewritten as CSR with int32 indices."""
+    return sum(
+        estimate_sparse_output_bytes(_stored_values(path, key), value_itemsize=_stored_dtype(path, key).itemsize)
+        for key in ("X", *_layer_keys(path))
+    )
+
+
+def _copied_layers_bytes(path: str | Path) -> float:
+    """Disk the layers of ``path`` take copied unchanged, uncompressed."""
+    return float(sum(_matrix_shape_and_nbytes(Path(path), key)[1] for key in _layer_keys(path)))
 
 
 def _x_copy_bytes(path: Path) -> float:
@@ -225,9 +260,10 @@ def iter_matrix_chunks(
     chunk and :data:`_SLOW_AXIS_BLOCK_BYTES`, not the whole matrix that
     anndata's slicing reads into memory for every chunk.
 
-    A backed file's pages are evicted from the page cache every GB read
-    (:class:`~crispyx._core.budget._EvictEvery`), so a pass over a file larger
-    than the job's memory does not fill its cgroup with cache. The memory
+    The pages of a backed file that does not fit in what the job's memory
+    limit leaves are evicted from the page cache every GB read
+    (:func:`~crispyx._core.budget.drop_read_cache`), so a pass over it does
+    not fill the job's cgroup with cache. The memory
     the caller frees from one chunk to the next is returned to the system as
     the pass starts, every few seconds of it and as it ends
     (:func:`~crispyx._core.budget._releasing`), so the resident size follows
@@ -248,7 +284,7 @@ def iter_matrix_chunks(
     # source of a standardized file -- not the file the AnnData was opened as.
     node = getattr(matrix, "group", matrix)
     source = getattr(getattr(node, "file", None), "filename", None)
-    evict = _EvictEvery(source) if source is not None else None
+    evict = _EvictEvery(read=[source]) if source is not None else None
     read_block = _decoded_block_reader(matrix, fmt, axis, n_obs, n_vars)
     # Counts what it reads itself: the whole matrix, for each chunk.
     gather_block = None if read_block is not None else _slow_axis_block_reader(matrix, fmt, axis, evict)
@@ -295,6 +331,8 @@ def chunk_starts(
     Covering the selected entries greedily this way takes the fewest chunks
     of ``chunk_size`` possible, so never more than the fixed grid; when every
     entry is selected it is the grid."""
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be positive; received {chunk_size}")
     offset = start_chunk * chunk_size
     if selected is None:
         return list(range(offset, length, chunk_size))
@@ -499,7 +537,7 @@ def read_in_other_layout(matrix):
         np.diff(indptr), per_item_bytes=data_ds.dtype.itemsize + indices_ds.dtype.itemsize,
         budget_bytes=_SLOW_AXIS_BLOCK_BYTES,
     )
-    evict = _EvictEvery(group.file.filename)
+    evict = _EvictEvery(read=[group.file.filename])
     counts = np.zeros(n_minor, dtype=np.int64)
     for b0, b1 in bands:
         indices = _read_range(indices_ds, int(indptr[b0]), int(indptr[b1]))
@@ -533,7 +571,10 @@ def read_matrix_rows(matrix, rows: "slice | np.ndarray"):
     backed CSR matrix instead of one per row).
     """
     if not isinstance(rows, slice):
-        rows = _rows_as_slice(np.asarray(rows))
+        rows = np.asarray(rows)
+        if not rows.size and rows.dtype != bool:
+            rows = rows.astype(np.intp)  # [] became float64, which indexes nothing
+        rows = _rows_as_slice(rows, matrix.shape[0])
     slow = _detect_backed_sparse_format(matrix) == "csc" and isinstance(getattr(matrix, "group", None), h5py.Group)
     if not slow:
         return matrix[rows]
@@ -541,7 +582,7 @@ def read_matrix_rows(matrix, rows: "slice | np.ndarray"):
         # Gathered rows come in the file's order: read each once, then order them.
         unique, inverse = np.unique(rows, return_inverse=True)
         return read_matrix_rows(matrix, unique)[inverse]
-    gather = _SlowAxisGather(matrix, evict=_EvictEvery(matrix.group.file.filename))
+    gather = _SlowAxisGather(matrix, evict=_EvictEvery(read=[matrix.group.file.filename]))
     return gather(*gather.position(rows))
 
 
@@ -667,8 +708,8 @@ def _selected_columns(matrix, columns: np.ndarray) -> sp.csr_matrix:
     their stacked copy, then that copy and the CSR result."""
     columns = np.asarray(columns, dtype=np.int64)
     n_obs, n_vars = matrix.shape
-    if n_obs == 0:  # no chunks to stack
-        return sp.csr_matrix((0, columns.size), dtype=matrix.dtype)
+    if n_obs == 0 or columns.size == 0:  # nothing to stack
+        return sp.csr_matrix((n_obs, columns.size), dtype=matrix.dtype)
     if _detect_backed_sparse_format(matrix) != "csc":
         chunks = iter_matrix_chunks(
             None, axis=0, matrix=matrix, chunk_size=calculate_optimal_chunk_size(n_obs, n_vars), convert_to_dense=False,
@@ -1087,8 +1128,9 @@ def calculate_wilcoxon_chunk_size(
     return chunk_size
 
 
-def h5ad_data_bytes(path: str | Path) -> int:
-    """Bytes the data of the h5ad at ``path`` occupies on disk, counting
+def h5ad_data_bytes(path: str | Path, *, uncompressed: bool = False) -> int:
+    """Bytes the data of the h5ad at ``path`` occupies on disk (or would,
+    ``uncompressed``), counting
     datasets reached through external links -- for a file written by
     :func:`standardize_dataset`, its source's matrices. The file's own size
     is only its metadata then, and sizing work from it underestimates by
@@ -1098,7 +1140,7 @@ def h5ad_data_bytes(path: str | Path) -> int:
     def add(_name: str, obj) -> None:
         nonlocal total
         if isinstance(obj, h5py.Dataset):
-            total += obj.id.get_storage_size()
+            total += (obj.nbytes if obj.shape is not None else 0) if uncompressed else obj.id.get_storage_size()
 
     with h5py.File(path, "r") as handle:
         for key in handle:

@@ -6,6 +6,7 @@ import math
 import os
 import re
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Literal
@@ -28,6 +29,8 @@ from .._core.checkpoint import (
     _read_checkpoint,
     _unpack_bool_matrix,
     _write_checkpoint_atomic,
+    held_elsewhere,
+    refuse_if_held,
     reusable,
     reuse_mismatch,
     run_fingerprint,
@@ -359,6 +362,88 @@ def _run_is_complete(adata: ad.AnnData) -> bool:
     return bool(np.asarray(adata.uns.get(_COMPLETE_KEY, False)).item())
 
 
+def _uns_scalar(path: Path, key: str) -> Any:
+    """The scalar the file at *path* stores as ``uns[key]`` (bytes decoded),
+    or None where it stores none or cannot be read: an output that is not
+    one of this function's runs keeps nothing a run could continue from. A
+    file another process holds open for writing raises, as it is not
+    damaged."""
+    try:
+        with h5py.File(path, "r") as f:
+            node = f.get(f"uns/{key}")
+            if not isinstance(node, h5py.Dataset) or node.shape != ():
+                return None
+            value = node[()]
+    except BlockingIOError as error:  # h5py's "unable to lock file": held open by another process
+        raise held_elsewhere(path, error) from error
+    except Exception:  # not an HDF5 file, or damaged
+        return None
+    return value.decode(errors="replace") if isinstance(value, bytes) else value
+
+
+def _stored_run_id(path: Path) -> str | None:
+    """The id of the run that created the output at *path*, which every
+    checkpoint of a run filling it records too; None where it has none."""
+    value = _uns_scalar(path, "run_id")
+    return value if isinstance(value, str) else None
+
+
+def _filled_datasets(channels: list[str] | None) -> list[tuple[str, float]]:
+    """The ``(n_groups, n_genes)`` datasets a run fills in its output, each
+    with the value it is created holding: NaN for a statistic until its gene
+    chunk is computed, 0 for a weight. The first channel lives in X only."""
+    if not channels:
+        return [("X", np.nan), ("layers/weight_sum", 0.0)]
+    return [
+        ("X", np.nan),
+        *((f"layers/{name}", np.nan) for name in channels[1:]),
+        *((f"layers/{name}_weight_sum", 0.0) for name in channels),
+    ]
+
+
+def _missing_datasets(path: Path, names: list[str], shape: tuple[int, int]) -> list[str]:
+    """Those of *names* the file at *path* does not hold as a dataset of
+    *shape*. A file it cannot open raises: one just read is not damaged, only
+    held (by another process's write, say)."""
+    try:
+        with h5py.File(path, "r") as f:
+            return [name for name in names if not (isinstance(f.get(name), h5py.Dataset) and f[name].shape == shape)]
+    except BlockingIOError as error:  # h5py's "unable to lock file": held open by another process
+        raise held_elsewhere(path, error) from error
+
+
+def _check_channel_names(channels: tuple[str, ...]) -> None:
+    """Refuse channels that cannot each have output layers of their own."""
+    if isinstance(channels, str):
+        raise TypeError(
+            f"tl.batch_process: reducer.channels must be a tuple of names, not the string {channels!r} "
+            f"(a tuple of one name needs a trailing comma: ({channels!r},))"
+        )
+    names = list(channels)
+    for position, name in enumerate(names):
+        # Every channel but the first (which fills X) names a layer, and each
+        # one's weights go to '<name>_weight_sum'. HDF5 reads '/' as a path,
+        # '.' as the group itself, and ends a name at a NUL.
+        if not isinstance(name, str) or "/" in name or "\x00" in name or (position and name in ("", ".")):
+            raise ValueError(
+                "tl.batch_process: each channel name must be a string without '/' or NUL characters, and each "
+                f"but the first (which fills X) names a layer, so cannot be empty or '.'; got {name!r}"
+            )
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    if repeated:
+        raise ValueError(
+            f"tl.batch_process: reducer.channels {tuple(names)} repeats {', '.join(map(repr, repeated))}; "
+            "name each channel once"
+        )
+    datasets = [name for name, _ in _filled_datasets(names)]
+    shared = sorted({name for name in datasets if datasets.count(name) > 1})
+    if shared:  # distinct names share a layer only where one is another's '<name>_weight_sum'
+        raise ValueError(
+            f"tl.batch_process: reducer.channels {tuple(names)} would write one channel's values and another "
+            f"channel's weights both to {', '.join(shared)}; rename the channel"
+        )
+
+
 def batch_process(
     data: str | Path | AnnData | ad.AnnData,
     reducer: BatchReducer,
@@ -459,18 +544,30 @@ def batch_process(
     verbose
         Verbosity level. Level 1 prints run/reload and save summaries.
     memory_limit_gb
-        Soft memory budget used for automatic chunk sizing.
+        Soft memory budget used for automatic chunk sizing, except that a
+        resume keeps the gene-chunk width of the output it continues (see
+        ``resume``).
     force
         Recompute even when a matching output already exists. Edits to the input
         file are detected automatically through its path and modification time,
         so a regenerated source invalidates a cached result on its own. Use
-        ``force`` when a reducer's implementation changes without changing
-        ``statistic_name``, since the reducer itself cannot be fingerprinted.
+        ``force`` with ``resume=False`` when a reducer's implementation
+        changes without changing ``statistic_name``, since the reducer itself
+        cannot be fingerprinted: with ``resume=True`` an unfinished output is
+        continued, keeping the gene chunks the old reducer wrote.
     resume
         If True, resume an interrupted run from its checkpoint
-        (``<output>.progress.json``), or -- if that checkpoint is missing or
-        corrupted -- by scanning the partially-written output file itself for
-        the last completed gene chunk. If False (default), always start over.
+        (``<output>.progress.json``, used only with the output it was written
+        for), or -- if that checkpoint is missing, unreadable or written for
+        another output -- by scanning the partially-written output file itself
+        for the last completed gene chunk. If False (default), always start
+        over. With ``chunk_size`` omitted, a resumed run keeps the gene-chunk
+        width its output was written with, whatever ``memory_limit_gb`` now
+        gives (its verbose "resuming from" line names it), and a run that
+        starts over instead takes the width the budget gives. A finished
+        output is not resumed: it is reused as it is, or recomputed under
+        ``force=True`` or for another call or input; with ``force=True`` an
+        unfinished output is still resumed.
     checkpoint_interval
         Gene chunks between checkpoint writes. Auto-selected from the number
         of gene chunks when omitted.
@@ -599,6 +696,8 @@ def batch_process(
         raise TypeError("reducer.compare is required when mode='comparison'.")
     validate_format_mismatch_policy(format_mismatch_policy)
     channels = reducer.channels
+    if channels:
+        _check_channel_names(channels)
 
     statistic_name = _safe_statistic_name(statistic_name)
     path = resolve_data_path(data)
@@ -680,40 +779,30 @@ def batch_process(
         n_genes = backed.n_vars
         n_batches = len(batch_ids)
 
-        if chunk_size is None and resume and not force and resolved_output.exists():
+        chunk_size_given = chunk_size is not None
+        adopted_width = False
+        if chunk_size is None and resume and resolved_output.exists():
             # An auto-selected width depends on the memory budget, so resuming
             # under a different one would pick different gene-chunk
             # boundaries, fail the metadata match below, and overwrite the
             # partial output this call was asked to continue -- discarding
             # however many days of completed chunks it holds. Continue on the
-            # width that output was written with. Skipped under force=True,
-            # which reads nothing from the existing output -- including when
-            # it is too damaged to open, the case force exists for.
-            existing = read_backed(resolved_output)
-            try:
-                stored_chunk_size = existing.uns.get("chunk_size")
-            finally:
-                existing.file.close()
-            if stored_chunk_size is not None:
-                chunk_size = int(np.asarray(stored_chunk_size).item())
-                _messages.vprint(
-                    verbose, "tl.batch_process",
-                    f"gene chunk_size={chunk_size} (from {resolved_output.name}, resuming)",
-                )
+            # width that output was written with, under force=True too, which
+            # passes over a finished output only; a run that starts over
+            # instead is sized afresh below. A file with no width to read (not
+            # an h5ad, or damaged) gives none: force=True recomputes it, and
+            # without it the reuse check below raises.
+            stored_chunk_size = _uns_scalar(resolved_output, "chunk_size")
+            if isinstance(stored_chunk_size, (int, np.integer)) and stored_chunk_size > 0:
+                chunk_size = int(stored_chunk_size)
+                adopted_width = True
         if chunk_size is None:
             chunk_size = _auto_gene_chunk_size(
                 backed.n_obs, n_genes,
                 n_groups=n_groups, channels=channels, memory_limit_gb=memory_limit_gb,
             )
             _messages.vprint(verbose, "tl.batch_process", f"gene chunk_size={chunk_size} (auto)")
-        if cell_chunk_size is None:
-            cell_chunk_size = calculate_optimal_chunk_size(
-                backed.n_obs,
-                min(n_genes, chunk_size),
-                available_memory_gb=memory_limit_gb,
-            )
-            _messages.vprint(verbose, "tl.batch_process", f"cell_chunk_size={cell_chunk_size} (auto)")
-        if chunk_size <= 0 or cell_chunk_size <= 0:
+        if chunk_size <= 0 or (cell_chunk_size is not None and cell_chunk_size <= 0):
             raise ValueError("chunk_size and cell_chunk_size must be positive")
 
         expected_metadata = {
@@ -741,8 +830,12 @@ def batch_process(
         # fill -- before the first gene chunk runs, so metadata alone cannot
         # tell a finished result from one whose run was killed. Only the
         # completion marker, written after the last chunk, can.
+        complete = False  # whether an output found at the path is finished
         if resolved_output.exists() and not force:
-            existing = read_backed(resolved_output)
+            try:
+                existing = read_backed(resolved_output)
+            except BlockingIOError as error:  # h5py's "unable to lock file": another process writes it
+                raise held_elsewhere(resolved_output, error) from error
             try:
                 complete = _run_is_complete(existing)
             finally:
@@ -751,6 +844,15 @@ def batch_process(
                 return AnnData(resolved_output)
 
         resolved_output.parent.mkdir(parents=True, exist_ok=True)
+        # The run fills its output in place, through a link at its path; a link
+        # into a folder that is not there (a volume not mounted, say) is refused
+        # before a checkpoint is touched or a run started over.
+        if resolved_output.is_symlink() and not Path(os.path.realpath(resolved_output)).parent.is_dir():
+            raise FileNotFoundError(
+                f"tl.batch_process: {resolved_output} is a link (to {os.readlink(resolved_output)}) that leads "
+                "into a folder that does not exist (a volume not mounted, say); make it reachable, or remove "
+                "the link to write the output at its path"
+            )
         if int(verbose) >= 1:
             print(
                 f"[cx] tl.batch_process: {n_groups} groups × {n_genes} genes, "
@@ -779,40 +881,66 @@ def batch_process(
             )
             if checkpoint is not None and _unpack_bool_matrix(checkpoint["batches_used"], (n_groups, n_batches)) is None:
                 checkpoint = None  # its batch record is unreadable: recover from the output, as without one
+            if checkpoint is not None and resolved_output.exists():
+                output_run_id = _stored_run_id(resolved_output)
+                if output_run_id is None or checkpoint.get("run_id") != output_run_id:
+                    # Written for another file than the one at the path (by a
+                    # run that started over through a link into an empty mount
+                    # point, say), it would skip chunks this output never had:
+                    # recover from the output, as without one.
+                    checkpoint = None
             if checkpoint is not None:
                 last_completed_chunk = checkpoint.get("last_gene_chunk", -1)
-                _messages.vprint(
-                    verbose, "tl.batch_process",
-                    f"resuming from gene chunk {last_completed_chunk + 1}/{n_gene_chunks}",
-                )
             elif resolved_output.exists():
-                # Checkpoint is missing or corrupted -- fall back to scanning
-                # the (potentially partial) output file for the last chunk
-                # every group's row was fully written for.
+                # Checkpoint is missing, unreadable or written for another
+                # output -- fall back to scanning the (potentially partial)
+                # output file for the last chunk every group's row was fully
+                # written for.
                 last_completed_chunk = _find_last_completed_gene_chunk(
                     resolved_output, n_gene_chunks, chunk_size, n_genes,
                     weight_dataset=f"layers/{scan_weight_key}",
                 )
-                if last_completed_chunk >= 0:
-                    recovered_via_scan = True
-                    _messages.vprint(
-                        verbose, "tl.batch_process",
-                        f"checkpoint missing/corrupted; recovered progress through "
-                        f"gene chunk {last_completed_chunk} by scanning {resolved_output.name}",
-                    )
+                recovered_via_scan = last_completed_chunk >= 0
         if resume and last_completed_chunk >= 0 and resolved_output.exists():
-            existing = read_backed(resolved_output)
+            unreadable: str | None = None
+            lost: list[str] = []
             try:
-                # A finished output rejected above fails this too, so it is
-                # recomputed rather than "resumed" with nothing left to do.
-                reuse_existing_output = (
-                    reuse_mismatch(resolved_output, "batch", fingerprint) is None
-                    and existing.uns.get("chunk_size") == chunk_size
-                    and existing.shape == (n_groups, n_genes)
+                existing = read_backed(resolved_output)
+            except BlockingIOError as error:  # held open by another process: not damaged, so not recomputed
+                raise held_elsewhere(resolved_output, error) from error
+            except Exception as error:  # not readable as an h5ad, on which the reuse check above raised without force
+                if not force:
+                    raise
+                existing, unreadable = None, f"{type(error).__name__}: {error}"  # force=True recomputes it
+            if existing is not None:
+                try:
+                    # A finished output is not resumed with nothing left to do: one
+                    # rejected above, or passed over by force=True, is recomputed.
+                    complete = _run_is_complete(existing)
+                    reuse_existing_output = (
+                        not complete
+                        and reuse_mismatch(resolved_output, "batch", fingerprint) is None
+                        and existing.uns.get("chunk_size") == chunk_size
+                        and existing.shape == (n_groups, n_genes)
+                    )
+                finally:
+                    existing.file.close()
+            if reuse_existing_output:  # and it still holds every dataset the run writes into
+                lost = _missing_datasets(
+                    resolved_output, [name for name, _ in _filled_datasets(channels)], (n_groups, n_genes),
                 )
-            finally:
-                existing.file.close()
-            if not reuse_existing_output:
+                reuse_existing_output = not lost
+            if reuse_existing_output:
+                _messages.vprint(
+                    verbose, "tl.batch_process",
+                    f"resuming from gene chunk {last_completed_chunk + 1}/{n_gene_chunks}"
+                    + (f", gene chunk_size={chunk_size} as {resolved_output.name} was written" if adopted_width
+                       else "")
+                    + (f" (checkpoint missing, unreadable or written for another output; progress recovered "
+                       f"by scanning {resolved_output.name})"
+                       if recovered_via_scan else ""),
+                )
+            else:
                 last_completed_chunk = -1
                 # The checkpoint describes the output being discarded, so its
                 # batches_used grid does not describe the run about to start:
@@ -821,21 +949,78 @@ def batch_process(
                 # batches are unchanged, which is the common mismatch case).
                 checkpoint = None
                 warned_about_overwrite = True
-                _messages.warn(
-                    "tl.batch_process",
-                    "Existing partial output does not match this call's parameters "
-                    "or source; restarting from scratch, which overwrites it.",
+                if unreadable is not None:
+                    _messages.warn(
+                        "tl.batch_process",
+                        f"{resolved_output.name} cannot be read as an h5ad ({unreadable}); restarting from "
+                        "scratch, which overwrites it.",
+                    )
+                elif lost:
+                    _messages.warn(
+                        "tl.batch_process",
+                        f"{resolved_output.name} lacks {', '.join(lost)} as "
+                        + (f"a dense {n_groups} x {n_genes} array" if len(lost) == 1
+                           else f"dense {n_groups} x {n_genes} arrays")
+                        + ", the form a resume writes into; restarting from scratch, which overwrites it.",
+                    )
+                elif not (complete and force):  # a recount force=True asked for
+                    _messages.warn(
+                        "tl.batch_process",
+                        "Existing output does not match this call's parameters "
+                        "or source; restarting from scratch, which overwrites it.",
+                    )
+        elif resume and last_completed_chunk >= 0:  # recorded by the checkpoint alone
+            if resolved_output.is_symlink():  # to an output not there: a mount point left empty, a loop
+                raise FileNotFoundError(
+                    f"tl.batch_process: {checkpoint_path.name} records progress, but {resolved_output} is a link "
+                    f"(to {os.readlink(resolved_output)}) to no file; make the output it names reachable to resume "
+                    "it, or remove the link to start over at its path"
                 )
+            _messages.warn(
+                "tl.batch_process",
+                f"{checkpoint_path.name} records progress, but {resolved_output.name}, the output it "
+                "describes, is missing; restarting from scratch.",
+            )
+        if adopted_width and not reuse_existing_output:
+            # Starting over, the run is sized by this call's budget, not by the
+            # output it replaces (one killed in its first chunk, say, rerun
+            # with less memory).
+            chunk_size = _auto_gene_chunk_size(
+                backed.n_obs, n_genes,
+                n_groups=n_groups, channels=channels, memory_limit_gb=memory_limit_gb,
+            )
+            _messages.vprint(verbose, "tl.batch_process", f"gene chunk_size={chunk_size} (auto)")
+            expected_metadata["chunk_size"] = int(chunk_size)
+            n_gene_chunks = (n_genes + chunk_size - 1) // chunk_size
+            eff_checkpoint_interval = _get_checkpoint_interval(n_gene_chunks, checkpoint_interval)
+        if cell_chunk_size is None:
+            cell_chunk_size = calculate_optimal_chunk_size(
+                backed.n_obs,
+                min(n_genes, chunk_size),
+                available_memory_gb=memory_limit_gb,
+            )
+            _messages.vprint(verbose, "tl.batch_process", f"cell_chunk_size={cell_chunk_size} (auto)")
+        # Ties this run's checkpoints to the output it fills: a resume keeps
+        # its output's id, a run that starts over makes its own.
+        run_id = _stored_run_id(resolved_output) if reuse_existing_output else uuid.uuid4().hex
 
         n_layer_arrays = 2 * len(channels) if channels else 2
         _output_disk_estimate = warn_if_disk_space_low(
             estimate_bytes(max(n_groups, 1), n_genes, overhead=1.10) * n_layer_arrays,
             resolved_output,
             context="tl.batch_process",
+            in_place=True,  # through a link at its path, as a resumed run continues it
         )
         _messages.print_disk_estimate(verbose, "tl.batch_process", _output_disk_estimate)
 
+        # A resume and a start-over both write the output in place: one another
+        # process holds open, even to read it, is refused, as HDF5 would
+        # truncate it before finding it locked.
+        refuse_if_held(resolved_output)
         if not reuse_existing_output:
+            # A checkpoint read above describes no output this run continues
+            # (a missing one, say), so none of its record seeds the run.
+            checkpoint = None
             # The run fills the output in place (that is what lets a killed
             # one resume), so starting over replaces whatever is there before
             # it has anything to put in its place: if this run is killed too,
@@ -844,15 +1029,25 @@ def batch_process(
             # the completion marker lands here, as does any rerun whose
             # parameters changed.
             if resolved_output.exists() and not force and not warned_about_overwrite:
+                existing = read_backed(resolved_output)
+                try:  # whether a resume would continue it: unfinished, from this call, input and width
+                    continuable = (
+                        not complete
+                        and reuse_mismatch(resolved_output, "batch", fingerprint) is None
+                        and (not chunk_size_given or existing.uns.get("chunk_size") == chunk_size)
+                    )
+                finally:
+                    existing.file.close()
                 _messages.warn(
                     "tl.batch_process",
                     f"{resolved_output.name} exists but cannot be reused (it is "
                     "unfinished, was written by an earlier crispyx version, or "
-                    "does not match this call's parameters), so it is overwritten "
-                    "now and holds a usable result again only once this run "
-                    "finishes. Copy it aside first if you still need it, or pass "
-                    "resume=True to fill it in place from where the last run "
-                    "stopped.",
+                    "does not match this call's parameters or source), so it is "
+                    "overwritten now and holds a usable result again only once "
+                    "this run finishes. Copy it aside first if you still need it"
+                    + ("." if not continuable
+                       else ": none of it can be resumed." if resume
+                       else ", or pass resume=True to fill it in place from where the last run stopped."),
                 )
             if checkpoint_path.exists():
                 try:
@@ -875,6 +1070,7 @@ def batch_process(
             placeholder.uns["stratified"] = True
             placeholder.uns["stratified_n_batches"] = int(n_batches)
             placeholder.uns["cell_chunk_size"] = int(cell_chunk_size)
+            placeholder.uns["run_id"] = run_id
             placeholder.write(resolved_output)
 
             # HDF5 chunks aligned to the gene chunks, so each finished gene
@@ -896,16 +1092,9 @@ def batch_process(
                 ds.attrs["encoding-version"] = "0.2.0"
 
             with h5py.File(resolved_output, "r+") as f:
-                _create_dense(f, "X", np.nan)
-                layers_grp = f.require_group("layers")
-                if channels:
-                    # The first channel lives in X only.
-                    for name in channels[1:]:
-                        _create_dense(layers_grp, name, np.nan)
-                    for name in channels:
-                        _create_dense(layers_grp, f"{name}_weight_sum", 0.0)
-                else:
-                    _create_dense(layers_grp, "weight_sum", 0.0)
+                f.require_group("layers")
+                for name, fill in _filled_datasets(channels):
+                    _create_dense(f, name, fill)
             last_completed_chunk = -1
 
         # ---- Cells sorted by (group, batch) once. Each gene chunk then needs a
@@ -953,10 +1142,11 @@ def batch_process(
                 elif recovered_via_scan and last_completed_chunk >= 0:
                     _messages.warn(
                         "tl.batch_process",
-                        "Recovered progress by scanning the output file (checkpoint "
-                        "was missing/corrupted); obs['n_batches_used'] may undercount "
-                        "batches used only in the recovered chunks. Pass force=True "
-                        "for an exact recount if this matters.",
+                        "Recovered progress by scanning the output file (its checkpoint "
+                        "was missing, unreadable or written for another output); "
+                        "obs['n_batches_used'] may undercount "
+                        "batches used only in the recovered chunks. Once it finishes, rerun "
+                        "with force=True and resume=False for an exact recount if this matters.",
                     )
 
                 def _save_checkpoint(chunk_idx: int) -> None:
@@ -968,6 +1158,7 @@ def batch_process(
                         "method": "batch_process",
                         "statistic_name": statistic_name,
                         "mode": mode,
+                        "run_id": run_id,
                     })
 
                 with h5py.File(resolved_output, "r+") as out_f, _create_progress_context(
@@ -1160,7 +1351,7 @@ def _estimate_shape_for_batch_process(
     **_ignored,
 ) -> dict[str, float]:
     """Disk-usage resolver for :func:`batch_process`, used by
-    ``crispyx.estimate_disk_usage()`` (see ``_preflight.py``). Reproduces the
+    ``crispyx.estimate_disk_usage()`` (in ``crispyx._namespaces``). Reproduces the
     cheap, obs-only group-resolution preamble that :func:`batch_process`
     already runs before pre-sizing its output file's ``X``/``layers``, so the
     estimate can never disagree with the automatic warning emitted inside the

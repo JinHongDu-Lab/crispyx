@@ -1839,13 +1839,6 @@ def _wilcoxon_stratified_batch_perts_numba(
         )
 
 
-# Mirrors crispyx.de.kernels.{EPS, ETA_MIN, ETA_MAX}; numba folds module-level
-# floats in at compile time, so they cannot be imported as names here.
-EPS_K = 1e-10
-ETA_MIN_K = -30.0
-ETA_MAX_K = 20.0
-
-
 @nb.njit(parallel=True, cache=True)
 def _irls_batch_numba(
     Y: np.ndarray,
@@ -1904,9 +1897,9 @@ def _irls_batch_numba(
     # eta == log(mu), which the working response below relies on.  An unfloored
     # fit (min_mu == 0) has no such bound, so fall back to the generic clip.
     if min_mu > 0.0:
-        log_min_mu = max(np.log(min_mu), ETA_MIN_K)
+        log_min_mu = max(np.log(min_mu), ETA_MIN)
     else:
-        log_min_mu = ETA_MIN_K
+        log_min_mu = ETA_MIN
     
     # Parallel loop over genes
     for g in nb.prange(n_genes):
@@ -1925,7 +1918,7 @@ def _irls_batch_numba(
                 eta_i = offset[i]
                 for f in range(n_features):
                     eta_i += X[i, f] * beta_g[f]
-                eta_i = min(max(eta_i, log_min_mu), ETA_MAX_K)
+                eta_i = min(max(eta_i, log_min_mu), ETA_MAX)
                 mu_i = np.exp(eta_i)
                 mu_i = max(mu_i, min_mu)
                 mu_g[i] = mu_i
@@ -1934,10 +1927,10 @@ def _irls_batch_numba(
                 # division guards only -- flooring these at ``min_mu`` would
                 # overstate the leverage of every low-count cell.
                 var_i = mu_i + alpha_g * mu_i * mu_i
-                W_g[i] = (mu_i * mu_i) / max(var_i, EPS_K)
+                W_g[i] = (mu_i * mu_i) / max(var_i, EPS)
                 
                 # Working response: z = eta + (y - mu) / mu
-                z_g[i] = eta_i + (Y[i, g] - mu_i) / max(mu_i, EPS_K) - offset[i]
+                z_g[i] = eta_i + (Y[i, g] - mu_i) / max(mu_i, EPS) - offset[i]
             
             # Solve WLS: (X'WX + ridge*I) beta_new = X'Wz
             # For 2-feature case, accumulate the 2x2 system directly
@@ -2665,29 +2658,44 @@ def _structured_nb_irls(X, labels, offset, Y, alpha, n_groups, const_col, const_
 
 #: The bounds of every apeGLM coefficient (the box of PyDESeq2's L-BFGS-B fit).
 APEGLM_BOUND = 30.0
+#: The most kinks (where a cell reaches the mean floor) a floored apeGLM refit
+#: scans its shrunk coefficient over (:func:`_apeglm_scan_points`).
+APEGLM_SCAN_KINKS = 200
 
 
 @nb.njit(cache=True)
-def _apeglm_evaluate(y, X, offset, beta, size, log_size, scale, floored, log_min_mu, shrink_index, prior_scale,
-                     no_shrink_var, grad, hess):
+def _apeglm_evaluate(y, X, offset, beta, size, log_size, scale, floored, log_min_mu, tau, shrink_index,
+                     prior_scale, no_shrink_var, grad, hess):
     """apeGLM's negative log posterior for one gene at ``beta``, returned,
     with its gradient and Hessian, into ``grad`` and ``hess``: the NB negative
     log likelihood over ``scale``, a normal prior of variance
     ``no_shrink_var`` on every coefficient but ``shrink_index``, and a Cauchy
     prior of scale ``prior_scale`` on that one. With ``floored``, the linear
     predictor is floored at ``log_min_mu``, and a cell at the floor adds
-    nothing to the derivatives."""
+    nothing to the derivatives. A ``tau`` above 0 softens the floor to
+    ``log_min_mu + tau * log(1 + exp((eta - log_min_mu) / tau))``, smooth
+    through each cell's kink; its Hessian leaves out the negative curvature
+    the softening adds for a cell whose count is above its mean, so it stays
+    positive semi-definite."""
     n, p = X.shape
     grad[:] = 0.0
     hess[:, :] = 0.0
     nll = 0.0
+    soft = floored and tau > 0.0
     for i in range(n):
         eta = offset[i]
         for k in range(p):
             eta += X[i, k] * beta[k]
-        held = floored and eta < log_min_mu
+        held = floored and not soft and eta < log_min_mu
         if held:
             eta = log_min_mu
+        slope = bend = 0.0
+        if soft:  # the softened mean's log, and its first two derivatives in eta
+            z = (eta - log_min_mu) / tau
+            e = math.exp(-abs(z))
+            slope = 1.0 / (1.0 + e) if z > 0.0 else e / (1.0 + e)
+            bend = slope * (1.0 - slope) / tau
+            eta = log_min_mu + tau * (max(z, 0.0) + math.log1p(e))
         mu = math.exp(eta)
         # log(mu + size), mu / (mu + size) and size / (mu + size), finite
         # when mu underflows or overflows.
@@ -2705,6 +2713,9 @@ def _apeglm_evaluate(y, X, offset, beta, size, log_size, scale, floored, log_min
         if not held:
             w = (y[i] + size) * frac - y[i]
             h = (y[i] + size) * frac * rest
+            if soft:
+                h = h * slope * slope + max(w * bend, 0.0)
+                w *= slope
             for k in range(p):
                 grad[k] += X[i, k] * w
                 for m in range(k + 1):
@@ -2757,8 +2768,85 @@ def _cholesky_solve_small(A, b, L, x):
     return True
 
 
+@nb.njit(nogil=True, cache=True)
+def _cholesky_solve_stack(matrices, which, rhs):
+    """``matrices[which[g]]^-1 rhs[g]`` for each ``g`` (``rhs`` is genes x k x
+    m), by a Cholesky factor of each symmetric positive definite matrix; NaN
+    where one is not. Called from several threads at once, where OpenBLAS
+    starts threads of its own in each :func:`numpy.linalg.solve` from 100
+    columns on and takes hundreds of times as long."""
+    n, k, m = rhs.shape
+    out = rhs.copy()
+    upper = np.empty((k, k))
+    for g in range(n):
+        upper[:] = matrices[which[g]]
+        x = out[g]
+        definite = True
+        for j in range(k):  # A = U'U, a row of U at a time
+            if not upper[j, j] > 0.0:
+                definite = False
+                break
+            pivot = math.sqrt(upper[j, j])
+            for c in range(j, k):
+                upper[j, c] /= pivot
+            for i in range(j + 1, k):
+                factor = upper[j, i]
+                for c in range(i, k):
+                    upper[i, c] -= factor * upper[j, c]
+        if not definite:
+            x[:] = np.nan
+            continue
+        for i in range(k):  # U'z = rhs
+            for c in range(m):
+                x[i, c] /= upper[i, i]
+            for t in range(i + 1, k):
+                factor = upper[i, t]
+                for c in range(m):
+                    x[t, c] -= factor * x[i, c]
+        for i in range(k - 1, -1, -1):  # Ux = z
+            for t in range(i + 1, k):
+                factor = upper[i, t]
+                for c in range(m):
+                    x[i, c] -= factor * x[t, c]
+            for c in range(m):
+                x[i, c] /= upper[i, i]
+    return out
+
+
 @nb.njit(cache=True)
-def _apeglm_newton(y, X, offset, beta, size, log_size, scale, floored, log_min_mu, shrink_index, prior_scale,
+def _apeglm_scan_points(X_moved, offset_moved, beta, shrink_index, log_min_mu):
+    """The values of the shrunk coefficient that :func:`_apeglm_map` scans,
+    the others held at ``beta``'s, sorted and distinct: PyDESeq2's grid over
+    the bounds, and the kinks, where the cells of ``X_moved`` (those the
+    coefficient moves) reach the floor. Beyond ``APEGLM_SCAN_KINKS`` kinks it
+    takes that many, evenly spaced in rank from the lowest to the highest,
+    so that the scan's cost grows with the cells and not with their
+    square."""
+    n_moved, p = X_moved.shape
+    bound = APEGLM_BOUND
+    kinks = np.empty(n_moved)
+    n_kinks = 0
+    for i in range(n_moved):
+        value = log_min_mu - offset_moved[i]
+        for k in range(p):
+            if k != shrink_index:
+                value -= X_moved[i, k] * beta[k]
+        value /= X_moved[i, shrink_index]
+        if abs(value) < bound:
+            kinks[n_kinks] = value
+            n_kinks += 1
+    kinks = np.unique(kinks[:n_kinks])
+    n_taken = min(kinks.size, APEGLM_SCAN_KINKS)
+    values = np.empty(60 + n_taken)
+    for v in range(60):
+        values[v] = bound if v == 59 else -bound + v * (2.0 * bound / 59.0)  # np.linspace
+    for v in range(n_taken):
+        values[60 + v] = kinks[v * (kinks.size - 1) // max(n_taken - 1, 1)]
+    return np.unique(values)
+
+
+@nb.njit(cache=True)
+def _apeglm_newton(y, X, offset, beta, size, log_size, scale, floored, log_min_mu, tau, shrink_index, prior_scale,
                    no_shrink_var, max_iter, ftol):
     """Minimise :func:`_apeglm_evaluate` by Newton's method from ``beta`` (in
     the bounds), which is updated in place; returns the objective there and
@@ -2766,7 +2854,9 @@ def _apeglm_newton(y, X, offset, beta, size, log_size, scale, floored, log_min_m
 
     A backtracking line search keeps each step in the bounds, and where the
     Cauchy prior leaves the Hessian indefinite, the step takes the curvature
-    of the prior's quadratic majorizer instead. It converges when the projected
+    of the prior's quadratic majorizer instead, of at most 0.5 in the shrunk
+    coefficient without a floor (a floored gene's scan finds the modes a
+    longer one passes). It converges when the projected
     gradient is below 1e-8, when a step lowers the objective by less than
     ``ftol`` of it, or when no step lowers it and even the full step's
     predicted decrease is below that."""
@@ -2777,8 +2867,8 @@ def _apeglm_newton(y, X, offset, beta, size, log_size, scale, floored, log_min_m
     factor = np.zeros((p, p))
     s2 = prior_scale * prior_scale
     descent, step, trial = np.empty(p), np.empty(p), np.empty(p)
-    f = _apeglm_evaluate(y, X, offset, beta, size, log_size, scale, floored, log_min_mu, shrink_index, prior_scale,
-                         no_shrink_var, grad, hess)
+    f = _apeglm_evaluate(y, X, offset, beta, size, log_size, scale, floored, log_min_mu, tau, shrink_index,
+                         prior_scale, no_shrink_var, grad, hess)
     for _iteration in range(max_iter):
         largest = 0.0  # the projected gradient: none where a bound holds the coefficient
         for k in range(p):
@@ -2801,6 +2891,13 @@ def _apeglm_newton(y, X, offset, beta, size, log_size, scale, floored, log_min_m
                 b = beta[shrink_index]
                 hess[shrink_index, shrink_index] += 4.0 * b * b / ((s2 + b * b) * (s2 + b * b))
             if _cholesky_solve_small(hess, descent, factor, step):
+                if attempt == 1 and not floored and abs(step[shrink_index]) > 0.5:
+                    # Where the likelihood is flat (a knockout without a count)
+                    # the majorizer's step is the whole way to no effect, over
+                    # any mode between.
+                    shorten = 0.5 / abs(step[shrink_index])
+                    for k in range(p):
+                        step[k] *= shorten
                 slope = 0.0
                 for k in range(p):
                     slope += grad[k] * step[k]
@@ -2817,7 +2914,7 @@ def _apeglm_newton(y, X, offset, beta, size, log_size, scale, floored, log_min_m
             for k in range(p):
                 trial[k] = min(max(beta[k] + t * step[k], -bound), bound)
                 decrease += grad[k] * (trial[k] - beta[k])
-            f_trial = _apeglm_evaluate(y, X, offset, trial, size, log_size, scale, floored, log_min_mu,
+            f_trial = _apeglm_evaluate(y, X, offset, trial, size, log_size, scale, floored, log_min_mu, tau,
                                        shrink_index, prior_scale, no_shrink_var, trial_grad, trial_hess)
             if f_trial <= f + 1e-4 * decrease:
                 accepted = True
@@ -2835,6 +2932,184 @@ def _apeglm_newton(y, X, offset, beta, size, log_size, scale, floored, log_min_m
     return f, False
 
 
+@nb.njit(cache=True)
+def _apeglm_near_floor(X, offset, beta, log_min_mu):
+    """Whether a cell's log mean at ``beta`` is within 3 of the floor's, ten
+    times the widest softening: where none is, a softened floor changes
+    nothing."""
+    for i in range(X.shape[0]):
+        eta = offset[i]
+        for k in range(X.shape[1]):
+            eta += X[i, k] * beta[k]
+        if abs(eta - log_min_mu) < 3.0:
+            return True
+    return False
+
+
+@nb.njit(cache=True)
+def _apeglm_top(X, offset, beta, rows):
+    """The largest log mean at ``beta`` of the cells ``rows``."""
+    top = -np.inf
+    for i in rows:
+        eta = offset[i]
+        for k in range(X.shape[1]):
+            eta += X[i, k] * beta[k]
+        top = max(top, eta)
+    return top
+
+
+@nb.njit(cache=True)
+def _apeglm_soften(y, X, offset, beta, size, log_size, scale, log_min_mu, taus, shrink_index, prior_scale,
+                   no_shrink_var, max_iter, grad, hess):
+    """Newton's method from ``beta`` (updated in place) on the floor softened
+    over each of ``taus`` of the log mean in turn (:func:`_apeglm_evaluate`);
+    returns the objective at its end with the floor hard."""
+    for tau in taus:
+        _apeglm_newton(y, X, offset, beta, size, log_size, scale, True, log_min_mu, tau, shrink_index, prior_scale,
+                       no_shrink_var, max_iter, 1e-12)
+    return _apeglm_evaluate(y, X, offset, beta, size, log_size, scale, True, log_min_mu, 0.0, shrink_index,
+                            prior_scale, no_shrink_var, grad, hess)
+
+
+@nb.njit(cache=True)
+def _apeglm_line(y, X, offset, rows, held, index, compensate, size, log_size, scale, log_min_mu, shrink_index,
+                 prior_scale, no_shrink_var, max_iter, ftol, taus, best, f_best, converged):
+    """A floored gene's objective along coefficient ``index`` through
+    ``held`` -- with ``compensate``, the shrunk coefficient moving the other
+    way, so that a cell whose two coefficients are equal stays -- scanned
+    over the values :func:`_apeglm_scan_points` gives for the cells
+    ``rows``, those the line moves (only they change the objective along
+    it); then Newton's method from the lowest point of each of the scan's
+    two lowest basins, and where that run ends near the floor, again from
+    that point on the floor softened over ``taus`` (cells that share a size
+    factor reach the floor at one kink, which a plain step cannot follow:
+    they leave the floor at once). Returns the lowest of ``best`` (objective
+    ``f_best``, convergence ``converged``) and these ends, with its
+    objective and convergence; a softened end keeps ``converged``."""
+    p = X.shape[1]
+    grad, hess = np.empty(p), np.empty((p, p))
+    X_rows, offset_rows, y_rows = X[rows], offset[rows], y[rows]
+    values = _apeglm_scan_points(X_rows, offset_rows, held, index, log_min_mu)
+    n_values = values.size
+    scan = np.empty(n_values)
+    bound = APEGLM_BOUND
+    trial = held.copy()
+    for v in range(n_values):
+        trial[index] = values[v]
+        if compensate:
+            trial[shrink_index] = min(max(held[shrink_index] - (values[v] - held[index]), -bound), bound)
+        scan[v] = _apeglm_evaluate(y_rows, X_rows, offset_rows, trial, size, log_size, scale, True, log_min_mu, 0.0,
+                                   shrink_index, prior_scale, no_shrink_var, grad, hess)
+    first = second = -1
+    for v in range(n_values):
+        if (v == 0 or scan[v] <= scan[v - 1]) and (v == n_values - 1 or scan[v] <= scan[v + 1]):
+            if first < 0 or scan[v] < scan[first]:
+                first, second = v, first
+            elif second < 0 or scan[v] < scan[second]:
+                second = v
+    for v in (first, second):
+        if v < 0:
+            continue
+        point = held.copy()
+        point[index] = values[v]
+        if compensate:
+            point[shrink_index] = min(max(held[shrink_index] - (values[v] - held[index]), -bound), bound)
+        trial = point.copy()
+        f_trial, trial_converged = _apeglm_newton(y, X, offset, trial, size, log_size, scale, True, log_min_mu, 0.0,
+                                                  shrink_index, prior_scale, no_shrink_var, max_iter, ftol)
+        if f_trial < f_best:
+            best, f_best, converged = trial, f_trial, trial_converged
+        if _apeglm_near_floor(X, offset, trial, log_min_mu):
+            softened = point.copy()
+            f_trial = _apeglm_soften(y, X, offset, softened, size, log_size, scale, log_min_mu, taus, shrink_index,
+                                     prior_scale, no_shrink_var, max_iter, grad, hess)
+            if f_trial < f_best:
+                best, f_best = softened, f_trial
+    return best, f_best, converged
+
+
+@nb.njit(cache=True)
+def _apeglm_plateau(y, X, offset, size, log_size, scale, log_min_mu, shrink_index, prior_scale, no_shrink_var,
+                    max_iter, ftol, cells, moved, unmoved, by_intercept, by_intercept_alone, best, f_best,
+                    converged):
+    """A floored gene's runs with min_mu above every size factor, where the
+    floor holds every cell at no effect, inside a plateau where the
+    likelihood is flat: a run that ends on it stays, and no effect, the
+    priors' minimum there, is a mode of its own. No effect is compared with
+    ``best`` (objective ``f_best``, convergence ``converged``), and where the
+    result then holds every cell at the floor, a lower mode has cells off
+    it: one group's at their own optimum and the other's held, or both
+    moving as one. So Newton's method runs on the floor softened over 1e-5
+    and then 1e-7 from the plateau's edge along the intercept (raised until
+    the first of ``cells``, all of them, reaches the floor), and
+    :func:`_apeglm_line` scans three lines: the intercept through the
+    result, over the cells ``by_intercept``; and through the plateau's
+    corner (the intercept raised until the first of the cells ``unmoved``,
+    those the shrunk coefficient does not move, reaches the floor, then the
+    shrunk coefficient until the first of the cells ``moved`` does) the
+    shrunk coefficient, over ``moved``, and the intercept with the shrunk
+    coefficient moving the other way, over ``by_intercept_alone``. Their
+    softened runs start at 1e-5, as a mode within 1e-3 of the edge or
+    corner shows only on a narrow softening. Returns the lowest of these,
+    with its objective and convergence."""
+    p = X.shape[1]
+    grad, hess = np.empty(p), np.empty((p, p))
+    bound = APEGLM_BOUND
+    zero = np.zeros(p)
+    f_zero = _apeglm_evaluate(y, X, offset, zero, size, log_size, scale, True, log_min_mu, 0.0, shrink_index,
+                              prior_scale, no_shrink_var, grad, hess)
+    if f_zero < f_best:
+        best, f_best, converged = zero, f_zero, True  # its gradient is 0
+    if _apeglm_top(X, offset, best, cells) < log_min_mu and moved.size > 0 and unmoved.size > 0:
+        plateau, edge, corner = best.copy(), best.copy(), best.copy()
+        edge[0] = min(max(edge[0] + log_min_mu - _apeglm_top(X, offset, edge, cells), -bound), bound)
+        f_edge = _apeglm_soften(y, X, offset, edge, size, log_size, scale, log_min_mu, (1e-5, 1e-7), shrink_index,
+                                prior_scale, no_shrink_var, max_iter, grad, hess)
+        if f_edge < f_best:
+            best, f_best = edge, f_edge
+        corner[0] = min(max(corner[0] + log_min_mu - _apeglm_top(X, offset, corner, unmoved), -bound), bound)
+        corner[shrink_index] = min(max(corner[shrink_index] + log_min_mu - _apeglm_top(X, offset, corner, moved),
+                                       -bound), bound)
+        for line in range(3):
+            held = plateau if line == 0 else corner
+            rows = by_intercept if line == 0 else moved if line == 1 else by_intercept_alone
+            index = shrink_index if line == 1 else 0
+            best, f_best, converged = _apeglm_line(y, X, offset, rows, held, index, line == 2, size, log_size,
+                                                   scale, log_min_mu, shrink_index, prior_scale, no_shrink_var,
+                                                   max_iter, ftol, (1e-5, 1e-7), best, f_best, converged)
+    return best, f_best, converged
+
+
+@nb.njit(cache=True)
+def _apeglm_from_mle(y, X, offset, start, size, log_size, scale, shrink_index, prior_scale, no_shrink_var, max_iter,
+                     ftol, best, f_best):
+    """The lower of ``best`` (objective ``f_best``), a mode within the prior's
+    scale, and the mode an unfloored gene's run reaches from the likelihood's
+    maximum, with its objective. A mode beyond the scale lies between that
+    maximum and no effect, so a run from the maximum meets it, but one from a
+    ``start`` short of it, an MLE fitted with a mean floor, can miss it. Where
+    ``start`` is the maximum (a Newton step would lower the objective by less
+    than 1e-4), ``best`` came from there and is returned."""
+    p = X.shape[1]
+    grad, hess, factor, step = np.empty(p), np.empty((p, p)), np.zeros((p, p)), np.empty(p)
+    flat = 1e75  # a Cauchy prior this wide adds nothing, and its square's square is finite
+    _apeglm_evaluate(y, X, offset, start, size, log_size, scale, False, -np.inf, 0.0, shrink_index, flat,
+                     no_shrink_var, grad, hess)
+    if _cholesky_solve_small(hess, grad, factor, step):
+        decrease = 0.0
+        for k in range(p):
+            decrease += 0.5 * grad[k] * step[k]
+        if decrease < 1e-4:
+            return best, f_best
+    other = start.copy()
+    for width in (flat, prior_scale):
+        f_other, converged = _apeglm_newton(y, X, offset, other, size, log_size, scale, False, -np.inf, 0.0,
+                                            shrink_index, width, no_shrink_var, max_iter, ftol)
+    if converged and f_other < f_best:
+        return other, f_other
+    return best, f_best
+
+
 @nb.njit(parallel=True, cache=True)
 def _apeglm_map(counts, X, offset, dispersion, beta_init, mle_se, prior_scale, no_shrink_scale, shrink_index,
                 max_iter, min_mu):
@@ -2846,16 +3121,88 @@ def _apeglm_map(counts, X, offset, dispersion, beta_init, mle_se, prior_scale, n
     ``nbinomGLM``. :func:`_apeglm_newton` runs from the MLE ``beta_init``.
     The Cauchy prior can leave a second mode near no effect: where the shrunk
     coefficient is within the prior's scale, the objective is convex and has
-    one minimum, so when the run ends outside it, does not converge, or the
-    mean floor (``min_mu``) makes the likelihood non-convex, a second run
-    starts from no effect, and the lower end is the MAP. A gene
-    whose MAP run did not converge keeps the better of it and its start, then
-    takes the best shrunk coefficient on a grid over the bounds. The standard
-    error is the shrunk coefficient's in the inverse of the expected
-    information plus the priors' curvature, without the floor; a gene
-    skipped (a dispersion or start that is not finite, or a near-Poisson
-    dispersion with a small fold change) keeps ``beta_init`` and
-    ``mle_se``."""
+    one minimum, so when the run ends outside it or does not converge, a
+    second run starts from no effect, and the lower end is the MAP. When it
+    ends within the scale and ``beta_init`` is not the unfloored
+    likelihood's maximum, as an MLE fitted with a mean floor is not, the
+    second run starts from that maximum (:func:`_apeglm_from_mle`).
+
+    A mean floor (``min_mu``) puts a kink in the likelihood wherever a cell's
+    mean reaches it, and the posterior can then have modes on kinks, and
+    between them away from both starts. A floored gene runs from both
+    starts; then the objective is scanned along the shrunk coefficient, the
+    others held, over PyDESeq2's grid and the kinks of the cells that
+    coefficient moves, at most 200 of them (:func:`_apeglm_scan_points`), so
+    that the scan's cost grows with the cells, and Newton's method runs
+    again from the lowest point of each of the scan's two lowest basins.
+    Newton's method then runs on the floor softened (:func:`_apeglm_evaluate`)
+    over 1e-3, 1e-5 and then 1e-7 of the log mean, where it converges along
+    a kink instead of zigzagging across it; each such run is made only
+    where the run it repeats or continues ended with a cell's log mean
+    within 3 of the floor's (ten times the widest softening). It runs so
+    first from each basin's lowest point again, as cells that share a size
+    factor reach the floor at one kink, which a plain step cannot follow.
+    Then from the lowest end so far, to polish it; from there it also runs
+    over 0.3 of the log mean, which smooths away the shallow modes between
+    nearby kinks, following the minimum as the softening narrows to 1e-7.
+    Last from where the start run that ended higher stopped, as it can stop
+    on a kink that leads down to the mode while the other ends lower: it
+    comes after both runs from the lowest end, so that it replaces their
+    result only where it ends lower still, and never moves where they
+    start.
+
+    With min_mu above every size factor, the floor holds every cell at no
+    effect, inside a plateau where the likelihood is flat: a run that ends
+    on it stays, and no effect, the priors' minimum there, is a mode of its
+    own, which the runs can miss. So no effect is compared too, and where
+    the result then holds every cell at the floor, Newton's method runs on
+    the floor softened over 1e-5 and then 1e-7 from the plateau's edge
+    along the intercept (raised until the first cell reaches the floor),
+    and the objective is scanned as along the shrunk coefficient above,
+    along three lines: the intercept through the result, and through the
+    plateau's corner (the intercept raised until the first cell the shrunk
+    coefficient does not move reaches the floor, then the shrunk
+    coefficient until the first cell it moves does) the shrunk coefficient,
+    and the intercept with the shrunk coefficient moving the other way,
+    their softened runs also starting at 1e-5. These come last too, and the
+    lowest objective of all is the MAP.
+
+    Outside the plateau's runs, nothing searches the other coefficients
+    beyond the minimum nearby, so a lower mode that only moving them reaches
+    can still be missed, a few kinks away along the intercept, or, for a
+    gene of few counts, from the edge of the plateau where the floor holds
+    every cell. In simulated refits of two groups at min_mu 0.5, that was 19
+    of 3,600 genes whose log size factors have a standard deviation of 0.1
+    to 0.3 (20 to 56 control and 16 to 40 perturbed cells, prior scale 0.1),
+    a third or more of their cells at the floor at the mode, by up to 0.4 in
+    the objective and 0.03 in the fold change; and 2 of 23,200 with one size
+    factor (min_mu 0.1 to 1), by under 0.002 in the objective. With min_mu
+    below the largest size factor, a result that holds every cell at the
+    floor is at the plateau's edge, with a fold change near 0, and it stays
+    there when a lower mode lies off the plateau: at least 115 of 36,000
+    random refits of genes of few counts (base means 0.1 to 3, 2 to 100
+    control and 5 to 100 perturbed cells, min_mu 0.1 to 1), by up to 0.5 in
+    the objective and 0.6 in the fold change, and 5 of 10,400 refits of
+    simulated screens' genes of median mean 0.3 or 1 (min_mu 0.5), by up to
+    0.16 in the fold change. The plateau's runs reach these, but a quarter
+    or more of such genes end at the edge, where the runs would more than
+    double their cost. With min_mu above every size factor (2 to 10, the log
+    size factors' standard deviation 0 to 0.5), 31 of 23,095 simulated
+    refits missed, and 1 of 3,592 more with one size factor: 27 a mode a few
+    kinks away, by up to 11 in the objective (5 control cells at the floor,
+    the runs at a fold change near 0 under a narrow prior), and 5 a mode
+    beside the plateau that none of its runs reach, by under 0.05, one of
+    them left at no effect.
+
+    A gene whose MAP did not converge keeps the better of it and its start,
+    then takes the best shrunk coefficient on a grid over the bounds. The
+    standard error is the shrunk coefficient's in the inverse of the Hessian
+    at the MAP without the floor -- the observed information plus the
+    priors' curvature, as PyDESeq2's -- and NaN where that Hessian is not
+    positive definite, as it can be at a grid result or a mode the floor
+    holds. A gene skipped (a dispersion or start that is not finite, or a
+    near-Poisson dispersion with a small fold change) keeps ``beta_init``
+    and ``mle_se``."""
     n, p = X.shape
     n_genes = counts.shape[1]
     beta_out = beta_init.copy()
@@ -2869,6 +3216,15 @@ def _apeglm_map(counts, X, offset, dispersion, beta_init, mle_se, prior_scale, n
     # tight tolerance costs an iteration; the floor leaves kinks, where it
     # converges linearly, and stops at L-BFGS-B's.
     ftol = 1e-8 if floored else 1e-12
+    # The cells the shrunk coefficient moves and those it does not, those the
+    # intercept moves, and those it moves where the shrunk coefficient moves
+    # the other way: along a line, only the cells it moves change the objective.
+    cells = np.arange(n)
+    zero_held = floored and _apeglm_top(X, offset, np.zeros(p), cells) < log_min_mu  # every cell at the floor at 0
+    moved = np.flatnonzero(X[:, shrink_index] != 0.0)
+    unmoved = np.flatnonzero(X[:, shrink_index] == 0.0)
+    by_intercept = np.flatnonzero(X[:, 0] != 0.0)
+    by_intercept_alone = np.flatnonzero(X[:, 0] != X[:, shrink_index])
     for g in nb.prange(n_genes):
         disp = dispersion[g]
         start = beta_init[:, g].copy()
@@ -2893,21 +3249,72 @@ def _apeglm_map(counts, X, offset, dispersion, beta_init, mle_se, prior_scale, n
         best = np.empty(p)
         for k in range(p):
             best[k] = min(max(start[k], -bound), bound)
-        f_best, converged = _apeglm_newton(y, X, offset, best, size, log_size, scale, floored, log_min_mu,
+        f_best, converged = _apeglm_newton(y, X, offset, best, size, log_size, scale, floored, log_min_mu, 0.0,
                                            shrink_index, prior_scale, no_shrink_var, max_iter, ftol)
+        higher = best  # where the start run that ended higher stopped
         if floored or not converged or abs(best[shrink_index]) > prior_scale:
             other = np.empty(p)
             for k in range(p):
                 other[k] = min(max(start[k], -bound), bound)
             other[shrink_index] = 0.0
             f_other, other_converged = _apeglm_newton(y, X, offset, other, size, log_size, scale, floored,
-                                                      log_min_mu, shrink_index, prior_scale, no_shrink_var,
+                                                      log_min_mu, 0.0, shrink_index, prior_scale, no_shrink_var,
                                                       max_iter, ftol)
             if f_other < f_best:
                 best, f_best, converged = other, f_other, other_converged
+            else:
+                higher = other
+        else:
+            best, f_best = _apeglm_from_mle(y, X, offset, start, size, log_size, scale, shrink_index, prior_scale,
+                                            no_shrink_var, max_iter, ftol, best, f_best)
+        if floored:
+            grad, hess = np.empty(p), np.empty((p, p))
+            # The objective along the shrunk coefficient, the others held.
+            best, f_best, converged = _apeglm_line(y, X, offset, moved, best.copy(), shrink_index, False, size,
+                                                   log_size, scale, log_min_mu, shrink_index, prior_scale,
+                                                   no_shrink_var, max_iter, ftol, (1e-3, 1e-5, 1e-7), best, f_best,
+                                                   converged)
+            # The lowest end, polished on the floor softened a little, and
+            # followed down from the floor softened over many kinks.
+            if _apeglm_near_floor(X, offset, best, log_min_mu):
+                polished, followed = best.copy(), best.copy()
+                f_polished = _apeglm_soften(y, X, offset, polished, size, log_size, scale, log_min_mu,
+                                            (1e-3, 1e-5, 1e-7), shrink_index, prior_scale, no_shrink_var, max_iter,
+                                            grad, hess)
+                f_followed = _apeglm_soften(y, X, offset, followed, size, log_size, scale, log_min_mu,
+                                            (0.3, 0.1, 0.03, 0.01, 0.003, 1e-3, 1e-5, 1e-7), shrink_index,
+                                            prior_scale, no_shrink_var, max_iter, grad, hess)
+                if f_polished < f_best:
+                    best, f_best = polished, f_polished
+                if f_followed < f_best:
+                    best, f_best = followed, f_followed
+            # The start run that ended higher, softened over 1e-3, 1e-5 and
+            # 1e-7 from where it stopped: it can stop on a kink that leads
+            # down to the mode while the other run ends lower, away from it.
+            # It runs last, so that it replaces the result only where it ends
+            # lower still: run before the polish and follow, it could end a
+            # little below the lowest end and move their start away from the
+            # mode they reach.
+            if _apeglm_near_floor(X, offset, higher, log_min_mu):
+                softened = higher.copy()
+                f_trial = _apeglm_soften(y, X, offset, softened, size, log_size, scale, log_min_mu, (1e-3, 1e-5, 1e-7),
+                                         shrink_index, prior_scale, no_shrink_var, max_iter, grad, hess)
+                if f_trial < f_best:
+                    best, f_best = softened, f_trial
+            # With min_mu above every size factor, the plateau's runs, last
+            # too, so that they replace the result only where they end lower.
+            # Below the largest size factor, a result on the plateau is at its
+            # edge, common for a gene of few counts, where these runs would
+            # more than double its cost and seldom end lower. (In a function
+            # of their own: inline, they made unfloored refits slower.)
+            if zero_held:
+                best, f_best, converged = _apeglm_plateau(y, X, offset, size, log_size, scale, log_min_mu,
+                                                          shrink_index, prior_scale, no_shrink_var, max_iter, ftol,
+                                                          cells, moved, unmoved, by_intercept, by_intercept_alone,
+                                                          best, f_best, converged)
         if not converged:
             grad, hess = np.empty(p), np.empty((p, p))
-            f_start = _apeglm_evaluate(y, X, offset, start, size, log_size, scale, floored, log_min_mu,
+            f_start = _apeglm_evaluate(y, X, offset, start, size, log_size, scale, floored, log_min_mu, 0.0,
                                        shrink_index, prior_scale, no_shrink_var, grad, hess)
             if not f_best < f_start:
                 best, f_best = start.copy(), f_start
@@ -2915,43 +3322,42 @@ def _apeglm_map(counts, X, offset, dispersion, beta_init, mle_se, prior_scale, n
             trial = best.copy()
             for v in range(60):
                 trial[shrink_index] = bound if v == 59 else -bound + v * (2.0 * bound / 59.0)  # np.linspace
-                f_trial = _apeglm_evaluate(y, X, offset, trial, size, log_size, scale, floored, log_min_mu,
+                f_trial = _apeglm_evaluate(y, X, offset, trial, size, log_size, scale, floored, log_min_mu, 0.0,
                                            shrink_index, prior_scale, no_shrink_var, grad, hess)
                 if f_trial < f_best:
                     f_best = f_trial
                     best[:] = trial
             converged = True
-        # The standard error: the expected information (no floor) plus the priors' curvature.
-        info = np.zeros((p, p))
+        # The standard error: from the Hessian without the floor, the observed
+        # information plus the priors' curvature, as PyDESeq2's. It is positive
+        # semi-definite at a minimum of the unfloored objective; where it is
+        # not positive definite, the posterior has no normal approximation.
+        hess = np.zeros((p, p))
         for i in range(n):
             eta = offset[i]
             for k in range(p):
                 eta += X[i, k] * best[k]
-            mu = math.exp(eta)
-            w = mu * size / (mu + size)
+            # (y + size) mu size / (mu + size)^2, finite when mu underflows or overflows
+            ratio = math.exp(log_size - eta) if eta > log_size else math.exp(eta - log_size)
+            w = (y[i] + size) * ratio / ((1.0 + ratio) * (1.0 + ratio))
             for k in range(p):
                 for m in range(k + 1):
-                    info[k, m] += X[i, k] * X[i, m] * w
+                    hess[k, m] += X[i, k] * X[i, m] * w
         for k in range(p):
             for m in range(k + 1):
-                info[k, m] /= scale
-                info[m, k] = info[k, m]
+                hess[k, m] /= scale
+                hess[m, k] = hess[k, m]
             if k != shrink_index:
-                info[k, k] += 1.0 / no_shrink_var
+                hess[k, k] += 1.0 / no_shrink_var
         b = best[shrink_index]
         s2 = prior_scale * prior_scale
-        info[shrink_index, shrink_index] += 2.0 * (s2 - b * b) / ((s2 + b * b) * (s2 + b * b))
-        unit = np.zeros((p, 1))
-        unit[shrink_index, 0] = 1.0
-        variance = _solve_small(info, unit)[shrink_index, 0]
-        finite_info = True
-        for k in range(p):
-            for m in range(p):
-                finite_info = finite_info and np.isfinite(info[k, m])
-        if np.isnan(variance) and finite_info:
-            se_out[g] = mle_se[g]  # singular: no standard error but the MLE's
+        hess[shrink_index, shrink_index] += 2.0 * (s2 - b * b) / ((s2 + b * b) * (s2 + b * b))
+        unit, column, factor = np.zeros(p), np.empty(p), np.zeros((p, p))
+        unit[shrink_index] = 1.0
+        if _cholesky_solve_small(hess, unit, factor, column) and column[shrink_index] > 0.0:
+            se_out[g] = math.sqrt(column[shrink_index])
         else:
-            se_out[g] = math.sqrt(variance if not variance < 1e-10 else 1e-10)
+            se_out[g] = np.nan
         for k in range(p):
             beta_out[k, g] = best[k]
         converged_out[g] = converged

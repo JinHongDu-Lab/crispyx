@@ -4,18 +4,21 @@ order, and Scanpy's ``rank_genes_groups`` dict."""
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Mapping
 
 import h5py
 import numpy as np
 import pandas as pd
+from anndata.io import write_elem
 
 from .._core.budget import _resolve_memory_limit_bytes
-from .._core.checkpoint import _chunk_rows, _row_blocks
-from ..io.backed import AnnData
+from .._core.checkpoint import KEY, _chunk_rows, _row_blocks
+from ..io.backed import AnnData, _FileAt
 from ..io.h5 import _read_h5_1d
 from .statistics import _rank_order
 
@@ -62,12 +65,13 @@ def _is_row_key(key) -> bool:
 _IN_MEMORY_LAYER_FRACTION = 0.01
 
 
-class _ResultLayer(np.lib.mixins.NDArrayOperatorsMixin):
+class _ResultLayer(_FileAt, np.lib.mixins.NDArrayOperatorsMixin):
     """One ``(n_groups, n_genes)`` matrix of a DE result file.
 
     A matrix within :data:`_IN_MEMORY_LAYER_FRACTION` of the memory budget
     -- any result on a personal machine, short of a genome-wide screen --
-    is read whole on first use and kept, re-read if the file is replaced.
+    is read whole on first use and kept, re-read if the same call has
+    written the file again; the result of another call there raises.
     A larger one is read on access: indexing by rows or slices reads only
     what it selects, so ``result.pvalues[i]`` costs one row however large
     the result is; any other use (``np.asarray``, arithmetic, fancy
@@ -75,9 +79,10 @@ class _ResultLayer(np.lib.mixins.NDArrayOperatorsMixin):
     """
 
     def __init__(self, path: Path, key: str) -> None:
-        self.path = Path(path)
+        self._name_file(path)
         self.key = key
         with h5py.File(self.path, "r") as handle:
+            self._call = _uns_value(handle["uns"], f"{KEY}/fingerprint")
             self.shape = tuple(handle[key].shape)
             self.dtype = handle[key].dtype
         nbytes = int(np.prod(self.shape)) * self.dtype.itemsize
@@ -91,6 +96,18 @@ class _ResultLayer(np.lib.mixins.NDArrayOperatorsMixin):
     def __len__(self) -> int:
         return self.shape[0]
 
+    @contextmanager
+    def _open(self):
+        """The file, if it still holds the result this object is of: its
+        groups and genes were read when it was made."""
+        with h5py.File(self.path, "r") as handle:
+            if _uns_value(handle["uns"], f"{KEY}/fingerprint") != self._call:
+                raise RuntimeError(
+                    f"{self.path} now holds the result of another call, which replaced the one this object was "
+                    "returned for: give each call its own output_path to keep both"
+                )
+            yield handle
+
     def _loaded(self) -> np.ndarray | None:
         """The whole matrix, when it is small enough to keep: read once and
         again only if the file has been replaced or rewritten since."""
@@ -99,7 +116,7 @@ class _ResultLayer(np.lib.mixins.NDArrayOperatorsMixin):
         stat = os.stat(self.path)
         identity = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
         if self._values is None or identity != self._identity:
-            with h5py.File(self.path, "r") as handle:
+            with self._open() as handle:
                 self._values = handle[self.key][()]
             self._identity = identity
         return self._values
@@ -108,7 +125,7 @@ class _ResultLayer(np.lib.mixins.NDArrayOperatorsMixin):
         values = self._loaded()
         if values is not None:
             return values[key].copy() if isinstance(values[key], np.ndarray) else values[key]
-        with h5py.File(self.path, "r") as handle:
+        with self._open() as handle:
             dataset = handle[self.key]
             if _is_row_key(key):
                 return dataset[key]
@@ -119,7 +136,7 @@ class _ResultLayer(np.lib.mixins.NDArrayOperatorsMixin):
         if values is not None:
             values = values.copy()
         else:
-            with h5py.File(self.path, "r") as handle:
+            with self._open() as handle:
                 values = handle[self.key][()]
         return values if dtype is None else values.astype(dtype, copy=False)
 
@@ -145,7 +162,8 @@ class _RankOrder(_ResultLayer):
     rows asked for rather than stored."""
 
     def __init__(self, statistics: _ResultLayer, reference: str | None) -> None:
-        self.path, self.key = statistics.path, statistics.key
+        self._name_file(statistics.path)
+        self.key = statistics.key
         self.shape, self.dtype = statistics.shape, np.dtype(np.intp)
         self._statistics = statistics
         self._reference = reference
@@ -216,7 +234,7 @@ class DifferentialExpressionResult:
         object.__setattr__(self, "result", None)
 
 
-class RankGenesGroupsResult(Mapping[str, DifferentialExpressionResult]):
+class RankGenesGroupsResult(_FileAt, Mapping[str, DifferentialExpressionResult]):
     """Per-perturbation x per-gene DE results, backed by the result file.
 
     Rows follow ``groups``. The matrices are read from the file on access
@@ -245,7 +263,7 @@ class RankGenesGroupsResult(Mapping[str, DifferentialExpressionResult]):
     """
 
     def __init__(self, path: Path) -> None:
-        self.path = Path(path)
+        self._name_file(path)
         with h5py.File(self.path, "r") as handle:
             self.groups = [str(g) for g in _h5_index(handle["obs"])]
             self.genes = pd.Index([str(g) for g in _h5_index(handle["var"])])
@@ -271,13 +289,18 @@ class RankGenesGroupsResult(Mapping[str, DifferentialExpressionResult]):
     def result_path(self) -> Path:
         return self.path
 
+    def check_file(self) -> None:
+        """Raise if another call's result has replaced this one's file."""
+        with self.statistics._open():
+            pass
+
     def __getstate__(self) -> dict:
         """Exclude the AnnData file handle from the pickle payload."""
-        return {k: v for k, v in self.__dict__.items() if k != "result"}
+        return {k: v for k, v in super().__getstate__().items() if k != "result"}
 
     def __setstate__(self, state: dict) -> None:
         """Restore from pickle; ``result`` is ``None`` (no open file handle)."""
-        self.__dict__.update(state)
+        super().__setstate__(state)
         self.result = None
 
     def __getitem__(self, key: str) -> DifferentialExpressionResult:
@@ -409,6 +432,143 @@ def _uns_value(uns: h5py.Group, key: str, default=None):
     return value.decode() if isinstance(value, bytes) else value
 
 
+def _counts_path_entry(counts: str | Path, result: str | Path) -> str:
+    """``uns["original_dataset_path"]`` of the result at ``result``: the
+    counts it was computed from, named relative to the result's folder, so
+    any working directory reaches them (:func:`_recorded_counts_path`), and
+    with ``/`` on every platform; absolute where no relative name exists
+    (across Windows drives). Both have their symlinks resolved: the system
+    climbs ``..`` from where a folder really is, and counts reached through a
+    symlink stay the file it pointed to."""
+    target = os.path.realpath(counts)
+    try:
+        name = os.path.relpath(target, os.path.realpath(Path(result).parent))
+    except ValueError:  # different drives on Windows: no relative name exists
+        name = target
+    return PurePath(name).as_posix()
+
+
+def _counts_path_entries(counts: str | Path, result: str | Path) -> dict[str, str]:
+    """The ``uns`` entries of the result at ``result`` that name the counts
+    it was computed from: their path relative to the result's folder
+    (:func:`_counts_path_entry`) and their absolute path, each tried in turn
+    (:func:`_recorded_counts_path`)."""
+    return {
+        "original_dataset_path": _counts_path_entry(counts, result),
+        "original_dataset_absolute_path": PurePath(os.path.realpath(counts)).as_posix(),
+    }
+
+
+def _counts_entries(counts: str | Path, result: str | Path) -> dict[str, str | int]:
+    """The ``uns`` entries of the result at ``result`` that record the counts
+    it was computed from, for :func:`~crispyx.tl.shrink_lfc`'s refit: their
+    paths (:func:`_counts_path_entries`), and their size and modification
+    time, which identify them as crispyx identifies any input it reuses
+    (:func:`_size_and_mtime`)."""
+    stat = os.stat(counts)
+    return {
+        **_counts_path_entries(counts, result),
+        "original_dataset_size": stat.st_size,
+        "original_dataset_mtime_ns": stat.st_mtime_ns,
+    }
+
+
+def _size_and_mtime(path: str | Path) -> tuple[int, int] | None:
+    """The size and modification time of the file at ``path``, which tell
+    the counts a result was computed from from any other file; ``None`` when
+    there is none."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return stat.st_size, stat.st_mtime_ns
+
+
+def _recorded_counts_identity(uns: h5py.Group) -> tuple[int, int] | None:
+    """The size and modification time ``uns`` of a result records of its
+    counts (:func:`_counts_entries`); ``None`` for a result written before
+    crispyx 0.3.0, which names its counts by path alone."""
+    size = _uns_value(uns, "original_dataset_size")
+    mtime_ns = _uns_value(uns, "original_dataset_mtime_ns")
+    return None if size is None or mtime_ns is None else (size, mtime_ns)
+
+
+#: Symlinks followed from a result to the file it is, as Linux follows them.
+_MAX_LINKS = 40
+
+
+def _result_folders(result: Path) -> list[Path]:
+    """The folders the counts of the result at ``result`` may be named
+    relative to (:func:`_counts_path_entry`): that of the file it is, any
+    symlink to it resolved, then of each link on the way there, from
+    ``result`` on -- where the result was written, if it has since been
+    linked from elsewhere or moved into a store, such as git-annex's, that
+    leaves a link in its place."""
+    folders = [Path(os.path.realpath(result)).parent]
+    link = result
+    for _ in range(_MAX_LINKS):
+        folders.append(Path(os.path.realpath(link.parent)))
+        if not link.is_symlink():
+            break
+        link = link.parent / os.readlink(link)  # an absolute target replaces the folder
+    return list(dict.fromkeys(folders))
+
+
+def _named_counts_paths(uns: h5py.Group, result: str | Path) -> list[Path]:
+    """Where ``uns`` of the result at ``result`` says its counts are: their
+    relative path read against each folder of :func:`_result_folders`, then
+    their absolute path."""
+    entry = _uns_value(uns, "original_dataset_path")
+    absolute = _uns_value(uns, "original_dataset_absolute_path")
+    named = [] if entry is None else [folder / entry for folder in _result_folders(Path(result))]
+    return named if absolute is None else [*named, Path(absolute)]
+
+
+def _input_paths(uns: h5py.Group, result: str | Path) -> list[Path]:
+    """Every file the result at ``result`` may have been computed from: the
+    counts it names (:func:`_named_counts_paths`), and the test's own input,
+    which its provenance names, as those are a sorted copy of it when the
+    test made one: beside the input, so looked for there too, for a project
+    moved whole."""
+    named = _named_counts_paths(uns, result)
+    source = json.loads(_uns_value(uns, f"{KEY}/fingerprint", "{}")).get("source")
+    return named if source is None else [*named, Path(source), *(path.parent / Path(source).name for path in named)]
+
+
+def _recorded_counts_path(uns: h5py.Group, result: str | Path) -> Path | None:
+    """The counts :func:`_counts_entries` recorded in ``uns`` of the result
+    at ``result``: the first of :func:`_named_counts_paths` that holds
+    a file of their size and modification time -- so a project moved whole,
+    or a result moved away from counts that stayed, still finds them.
+    ``None`` when none does (moved, copied or written again since), or when
+    the result records no size and time (written before crispyx 0.3.0)."""
+    identity = _recorded_counts_identity(uns)
+    if identity is None:
+        return None
+    return next((path for path in _named_counts_paths(uns, result) if _size_and_mtime(path) == identity), None)
+
+
+def _scanpy_fields(method: str) -> dict[str, str]:
+    """The matrices of a ``method`` result that Scanpy's ``rank_genes_groups``
+    copies, by key, under its name for each."""
+    keys = _keys_of(method)
+    fields = {
+        "scores": keys["statistics"], "pvals": keys["pvalues"], "pvals_adj": keys["pvalues_adj"],
+        "logfoldchanges": keys["logfoldchanges"], "pts": keys["pts"],
+        "u_stat": keys["u_statistics"], "auc": keys["auc"],
+    }
+    return {name: key for name, key in fields.items() if key is not None}
+
+
+def _scanpy_itemsize(method: str, matrices: Mapping[str, "np.typing.DTypeLike"]) -> int:
+    """Bytes per perturbation and gene that :func:`_write_scanpy_rank_genes_groups`
+    adds to a ``method`` result with these ``matrices`` (by key, with their
+    dtypes): a copy of each of :func:`_scanpy_fields`, ``pts_rest`` (a layer,
+    or else the float32 column of ``var``) and the rank order."""
+    copied = sum(np.dtype(matrices[key]).itemsize for key in _scanpy_fields(method).values())
+    return copied + np.dtype(matrices.get("layers/pts_rest", np.float32)).itemsize + np.dtype(np.intp).itemsize
+
+
 def _write_scanpy_rank_genes_groups(path: Path, *, method: str) -> None:
     """Write Scanpy's ``uns/rank_genes_groups`` into the DE result at
     ``path`` from its own layers, a block of groups at a time, so it is
@@ -419,12 +579,7 @@ def _write_scanpy_rank_genes_groups(path: Path, *, method: str) -> None:
     avoids the recarray format, which hits HDF5 header size limits at ~2000+
     groups.
     """
-    keys = _keys_of(method)
-    fields = {
-        "scores": keys["statistics"], "pvals": keys["pvalues"], "pvals_adj": keys["pvalues_adj"],
-        "logfoldchanges": keys["logfoldchanges"], "pts": keys["pts"],
-        "u_stat": keys["u_statistics"], "auc": keys["auc"],
-    }
+    fields = _scanpy_fields(method)
     with h5py.File(path, "r+") as handle:
         groups = [str(g) for g in _h5_index(handle["obs"])]
         uns = handle["uns"]
@@ -445,7 +600,7 @@ def _write_scanpy_rank_genes_groups(path: Path, *, method: str) -> None:
         rgg = uns.create_group("rank_genes_groups")
         full = rgg.create_group("full")
         for sl in _row_blocks(n_groups, n_genes, _chunk_rows(handle["X"])):
-            block = {name: handle[key][sl] for name, key in fields.items() if key is not None}
+            block = {name: handle[key][sl] for name, key in fields.items()}
             if "pts_rest" not in block:
                 block["pts_rest"] = np.broadcast_to(pts_rest, block["pts"].shape)
             block["order"] = _rank_order(block["scores"], reference=params["reference"])
@@ -454,7 +609,7 @@ def _write_scanpy_rank_genes_groups(path: Path, *, method: str) -> None:
                 if name not in target:
                     target.create_dataset(name, shape=(n_groups, n_genes), dtype=values.dtype)
                 target[name][sl] = values
-        rgg.create_dataset("names", data=np.array(groups, dtype="S"))
+        write_elem(rgg, "names", np.array(groups, dtype=object))
         params_group = rgg.create_group("params")
         for key, value in params.items():
             params_group.attrs[key] = value

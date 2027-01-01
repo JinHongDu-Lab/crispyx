@@ -14,6 +14,7 @@ import pandas as pd
 import pytest
 from anndata.io import write_elem
 
+import crispyx as cx
 from crispyx.io.h5 import (
     _SWAP_SCRATCH,
     _SWAP_TARGET,
@@ -126,6 +127,28 @@ def test_rename_merging_categories_recodes(tmp_path):
     after = load_obs(path)["line"]
     assert list(after.cat.categories) == ["a", "b"]
     assert after.astype(str).tolist() == before.replace({"c": "a"}).tolist()
+
+
+def test_a_refused_column_leaves_the_file_readable(tmp_path):
+    path = tmp_path / "a.h5ad"
+    ad.AnnData(np.eye(3, dtype=np.float32)).write_h5ad(path)
+    with pytest.raises(Exception, match="No method registered for writing"):
+        cx.write_obs_columns(path, {"date": pd.date_range("2020", periods=3)})
+    assert ad.read_h5ad(path).shape == (3, 3)
+
+
+@pytest.mark.parametrize("axis", ["obs", "var"])
+def test_renamed_rows_reach_the_dataframes_beside_the_table(tmp_path, axis):
+    path = tmp_path / "a.h5ad"
+    adata = ad.AnnData(np.eye(3, dtype=np.float32))
+    scores = pd.DataFrame({"s": [1.0, 2.0, 3.0]}, index=["0", "1", "2"])
+    getattr(adata, f"{axis}m")["scores"] = scores
+    adata.write_h5ad(path)
+    names = ["a", "b", "\u03b2"]
+    getattr(cx, f"write_{axis}")(path, getattr(adata, axis).set_axis(names))
+    written = ad.read_h5ad(path)
+    assert list(getattr(written, f"{axis}_names")) == names
+    pd.testing.assert_frame_equal(getattr(written, f"{axis}m")["scores"], scores.set_axis(names), check_index_type=False)
 
 
 def test_rename_refuses_unknown_categories_and_non_categorical_columns(tmp_path):
@@ -248,3 +271,14 @@ def test_column_writes_raise_no_warning(tmp_path):
         warnings.simplefilter("always")
         write_obs_columns(path, {"x": np.zeros(2_000), "label": np.where(np.arange(2_000) % 2, "a", "b")})
     assert not caught, [str(w.message) for w in caught]
+
+
+@pytest.mark.parametrize("spare", [[], ["black"]])
+def test_merged_categories_keep_the_first_ones_colour(tmp_path, spare):
+    path = tmp_path / "a.h5ad"
+    obs = pd.DataFrame({"g": pd.Categorical(["a", "b", "c", "d"])}, index=list("wxyz"))
+    ad.AnnData(np.eye(4, dtype=np.float32), obs=obs, uns={"g_colors": ["red", "green", "blue", "grey", *spare]}).write_h5ad(path)
+    rename_obs_categories(path, "g", {"c": "a"})
+    written = ad.read_h5ad(path)
+    assert list(written.obs["g"].cat.categories) == ["a", "b", "d"]
+    assert list(written.uns["g_colors"]) == ["red", "green", "grey"]

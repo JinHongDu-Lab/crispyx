@@ -4,6 +4,7 @@ gene filters and sorted input it shares with ``nb_offset_test``."""
 from __future__ import annotations
 
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Iterable, Literal
@@ -23,11 +24,10 @@ from .._core.budget import (
     _releasing,
     _resolve_n_jobs,
     _worker_base_mb,
-    drop_file_cache,
-    estimate_bytes,
+    drop_read_cache,
     warn_if_disk_space_low,
 )
-from .._core.checkpoint import _create_progress_context, _get_checkpoint_interval
+from .._core.checkpoint import _create_progress_context, _get_checkpoint_interval, raise_if_interrupt, read_stamp
 from .._core.grouping import (
     contiguous_ranges,
     label_strings,
@@ -36,6 +36,7 @@ from .._core.grouping import (
 )
 from ..io.backed import (
     AnnData,
+    _refuse_overwriting_input,
     accepts_in_memory,
     ensure_gene_symbol_column,
     read_backed,
@@ -50,6 +51,7 @@ from .driver import (
     _group_row_indices,
     _print_de_perturbation_verbose,
     _print_de_summary,
+    _result_disk_bytes,
     _result_obs,
     _resumable_result,
     _start,
@@ -64,7 +66,7 @@ from .glm import (
     shrink_lfc_apeglm,
     summarize_controls,
 )
-from .result import RankGenesGroupsResult
+from .result import RankGenesGroupsResult, _counts_entries
 from .size_factors import (
     _control_geomeans_size_factors,
     _control_reference_size_factors,
@@ -141,6 +143,14 @@ def _nb_glm_testable_genes(
     return valid
 
 
+def _require_values(obs: pd.DataFrame, column: str, used: np.ndarray, name: str) -> None:
+    """Raise when a cell the test uses (a control, or a tested perturbation's)
+    has no value in ``obs[column]``: it would fall in no stratum or level."""
+    n_missing = int((obs[column].isna().to_numpy() & used).sum())
+    if n_missing:
+        raise ValueError(f"{name}: obs[{column!r}] is missing for {n_missing} cells used as controls or tested")
+
+
 def _group_rows(labels: np.ndarray, groups: Iterable[str]) -> "dict[str, slice | np.ndarray]":
     """Each of ``groups``' rows: a ``slice`` when its cells are one
     contiguous run (every group of a file sorted by perturbation; one read
@@ -169,19 +179,37 @@ def _format_duration(seconds: float) -> str:
     return f"{seconds / 3600:.1f} h"
 
 
-def _nb_glm_disk_bytes(n_groups: int, n_genes: int) -> float:
-    """Disk the run needs beside its output: the resumable partial arrays and the
-    final h5ad, which coexist until it finishes. Its low-disk warning and
-    ``estimate_disk_usage`` both use this."""
-    # partial and output alike (upper bound): X, p, padj, intercept, se,
-    # dispersion, and the MLE's LFC and SE of a shrunk result or
-    # nb_offset_test's model SE (8 B); z, the raw and trend dispersions, pts
-    # and nb_offset_test's effective clusters (4 B); converged (1 B)
-    return (
-        estimate_bytes(n_groups, n_genes, itemsize=8) * 16
-        + estimate_bytes(n_groups, n_genes, itemsize=4) * 10
-        + estimate_bytes(n_groups, n_genes, itemsize=1) * 2
-    )
+def _nb_glm_matrices(shrunk: bool) -> dict[str, "np.typing.DTypeLike"]:
+    """An NB-GLM result's matrices, by key. ``X`` holds the LFC (shrunk or
+    not), in ``lfc_base``; a shrunk result keeps the MLE's LFC and SE, which
+    ``shrink_lfc`` starts from. What a later step computes from stays
+    float64 (``shrink_lfc`` reads the LFCs, SEs, intercept and dispersion);
+    what is only read is float32."""
+    return {
+        "X": np.float64,
+        "layers/z_score": np.float32,
+        "layers/pvalue": np.float64,
+        "layers/pvalue_adj": np.float64,
+        **({"layers/logfoldchange_raw": np.float64, "layers/standard_error_raw": np.float64} if shrunk else {}),
+        "layers/intercept": np.float64,  # the MLE intercept (ln scale), for shrink_lfc
+        "layers/standard_error": np.float64,
+        "layers/dispersion": np.float64,
+        "layers/dispersion_raw": np.float32,
+        "layers/dispersion_trend": np.float32,
+        "layers/converged": np.bool_,
+        "layers/pts": np.float32,
+    }
+
+
+def _counts_path_uns(path: Path, output_path: Path) -> dict[str, str | int]:
+    """The ``uns`` entries of the result at ``output_path`` that name the
+    counts :func:`~crispyx.tl.shrink_lfc`'s ``method="full"`` refits on,
+    ``path`` (:func:`~crispyx.de.result._counts_entries`); none for a scratch
+    copy, which is gone once the call returns (an in-memory AnnData's, which
+    :func:`~crispyx.io.backed.accepts_in_memory` writes)."""
+    if _messages.in_scratch(path):
+        return {}
+    return _counts_entries(path, output_path)
 
 
 def _storage_format_warning_csc(path: Path, fn_name: str) -> str:
@@ -205,7 +233,7 @@ def _sorted_input(
     path: Path,
     *,
     perturbation_column: str,
-    control_label: "str | None",
+    control_label: str,
     size_factors: "np.ndarray | None",
     input_labels: "np.ndarray | None",
     fn_name: str,
@@ -220,6 +248,16 @@ def _sorted_input(
     with them."""
     if not needs_sorting_for_nbglm(path, perturbation_column=perturbation_column):
         return path, size_factors, cell_mask
+    # The copy's name is crispyx's choice, not the caller's: anything there
+    # without crispyx's mark of a sorted copy, a dangling link included, is
+    # the user's, and is not replaced.
+    sorted_path = path.parent / f"{path.stem}_sorted.h5ad"
+    if os.path.lexists(sorted_path) and (read_stamp(sorted_path) or {}).get("kind") != "sorted":
+        raise FileExistsError(
+            f"{fn_name}: {path.name} is first copied, sorted by perturbation, to {sorted_path}, but that path holds "
+            "something without a crispyx sorted-copy stamp (uns['crispyx']), or that cannot be read; move or "
+            "rename it and run again"
+        )
     _messages.vprint(
         verbose, fn_name,
         f"the cells of each perturbation are scattered through {path.name}, which makes reading "
@@ -230,10 +268,10 @@ def _sorted_input(
     # made from this exact source.
     path = sort_by_perturbation(
         path, perturbation_column=perturbation_column, control_label=control_label,
-        output_path=path.parent / f"{path.stem}_sorted.h5ad", memory_limit_gb=memory_limit_gb, verbose=verbose,
+        output_path=sorted_path, memory_limit_gb=memory_limit_gb, verbose=verbose,
     )
     if size_factors is not None or cell_mask is not None:
-        order = perturbation_sort_order(input_labels, control_label or resolve_control_label(input_labels, None))
+        order = perturbation_sort_order(input_labels, control_label)
         size_factors = None if size_factors is None else size_factors[order]
         cell_mask = None if cell_mask is None else cell_mask[order]
     return path, size_factors, cell_mask
@@ -305,7 +343,8 @@ def nb_glm_test(
         Path to an h5ad file, or a crispyx AnnData / backed anndata.AnnData containing
         raw count data.
         An in-memory AnnData is streamed from a temporary copy; ``output_path``
-        is then required.
+        is then required, and the result names no file of counts, so
+        :func:`~crispyx.tl.shrink_lfc` shrinks it with ``method="stats"`` only.
     perturbation_column
         Column in `adata.obs` indicating perturbation labels.
     groupby
@@ -322,7 +361,9 @@ def nb_glm_test(
         dropped); numeric columns enter as one continuous column, so give a
         batch as strings or a categorical, not as integer codes. A design in
         which a covariate is confounded with the perturbation (a batch with
-        no control samples) raises ``ValueError``.
+        no control samples) raises ``ValueError``. The call raises
+        ``ValueError`` when a control or a tested perturbation's cell has no
+        value; the other cells are not fitted and may lack one.
     gene_name_column
         Column in `adata.var` with gene symbols. If None, uses `adata.var_names`.
     perturbations
@@ -528,7 +569,9 @@ def nb_glm_test(
         trend (``dispersion_trend``). When ``X`` is shrunk,
         ``logfoldchange_raw`` and ``standard_error_raw`` keep the MLE's fold
         change and standard error, from which :func:`~crispyx.tl.shrink_lfc`
-        can shrink again. The p-values and the values a later step computes
+        can shrink again, and ``standard_error`` is the posterior's: NaN
+        where its Hessian at the mode is not positive definite (``z_score``
+        and the p-values are the MLE's either way). The p-values and the values a later step computes
         from are float64; ``z_score``, ``dispersion_raw``,
         ``dispersion_trend`` and ``pts`` are float32.
         ``var["pts_rest"]`` is the controls' fraction of expressing cells.
@@ -583,6 +626,10 @@ def nb_glm_test(
     if size_factors is None and size_factor_method not in _SIZE_FACTOR_METHODS:
         # Checked before the file is read or sorted, which can take long.
         raise ValueError(f"size_factor_method must be 'libsize', 'geomeans' or 'deseq2', not {size_factor_method!r}")
+    if lfc_shrinkage_type not in ("apeglm", "none"):
+        raise ValueError(f"lfc_shrinkage_type must be 'apeglm' or 'none', got {lfc_shrinkage_type!r}")
+    if lfc_base not in ("log2", "ln"):
+        raise ValueError(f"lfc_base must be 'log2' or 'ln', got {lfc_base!r}")
     if int(targets_per_fit) != targets_per_fit or targets_per_fit < 1:
         raise ValueError(f"targets_per_fit must be a positive integer, got {targets_per_fit!r}")
     targets_per_fit = int(targets_per_fit)
@@ -622,9 +669,9 @@ def nb_glm_test(
             raise KeyError(
                 f"Perturbation column '{perturbation_column}' was not found in adata.obs. Available columns: {list(backed.obs.columns)}"
             )
+        input_labels = label_strings(backed.obs[perturbation_column])  # as sort_by_perturbation orders them
         if size_factors is not None:
             size_factors = _validate_size_factors(size_factors, backed.n_obs)
-            input_labels = label_strings(backed.obs[perturbation_column])  # as sort_by_perturbation orders them
     finally:
         backed.file.close()
     _validate_counts_chunk(sample, context="nb_glm_test")
@@ -632,11 +679,20 @@ def nb_glm_test(
         min_mu = _default_min_mu(sample, verbose=verbose, name="nb_glm_test")
     del sample  # 1024 cells' (or 256 genes') counts, unbudgeted
 
+    # Found once and checked before a sorted copy, shared with other calls, is ordered by it.
+    control_label = resolve_control_label(input_labels, control_label)
+    if not (input_labels == control_label).any():
+        raise ValueError(
+            f"Control group contains no cells: no cell in obs column {perturbation_column!r} "
+            f"is labelled {control_label!r}"
+        )
     path, size_factors, _ = _sorted_input(
         path, perturbation_column=perturbation_column, control_label=control_label, size_factors=size_factors,
         input_labels=input_labels if size_factors is not None else None, fn_name="nb_glm_test", verbose=verbose,
         memory_limit_gb=memory_limit_gb,
     )
+    _refuse_overwriting_input([path], output_path)  # the sorted copy, now the input
+    del input_labels
 
     backed = read_backed(path)
     try:
@@ -647,7 +703,6 @@ def nb_glm_test(
             )
         obs_df = backed.obs[[perturbation_column] + covariates].copy()
         labels = label_strings(obs_df[perturbation_column])
-        control_label = resolve_control_label(list(labels), control_label)
         n_genes = backed.n_vars
         candidates = perturbation_candidates(labels, control_label, perturbations)
         control_mask = labels == control_label
@@ -660,14 +715,20 @@ def nb_glm_test(
         for label in candidates:
             if label not in observed:
                 raise ValueError(f"Perturbation '{label}' contains no cells")
+        if covariates:
+            # A cell without a covariate value would sit in the reference
+            # level (a categorical) or put NaN in the design (a numeric). A
+            # cell outside the controls and the tested perturbations is never
+            # fitted, so it may lack one.
+            used = control_mask | pd.Index(labels).isin(candidates)  # a hash lookup: np.isin on strings loops
+            for column in covariates:
+                _require_values(obs_df, column, used, "nb_glm_test")
     finally:
         backed.file.close()
 
     n_cells_total = obs_df.shape[0]
     if size_factors is None:
         size_factors = _global_size_factors(path, size_factor_method, chunk_size, labels, control_label)
-
-    offset = np.log(np.clip(size_factors, 1e-8, None))
 
     # -------------------------------------------------------------------------
     # Perturbations with covariates (or apeGLM shrinkage), fitted on their cells
@@ -914,7 +975,7 @@ def nb_glm_test(
             control_summary = summarize_controls(_control_blocks(), control_sf, n_genes)
         finally:
             backed.file.close()
-        drop_file_cache(path)
+        drop_read_cache(path)
         control_expr_counts = control_summary.nnz
         control_total = control_summary.total
     else:
@@ -930,7 +991,7 @@ def nb_glm_test(
         # CSC, so that a fit takes a block of genes without copying the rest;
         # in the file's dtype (a fit densifies its gene blocks to float64).
         control_matrix = read_rows_csc(path, np.flatnonzero(control_mask))
-        drop_file_cache(path)  # Free page cache from control matrix read
+        drop_read_cache(path)
         control_expr_counts = np.asarray(control_matrix.getnnz(axis=0)).ravel()
         control_total = np.asarray(control_matrix.sum(axis=0), dtype=np.float64).ravel()
 
@@ -943,8 +1004,10 @@ def nb_glm_test(
     ).astype(np.float32)
 
     shape = (n_groups, n_genes)
+    shrunk = lfc_shrinkage_type == "apeglm"
+    matrices = _nb_glm_matrices(shrunk)
     _nb_glm_disk_estimate = warn_if_disk_space_low(
-        _nb_glm_disk_bytes(*shape),
+        _result_disk_bytes(*shape, matrices, method="nb_glm", scanpy_format=scanpy_format),
         output_path,
         context="nb_glm_test",
     )
@@ -953,22 +1016,11 @@ def nb_glm_test(
     # =====================================================================
     # The result file: one row per perturbation, written as each is fitted
     # =====================================================================
-    shrunk = lfc_shrinkage_type == "apeglm"
     obs = _result_obs(candidates, perturbation_column)
     var = pd.DataFrame({"pts_rest": pts_rest}, index=pd.Index(gene_symbols).astype(str))
-    # X holds the LFC (shrunk or not), in lfc_base; a shrunk result keeps the
-    # MLE's LFC and SE, which shrink_lfc starts from. What a later step
-    # computes from stays float64 (shrink_lfc reads the LFCs, SEs, intercept
-    # and dispersion); what is only read is float32.
-    layers = {"z_score": np.float32, "pvalue": np.float64, "pvalue_adj": np.float64}
-    if shrunk:
-        layers["logfoldchange_raw"] = np.float64  # the MLE LFC
-        layers["standard_error_raw"] = np.float64  # the MLE SE
-    layers["intercept"] = np.float64  # MLE intercept (ln-scale) for shrink_lfc
-    layers["standard_error"] = np.float64
-    layers.update(dispersion=np.float64, dispersion_raw=np.float32, dispersion_trend=np.float32)
-    layers["converged"] = np.bool_
-    layers["pts"] = np.float32
+    # The counts as this call opened them, for shrink_lfc(method="full"): written
+    # on finishing, as a resumed run may read a sorted copy made again since.
+    counts_uns = _counts_path_uns(path, output_path)
     run = _resumable_result(
         output_path,
         checkpoint_path,
@@ -985,7 +1037,6 @@ def nb_glm_test(
             "pvalue_correction": corr_method,
             "covariates": covariates,
             "size_factors": size_factors,
-            "original_dataset_path": str(path),  # For shrink_lfc to reload data
             "size_factor_method": size_factor_method,
             "min_mu": float(min_mu),
             "targets_per_fit": targets_per_fit,
@@ -997,8 +1048,7 @@ def nb_glm_test(
                 "min_mean_pert": float(min_mean_pert),
             },
         },
-        x_dtype=np.float64,
-        layers=layers,
+        matrices=matrices,
     )
     # Earlier failures are retried, so only completions carry over.
     completed_labels: list[str] = run.progress.get("completed", [])
@@ -1173,7 +1223,7 @@ def nb_glm_test(
     newly_failed: list[str] = []
         
     # A fitted row goes straight into the result file, in its final units.
-    out = {key: run.file[key] for key in ["X", *(f"layers/{name}" for name in layers)]}
+    out = {key: run.file[key] for key in matrices}
     lfc_scale = np.log(2) if lfc_base == "log2" else 1.0
 
     def _write_result_row(res: dict, label: str) -> None:
@@ -1222,6 +1272,7 @@ def nb_glm_test(
                 _print_de_perturbation_verbose(verbose, label, res["n_tested"], n_genes)
                 logger.debug(f"Completed perturbation: {label}")
             except Exception as e:
+                raise_if_interrupt(e)
                 logger.error(f"Failed perturbation {label}: {e}")
                 newly_failed.append(label)
                 _write_failed_row(label)
@@ -1243,6 +1294,7 @@ def nb_glm_test(
             try:
                 by_label, error = {candidates[r["group_idx"]]: r for r in compute()}, None
             except Exception as e:
+                raise_if_interrupt(e)
                 by_label, error = {}, e
             for label in labels_in_fit:
                 if label in unfinished:
@@ -1264,12 +1316,18 @@ def nb_glm_test(
             try:
                 return _fit_perturbation_worker(**kwargs)
             except Exception as exc:
+                raise_if_interrupt(exc)
                 return [{"group_idx": i, "error": f"{type(exc).__name__}: {exc}"} for i in kwargs["group_idxs"]]
+
+        # A worker process keeps the working directory it started in, which a
+        # reused one no longer shares once the caller's has changed: it gets
+        # the path whole (not resolved, which would leave a symlink's folder).
+        worker_path = Path(path).absolute()
 
         def _worker_args(labels_in_fit: list[str]) -> dict:
             return dict(
                 labels_in_fit=labels_in_fit, group_idxs=[candidate_to_idx[label] for label in labels_in_fit],
-                path=path, rows_in_fit=[group_rows[label] for label in labels_in_fit],
+                path=worker_path, rows_in_fit=[group_rows[label] for label in labels_in_fit],
                 control_mask=control_mask, control_matrix=control_matrix,
                 control_expr_counts=control_expr_counts, control_total=control_total, control_n=control_n,
                 obs_df=obs_df, covariates=covariates, size_factors=size_factors, n_genes=n_genes,
@@ -1338,7 +1396,7 @@ def nb_glm_test(
     _messages.print_saving(verbose, "nb_glm_test", output_path)
     return _finish_result(
         run, output_path, obs=obs, method="nb_glm", corr_method=corr_method,
-        scanpy_format=scanpy_format, fingerprint=fingerprint, uns={"profiling": profiling_uns},
+        scanpy_format=scanpy_format, fingerprint=fingerprint, uns={"profiling": profiling_uns, **counts_uns},
     )
 
 
@@ -1365,12 +1423,13 @@ def _estimate_shape_for_nb_glm_test(
     control_label: str | None = None,
     reference: str | None = None,
     perturbations: Iterable[str] | None = None,
+    lfc_shrinkage_type: str = "none",
+    scanpy_format: bool = False,
     **_ignored,
 ) -> dict[str, float]:
-    """``estimate_disk_usage``'s resolver, also ``nb_offset_test``'s (the same
-    result layers, one row per perturbation): the obs-only preamble the call
-    runs before allocating, then the same counts as its own disk warning, so
-    the two never disagree."""
+    """``estimate_disk_usage``'s resolver: the obs-only preamble the call runs
+    before allocating, then the same counts as its own disk warning, so the
+    two never disagree."""
     perturbation_column, control_label = resolve_group_reference_aliases(
         perturbation_column=perturbation_column, groupby=groupby, control_label=control_label,
         reference=reference, fn_name="estimate_disk_usage",
@@ -1383,5 +1442,7 @@ def _estimate_shape_for_nb_glm_test(
         n_genes = backed.n_vars
     finally:
         backed.file.close()
-    n_groups = len(candidates)
-    return {"output": _nb_glm_disk_bytes(n_groups, n_genes)}
+    return {"output": _result_disk_bytes(
+        len(candidates), n_genes, _nb_glm_matrices(lfc_shrinkage_type == "apeglm"), method="nb_glm",
+        scanpy_format=scanpy_format,
+    )}
