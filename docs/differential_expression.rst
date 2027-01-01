@@ -48,7 +48,8 @@ they differ in the data they take, what they assume and what they cost.
      - One pass to aggregate; P × B profiles
 
 P perturbations, g genes, n cells, c genes per chunk, B batches or strata;
-:ref:`memory-model` gives each function's peak.
+:ref:`memory-model` gives each function's peak. The two tests on counts fit the
+same model: see :ref:`nb-glm-or-offset`.
 
 The first three also run through :func:`crispyx.tl.rank_genes_groups`, which
 takes Scanpy's arguments: ``method="t-test"``, ``"wilcoxon"`` (the default) or

@@ -15,6 +15,49 @@ values.
        method="nb_glm",
    )
 
+.. _nb-glm-or-offset:
+
+``nb_glm_test`` or ``nb_offset_test``?
+--------------------------------------
+
+Both test a perturbation on raw counts with the same negative binomial model,
+and their results have the same layout. They differ in how they use the
+controls:
+
+* :func:`~crispyx.nb_glm_test` fits each perturbation together with the
+  controls, as DESeq2 does. With ``covariates``, every fit runs over all the
+  control cells again.
+* :func:`~crispyx.tl.nb_offset_test` goes through the controls once, for each
+  gene's expected count in every stratum (a lane, a donor). It then holds that
+  baseline fixed and fits one number per gene, the fold change, to the
+  perturbation's cells alone. A known quantity that enters a GLM like this is
+  called an *offset*, hence the name.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 58 42
+
+   * - Situation
+     - Use
+   * - No lanes, donors or other covariates to adjust for
+     - ``nb_glm_test``: closest to DESeq2, and the controls are summarised
+       once here too
+   * - Covariates, with a modest number of controls or perturbations
+     - ``nb_glm_test(covariates=...)``
+   * - Many controls and perturbations, over many lanes or donors
+     - ``nb_offset_test(strata=...)``
+   * - Cells that share a guide, donor or clone are correlated, which
+       inflates the z-scores of large perturbations
+     - ``nb_offset_test(cluster=...)``
+   * - Lanes or donors with very few controls
+     - ``nb_glm_test(covariates=...)``: the perturbed cells help to estimate
+       their effects
+
+``nb_glm_test`` has no ``cluster``: on single cells it takes the cells as
+independent, so its z-scores are inflated too where cells of one guide are
+correlated (:ref:`cluster-variance`). Pseudo-bulk is the other way to account
+for that (:ref:`cell-or-pseudobulk`).
+
 Dispersions
 -----------
 
@@ -63,8 +106,8 @@ model (see :doc:`notebooks/residual_effects_genomewide_zhu`).
 
 .. _nb-offset:
 
-Many small perturbations against a stratified control set
-----------------------------------------------------------
+``nb_offset_test``: many small perturbations against a stratified control set
+-----------------------------------------------------------------------------
 
 A genome-wide screen pooled over many 10x lanes and donors can leave each
 perturbation with 20-40 cells spread about one per stratum, so that no
@@ -177,6 +220,8 @@ further pass over the controls. With 50-200 controls against 20-200 cells
 per perturbation, the standard error is within a few percent of
 ``nb_glm_test``'s and the null z-scores have variance near 1, where without
 ``V_base`` they reached 5.
+
+.. _cluster-variance:
 
 Cells that share a guide, donor or clone
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
