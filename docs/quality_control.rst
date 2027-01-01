@@ -198,7 +198,9 @@ behave alike before testing. Two questions come up:
   deviations; :func:`crispyx.pl.control_guide_correlation` draws the matrix,
   clustered. Guides that differ only by noise correlate near 0. A block of
   correlated guides shares variation -- a batch, an off-target effect -- that
-  a test reads as signal when those guides are the controls.
+  a test reads as signal when those guides are the controls. An isolated pair
+  far above all others is likely an effect of the two guides: leave them out.
+  Many correlated guides are not a reason to exclude any: see below.
 - **May cells without a detected guide join the controls?** Screens with a
   low assignment rate often pool "unassigned" cells into the controls
   (Feng *et al.* 2026, *Cell Genomics*, use all of them).
@@ -219,6 +221,44 @@ behave alike before testing. Two questions come up:
 
    table = cx.pp.compare_controls(path, guide_column="guide", controls=controls,
                                   reference="unassigned", work_dir="control_check")
+
+**When many guides correlate.** Guides that lie unevenly over lanes or donors
+correlate through these: pass the column as ``strata``, and the deviations are
+taken from the controls of each guide's own strata. In a screen of 942 control
+guides and 90 strata this left none of 49 guides with a partner above 0.5.
+What remains can still be chance. Where one cell state moves many genes
+together, guides of a few hundred cells hold it in unequal parts and correlate
+either way. Shuffled guide labels show how much. Shuffle them in a file of the
+control cells, as a column added to the counts file would make crispyx take
+every result computed from it for out of date:
+
+.. code-block:: python
+
+   cx.write_filtered_subset(path, cell_mask=cx.load_obs(path)["guide"].isin(controls).to_numpy(),
+                            gene_mask=np.ones(len(cx.load_var(path)), dtype=bool),
+                            output_path="controls.h5ad")
+   obs = cx.load_obs("controls.h5ad")
+   shuffled = obs["guide"].astype(str).groupby(obs["lane"].astype(str)).transform(
+       np.random.default_rng(0).permutation)
+   cx.write_obs_columns("controls.h5ad", {"guide_shuffled": shuffled})
+   chance = cx.pp.control_guide_correlation("controls.h5ad", guide_column="guide_shuffled",
+                                            controls=controls, strata="lane")
+
+In a mouse-brain screen they gave the same picture as the guides themselves
+(172 and 159 of 396 guides with a partner above 0.5).
+
+More than the shuffle gives is not yet an effect of the guides: shuffling also
+parts barcodes that hold the same RNA, if a droplet or a cell was counted under
+several. In a genome-wide screen whose guides correlated far beyond chance,
+most of the strongest pairs came from these. Two signs: cells of one guide
+share a lane more often than chance has it (1.3 times there, 1.0 in a screen
+without), and only a part of a guide's deviation in half of the lanes is found
+again in the other half. Remove the repeated barcodes, as every test takes
+them for independent cells.
+
+For single guides, which have no partner to correlate with, see
+``uns["cluster_variance_controls"]`` of
+:func:`~crispyx.nb_offset_test` with ``cluster`` (:doc:`nb_glm`).
 
 Both work on single cells or on pseudo-bulk counts; on pseudo-bulk (units per
 guide and batch from ``cx.pb.aggregate``, ``size_factor_method="deseq2"``, the

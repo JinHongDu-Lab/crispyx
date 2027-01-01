@@ -2506,12 +2506,17 @@ def compare_controls(
     return table
 
 
+# How many control guides of equal size a stratum needs for one to be told from the others.
+_MIN_STRATUM_GUIDES = 5
+
+
 def control_guide_correlation(
     data: str | Path | AnnData | ad.AnnData,
     *,
     guide_column: str,
     controls: Iterable[str],
     reference: str | Iterable[str] | None = None,
+    strata: str | None = None,
     n_genes: int = 2000,
     min_cells: int = 20,
     chunk_size: int = 4096,
@@ -2528,6 +2533,12 @@ def control_guide_correlation(
     ``reference`` (e.g. ``"unassigned"``), the reference cells are one more
     profile, so their distance from the guides shows too.
 
+    Guides that lie unevenly over lanes or donors correlate through these.
+    With ``strata`` the deviation is from what a guide's cells would show if
+    each were like the average control of its stratum. Guides of few cells
+    also correlate by chance where one cell state moves many genes together;
+    shuffled guide labels show how much (see the quality-control guide).
+
     Parameters
     ----------
     data
@@ -2538,6 +2549,11 @@ def control_guide_correlation(
         The control (non-targeting) guides, values of ``guide_column``.
     reference
         Value(s) of ``guide_column`` pooled into one more profile, or None.
+    strata
+        ``obs`` column of the strata (lane, donor or both in one column) whose
+        control averages the deviations are taken from, or None: one average.
+        Strata whose control guides are worth fewer than 5 of equal size are
+        left out, with a warning: one guide is not told from the others there.
     n_genes
         The most expressed genes (mean over the control guides) correlated.
     min_cells
@@ -2553,35 +2569,87 @@ def control_guide_correlation(
         :func:`crispyx.pl.control_guide_correlation`.
     """
     path = resolve_data_path(data)
-    guides = load_obs(path)[guide_column].astype(str).to_numpy()
+    obs = load_obs(path)
+    guides = obs[guide_column].astype(str).to_numpy()
     reference = set() if reference is None else ({reference} if isinstance(reference, str) else set(map(str, reference)))
-    sizes = pd.Series(guides).value_counts()
-    names = [g for g in sorted({str(c) for c in controls} - reference) if sizes.get(g, 0) >= min_cells]
-    if len(names) < 2:
-        raise ValueError(f"control_guide_correlation needs at least two control guides with >= {min_cells} cells")
+    of_reference = np.isin(guides, list(reference))
+    compared = of_reference | np.isin(guides, [str(c) for c in controls])
+    kept = compared.copy()
+    if strata is not None:
+        if n_missing := int(obs[strata].isna().to_numpy()[compared].sum()):
+            raise ValueError(f"control_guide_correlation: obs[{strata!r}] is missing for {n_missing} of the cells compared")
+        stratum = pd.factorize(obs[strata].astype(str))[0]
+    while True:
+        sizes = pd.Series(guides[kept & ~of_reference]).value_counts()
+        names = sorted(sizes.index[sizes >= min_cells])
+        if len(names) < 2:
+            raise ValueError(f"control_guide_correlation needs at least two control guides with >= {min_cells} cells" + (
+                "" if strata is None else f" in strata whose control guides are worth {_MIN_STRATUM_GUIDES} of equal size; "
+                "strata of one donor or lane may be too fine, or a guide of most of the cells has to be left out"))
+        if strata is None:
+            break
+        # Each guide is a part of the average it is compared with: of two in a stratum, each is the other's mirror image,
+        # and one that holds most of the cells moves all the others. Without a stratum's cells a guide may be too small.
+        of_names = kept & np.isin(guides, names)
+        size = pd.Series(guides[of_names]).groupby(stratum[of_names]).value_counts().groupby(level=0)
+        worth = size.sum() ** 2 / size.agg(lambda n: float((n.astype(float) ** 2).sum()))
+        comparable = np.isin(stratum, worth.index[worth >= _MIN_STRATUM_GUIDES * (1 - 1e-9)])
+        kept &= comparable
+        if comparable[of_names].all():
+            break
+    if n_out := int((compared & ~kept).sum()):
+        if of_reference.any() and not (kept & of_reference).any():
+            raise ValueError(f"control_guide_correlation: no reference cell lies in a stratum of obs[{strata!r}] "
+                             f"with {_MIN_STRATUM_GUIDES} control guides")
+        sizes = pd.Series(guides[compared & ~of_reference]).value_counts()
+        lost = sorted(set(sizes.index[sizes >= min_cells]) - set(names))
+        _messages.warn(
+            "control_guide_correlation",
+            f"{n_out:,} of {int(compared.sum()):,} cells lie in strata of obs[{strata!r}] whose control guides are worth fewer "
+            f"than {_MIN_STRATUM_GUIDES} of equal size and are left out ({int((of_reference & ~kept).sum()):,} of them reference cells)"
+            + (f", and with them the guides {', '.join(lost)}." if lost else "."),
+        )
     n_controls = len(names)
     code = pd.Series(range(n_controls), index=names).reindex(guides).to_numpy(dtype=np.float64, copy=True)
     if reference:
-        code[np.isin(guides, list(reference))] = n_controls
+        code[of_reference] = n_controls
         names.append(f"{'/'.join(sorted(reference))} (reference)")
-    code = np.nan_to_num(code, nan=-1).astype(np.int64)
-    rows = np.flatnonzero(code >= 0)
-    sums = np.zeros((len(names), len(load_var(path))))
+    rows = np.flatnonzero(kept & ~np.isnan(code))
+    code = code[rows].astype(np.int64)
+    n_genes_all = len(load_var(path))
+    sums = np.zeros((len(names), n_genes_all))
+    if strata is not None:
+        stratum = pd.factorize(stratum[rows])[0]
+        by_stratum = np.zeros((stratum.max() + 1, n_genes_all))  # the controls' counts
+        depth = np.zeros((len(names), stratum.max() + 1))
+
+    def summed(block: sp.csr_matrix, group: np.ndarray, n: int, weights: np.ndarray) -> np.ndarray:
+        member = sp.csr_matrix((weights, (group, np.arange(group.size))), shape=(n, group.size))
+        return np.asarray((member @ block).todense())
+
     backed = read_backed(path)
     try:
         for start in _releasing(chunk_starts(rows.size, chunk_size)):
-            block_rows = rows[start:start + chunk_size]
-            block = sp.csr_matrix(read_matrix_rows(backed.X, block_rows), dtype=np.float64)
-            member = sp.csr_matrix((np.ones(block_rows.size), (code[block_rows], np.arange(block_rows.size))),
-                                   shape=(len(names), block_rows.size))
-            sums += np.asarray((member @ block).todense())
+            at = slice(start, start + chunk_size)
+            block = sp.csr_matrix(read_matrix_rows(backed.X, rows[at]), dtype=np.float64)
+            sums += summed(block, code[at], len(names), np.ones(block.shape[0]))
+            if strata is not None:
+                by_stratum += summed(block, stratum[at], by_stratum.shape[0], (code[at] < n_controls).astype(np.float64))
+                np.add.at(depth, (code[at], stratum[at]), np.asarray(block.sum(axis=1)).ravel())
     finally:
         backed.file.close()
-    profile = np.log1p(sums / np.maximum(sums.sum(axis=1, keepdims=True), 1) * 1e4)
+
+    def log_profile(counts: np.ndarray) -> np.ndarray:
+        return np.log1p(counts / np.maximum(counts.sum(axis=1, keepdims=True), 1) * 1e4)
+
+    profile = log_profile(sums)
     genes = np.argsort(profile[:n_controls].mean(axis=0))[::-1][:n_genes]
-    deviation = profile[:, genes] - profile[:n_controls, genes].mean(axis=0)
+    deviation = profile[:, genes]
+    if strata is not None:
+        deviation = deviation - log_profile(depth @ (by_stratum / np.maximum(by_stratum.sum(axis=1, keepdims=True), 1)))[:, genes]
+    deviation = deviation - deviation[:n_controls].mean(axis=0)
     corr = pd.DataFrame(np.corrcoef(deviation), index=names, columns=names)
-    corr.attrs["n_cells"] = {name: int(np.sum(code == k)) for k, name in enumerate(names)}
+    corr.attrs["n_cells"] = dict(zip(names, np.bincount(code, minlength=len(names)).tolist()))
     return corr
 
 
