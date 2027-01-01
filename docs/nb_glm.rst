@@ -261,8 +261,15 @@ sources, named in ``uns["cluster_variance_from"]``:
   estimate is shrunk toward the genes' mean by how noisy it is, which with 20
   or 30 control guides is most of the way; a gene far above the others keeps
   its own. Leave the cluster of a control without a known guide missing.
+  A control guide that does change the cells is no control, and a few of them
+  make ``tau^2`` too large for all the others: look for them first
+  (:ref:`check-controls`), and leave their cells out with ``cell_mask``. In a
+  screen of 370 control guides, two that shifted the same genes (correlation
+  0.94, the next pair 0.19) brought the null z-scores to 0.95 of their proper
+  spread with ``cluster``, and 1.00 without them.
 * **The perturbations** with cells in two or more clusters otherwise, as for
-  donors, which the controls share, or with ``covariates``. A perturbation
+  donors, which the controls share, or with ``covariates``; with guides, a
+  warning says so. A perturbation
   with a clear effect on the gene (three standard errors, ``tau^2`` included)
   is left out: clusters carry unequal parts of an effect, a spread that
   perturbations without one do not have. A gene with fewer than 10
@@ -319,10 +326,11 @@ computed from it for out of date:
 0.455 is the median of ``z ** 2`` without inflation. A value above 1 that
 comes down to about 1 with ``cluster="guide"`` is variation between guides:
 use ``cluster`` for the screen. One that stays above 1 has another cause, such
-as a batch missing from ``strata``. One far below 1 with ``cluster`` can occur
-when ``tau^2`` comes from the perturbations, whose guides may differ over many
-genes (targeting different promoters, say) where the controls' do not: leave
-``cluster`` out. On simulated screens of 60 perturbations
+as a batch missing from ``strata``. One a few percent below 1 with ``cluster``
+only can mean that some control guides are not controls (see above). One far
+below 1 can occur when ``tau^2`` comes from the perturbations, whose guides may
+differ over many genes (targeting different promoters, say) where the
+controls' do not: leave ``cluster`` out. On simulated screens of 60 perturbations
 with three guides each, the value is 1.44 without ``cluster`` and 0.90 with it
 where every guide shifts every gene by ``N(0, 0.15)``, and 0.96 with and
 without where guides differ only in that one of the three has a fifth of the

@@ -3,6 +3,8 @@ change, pooled over perturbations, added to the Wald variance."""
 
 from __future__ import annotations
 
+import warnings
+
 import anndata as ad
 import numpy as np
 import pandas as pd
@@ -260,7 +262,9 @@ def test_clusters_the_controls_share_or_lack_leave_tau2_to_the_perturbations(tmp
     groups += [("few", "d0", 50, np.zeros(150)), ("few", "d1", 50, np.zeros(150))]
     groups += [(f"p{k}", f"d{d}", 25, rng.normal(0, 0.2, 150)) for k in range(12) for d in range(12)]
     depth = _write_guide_screen(tmp_path / "s.h5ad", groups)
-    result = _fit(tmp_path / "s.h5ad", tmp_path / "o.h5ad", cluster="guide", size_factors=depth)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)  # donors are not guides: nothing to warn of
+        result = _fit(tmp_path / "s.h5ad", tmp_path / "o.h5ad", cluster="guide", size_factors=depth)
     assert result.uns["cluster_variance_from"] == "perturbations"
     assert result.uns["cluster_variance_pooled"] == pytest.approx(0.04, abs=0.01)
     few = _fit(tmp_path / "s.h5ad", tmp_path / "f.h5ad", cluster="guide", size_factors=depth, perturbations=["few"])
@@ -270,6 +274,20 @@ def test_clusters_the_controls_share_or_lack_leave_tau2_to_the_perturbations(tmp
     adata.write(tmp_path / "m.h5ad")
     lacking = _fit(tmp_path / "m.h5ad", tmp_path / "m_o.h5ad", cluster="guide", size_factors=depth)
     np.testing.assert_allclose(lacking.var["cluster_variance"], result.var["cluster_variance"])
+
+
+def test_too_few_control_guides_are_said_to_leave_tau2_to_the_perturbations(tmp_path):
+    groups = [("control", f"ntc{g}", 200, np.zeros(150)) for g in range(6)]
+    groups += [(f"p{k}", f"p{k}_{g}", 40, np.zeros(150)) for k in range(12) for g in range(2)]
+    depth = _write_guide_screen(tmp_path / "s.h5ad", groups)
+    with pytest.warns(UserWarning, match="worth 6.0 of equal size, fewer than the 10"):
+        result = _fit(tmp_path / "s.h5ad", tmp_path / "o.h5ad", cluster="guide", size_factors=depth)
+    assert result.uns["cluster_variance_from"] == "perturbations"
+    with pytest.warns(UserWarning, match="covariates are given"):
+        adata = ad.read_h5ad(tmp_path / "s.h5ad")
+        adata.obs["lane"] = np.resize(["a", "b"], adata.n_obs)
+        adata.write(tmp_path / "c.h5ad")
+        _fit(tmp_path / "c.h5ad", tmp_path / "c_o.h5ad", cluster="guide", covariates=["lane"], size_factors=depth)
 
 
 def _control_tau2(guide, strata, mean, tau2, *, n_genes=600, alpha=0.3):

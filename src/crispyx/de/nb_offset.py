@@ -1735,6 +1735,14 @@ def nb_offset_test(
                 backed.file.close()
             offset, b = _control_cluster_expectation(control_design, baseline)
             control_moments = (sums[0] - offset, b, *sums[1:])
+    if control_clusters is not None and control_moments is None:
+        reason = (f"the controls' clusters are worth {control_design.effective:.1f} of equal size, fewer than the "
+                  f"{_MIN_CONTROL_CLUSTERS} it takes" if design_all is None else "covariates are given")
+        _messages.warn(
+            name, f"tau^2 is estimated from the perturbations' clusters of obs[{cluster!r}], not the controls': {reason}. "
+                  "Clusters that carry unequal parts of an effect, or target different promoters, can make it too large "
+                  "and the test conservative; layers['standard_error_model'] holds the standard errors without it.",
+        )
     # Each gene's sums over its informative perturbations for tau^2 (see
     # _cluster_variance), saved with every checkpoint so a resumed run has
     # exactly those of the perturbations it lists as done.
