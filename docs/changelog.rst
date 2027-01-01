@@ -46,6 +46,7 @@ Version 0.3.0
 
 * ``cx.LogisticClassifier`` and ``cx.HierarchicalClassifier`` at the top level.
 * With ``verbose=2``, ``nb_offset_test``, ``nb_glm_test`` (fitting on the cells), ``wilcoxon_test`` and ``t_test`` print their memory budget's ledger: what each step held, was given and freed.
+* ``uns["cluster_variance_controls"]`` of ``nb_offset_test(cluster=...)``: each control guide's own ``tau^2`` and about the pooled one without it, those that raise it most first. One or two control guides that do change the cells can hold most of ``tau^2`` and make every perturbation's test conservative.
 
 **Changed**
 

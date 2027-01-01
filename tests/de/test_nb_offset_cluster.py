@@ -17,6 +17,7 @@ from crispyx.de.nb_offset import (
     _cluster_variance,
     _control_cluster_expectation,
     _control_cluster_sums,
+    _control_cluster_table,
     _control_cluster_variance,
     _ControlClusters,
     _fit_offset_group,
@@ -290,6 +291,79 @@ def test_too_few_control_guides_are_said_to_leave_tau2_to_the_perturbations(tmp_
         _fit(tmp_path / "c.h5ad", tmp_path / "c_o.h5ad", cluster="guide", covariates=["lane"], size_factors=depth)
 
 
+def test_the_control_guides_that_raise_tau2_are_named(tmp_path):
+    """Two control guides shift the same genes: the result lists them first,
+    with about the pooled tau^2 that a run without their cells gives."""
+    shift = np.where(np.arange(150) < 50, 0.8, 0.0)
+    groups = [("control", f"ntc{g}", 120, shift if g in (4, 9) else np.zeros(150)) for g in range(30)]
+    groups += [(f"p{k}", f"p{k}", 60, np.zeros(150)) for k in range(3)]
+    depth = _write_guide_screen(tmp_path / "s.h5ad", groups)
+    result = _fit(tmp_path / "s.h5ad", tmp_path / "o.h5ad", cluster="guide", size_factors=depth)
+    table, pooled = result.uns["cluster_variance_controls"], result.uns["cluster_variance_pooled"]
+    assert set(table.index[:2]) == {"ntc4", "ntc9"} and len(table) == 30
+    assert (table["n_cells"] == 120).all()
+    assert table["tau2"].iloc[:2].min() > 20 * table["tau2"].iloc[2:].abs().max()
+    assert np.average(table["tau2"]) == pytest.approx(pooled, rel=0.05)  # guides of equal size
+    obs = ad.read_h5ad(tmp_path / "s.h5ad", backed="r").obs
+    for left_out, expected in ((table.index[:1], table["pooled_without"].iloc[0]), (table.index[:2], 0.0)):
+        keep = ~obs["guide"].isin(left_out).to_numpy()
+        again = _fit(tmp_path / "s.h5ad", tmp_path / "again.h5ad", cluster="guide", size_factors=depth, cell_mask=keep)
+        assert again.uns["cluster_variance_pooled"] == pytest.approx(expected, abs=0.1 * pooled)
+
+
+def test_control_guides_that_each_bring_tau2_to_zero_are_still_ranked():
+    excess, names = np.array([3.0, 10.0, -5.0, -6.0]), np.array(list("ABCD"))
+    table = _control_cluster_table(excess, np.ones(4), np.ones(4, bool), np.full(4, 50), names)
+    assert list(table.index) == ["B", "A", "C", "D"]
+    assert list(table["tau2"]) == [10.0, 3.0, -5.0, -6.0] and (table["pooled_without"] >= 0).all()
+
+
+def _write_lanes(path, lanes, *, n_genes=300, seed=0):
+    """``lanes``: for each, its guides' shifts of every gene; 150 cells a guide, sparse counts."""
+    rng = np.random.default_rng(seed)
+    rows = [(f"l{k}_{g}", f"l{k}", shift) for k, guides in enumerate(lanes) for g, shift in enumerate(guides)]
+    obs = pd.DataFrame({"perturbation": "control", "guide": np.repeat([g for g, *_ in rows], 150),
+                        "lane": np.repeat([lane for _, lane, _ in rows], 150)})
+    shifts = np.repeat([shift for *_, shift in rows], 150)
+    obs = pd.concat([obs, pd.DataFrame({"perturbation": "p", "guide": "p", "lane": "l0"}, index=range(50))]).reset_index(drop=True)
+    mu = np.exp(rng.uniform(np.log(0.2), np.log(3), n_genes)) * np.exp(np.r_[shifts, np.zeros(50)])[:, None]
+    ad.AnnData(sp.csr_matrix(rng.negative_binomial(5, 5 / (5 + mu)).astype(np.float32)), obs=obs.rename(index=str)).write(path)
+    return np.ones(len(obs))
+
+
+def test_the_control_guides_own_tau2_does_not_depend_on_their_lanes_size(tmp_path):
+    """No guide has an effect: 30 share a lane, 18 lie in three lanes of six."""
+    means = []
+    for seed in range(4):
+        ones = _write_lanes(tmp_path / "s.h5ad", [[0.0] * 30] + [[0.0] * 6] * 3, seed=seed)
+        result = _fit(tmp_path / "s.h5ad", tmp_path / f"o{seed}.h5ad", cluster="guide", strata="lane", size_factors=ones)
+        table = result.uns["cluster_variance_controls"]
+        assert len(table) == 48
+        large = table.index.str.startswith("l0")
+        means.append([table["tau2"][large].mean(), table["tau2"][~large].mean()])
+    np.testing.assert_allclose(np.mean(means, axis=0), 0.0, atol=6e-4)
+
+
+def test_control_guides_that_cannot_be_told_from_their_lane_mates_are_not_judged(tmp_path):
+    """One of two guides in a lane has an effect: the other's residual is its mirror image."""
+    ones = _write_lanes(tmp_path / "s.h5ad", [[0.0] * 20, [0.5, 0.0], [0.0] * 2])
+    table = _fit(tmp_path / "s.h5ad", tmp_path / "o.h5ad", cluster="guide", strata="lane",
+                 size_factors=ones).uns["cluster_variance_controls"]
+    assert len(table) == 24 and table.index[:20].str.startswith("l0").all()
+    assert table[["tau2", "pooled_without"]].iloc[:20].notna().all(axis=None)
+    assert table[["tau2", "pooled_without"]].iloc[20:].isna().all(axis=None) and (table["n_cells"] == 150).all()
+
+
+def test_a_control_guide_of_most_of_the_cells_is_warned_of(tmp_path):
+    shift = np.where(np.arange(150) < 50, 0.5, 0.0)
+    groups = [("control", "large", 2500, shift)] + [("control", f"ntc{g}", 60, np.zeros(150)) for g in range(40)]
+    depth = _write_guide_screen(tmp_path / "s.h5ad", groups + [("p", "p", 60, np.zeros(150))])
+    with pytest.warns(UserWarning, match="no control cluster of obs\\['guide'\\] can be told from the others"):
+        result = _fit(tmp_path / "s.h5ad", tmp_path / "o.h5ad", cluster="guide", size_factors=depth)
+    table = result.uns["cluster_variance_controls"]
+    assert len(table) == 41 and table["tau2"].isna().all() and table.loc["large", "n_cells"] == 2500
+
+
 def _control_tau2(guide, strata, mean, tau2, *, n_genes=600, alpha=0.3):
     """The control clusters' moment estimate over simulated controls, the
     shrunk ones, and the clusters' effective number."""
@@ -307,7 +381,7 @@ def _control_tau2(guide, strata, mean, tau2, *, n_genes=600, alpha=0.3):
         cells = np.flatnonzero(guide == c)
         part = _control_cluster_sums([(y[cells], s[cells], strata[cells])], baseline, block_cells=300)
         sums += part * np.array([weight, weight ** 2, weight ** 2, weight ** 2])[:, None]
-    offset, b = _control_cluster_expectation(design, baseline)
+    offset, b, _ = _control_cluster_expectation(design, baseline)
     excess = sums[0] - offset
     return excess / b, _control_cluster_variance(excess, b, *sums[1:]), design.effective
 

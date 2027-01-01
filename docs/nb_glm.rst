@@ -261,12 +261,19 @@ sources, named in ``uns["cluster_variance_from"]``:
   estimate is shrunk toward the genes' mean by how noisy it is, which with 20
   or 30 control guides is most of the way; a gene far above the others keeps
   its own. Leave the cluster of a control without a known guide missing.
-  A control guide that does change the cells is no control, and a few of them
-  make ``tau^2`` too large for all the others: look for them first
-  (:ref:`check-controls`), and leave their cells out with ``cell_mask``. In a
-  screen of 370 control guides, two that shifted the same genes (correlation
-  0.94, the next pair 0.19) brought the null z-scores to 0.95 of their proper
-  spread with ``cluster``, and 1.00 without them.
+  A control guide that does change the cells is no control, and one or two can
+  make ``tau^2`` too large for every perturbation.
+  ``uns["cluster_variance_controls"]`` lists the control guides, those that
+  raise it most first, with about the pooled ``tau^2`` without each (NaN where
+  a stratum has too few control guides, worth fewer than five of equal size, to
+  tell one from the others). Look at a
+  guide far above the rest (:ref:`check-controls`) and, if it is no control,
+  leave its cells out with ``cell_mask``. In a screen of 370 control guides,
+  two that shifted the same genes held two thirds of ``tau^2``: the null
+  z-scores had 0.95 of their proper spread with them, and 1.00 without. The
+  estimate itself is not trimmed, as guides of true controls differ unequally
+  too: with each guide's part capped, false positives rose in the tails of a
+  screen whose control guides vary much.
 * **The perturbations** with cells in two or more clusters otherwise, as for
   donors, which the controls share, or with ``covariates``; with guides, a
   warning says so. A perturbation

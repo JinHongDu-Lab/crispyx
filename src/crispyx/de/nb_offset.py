@@ -762,6 +762,8 @@ def _fit_offset_group(
 
 # Clusters of control cells, by their effective number, that tau^2 needs to be estimated from them.
 _MIN_CONTROL_CLUSTERS = 10
+# How many a stratum needs for what one of them does to be told from what its neighbours there do.
+_MIN_STRATUM_CLUSTERS = 5
 # How alike the controls and the other cells may lie over the clusters (0: none shared, as guides; 1: the same shares,
 # as donors) for the controls' to be their own. Not 0: a doublet's guide may be a control one.
 _MAX_SHARED_CLUSTERS = 0.1
@@ -815,7 +817,7 @@ class _ControlClusters:
         self._own = (p.T @ weigh @ p).toarray()
         self._pull = (p.T @ weigh @ squared).toarray()
         self._others = self._own * both
-        self._pairs = self.weight @ (squared - cells)
+        self._pairs = (weigh @ (squared - cells)).tocsr()
         self._cells = self.weight @ cells, self.weight @ cells.multiply(p).tocsr(), np.diag(both)
         # each cluster's part of b at A = exposure, kappa = 1
         reach = p @ sp.diags(exposure)
@@ -827,19 +829,24 @@ class _ControlClusters:
         )
         part = np.where(part > 1e-9 * self.weight * info ** 2, part, 0.0)
         self.effective = float(part.sum() ** 2 / (part ** 2).sum()) if part.any() else 0.0
+        self.part = part / max(part.sum(), 1e-300)
+        # a stratum's clusters are worth 1 / sum_c p_cb^2 of equal size
+        self.distinct = (part > 0) & (reach @ np.diag(both) * _MIN_STRATUM_CLUSTERS <= info * (1.0 + 1e-9))
 
-    def expectation(self, info: np.ndarray, kappa: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def expectation(self, info: np.ndarray, kappa: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """``offset`` and ``b`` per gene, from the strata's information and
-        ``kappa`` (strata x genes)."""
+        ``kappa`` (strata x genes), and each cluster's part of ``offset``
+        summed over the genes."""
         moved = kappa * info
         sizes, shares, squares = (x[:, None] for x in self._cells)
-        offset = -(self._pairs[:, None] * (2.0 * kappa - kappa ** 2) * info).sum(axis=0)
+        taken = (2.0 * kappa - kappa ** 2) * info
+        offset = -np.asarray(self._pairs.sum(axis=0)).ravel() @ taken
         b = (
             np.einsum("bg,bg->g", info, self._own @ info) - 2.0 * np.einsum("bg,bg->g", info, self._pull @ moved)
             + np.einsum("bg,bg->g", moved, self._others @ moved)
             - (info ** 2 * (sizes * (1.0 + kappa ** 2 * squares) - 2.0 * kappa * shares)).sum(axis=0)
         )
-        return offset, b
+        return offset, b, -self._pairs @ taken.sum(axis=1)
 
 
 def _control_cluster_sums(
@@ -866,10 +873,12 @@ def _control_cluster_sums(
     return np.stack([score ** 2 - score_sq, pairs, pairs ** 2 / np.where(info > 0, info, 1.0), pairs ** 2])
 
 
-def _control_cluster_expectation(design: _ControlClusters, baseline: _OffsetBaseline) -> tuple[np.ndarray, np.ndarray]:
+def _control_cluster_expectation(
+    design: _ControlClusters, baseline: _OffsetBaseline,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """:meth:`_ControlClusters.expectation` at the baseline, by blocks of genes."""
     n_genes = baseline.dispersion.size
-    offset, b = np.zeros((2, n_genes))
+    (offset, b), of_clusters = np.zeros((2, n_genes)), np.zeros(design.part.size)
     held = baseline.has_controls
     for start in range(0, n_genes, 1024):
         part = slice(start, start + 1024)
@@ -877,8 +886,9 @@ def _control_cluster_expectation(design: _ControlClusters, baseline: _OffsetBase
         info = mu * _weighted_exposure(baseline.s1_at, baseline.depths, baseline.dispersion[part] * mu)
         fitted = baseline.s1[:, None] * mu
         kappa = fitted / (fitted + 1.0) if held.size > 1 else np.ones_like(fitted)
-        offset[part], b[part] = design.expectation(info, kappa)
-    return offset, b
+        offset[part], b[part], taken = design.expectation(info, kappa)
+        of_clusters += taken
+    return offset, b, of_clusters
 
 
 def _control_cluster_variance(excess: np.ndarray, b: np.ndarray, v0: np.ndarray, v1: np.ndarray, v2: np.ndarray):
@@ -932,6 +942,21 @@ def _control_cluster_variance(excess: np.ndarray, b: np.ndarray, v0: np.ndarray,
     shrunk = mean + between / (between + noise) * (estimate - mean)
     tau2[told] = np.maximum(np.where(bulk, shrunk, estimate), 0.0)
     return tau2, pooled
+
+
+def _control_cluster_table(
+    excess: np.ndarray, b: np.ndarray, distinct: np.ndarray, cells: np.ndarray, names: np.ndarray,
+) -> pd.DataFrame:
+    """What each control cluster adds to the pooled ``tau^2``, ``sum excess /
+    sum b``, those that raise it most first; NaN, and last, for those not
+    ``distinct``. The baseline is not fitted again without each, so
+    ``pooled_without`` is approximate for one that holds much of its strata."""
+    own, without = np.full((2, excess.size), np.nan)
+    own[distinct] = excess[distinct] / b[distinct]
+    without[distinct] = (excess.sum() - excess[distinct]) / (b.sum() - b[distinct])
+    table = pd.DataFrame({"n_cells": cells, "tau2": own, "pooled_without": np.maximum(without, 0.0)},
+                         index=pd.Index(names[:cells.size].astype(str), name="cluster"))
+    return table.iloc[np.argsort(without, kind="stable")]  # not clipped: several may bring it to 0
 
 
 def _tau2_level(lfc: np.ndarray, se: np.ndarray, w2: np.ndarray) -> np.ndarray:
@@ -1220,9 +1245,15 @@ def nb_offset_test(
         unchanged. Also stored: ``standard_error_model`` (``sqrt(1/I + V_base)``), ``clusters_effective``
         (``1 / sum_c (I_c/I)^2``),
         ``var["cluster_variance"]`` (``tau^2``, natural-log scale),
-        ``obs["n_clusters"]``, ``uns["cluster_variance_pooled"]`` and
+        ``obs["n_clusters"]``, ``uns["cluster_variance_pooled"]``,
         ``uns["cluster_variance_from"]`` (``"controls"`` or
-        ``"perturbations"``).
+        ``"perturbations"``) and, from the controls,
+        ``uns["cluster_variance_controls"]``: a table of their clusters
+        (``n_cells``, the cluster's own ``tau2`` over all genes, and about the
+        pooled ``tau^2`` without it, ``pooled_without``), those that raise it
+        most first. The last two are NaN for a cluster in strata whose
+        clusters are worth fewer than 5 of equal size, where one with an
+        effect is not told from the others.
         ``tau^2`` is the spread of the genes a perturbation leaves alone,
         which decide the false-discovery rate; unequal knockdown also
         spreads a strong effect in proportion to its size, which the
@@ -1438,7 +1469,8 @@ def nb_offset_test(
             n_missing = int((missing & used & ~control_mask).sum())
             if n_missing:
                 raise ValueError(f"{name}: obs[{cluster!r}] is missing for {n_missing} tested cells")
-            cluster_codes = pd.factorize(label_strings(values))[0].astype(np.int64)
+            cluster_codes, cluster_names = pd.factorize(label_strings(values))
+            cluster_codes = cluster_codes.astype(np.int64)
             # The controls' clusters, -1 for a control without one, when they are theirs: guides, which carry no
             # effect in a control cell. A donor's cells of any perturbation, tested here or not, make the column one
             # that the controls share. A few stray cells do not, nor those without a label.
@@ -1450,7 +1482,7 @@ def nb_offset_test(
             ours, others = ours / max(ours.sum(), 1), others / max(others.sum(), 1)
             own = ours > others
             if own.any() and np.minimum(ours, others).sum() <= _MAX_SHARED_CLUSTERS:
-                position = np.where(own, np.cumsum(own) - 1, -1)
+                position, control_names = np.where(own, np.cumsum(own) - 1, -1), np.asarray(cluster_names)[own]
                 control_clusters = np.where(missing[control_rows], -1, position[cluster_codes[control_rows]])
         design_all = None
         if covariates:
@@ -1700,6 +1732,7 @@ def nb_offset_test(
 
             def add(c: int, part: np.ndarray) -> None:
                 weight = control_design.weight[c]
+                moments[c] = weight * part[0].sum()
                 sums[:] += part * np.array([weight, weight ** 2, weight ** 2, weight ** 2])[:, None]
 
             try:
@@ -1709,7 +1742,7 @@ def nb_offset_test(
                 large = cells * cell_bytes > pass_bytes
                 small = ~large & (cells > 1)
                 passes = np.where(small, np.cumsum(cells * small) * cell_bytes / pass_bytes, -1).astype(np.int64)
-                sums = np.zeros((4, n_genes))
+                sums, moments = np.zeros((4, n_genes)), np.zeros(cells.size)
                 for c in np.flatnonzero(large):
                     blocks = ((y, control_s[at], control_strata[at]) for at, y in counts_of(np.arange(cells.size) == c))
                     add(c, _control_cluster_sums(blocks, baseline, block_cells=block_cells))
@@ -1733,8 +1766,10 @@ def nb_offset_test(
                     del counts
             finally:
                 backed.file.close()
-            offset, b = _control_cluster_expectation(control_design, baseline)
+            offset, b, offset_of = _control_cluster_expectation(control_design, baseline)
             control_moments = (sums[0] - offset, b, *sums[1:])
+            control_table = _control_cluster_table(
+                moments - offset_of, b.sum() * control_design.part, control_design.distinct, cells, control_names)
     if control_clusters is not None and control_moments is None:
         reason = (f"the controls' clusters are worth {control_design.effective:.1f} of equal size, fewer than the "
                   f"{_MIN_CONTROL_CLUSTERS} it takes" if design_all is None else "covariates are given")
@@ -1904,13 +1939,23 @@ def nb_offset_test(
                       "estimated; the standard errors are the model's, sqrt(1/I + V_base).",
             )
         else:
+            without = "" if control_moments is None or not control_design.distinct.any() else \
+                f" ({control_table['pooled_without'].iloc[0]:.3g} without {control_table.index[0]!r})"
             _messages.vprint(
                 verbose, name, f"cluster variance tau^2 (ln scale) from the {tau2_from}' clusters: median "
-                               f"{np.median(tau2):.3g} over genes, pooled {pooled:.3g}",
+                               f"{np.median(tau2):.3g} over genes, pooled {pooled:.3g}{without}",
             )
         _apply_cluster_variance(run.file, tau2, lfc_scale=lfc_scale)
         _write_columns(run.file, run.file["var"], {"cluster_variance": tau2}, unit="genes")
         late_uns = {**counts_uns, "cluster_variance_pooled": pooled, "cluster_variance_from": tau2_from}
+        if control_moments is not None:
+            late_uns["cluster_variance_controls"] = control_table
+            if not control_design.distinct.any():
+                _messages.warn(
+                    name, f"no control cluster of obs[{cluster!r}] can be told from the others: those of a stratum are worth "
+                          f"fewer than {_MIN_STRATUM_CLUSTERS} of equal size, as when one holds most of the cells. One with an "
+                          "effect would raise tau^2, and uns['cluster_variance_controls'] could not name it.",
+                )
     _messages.print_saving(verbose, name, output_path)
     return _finish_result(
         run, output_path, obs=obs, method="nb_offset", corr_method=corr_method, scanpy_format=scanpy_format,
