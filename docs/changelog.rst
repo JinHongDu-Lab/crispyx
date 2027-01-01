@@ -47,7 +47,7 @@ Version 0.3.0
 * ``cx.LogisticClassifier`` and ``cx.HierarchicalClassifier`` at the top level.
 * With ``verbose=2``, ``nb_offset_test``, ``nb_glm_test`` (fitting on the cells), ``wilcoxon_test`` and ``t_test`` print their memory budget's ledger: what each step held, was given and freed.
 * ``uns["cluster_variance_controls"]`` of ``nb_offset_test(cluster=...)``: each control guide's own ``tau^2`` and about the pooled one without it, those that raise it most first. One or two control guides that do change the cells can hold most of ``tau^2`` and make every perturbation's test conservative.
-* ``cx.pp.scrub_multiplets`` marks barcode multiplets, the reverse of ``cx.pp.scrublet``'s doublets: barcodes of one guide and lane whose counts differ by no more than two samples of one pool of RNA, so one droplet or cell counted as several. It marks all but the deepest of each group where a match by chance is rare, which pairs of two guides, as they share no droplet, show for each lane and depth.
+* ``cx.pp.scrub_multiplets`` marks barcode multiplets, the reverse of ``cx.pp.scrublet``'s doublets: barcodes of one guide and lane whose counts differ by no more than two samples of one pool of RNA, so one droplet or cell counted as several. It marks all but the deepest of each group where a match by chance is rare, which the file shows: pairs of two guides, and cells of one guide in two lanes, share no droplet. Where chance explains the matches, it marks none.
 * ``strata`` in ``pp.control_guide_correlation`` takes each guide's deviation from the controls of its own strata, so that guides that lie unevenly over lanes or donors no longer correlate through them. Strata of too few control guides to tell one from the others are left out, with a warning.
 
 **Changed**

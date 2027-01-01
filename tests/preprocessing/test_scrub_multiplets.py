@@ -55,13 +55,13 @@ KW = dict(batch_key="lane", guide_column="guide", verbose=False)
 def test_two_samples_of_one_pool_are_a_standard_normal_apart(depths):
     """At any depth, also where one barcode took most of the RNA; two cells are further apart the deeper they are."""
     rng = np.random.default_rng(1)
-    base = rng.lognormal(0, 1.2, GENES)
+    base, same = rng.lognormal(0, 1.2, GENES), np.ones(GENES, dtype=np.float32)
     one, two = [], []
     for _ in range(600):
         pools = _cells(rng, 2, base=base)
         a, b, c = (rng.poisson(pool * size).astype(np.int32) for pool, size in zip(pools[[0, 0, 1]], (*depths, depths[1])))
-        one.append(_pool_z(a, b, a.sum(), b.sum()))
-        two.append(_pool_z(a, c, a.sum(), c.sum()))
+        one.append(_pool_z(a, b, a.sum(), b.sum(), same))
+        two.append(_pool_z(a, c, a.sum(), c.sum(), same))
     assert abs(np.mean(one)) < 0.15 and 0.8 < np.std(one) < 1.1  # under 1 where a gene holds much of the depth
     assert np.mean(np.array(one) < 3) > 0.99
     assert np.mean(two) > np.mean(one) + 0.5
@@ -85,7 +85,7 @@ def test_the_barcodes_of_a_droplet_are_grouped_and_the_deepest_kept(tmp_path, en
     # Of each guide's 5 cells in a lane all but the deepest are compared, and the planted ones with them.
     assert (table["compared"] + table["not_compared"]).loc[["L0", "L1", "L2"]].tolist() == [122, 120, 123]
     assert table["not_compared"].max() <= 1  # the shallowest of a lane
-    assert (table["two_guide_rate"] == 0).all() and (table["by_chance"] == 0).all()
+    assert (table["two_guide_rate"] == 0).all() and table["by_chance"].between(0, 0.05, inclusive="neither").all()
 
 
 def test_the_columns_and_rates_are_written_to_the_file(tmp_path):
@@ -100,19 +100,20 @@ def test_the_columns_and_rates_are_written_to_the_file(tmp_path):
 
 
 def test_the_memory_limit_decides_the_passes_and_not_the_result(tmp_path, monkeypatch):
-    _screen(tmp_path / "s.h5ad")
-    whole = cx.pp.scrub_multiplets(tmp_path / "s.h5ad", inplace=False, **KW)
+    """Nor how much more often cells of one guide match, which the batch before shows, also that of another pass."""
+    _screen(tmp_path / "s.h5ad", depth=3_000, spread=0.05, effect=np.random.default_rng(9).choice([1.0, 3.0], (30, GENES), p=[0.7, 0.3]))
     passes = []
     read = multiplets._read_counts
     monkeypatch.setattr(multiplets, "_read_counts", lambda matrix, rows, *a, **k: passes.append(rows.size) or read(matrix, rows, *a, **k))
     monkeypatch.setattr(multiplets, "_READ_CELLS", 50)
-    monkeypatch.setattr(multiplets, "_resolve_memory_limit_bytes", lambda limit, name: {None: 1e9, 2: 2 * 12_000 * 310}[limit])
-    cx.pp.scrub_multiplets(tmp_path / "s.h5ad", inplace=False, **KW)
+    monkeypatch.setattr(multiplets, "_resolve_memory_limit_bytes", lambda limit, name: {None: 1e9, 2: 3 * 12_000 * 310}[limit])
+    whole = cx.pp.scrub_multiplets(tmp_path / "s.h5ad", inplace=False, **KW)
     assert passes == [455]  # one read of all
     passes.clear()
     parts = cx.pp.scrub_multiplets(tmp_path / "s.h5ad", memory_limit_gb=2, inplace=False, **KW)
     assert len(passes) == 2 and sum(passes) == 455
     pd.testing.assert_frame_equal(whole, parts)
+    assert whole.attrs["batches"] == parts.attrs["batches"] and whole.attrs["batches"]["guide_factor"][0] > 2
     with pytest.raises(MemoryError, match="^pp.scrub_multiplets: memory_limit_gb=0.001"):
         monkeypatch.undo()
         cx.pp.scrub_multiplets(tmp_path / "s.h5ad", memory_limit_gb=0.001, inplace=False, **KW)
@@ -129,7 +130,7 @@ def test_the_rows_read_at_once_fit_the_budget(tmp_path, monkeypatch, encode):
     monkeypatch.setattr(multiplets, "_resolve_memory_limit_bytes", lambda limit, name: budget)
     pd.testing.assert_frame_equal(whole, cx.pp.scrub_multiplets(tmp_path / "s.h5ad", **kw))
     held = [block.data.nbytes + block.indices.nbytes if sp.issparse(block) else block.nbytes for block in reads]
-    assert len(held) > 4 and budget / 20 < max(held) < budget / 3.5
+    assert len(held) > 4 and budget / 20 < max(held) < budget / 5
 
 
 def test_cells_alike_through_a_strong_effect_are_not_called(tmp_path):
@@ -179,21 +180,60 @@ def test_lanes_of_a_few_cells_are_not_judged_by_the_pairs_of_others(tmp_path):
     assert not got["predicted_multiplet"].any()
 
 
-def test_barcodes_of_equal_chance_are_marked_all_or_none():
-    """30 sure matches, and 45 among 1,000 barcodes of which 50 would match by chance, in an order that puts the 45 first."""
-    chance = np.r_[np.full(30, 1e-6), np.full(1000, 0.05), np.nan]
-    matching = np.r_[np.ones(75, bool), np.zeros(956, bool)]
-    np.testing.assert_array_equal(np.flatnonzero(multiplets._marked(chance, matching)), np.arange(30))
-    assert not multiplets._marked(np.full(5, np.nan), np.ones(5, bool)).any()
+def test_the_closer_a_match_the_sooner_it_is_marked():
+    """Of 20,000 barcodes 200 match by chance, most just so, as pairs of two guides do, and 150 as they are of one pool."""
+    rng = np.random.default_rng(2)
+    just_so = 2.5 * rng.power(4, 3_000)  # the matches of two guides
+    one_pool = rng.standard_normal(150)
+    chance = np.full(20_000, 0.01)
+    z = np.r_[one_pool, 2.5 * rng.power(4, 200), np.full(19_650, 5.0)]
+    marked = multiplets._marked(chance, z, just_so)
+    assert marked[:150].sum() > 90 and 1 <= marked[150:].sum() <= 0.15 * marked.sum()
+    assert marked[150:350].sum() < 0.1 * 200 and not marked[350:].any()
+    assert not multiplets._marked(chance, np.r_[z[150:], np.full(150, 5.0)], just_so).any()  # without those of one pool
+    assert multiplets._marked(chance * 1e-4, z, just_so)[:150].sum() > 145  # where chance is rare any match is
 
 
-def test_where_different_cells_match_none_is_marked_and_the_warning_says_why(tmp_path):
-    _screen(tmp_path / "s.h5ad", depth=2_500, spread=0.05, groups=[(g, lane, (1.0, 1.0)) for g in range(30) for lane in range(3)])
+def test_nothing_to_compare_marks_nothing():
+    assert not multiplets._marked(np.full(5, np.inf), np.full(5, np.inf), np.zeros(0)).any()
+
+
+def test_where_different_cells_match_few_are_marked_and_the_warning_says_why(tmp_path):
+    planted, _ = _screen(tmp_path / "s.h5ad", depth=2_500, spread=0.05, groups=[(g, lane, (1.0, 1.0)) for g in range(30) for lane in range(3)])
     with pytest.warns(UserWarning, match="more may be multiplets but cannot be told from different cells"):
         got = cx.pp.scrub_multiplets(tmp_path / "s.h5ad", inplace=False, **KW)
     table = pd.DataFrame(got.attrs["batches"])
     assert (table["two_guide_rate"] > 0.05).all() and table["not_compared"].sum() > table["compared"].sum()
-    assert got["predicted_multiplet"].sum() <= 5
+    marked = got["predicted_multiplet"].to_numpy()
+    assert marked[planted == 0].sum() <= 0.1 * marked.sum()
+
+
+@pytest.mark.parametrize("spread, groups", [(0.05, ()), (0.1, [(g, lane, (1.0, 0.9)) for g in range(0, 30, 2) for lane in range(4)])])
+def test_cells_as_alike_as_their_guides_cells_of_another_lane_are_not_marked(tmp_path, spread, groups):
+    """Each guide changes a third of the genes and its cells vary little: they match, and those of two guides never do, which its
+    cells in the other lanes show, though the lanes differ too. Where cells vary more, the same leaves the multiplets."""
+    rng = np.random.default_rng(9)
+    planted, _ = _screen(tmp_path / "s.h5ad", depth=3_000, spread=spread, per_group=15, lanes=4, groups=groups,
+                         effect=rng.choice([1.0, 3.0], (30, GENES), p=[0.7, 0.3]), lane_effect=rng.lognormal(0, 0.3, (4, GENES)))
+    got = cx.pp.scrub_multiplets(tmp_path / "s.h5ad", inplace=False, **KW)
+    table, marked = pd.DataFrame(got.attrs["batches"]), got["predicted_multiplet"].to_numpy()
+    assert (table["two_guide_rate"] == 0).all() and marked[planted == 0].sum() <= 2
+    if groups:
+        assert marked.sum() >= 58 and table["guide_factor"][0] < 10
+    else:
+        assert table["matching"].sum() > 100 and table["guide_factor"][0] > 50
+
+
+@pytest.mark.parametrize("shared", [0, 2])
+def test_guides_of_one_lane_each_are_warned_about(tmp_path, shared):
+    """Nothing shows how much more often cells of one guide match by chance, nor do a few cells in a second lane."""
+    planted, _ = _screen(tmp_path / "s.h5ad", lanes=2, per_group=20, groups=[(g, g % 2, (1.0, 0.8)) for g in range(12)])
+    obs = cx.load_obs(tmp_path / "s.h5ad")
+    guide, lane = (obs[c].str[1:].astype(int).to_numpy() for c in ("guide", "lane"))
+    keep = (guide % 2 == lane) | (guide == 1) & (np.cumsum((guide == 1) & (lane == 0)) <= shared)
+    with pytest.warns(UserWarning, match="too few guides have cells in two batches"):
+        got = cx.pp.scrub_multiplets(tmp_path / "s.h5ad", cell_mask=keep, inplace=False, **KW)
+    assert 11 <= got["predicted_multiplet"].sum() <= 12 and np.isnan(got.attrs["batches"]["guide_factor"]).all()
 
 
 @pytest.mark.parametrize("n_shallow", [4, 1])

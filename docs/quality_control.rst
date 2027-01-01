@@ -185,11 +185,13 @@ own with ``cx.write_filtered_subset``.
   similar expression: cells of one perturbation, or sister cells that have
   grown apart, differ by more than sampling.
 - **Which matches count.** Cells that differ little, or were sequenced
-  shallowly, can match by chance. Two guides of one lane share no droplet, so
-  pairs of them show how often, at each depth. A barcode is marked where its
-  comparisons would rarely give a match by chance, so that about a tenth of the
-  marked ones at most would be different cells. Barcodes of fewer than 1,500
-  counts in the 3,000 most expressed genes are not compared.
+  shallowly, can match by chance. The file itself shows how often. Two guides of
+  one lane share no droplet, so pairs of them show it at each depth. Nor do two
+  lanes, so a guide's cells in another lane show how much more often cells that
+  share its effect match. And chance matches are mostly just close enough, while
+  two samples of one pool are closer. The barcodes least likely to match by
+  chance are marked, as many as keep those by chance to about a tenth. Barcodes
+  of fewer than 1,500 counts in the 3,000 most expressed genes are not compared.
 - **What is done with a group.** The deepest barcode is kept and the others are
   marked. Their counts are not added up: a molecule may be counted under two
   barcodes, which only the reads show, and a droplet of two cells of one guide
@@ -206,8 +208,8 @@ out by ``var["feature_types"]``).
 
 ``uns["scrub_multiplets"]`` holds a table of the lanes: the barcodes compared,
 those not compared because a match would not tell, those that match, how many
-would by chance, and those marked. A warning says when many are left untold. In
-screens with a median of 13,000 to 25,000 counts a cell:
+would by chance, and those marked. A warning says when many are left untold, or
+when too few guides have cells in two lanes to compare. In eight screens:
 
 .. list-table::
    :header-rows: 1
@@ -219,52 +221,61 @@ screens with a median of 13,000 to 25,000 counts a cell:
      - By chance
      - Marked
    * - Genome-wide, cell line A (controls)
-     - 104,879
-     - 22,524
-     - 141
-     - 22,524
+     - 104,876
+     - 22,522
+     - 147
+     - 22,522
    * - Genome-wide, cell line B (controls)
-     - 90,249
-     - 954
-     - 31
-     - 954
+     - 90,260
+     - 962
+     - 41
+     - 962
    * - Genome-wide, stem cells, first
-     - 4,807
-     - 478
+     - 4,787
+     - 475
      - 3
-     - 478
+     - 475
    * - Genome-wide, stem cells, second
-     - 6,310
-     - 591
+     - 6,309
+     - 590
      - 12
-     - 591
+     - 590
    * - Targeted, cell line
-     - 49,157
-     - 1,352
-     - 107
-     - 1,352
+     - 48,439
+     - 1,152
+     - 237
+     - 798
    * - Essential genes, cell line C
-     - 217,307
-     - 1,852
-     - 486
-     - 155
+     - 216,571
+     - 1,768
+     - 1,060
+     - 286
    * - Essential genes, cell line D
-     - 146,106
-     - 2,232
-     - 374
-     - 1,216
+     - 143,682
+     - 1,871
+     - 791
+     - 550
+   * - Targeted, stem cells
+     - 871,261
+     - 19,208
+     - 16,364
+     - 0
 
 In the first, leaving the marked barcodes out lowers the variance between the
 control guides (``tau^2`` of ``nb_offset_test(cluster=...)``) by 41 %, and by
-nothing when as many random cells are left out.
+nothing when as many random cells are left out. In the last, chance explains the
+matches and nothing is marked.
 
-The estimate by chance can be checked with cells that share no droplet: those of
-one guide from different lanes, put together at random. In the first five
-screens 16 of them matched, and 17 were expected. In the two of essential genes,
-whose perturbations change the cells most, cells of one guide are more alike
-than those of two, and 2 to 3 times as many matched as expected. There up to a
-third of the marked barcodes may be different cells, and many of the matching
-ones are left unmarked.
+Two checks have a known answer:
+
+- **No multiplets.** One random cell of each guide and lane, and up to eight
+  lanes taken for one, so that no two cells of a guide share a droplet. In 14 screens,
+  drawn twice each, 5,312 barcodes matched, 6,018 were expected to, and none was
+  marked.
+- **Multiplets made on purpose.** One cell in 330 split at random into two
+  barcodes. Of these, 89 to 100 % were found in six screens, but 0 to 36 % in five
+  whose cells are shallow. There, multiplets stay unmarked: their matches cannot
+  be told from those by chance.
 
 Sums over the cells of a perturbation and a lane (:func:`crispyx.pb.aggregate`)
 count such a cell once whatever its number of barcodes, so a test on them is

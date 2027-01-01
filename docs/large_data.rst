@@ -286,11 +286,10 @@ B batches or strata, k principal components.
        Scanpy runs
    * - ``scrub_multiplets``
      - O(n) ``obs``, the counts of 3,000 genes for as many batches as fit in
-       half the budget, 12 kB a cell and at least one batch, a second copy of
-       the batch being compared, and, before that, in the other half the rows
-       being read, up to 20,000 cells. One pass over a CSR file for each such
-       set of batches; a CSC file is read once per 5,000 cells, or fewer under
-       a small budget.
+       a third of the budget, 12 kB a cell and at least one batch, those of the
+       batch before, and in another third the rows being read, up to 20,000
+       cells. One pass over a CSR file for each such set of batches; a CSC file
+       is read once per 5,000 cells, or fewer under a small budget.
      - Batches a pass
    * - ``score_genes``, ``score_genes_cell_cycle``
      - O(n + g) arrays.
