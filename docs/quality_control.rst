@@ -250,11 +250,10 @@ In a mouse-brain screen they gave the same picture as the guides themselves
 More than the shuffle gives is not yet an effect of the guides: shuffling also
 parts barcodes that hold the same RNA, if a droplet or a cell was counted under
 several. In a genome-wide screen whose guides correlated far beyond chance,
-most of the strongest pairs came from these. Two signs: cells of one guide
-share a lane more often than chance has it (1.3 times there, 1.0 in a screen
-without), and only a part of a guide's deviation in half of the lanes is found
-again in the other half. Remove the repeated barcodes, as every test takes
-them for independent cells.
+most of the strongest pairs came from these. The sign is that the counts of two
+barcodes of one guide and lane differ by no more than sampling does: so did a
+quarter of such pairs there, and 0.2 % of the pairs of two guides. Remove the
+repeated barcodes, as every test takes them for independent cells.
 
 For single guides, which have no partner to correlate with, see
 ``uns["cluster_variance_controls"]`` of
