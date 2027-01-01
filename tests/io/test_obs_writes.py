@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 from anndata.io import write_elem
 
-from crispyx.io.h5 import load_obs, write_obs
+from crispyx.io.h5 import load_obs, rename_obs_categories, write_obs
 
 
 def _obs_file(tmp_path, n=40):
@@ -66,6 +66,62 @@ def test_an_interrupted_obs_swap_is_finished_by_the_next_call(tmp_path, killed_a
     with h5py.File(path, "r") as f:
         assert not [k for k in f if "__" in k]
     assert load_obs(path)["h"].eq(2).all()
+
+
+class _Killed(BaseException):
+    pass
+
+
+def _run_until(k, call):
+    """``call()``, killed before its ``k``-th change to the file's names and attributes; whether it was."""
+    left = [k]
+
+    def counted(change):
+        def run(*args, **kwargs):
+            left[0] -= 1
+            if left[0] < 0:  # nothing is changed any more, as by a handler
+                raise _Killed
+            return change(*args, **kwargs)
+        return run
+
+    with pytest.MonkeyPatch.context() as patch:
+        for owner, name in [(h5py.Group, "move"), (h5py.Group, "__delitem__"), (h5py.AttributeManager, "__setitem__"),
+                            (h5py.AttributeManager, "__delitem__")]:
+            patch.setattr(owner, name, counted(getattr(owner, name)))
+        try:
+            call()
+        except _Killed:
+            return True
+    return False
+
+
+@pytest.mark.parametrize("write", ["names", "merged categories"])
+def test_wherever_a_write_is_killed_the_next_read_leaves_a_whole_file(tmp_path, write):
+    """Also where obsm holds a DataFrame, which repeats the names, and uns the colours of the categories."""
+    path = _obs_file(tmp_path)
+    adata = ad.read_h5ad(path)
+    adata.obs["g"] = adata.obs["g"].astype("category")
+    adata.obsm["d"] = pd.DataFrame({"q": np.arange(40.0)}, index=adata.obs_names)
+    adata.uns["g_colors"] = np.array(["#000000", "#111111", "#222222", "#333333"])
+    adata.write(path)
+    old, new = adata.obs, adata.obs.set_axis([f"n{i}" for i in range(40)]).assign(h=1)
+    whole, killed, done = path.read_bytes(), 0, 0
+    while True:
+        path.write_bytes(whole)
+        if not _run_until(killed, lambda: write_obs(path, new) if write == "names" else rename_obs_categories(path, "g", {"t1": "t0"})):
+            break
+        killed += 1
+        obs = load_obs(path)
+        back = ad.read_h5ad(path)
+        assert list(back.obsm["d"].index) == list(back.obs_names) == list(obs.index)
+        assert back.obsm["d"]["q"].tolist() == list(range(40)) and len(back.uns["g_colors"]) in (3, 4) and set(back.uns) == {"g_colors"}
+        if write == "names":
+            pd.testing.assert_frame_equal(obs, new if "h" in obs else old, check_dtype=False, check_categorical=False)
+        done += list(obs.index) != list(old.index) or obs["g"].nunique() == 3
+        with h5py.File(path) as f:
+            # visit stops at the first name for which this is not None
+            assert f.visit(lambda name: name if "__old__" in name or "__new__" in name or ".crispyx" in name else None) is None
+    assert killed > 10 and 0 < done < killed  # before the swap, and after it
 
 
 def test_a_swap_killed_between_its_moves_is_finished_by_any_crispyx_read(tmp_path):

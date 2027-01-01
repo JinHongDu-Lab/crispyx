@@ -817,9 +817,9 @@ def _members_required(group: h5py.Group) -> set[str]:
 
 def _finish_member_swaps(f: h5py.File) -> None:
     """Complete or undo :func:`_swap_member` calls a kill interrupted, in a
-    file open for writing. A new element whose destination is missing and
-    required (a listed column, a categorical's codes or categories) was
-    whole and takes its place; any other one was cut off while written and
+    file open for writing. A new element whose destination is missing, as
+    the old one was moved aside or it is a listed column, was whole and
+    takes its place; any other one may have been cut off while written and
     is removed. Then an old element the swap had moved aside is removed, or
     moved back where nothing replaced it."""
     if _SWAP_SCRATCH in f:
@@ -828,13 +828,15 @@ def _finish_member_swaps(f: h5py.File) -> None:
             target = _attr_str(scratch[k].attrs, _SWAP_TARGET)
             parent_path, _, name = target.rpartition("/")
             parent = f.get(parent_path) if target else None
-            if isinstance(parent, h5py.Group) and name not in parent and name in _members_required(parent):
+            if isinstance(parent, h5py.Group) and name not in parent and (
+                f"{name}{_SWAP_OLD}" in parent or name in _members_required(parent)
+            ):
                 f.move(scratch[k].name, target)
                 del parent[name].attrs[_SWAP_TARGET]
             else:
                 del scratch[k]
         del f[_SWAP_SCRATCH]
-    for key in ("obs", "var"):
+    for key in ("obs", "var", "obsm", "varm", "uns"):
         if key in f:
             _restore_old_members(f[key])
 
@@ -847,7 +849,7 @@ def _restore_old_members(group: h5py.Group) -> None:
         else:
             group.move(k, name)  # the swap stopped before its new element was moved in
     for member in group.values():
-        if isinstance(member, h5py.Group) and _attr_str(member.attrs, "encoding-type") == "categorical":
+        if isinstance(member, h5py.Group) and _attr_str(member.attrs, "encoding-type") in ("categorical", "dataframe"):
             _restore_old_members(member)
 
 
@@ -890,8 +892,8 @@ def _swap_dataframe(f: h5py.File, key: str, df: pd.DataFrame, *, unit: str) -> N
         raise
     f.move(key, old)
     f.move(new, key)
-    del f[old]
     _rename_dataframes(f, key, np.asarray(getattr(holder, key).index, dtype=object))
+    del f[old]  # last: while it is there, _finish_dataframe_swap completes the renames
 
 
 def _rename_dataframes(f: h5py.File, key: str, names: np.ndarray) -> None:
@@ -987,6 +989,8 @@ def _finish_dataframe_swap(f: h5py.File, key: str) -> str:
     if new in f or old in f:
         if key not in f:
             f.move(new, key)
+        _finish_member_swaps(f)
+        _rename_dataframes(f, key, _read_h5_1d(f[key][_attr_str(f[key].attrs, "_index", "_index")]))
         for leftover in (new, old):
             if leftover in f:
                 del f[leftover]
