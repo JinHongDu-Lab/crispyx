@@ -82,6 +82,7 @@ from .preprocessing.metadata import (
     normalise_perturbation_labels,
     standardise_gene_names,
 )
+from .preprocessing.multiplets import scrub_multiplets
 from .preprocessing.normalize import collapse_genes, downsample_counts, normalize_total_log1p, recover_counts
 from .preprocessing.qc import (
     Issue,
@@ -128,6 +129,7 @@ __all__ = [
     "calculate_qc_metrics",
     "mad_outliers",
     "scrublet",
+    "scrub_multiplets",
     "filter_cells_by_gene_count",
     "filter_genes_by_cell_count",
     "filter_perturbations_by_cell_count",

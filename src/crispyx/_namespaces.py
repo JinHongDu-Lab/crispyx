@@ -27,6 +27,7 @@ from .io.backed import AnnData, resolve_data_path, resolve_output_path
 from .io.files import _scratch_root
 from .preprocessing import embedding as _embedding
 from .preprocessing import hvg as _hvg
+from .preprocessing import multiplets as _multiplets
 from .preprocessing import normalize as _normalize
 from .preprocessing import qc as _qc
 from .preprocessing import sample as _sample
@@ -247,6 +248,7 @@ class _PreprocessingNamespace:
     calculate_qc_metrics = staticmethod(_qc.calculate_qc_metrics)
     mad_outliers = staticmethod(_qc.mad_outliers)
     scrublet = staticmethod(_qc.scrublet)
+    scrub_multiplets = staticmethod(_multiplets.scrub_multiplets)
     check_data = staticmethod(_qc.check_perturbation_data)
     genomic_position_from_gtf = staticmethod(_cnv.genomic_position_from_gtf)
     convert_to_csc = staticmethod(_convert.convert_to_csc)

@@ -85,7 +85,7 @@ The [quick start](https://crispyx.readthedocs.io/en/latest/quickstart.html) goes
 | Pseudo-bulk profiles and effects | `pb.aggregate`, `pb.effects`, `pb.normalized_effects` | [Pseudo-bulk](https://crispyx.readthedocs.io/en/latest/pseudobulk.html) |
 | Control checks | `pp.compare_controls`, `pp.control_guide_correlation` | [Control checks](https://crispyx.readthedocs.io/en/latest/notebooks/control_checks.html) |
 | Embeddings, clusters and integration | `pp.pca`, `pp.neighbors`, `tl.umap`, `tl.leiden`, `pp.harmony_integrate`, `tl.ingest` | [QC and embedding](https://crispyx.readthedocs.io/en/latest/notebooks/basics_2_qc_embedding.html) |
-| Cell types, doublets, scores and copy number | `tl.celltypist`, `pp.scrublet`, `tl.score_genes`, `tl.infercnv`, `tl.copykat` | [Cell-type annotation](https://crispyx.readthedocs.io/en/latest/notebooks/cell_type_annotation.html) |
+| Cell types, doublets, scores and copy number | `tl.celltypist`, `pp.scrublet`, `pp.scrub_multiplets`, `tl.score_genes`, `tl.infercnv`, `tl.copykat` | [Cell-type annotation](https://crispyx.readthedocs.io/en/latest/notebooks/cell_type_annotation.html) |
 | Memory, disk and clusters | `memory_limit_gb`, `estimate_disk_usage`, resumable runs | [Working with large data](https://crispyx.readthedocs.io/en/latest/large_data.html), [Disk use and drive wear](https://crispyx.readthedocs.io/en/latest/disk_use.html) |
 
 Each has Scanpy-style plots in `cx.pl` (volcano, MA, dot and violin plots, embeddings, QC), which read only the genes and columns they draw.

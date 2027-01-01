@@ -181,7 +181,8 @@ category rename takes milliseconds at any size. A pandas Series must carry the
 file's index, and a DataFrame of new columns can be passed as it is. A mapping
 that gives two categories one name merges them, which rewrites that column's
 codes. crispyx's own functions that add columns (``calculate_qc_metrics``,
-``scrublet``, ``score_genes``, ``leiden``, ``copykat``) write them this way.
+``scrublet``, ``scrub_multiplets``, ``score_genes``, ``leiden``, ``copykat``)
+write them this way.
 
 Gene name standardisation
 ~~~~~~~~~~~~~~~~~~~~~~~~~

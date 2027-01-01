@@ -71,6 +71,7 @@ Quality control
    pp.calculate_qc_metrics
    pp.mad_outliers
    pp.scrublet
+   pp.scrub_multiplets
    pp.filter_cells
    pp.filter_genes
    pp.filter_perturbations
