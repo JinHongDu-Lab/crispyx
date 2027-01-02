@@ -193,6 +193,24 @@ Pass ``keep`` as ``cell_mask`` to ``cx.tl.nb_offset_test`` or
 ``cx.pb.aggregate``. For the other tests, write the kept cells to a file of their
 own with ``cx.write_filtered_subset``.
 
+**When to use it.** In a droplet-based CRISPR screen with guide calls, on all its
+cells, perturbed and control, before any test on single cells:
+
+- Where a few dozen perturbed cells are tested against thousands of controls, nearly
+  all of the uncertainty comes from the perturbed ones. Copies among them make the
+  p-values too small; copies among the pooled controls hardly matter.
+- Where control guides are compared with each other, as in
+  ``cx.tl.nb_offset_test(cluster=...)`` (:ref:`cluster-variance`), each is a small
+  group too. Copies make their means vary more, so the test can miss effects.
+
+Few screens need it, but only a check shows which: of the barcodes compared in 40 real
+screens, about a tenth or more were marked in three, and less than 2 % in the others.
+
+It is not for scRNA-seq without guides: any two cells of a capture lane could then be
+one droplet, too many pairs for the real ones to stand out from those that match by
+chance. Nor is it for plates with one cell to a well, which have no droplets. For two
+cells under one barcode, in any droplet-based data, use :func:`crispyx.pp.scrublet`.
+
 - **What is compared.** Each barcode with the deeper ones of its guide and
   capture lane, as only these can come from one droplet. Two match when their
   counts differ by no more than two samples of one pool of RNA. That is stricter
