@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
@@ -15,12 +16,12 @@ from scipy.optimize import brentq
 from sklearn.isotonic import IsotonicRegression
 
 from .._core import messages as _messages
-from .._core.budget import _releasing, _resolve_memory_limit_bytes
+from .._core.budget import _EvictEvery, _releasing, _resolve_memory_limit_bytes, warn_if_disk_space_low
 from .._core.grouping import label_strings
 from ..io.backed import AnnData, resolve_data_path, resolve_path_to_update
+from ..io.files import scratch
 from ..io.h5 import load_obs, load_var, write_obs_columns, write_uns_dict_to_h5ad
 from ..io.stream import (
-    _contiguous_bands,
     _ensure_csr,
     _matrix_shape_and_nbytes,
     _open_matrix,
@@ -30,6 +31,8 @@ from ..io.stream import (
 
 # Barcodes sampled to choose the genes, and at most read at a time.
 _READ_CELLS = 5_000
+# The share of the memory budget that the counts may take, the rest being for the rows read.
+_COUNTS_SHARE = 2 / 3
 # The most expressed genes, which hold most of a cell's counts and with them what the test can see.
 _N_GENES = 3_000
 # Two samples of one pool of RNA lie within this many standard deviations: 99 % of them, at any depth. Within 3 come 99.9 %,
@@ -46,8 +49,12 @@ _MIN_COUNTS = 1_500
 _MOST_BY_CHANCE = 1.0
 # Barcodes of a batch compared with the cells their guide has in another.
 _ACROSS = 5_000
+# Cells of one guide that match between batches more times as often as those of two guides suggest that batches share droplets: in
+# 40 real screens it was 3.3 at most. Seen in no fewer matches, as where hardly one is expected by chance one alone is many times more.
+_LARGE_FACTOR, _FEW_MATCHES = 10, 5
 # The fewest barcodes outside a batch's largest guide that they are drawn from, where the batch has them.
 _NULL_CELLS = 200
+_STATUS = ["compared", "deepest", "too_shallow", "too_many_by_chance"]
 
 
 # A check for a division by 0, which Python's rules ask for, would keep the loop from being vectorised.
@@ -102,10 +109,6 @@ class _Batch(NamedTuple):
     def take(self, which: np.ndarray) -> _Batch:
         return self._replace(row=self.row[which], depth=self.depth[which], total=self.total[which], guide=self.guide[which])
 
-    def alone(self) -> _Batch:
-        """With the counts of no others."""
-        return self._replace(counts=self.counts[self.row], row=np.arange(self.row.size))
-
 
 @nb.njit(parallel=True, cache=True)
 def _closest_deeper(counts: np.ndarray, row: np.ndarray, depth: np.ndarray, first: np.ndarray, last: np.ndarray, others: np.ndarray,
@@ -158,28 +161,76 @@ def _sum_rows(counts: np.ndarray, row: np.ndarray) -> np.ndarray:
     return total
 
 
-def _row_parts(matrix, rows: np.ndarray, n_read: int) -> Iterator[tuple[slice, sp.csr_matrix]]:
+def _row_parts(matrix, rows: np.ndarray, n_read: int, evict: Callable[[int], None]) -> Iterator[tuple[slice, sp.csr_matrix]]:
     """The sorted ``rows``, ``n_read`` at a time, with up to four times as many
-    read at once."""
+    read at once. ``evict`` is told how many rows they lie among, of which
+    HDF5 reads whole chunks, whatever it is asked for."""
     for start in range(0, rows.size, n_read):
         part = rows[start:start + n_read]
         low, high = int(part[0]), int(part[-1]) + 1
-        if high - low <= 4 * part.size:  # one read of the stretch is faster than one for each row
-            yield slice(start, start + n_read), _ensure_csr(read_matrix_rows(matrix, slice(low, high))[part - low])
-        else:
-            yield slice(start, start + n_read), _ensure_csr(read_matrix_rows(matrix, part))
+        whole = high - low <= 4 * part.size  # one read of the stretch is faster than one for each row
+        block = read_matrix_rows(matrix, slice(low, high) if whole else part)
+        evict(high - low)
+        if whole:
+            block = block[part - low]  # the stretch is not held while its rows are used, and the next is read
+        yield slice(start, start + n_read), _ensure_csr(block)
 
 
-def _read_counts(matrix, rows: np.ndarray, n_read: int, genes: np.ndarray, is_gene: np.ndarray, *, name: str,
+def _read_counts(matrix, rows: np.ndarray, n_read: int, genes: np.ndarray, is_gene: np.ndarray, evict: Callable[[int], None], *,
+                 name: str,
                  ) -> tuple[np.ndarray, np.ndarray]:
     """The counts of the sorted ``rows`` at ``genes``, dense, and each row's
-    count over the columns where ``is_gene``."""
-    counts, total = np.empty((rows.size, genes.size), dtype=np.int32), np.empty(rows.size)
-    for at, part in _row_parts(matrix, rows, n_read):
+    sum of these and over the columns where ``is_gene``."""
+    counts, sizes = np.empty((rows.size, genes.size), dtype=np.int32), np.empty((rows.size, 2))
+    for at, part in _row_parts(matrix, rows, n_read, evict):
         _validate_counts_chunk(part, context=name)
         counts[at] = np.rint(part[:, genes].toarray())
-        total[at] = part @ is_gene.astype(np.float64)
-    return counts, total
+        sizes[at, 0], sizes[at, 1] = counts[at].sum(axis=1), part @ is_gene.astype(np.float64)
+    return counts, sizes
+
+
+@contextmanager
+def _counts_by_batch(matrix, rows: np.ndarray, edges: np.ndarray, n_held: int, n_read: int, genes: np.ndarray, is_gene: np.ndarray,
+                     evict: Callable[[int], None], *, near: Path, name: str, verbose: int | bool,
+                     ) -> Iterator[tuple[np.ndarray, Callable[[int], tuple[np.ndarray, np.ndarray]]]]:
+    """The counts (:func:`_read_counts`) of the ``rows``, which are sorted by
+    batch, batch ``b`` from ``edges[b]``, and in each as in the file: the
+    rows' sums, and a function that gives the counts of a batch, as an array
+    and the batch's rows of it.
+
+    The file is read once, in its order, whatever that of the batches. Of more
+    than ``n_held`` rows the counts go to a scratch file, sorted by batch,
+    ``n_held`` rows at a time, and a batch is read back from it."""
+    in_file = np.argsort(rows)
+    if rows.size <= n_held:
+        counts, sums = _read_counts(matrix, rows[in_file], n_read, genes, is_gene, evict, name=name)
+        at = np.argsort(in_file)
+        yield sums[at], lambda b: (counts, at[edges[b]:edges[b + 1]])
+        return
+    sums, row_bytes = np.empty((rows.size, 2)), 4 * genes.size
+    with (scratch(name, near, nbytes=row_bytes * rows.size, suffix=".bin", verbose=verbose) as stored,
+          open(stored, "w+b") as file):
+        warn_if_disk_space_low(row_bytes * rows.size, stored, context=f"{name} counts")
+        evict_stored = _EvictEvery(stored)
+        for start in _releasing(range(0, rows.size, n_held)):
+            part = in_file[start:start + n_held]
+            counts, sums[part] = _read_counts(matrix, rows[part], n_read, genes, is_gene, evict, name=name)
+            to = np.argsort(part)
+            ends = (np.diff(part[to]) > 1) | (np.arange(1, part.size) % n_read == 0)  # a write copies its rows
+            for run in np.split(to, np.flatnonzero(ends) + 1):
+                file.seek(row_bytes * int(part[run[0]]))
+                file.write(counts[run])
+                evict_stored(row_bytes * run.size)
+            counts = None
+
+        def of_batch(b: int) -> tuple[np.ndarray, np.ndarray]:
+            n = int(edges[b + 1] - edges[b])
+            file.seek(row_bytes * int(edges[b]))
+            counts = np.fromfile(file, dtype=np.int32, count=n * genes.size).reshape(n, genes.size)
+            evict_stored(counts.nbytes)
+            return counts, np.arange(n)
+
+        yield sums, of_batch
 
 
 def _compare(batch: _Batch, others: _Batch, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -246,21 +297,21 @@ def _matches_across(batch: _Batch, others: _Batch, rng: np.random.Generator) -> 
     return chance[compared], z[compared]
 
 
-def _guide_factor(chance: np.ndarray, matches: np.ndarray) -> float:
+def _guide_factor(chance: np.ndarray, matches: np.ndarray) -> tuple[float, int]:
     """How many times the ``chance`` of barcodes that share no droplet with
     the ones they are compared with has to be for as many to match as do,
     which a barcode does by chance with the probability ``1 - exp(-chance)``;
     never below 1. Guides differ in how alike their cells are, and a barcode
     likely to match anyway tells little of it: those of the least chance are
-    used, at least half of them."""
+    used, at least half of them. Also returns how many of these match."""
     few = chance <= max(_FDR, np.median(chance))
-    chance, matches = chance[few], matches[few]
-    n = min(matches.sum(), matches.size - 0.5)  # no factor is large enough for all to match
+    chance, n_matches = chance[few], int(matches[few].sum())
+    n = min(n_matches, chance.size - 0.5)  # no factor is large enough for all to match
 
     def too_many(factor: float) -> float:
         return -np.expm1(-factor * chance).sum() - n
 
-    return 1.0 if too_many(1.0) >= 0 else brentq(too_many, 1.0, np.log(4 * chance.size) / chance.min())
+    return 1.0 if too_many(1.0) >= 0 else brentq(too_many, 1.0, np.log(4 * chance.size) / chance.min()), n_matches
 
 
 def _by_chance_as_close(chance: np.ndarray, z: np.ndarray, apart: np.ndarray) -> np.ndarray:
@@ -283,6 +334,54 @@ def _marked(as_close: np.ndarray, chance: np.ndarray) -> np.ndarray:
     by_chance = np.r_[0.0, np.cumsum(at_all)][n_below] + limit * (at_all.size - n_below)
     within = by_chance <= _FDR * np.searchsorted(limit, limit, side="right")
     return as_close <= limit[within].max(initial=-1.0)
+
+
+def _cells_to_read(obs: pd.DataFrame, batch_key: str, guide_column: str, cell_mask: np.ndarray | None,
+                   ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """The rows of the cells tested, their batch and guide as numbers and the
+    names of the batches; which of them are read, sorted by batch; and where
+    each batch starts among these."""
+    used = np.ones(len(obs), dtype=bool) if cell_mask is None else np.asarray(cell_mask, dtype=bool)
+    if used.shape != (len(obs),):
+        raise ValueError(f"cell_mask must be a boolean array of length n_obs ({len(obs)})")
+    used = used & obs[guide_column].notna().to_numpy()
+    if obs[batch_key].isna().to_numpy()[used].any():
+        raise ValueError(f"obs[{batch_key!r}] has missing values")
+    rows = np.flatnonzero(used)
+    batch, batches = pd.factorize(label_strings(obs[batch_key])[rows])
+    guide = pd.factorize(label_strings(obs[guide_column])[rows])[0]
+    group = pd.factorize(batch * (guide.max(initial=0) + 1) + guide)[0]
+    alone = np.bincount(group)[group] == 1
+    if rows.size:  # by the cells that are compared, which have another of their guide in the batch
+        by_guides = _by_shared_guides(batch[~alone], guide[~alone], len(batches))
+        batch, batches = np.argsort(by_guides)[batch], np.asarray(batches, dtype=object)[by_guides]
+
+    # The barcodes of each batch that share their guide, and others until _NULL_CELLS are not of its largest guide.
+    order = np.lexsort((alone, batch))
+    place = np.arange(rows.size) - np.searchsorted(batch[order], batch[order])
+    n_shared = np.bincount(batch, weights=~alone, minlength=len(batches)).astype(np.int64)
+    largest = pd.Series(np.bincount(group)[group]).groupby(batch).max().to_numpy() if rows.size else n_shared
+    read = order[place < np.where(n_shared > 0, n_shared + np.maximum(_NULL_CELLS - (n_shared - largest), 0), 0)[batch[order]]]
+    return rows, batch, batches, guide, read, np.searchsorted(batch[read], np.arange(len(batches) + 1))
+
+
+def _n_held(budget: float) -> int:
+    """The barcodes whose counts may be in memory at once."""
+    return max(int(_COUNTS_SHARE * budget / (4 * _N_GENES)), 1)
+
+
+def _estimate_shape_for_scrub_multiplets(
+    path: Path, *, batch_key: str, guide_column: str, cell_mask: np.ndarray | None = None, memory_limit_gb: float | None = None,
+    **_ignored,
+) -> dict[str, float]:
+    """The counts of up to 3,000 genes in int32, in a scratch file when they
+    do not fit in their share of the memory budget (``"tempdir"``)."""
+    n_read = _cells_to_read(load_obs(path), batch_key, guide_column, cell_mask)[4].size
+    if n_read <= _n_held(_resolve_memory_limit_bytes(memory_limit_gb, "pp.scrub_multiplets")):
+        return {}
+    var = load_var(path)
+    n_genes = (var["feature_types"] == "Gene Expression").sum() if "feature_types" in var else len(var)
+    return {"tempdir": 4.0 * min(int(n_genes), _N_GENES) * n_read}
 
 
 def scrub_multiplets(
@@ -344,7 +443,9 @@ def scrub_multiplets(
         anndata.AnnData.
     batch_key
         ``obs`` column of the droplet runs (capture lanes), whose barcodes
-        alone can share a droplet. Lane and donor in one column does too.
+        alone can share a droplet. Lane and donor in one column does too. Two
+        batches with droplets in common hide the multiplets; a warning says
+        when it looks so, which it does not always.
     guide_column
         ``obs`` column naming each cell's guide, or its guides in one label
         where cells carry several. Cells without one (missing) are not tested.
@@ -359,10 +460,13 @@ def scrub_multiplets(
     layer
         Use ``layers[layer]`` instead of ``X``.
     memory_limit_gb
-        Memory limit of the process, a third of which may hold counts, 12 kB a
-        barcode, a third those of the batch before, and a third the rows being
-        read. The more batches fit, the faster the file is read; two batches
-        are held whatever the limit. ``None`` detects the memory available.
+        Memory limit of the process, two thirds of which may hold counts, 12 kB
+        a barcode, and a third the rows being read. The counts of more barcodes
+        go to a scratch file, of which two batches are held whatever the limit:
+        in the temporary directory when it is on disk with room, else beside the
+        input (:func:`crispyx.estimate_disk_usage` tells its size). Either way
+        the file is read once (one stored as CSC once per 5,000 cells, or
+        fewer). ``None`` detects the memory available.
     inplace
         Write the columns to the file's ``obs``, and the table of batches
         to ``uns["scrub_multiplets"]``, and return ``None``; ``False`` returns
@@ -377,14 +481,17 @@ def scrub_multiplets(
         barcodes of a group and 0 for all others; ``multiplet_score``, by which
         barcodes are marked, ``-log10`` of the probability that a different cell
         is as close by chance (3 is one in a thousand): 0 for a barcode that
-        matches none, missing for one that was not compared or is the deepest
-        of its guide and batch; and ``predicted_multiplet``, true for a group's
-        barcodes but the deepest. The table has a row per batch: ``compared``,
-        the barcodes with a deeper one of their guide that were compared with
-        them; ``too_shallow`` and ``too_many_by_chance``, those that were not,
-        of too few counts, or with so many deeper ones that more than one could
-        match by chance (or where too few pairs of two guides are as shallow to
-        show how often); ``matching``, the compared ones that match;
+        matches none, missing for one that was not compared;
+        ``multiplet_status``, which says why: ``"compared"`` with the deeper
+        barcodes of its guide and batch, or not, as it is the ``"deepest"`` (or
+        only) one of them, ``"too_shallow"``, of too few counts, or
+        ``"too_many_by_chance"``, with so many deeper ones that more than one
+        could match by chance (or where too few pairs of two guides are as
+        shallow to show how often), and missing for a cell that was not tested;
+        and ``predicted_multiplet``, true for a group's barcodes but the
+        deepest. The table has a row per batch: how many barcodes are
+        ``compared``, ``too_shallow`` and ``too_many_by_chance``;
+        ``matching``, the compared ones that match;
         ``by_chance``, how many would if all were different cells; ``marked``;
         ``two_guide_pairs`` with ``two_guide_rate``, the share of them that
         match; and ``guide_factor``, one for the file, how many times more often
@@ -396,28 +503,7 @@ def scrub_multiplets(
     path = resolve_path_to_update(data, "obs") if inplace else resolve_data_path(data)
     _messages.print_reading(verbose, name, path)
     obs = load_obs(path)
-    used = np.ones(len(obs), dtype=bool) if cell_mask is None else np.asarray(cell_mask, dtype=bool)
-    if used.shape != (len(obs),):
-        raise ValueError(f"cell_mask must be a boolean array of length n_obs ({len(obs)})")
-    used = used & obs[guide_column].notna().to_numpy()
-    if obs[batch_key].isna().to_numpy()[used].any():
-        raise ValueError(f"obs[{batch_key!r}] has missing values")
-    rows = np.flatnonzero(used)
-    batch, batches = pd.factorize(label_strings(obs[batch_key])[rows])
-    guide = pd.factorize(label_strings(obs[guide_column])[rows])[0]
-    group = pd.factorize(batch * (guide.max(initial=0) + 1) + guide)[0]
-    alone = np.bincount(group)[group] == 1
-    if rows.size:  # by the cells that are compared, which have another of their guide in the batch
-        by_guides = _by_shared_guides(batch[~alone], guide[~alone], len(batches))
-        batch, batches = np.argsort(by_guides)[batch], np.asarray(batches, dtype=object)[by_guides]
-
-    # The barcodes of each batch that share their guide, and others until _NULL_CELLS are not of its largest guide.
-    order = np.lexsort((alone, batch))
-    place = np.arange(rows.size) - np.searchsorted(batch[order], batch[order])
-    n_shared = np.bincount(batch, weights=~alone, minlength=len(batches)).astype(np.int64)
-    largest = pd.Series(np.bincount(group)[group]).groupby(batch).max().to_numpy() if rows.size else n_shared
-    read = order[place < np.where(n_shared > 0, n_shared + np.maximum(_NULL_CELLS - (n_shared - largest), 0), 0)[batch[order]]]
-    edges = np.searchsorted(batch[read], np.arange(len(batches) + 1))
+    rows, batch, batches, guide, read, edges = _cells_to_read(obs, batch_key, guide_column, cell_mask)
 
     var = load_var(path)
     is_gene = (var["feature_types"] == "Gene Expression").to_numpy() if "feature_types" in var else np.ones(len(var), dtype=bool)
@@ -431,45 +517,45 @@ def scrub_multiplets(
     closest, deeper, shallow = np.arange(len(obs)), np.zeros(len(obs), dtype=np.int64), np.zeros(len(obs), dtype=bool)
     table, across, last, near = [], [], None, []
     budget = _resolve_memory_limit_bytes(memory_limit_gb, name)
-    bands = _contiguous_bands(np.diff(edges), per_item_bytes=4 * _N_GENES, budget_bytes=budget / 3) if read.size else []
     key = "X" if layer is None else f"layers/{layer}"
     (n_rows, _), n_bytes = _matrix_shape_and_nbytes(path, key)
-    # A third of the budget holds the batch before, and one the rows read at once: four parts, and the copies of one, as sparse up to
-    # three times a dense one.
-    n_read = int(np.clip(budget / 3 / (8 * max(n_bytes / max(n_rows, 1), 1)), 1, _READ_CELLS))
+    # Of the rest of the budget for the rows read at once: four parts, and the copies of one, as sparse up to three times a dense one.
+    row_bytes = max(n_bytes / max(n_rows, 1), 1)
+    n_read = int(np.clip((1 - _COUNTS_SHARE) * budget / (8 * row_bytes), 1, _READ_CELLS))
     with _open_matrix(path, key) as matrix:
+        evict_read = _EvictEvery(read=[getattr(matrix, "group", matrix).file.filename])  # a standardized file links to its source's
+
+        def evict(n: int) -> None:
+            evict_read(n * row_bytes)
+
         if read.size:
             sample = np.sort(rng.choice(rows[read], min(read.size, _READ_CELLS), replace=False))
-            level = sum(np.asarray(part.sum(axis=0, dtype=np.float64)).ravel() for _, part in _row_parts(matrix, sample, n_read))[genes]
+            level = sum(np.asarray(part.sum(axis=0, dtype=np.float64)).ravel() for _, part in _row_parts(matrix, sample, n_read, evict))[genes]
             genes = np.sort(genes[np.argsort(-level, kind="stable")[:_N_GENES]])
+        read = read[np.lexsort((read, batch[read]))]  # in each batch as in the file
 
-        for start, stop in _releasing(bands):
-            held = np.sort(read[edges[start]:edges[stop]])
-            band, total = _read_counts(matrix, rows[held], n_read, genes, is_gene, name=name)
-            depth = band.sum(axis=1, dtype=np.float64)
-            for b in range(start, stop):
-                at = np.searchsorted(held, np.sort(read[edges[b]:edges[b + 1]]))
-                if not at.size:
-                    continue
-                at = at[np.lexsort((-total[at], guide[held[at]]))]
-                cells = rows[held[at]]
-                profile = _sum_rows(band, at) + 1.0  # no gene at 0
-                this = _Batch(band, at, depth[at], total[at], guide[held[at]], profile / profile.sum())
+        with _counts_by_batch(matrix, rows[read], edges, _n_held(budget), n_read, genes, is_gene, evict, near=path.parent,
+                              name=name, verbose=verbose) as (sums, counts_of):
+            for b in _releasing(np.flatnonzero(np.diff(edges))):
+                own, (counts, at) = slice(edges[b], edges[b + 1]), counts_of(b)
+                by = np.lexsort((-sums[own, 1], guide[read[own]]))
+                cells, at, (depth, total) = rows[read[own]][by], at[by], sums[own][by].T
+                profile = _sum_rows(counts, at) + 1.0  # no gene at 0
+                this = _Batch(counts, at, depth, total, guide[read[own]][by], profile / profile.sum())
                 chance[cells], z[cells], match, deeper[cells], apart = _compare(this, this, rng)
-                closest[cells], shallow[cells] = cells[match], this.depth < _MIN_COUNTS
+                closest[cells], shallow[cells] = cells[match], depth < _MIN_COUNTS
                 near.append(apart[apart < _SAME_Z])
                 table.append({"batch": b, "two_guide_pairs": apart.size, "two_guide_rate": near[-1].size / apart.size if apart.size else np.nan})
                 if last:  # both ways: a deeper batch's barcodes have few deeper ones in a shallower one
                     across += [_matches_across(this, last, rng), _matches_across(last, this, rng)]
                 last = this
-            last, this = last and last.alone(), None
-            del band
+            counts = counts_of = this = last = None
 
     # Cells of one guide share its effect, and match by chance more often than those of two: between batches, so many times.
     chance[deeper == 0] = np.inf  # a guide's deepest has none to match
     chance_across, z_across = (np.concatenate(each) for each in zip(*across)) if across else (np.zeros(0), np.zeros(0))
     measured = chance_across.size > 0.2 * min(np.isfinite(chance).sum(), 10_000)  # a few, compared both ways, do not show it
-    factor = _guide_factor(chance_across, z_across < _SAME_Z) if measured else 1.0
+    factor, n_across = _guide_factor(chance_across, z_across < _SAME_Z) if measured else (1.0, 0)
     chance *= factor
     chance[chance > _MOST_BY_CHANCE] = np.inf
     compared = np.isfinite(chance)
@@ -490,16 +576,23 @@ def scrub_multiplets(
         return np.bincount(batch, weights=values[rows], minlength=len(batches))[table["batch"]]
 
     table = pd.DataFrame(table, columns=["batch", "two_guide_pairs", "two_guide_rate"])
-    left = (deeper > 0) & ~compared
-    counts = {"compared": compared, "too_shallow": left & shallow, "too_many_by_chance": left & ~shallow, "matching": matching, "marked": minor}
+    tested = np.zeros(len(obs), dtype=bool)
+    tested[rows] = True
+    status = pd.Categorical.from_codes(np.select([~tested, compared, deeper == 0, shallow], [-1, 0, 1, 2], 3), _STATUS)
+    counts = {**{why: status == why for why in ("compared", "too_shallow", "too_many_by_chance")}, "matching": matching, "marked": minor}
     for column, which in counts.items():
         table[column] = per_batch(which).astype(np.int64)
     table["by_chance"] = per_batch(np.where(compared, -np.expm1(-chance), 0.0))
     table["guide_factor"] = factor if measured else np.nan
     table = table.assign(batch=np.asarray(batches, dtype=object)[table["batch"]].astype(str))
-    n_shallow, n_by_chance, n_unmarked = (left & shallow).sum(), (left & ~shallow).sum(), matching.sum() - marked.size
+    n_shallow, n_by_chance, n_unmarked = table["too_shallow"].sum(), table["too_many_by_chance"].sum(), matching.sum() - marked.size
     found = (f"{matching.sum():,} of {compared.sum():,} barcodes match a deeper one of their guide and batch, "
              f"{table['by_chance'].sum():,.0f} would by chance, and {marked.size:,} are marked")
+    if factor > _LARGE_FACTOR and n_across >= _FEW_MATCHES:
+        _messages.warn(name, f"cells of one guide in two batches match {factor:,.0f} times as often as cells of two guides, as when two "
+                             "batches hold the same droplets, whose matches then count as chance and hide the multiplets: check that "
+                             f"each {batch_key!r} is a whole capture lane, and that no library is in the file twice. Cells of one guide "
+                             "that are nearly all alike match as often")
     untold = n_shallow + n_by_chance + n_unmarked
     if untold > 0.01 * (deeper > 0).sum():
         _messages.warn(name, f"{found}. {untold:,} more may be multiplets but cannot be told from different cells: {n_shallow:,} have "
@@ -510,10 +603,11 @@ def scrub_multiplets(
         _messages.warn(name, "too few guides have cells in two batches, which would show how much more often cells of one guide match "
                              "by chance than those of two, so more of the marked barcodes may be different cells")
     _messages.print_done(verbose, name, found)
-    result = pd.DataFrame({"multiplet_group": group, "multiplet_score": score, "predicted_multiplet": minor}, index=obs.index)
+    result = pd.DataFrame({"multiplet_group": group, "multiplet_score": score, "multiplet_status": status,
+                           "predicted_multiplet": minor}, index=obs.index)
     if not inplace:
         result.attrs["batches"] = table.to_dict("list")
         return result
-    write_obs_columns(path, {column: values.to_numpy() for column, values in result.items()})
+    write_obs_columns(path, {column: values.array for column, values in result.items()})
     write_uns_dict_to_h5ad(path, "scrub_multiplets", table.to_dict("list"))
     return None

@@ -464,6 +464,7 @@ _COVERED_BY = {
     "_DiskChunkCache.__init__": ["quality_control_summary", "qc_summary"],
     "infercnv": ["infercnv"],
     "copykat": ["copykat"],
+    "_counts_by_batch": ["scrub_multiplets"],
 }
 #: Disk-space warnings no estimator can cover, and why.
 _UNCOVERED = {

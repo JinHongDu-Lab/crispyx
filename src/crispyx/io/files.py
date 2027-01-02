@@ -221,19 +221,29 @@ def scratch(
     (:func:`_kept_fresh`), so a sweep never takes it for abandoned while
     this run still reads it. The path is in the directory as given, relative
     when ``near`` is (:mod:`tempfile` makes it absolute), so a message
-    naming its folder echoes the caller's path.
+    naming its folder echoes the caller's path. Where the temporary directory
+    would not do and ``near`` cannot be written, the error says what would.
     """
     where = Path(near) if nbytes is None else _scratch_root(nbytes, Path(near))
     where.mkdir(parents=True, exist_ok=True)
     _sweep_stale_scratch_copies(where, fn_name=name, verbose=verbose)
     tag = _re.sub(r"[^\w.-]+", "_", name)  # a matrix's name, "fn (layers/counts)", has "/" and spaces
     prefix = f"{_messages.SCRATCH_PREFIX}{tag}_{_os.getpid()}-{_HOST_TAG}_"
-    if directory:
-        path = where / Path(tempfile.mkdtemp(prefix=prefix, suffix=suffix, dir=where)).name
-    else:
-        handle, filename = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=where)
-        _os.close(handle)
-        path = where / Path(filename).name
+    try:
+        if directory:
+            path = where / Path(tempfile.mkdtemp(prefix=prefix, suffix=suffix, dir=where)).name
+        else:
+            handle, filename = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=where)
+            _os.close(handle)
+            path = where / Path(filename).name
+    except OSError as error:
+        if nbytes is None or where != Path(near):
+            raise
+        raise type(error)(
+            f"{name} needs a scratch file of {_messages.format_bytes(nbytes)}. The temporary directory is in memory or has no "
+            f"room for it, and {_messages.shown_path(where)} cannot be written ({error.strerror}): set TMPDIR to a folder on "
+            "disk with that much room"
+        ) from error
     try:
         with _kept_fresh(path):
             yield path

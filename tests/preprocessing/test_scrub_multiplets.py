@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import weakref
+from contextlib import contextmanager
+
 import anndata as ad
 import numpy as np
 import pandas as pd
@@ -9,6 +12,7 @@ import pytest
 import scipy.sparse as sp
 
 import crispyx as cx
+from crispyx.io.stream import _open_matrix
 from crispyx.preprocessing import multiplets
 from crispyx.preprocessing.multiplets import _pool_z
 
@@ -88,6 +92,9 @@ def test_the_barcodes_of_a_droplet_are_grouped_and_the_deepest_kept(tmp_path, en
     # Neither the deepest of a guide and lane nor the one or two not compared have a score; those that match none have 0.
     score = got["multiplet_score"].to_numpy()
     assert score[minor].min() > 2 and 90 <= np.isnan(score).sum() <= 93 and np.nansum(score[~minor]) == 0
+    status = got["multiplet_status"]
+    assert (status == "deepest").sum() == 90 and status[minor].eq("compared").all() and status.notna().all()
+    np.testing.assert_array_equal(status == "compared", ~np.isnan(score))
     table = pd.DataFrame(got.attrs["batches"]).set_index("batch")
     assert table.loc[["L0", "L1", "L2"], "marked"].tolist() == [1, 0, 2] == table.loc[["L0", "L1", "L2"], "matching"].tolist()
     # Of each guide's 5 cells in a lane all but the deepest are compared, and the planted ones with them.
@@ -107,19 +114,31 @@ def test_the_columns_and_rates_are_written_to_the_file(tmp_path):
                                   pd.DataFrame(expected.attrs["batches"]), check_dtype=False)
 
 
-def test_the_memory_limit_decides_the_passes_and_not_the_result(tmp_path, monkeypatch):
-    """Nor how much more often cells of one guide match, which the batch before shows, also that of another pass."""
+def test_the_memory_limit_decides_neither_the_result_nor_how_often_the_file_is_read(tmp_path, monkeypatch):
+    """The counts of more barcodes than fit go through a scratch file, by batch, though the batches take turns in the file."""
     _screen(tmp_path / "s.h5ad", depth=3_000, spread=0.05, effect=np.random.default_rng(9).choice([1.0, 3.0], (30, GENES), p=[0.7, 0.3]))
-    passes = []
-    read = multiplets._read_counts
-    monkeypatch.setattr(multiplets, "_read_counts", lambda matrix, rows, *a, **k: passes.append(rows.size) or read(matrix, rows, *a, **k))
+    parts_read, written = [], []
+    read, scratch = multiplets._read_counts, multiplets.scratch
+
+    @contextmanager
+    def spied(name, near, *, nbytes, **kwargs):
+        with scratch(name, near, nbytes=nbytes, **kwargs) as stored:
+            yield stored
+            written.append((stored, nbytes, stored.stat().st_size))
+
+    monkeypatch.setattr(multiplets, "scratch", spied)
+    monkeypatch.setattr(multiplets, "_read_counts", lambda matrix, rows, *a, **k: parts_read.append(rows) or read(matrix, rows, *a, **k))
     monkeypatch.setattr(multiplets, "_READ_CELLS", 50)
-    monkeypatch.setattr(multiplets, "_resolve_memory_limit_bytes", lambda limit, name: {None: 1e9, 2: 3 * 12_000 * 310}[limit])
+    monkeypatch.setattr(multiplets, "_resolve_memory_limit_bytes", lambda limit, name: {None: 1e9, 2: 1.5 * 12_000 * 155.5}[limit])
     whole = cx.pp.scrub_multiplets(tmp_path / "s.h5ad", inplace=False, **KW)
-    assert passes == [455]  # one read of all
-    passes.clear()
+    assert [rows.size for rows in parts_read] == [455] and not written
+    parts_read.clear()
     parts = cx.pp.scrub_multiplets(tmp_path / "s.h5ad", memory_limit_gb=2, inplace=False, **KW)
-    assert len(passes) == 2 and sum(passes) == 455
+    assert [rows.size for rows in parts_read] == [155, 155, 145] and (np.diff(np.concatenate(parts_read)) == 1).all()
+    (stored, asked, size), = written
+    assert asked == size == 4 * 455 * GENES and not stored.exists()
+    assert cx.estimate_disk_usage("scrub_multiplets", tmp_path / "s.h5ad", memory_limit_gb=2, **KW)["tempdir"].required_bytes == size
+    assert cx.estimate_disk_usage("scrub_multiplets", tmp_path / "s.h5ad", **KW) == {}
     pd.testing.assert_frame_equal(whole, parts)
     assert whole.attrs["batches"] == parts.attrs["batches"] and whole.attrs["batches"]["guide_factor"][0] > 2
     with pytest.raises(MemoryError, match="^pp.scrub_multiplets: memory_limit_gb=0.001"):
@@ -133,12 +152,50 @@ def test_the_rows_read_at_once_fit_the_budget(tmp_path, monkeypatch, encode):
     _screen(tmp_path / "s.h5ad", encode=encode)
     kw = KW | dict(cell_mask=np.arange(455) % 2 == 0, inplace=False)
     whole = cx.pp.scrub_multiplets(tmp_path / "s.h5ad", **kw)
-    reads, read, budget = [], multiplets.read_matrix_rows, 1.5e6
-    monkeypatch.setattr(multiplets, "read_matrix_rows", lambda matrix, rows: reads.append(read(matrix, rows)) or reads[-1])
+    held, still, read, budget = [], [], multiplets.read_matrix_rows, 1.5e6
+
+    def spied(matrix, rows):
+        still.append(sum(block() is not None for block in blocks))
+        block = read(matrix, rows)
+        held.append(block.data.nbytes + block.indices.nbytes if sp.issparse(block) else block.nbytes)
+        blocks.append(weakref.ref(block))
+        return block
+
+    blocks = []
+    monkeypatch.setattr(multiplets, "read_matrix_rows", spied)
     monkeypatch.setattr(multiplets, "_resolve_memory_limit_bytes", lambda limit, name: budget)
     pd.testing.assert_frame_equal(whole, cx.pp.scrub_multiplets(tmp_path / "s.h5ad", **kw))
-    held = [block.data.nbytes + block.indices.nbytes if sp.issparse(block) else block.nbytes for block in reads]
     assert len(held) > 4 and budget / 20 < max(held) < budget / 5
+    assert not any(still)  # no stretch is held once its rows are taken, and the next is read
+
+
+def test_the_pages_of_scattered_rows_are_counted_with_those_between(tmp_path):
+    """HDF5 reads the whole chunks the rows lie in: of every tenth row the bytes of ten times as many, and of a few far apart more."""
+    _screen(tmp_path / "s.h5ad")
+    for step, n_read, told in [(1, 50, [50] * 9 + [5]), (10, 20, [191, 191, 51]), (400, 20, [401])]:
+        got = []
+        with _open_matrix(tmp_path / "s.h5ad", "X") as matrix:
+            for _ in multiplets._row_parts(matrix, np.arange(0, 455, step), n_read, got.append):
+                pass
+        assert got == told
+
+
+def test_the_counts_are_freed_before_the_marks_are_chosen(tmp_path, monkeypatch):
+    """Two thirds of the memory limit were held until the columns were written."""
+    _screen(tmp_path / "s.h5ad")
+    held, left, read, marked = [], [], multiplets._read_counts, multiplets._marked
+
+    def spied(*args, **kwargs):
+        counts, sums = read(*args, **kwargs)
+        held.append(weakref.ref(counts))
+        return counts, sums
+
+    monkeypatch.setattr(multiplets, "_read_counts", spied)
+    monkeypatch.setattr(multiplets, "_marked", lambda *a: left.extend(block() is not None for block in held) or marked(*a))
+    for budget in (1e9, 1.5 * 12_000 * 155.5):
+        monkeypatch.setattr(multiplets, "_resolve_memory_limit_bytes", lambda limit, name, budget=budget: budget)
+        cx.pp.scrub_multiplets(tmp_path / "s.h5ad", inplace=False, **KW)
+    assert left == [False] * 5  # held at once, and three parts
 
 
 def test_cells_alike_through_a_strong_effect_are_not_called(tmp_path):
@@ -321,13 +378,58 @@ def test_the_guide_factor_is_measured_where_most_barcodes_match(chance, factor):
     rng = np.random.default_rng(3)
     chance = np.r_[chance * rng.uniform(0.5, 1.5, 20_000), np.ones(5_000)]
     matches = rng.random(chance.size) < np.r_[-np.expm1(-factor * chance[:20_000]), np.zeros(5_000)]
-    assert multiplets._guide_factor(chance, matches) == pytest.approx(factor, rel=0.1)
+    assert multiplets._guide_factor(chance, matches)[0] == pytest.approx(factor, rel=0.1)
+
+
+@pytest.mark.parametrize("split, lanes, cells", [(True, 1, {}), (False, 2, dict(depth=3_000, spread=0.05, per_group=10))])
+def test_a_lane_split_in_two_is_warned_about(tmp_path, recwarn, split, lanes, cells):
+    """Barcodes of a droplet are then in two batches, where they count as matches by chance. Cells so alike that many match between
+    two whole lanes, no more often than those of two guides, are no sign of it."""
+    _screen(tmp_path / "s.h5ad", lanes=lanes, **cells, groups=[(g, lane, (1.0, 0.9)) for g in range(30) for lane in range(lanes)])
+    obs = cx.load_obs(tmp_path / "s.h5ad")
+    half = obs["lane"].astype(str) + np.random.default_rng(0).choice(["a", "b"] if split else [""], len(obs))
+    cx.write_obs_columns(tmp_path / "s.h5ad", {"half": half})
+    got = cx.pp.scrub_multiplets(tmp_path / "s.h5ad", inplace=False, **KW | {"batch_key": "half"})
+    assert any("check that each 'half' is a whole capture lane" in str(w.message) for w in recwarn) == split
+    assert (got.attrs["batches"]["guide_factor"][0] > 10) == split and (got["predicted_multiplet"].sum() < 20) == split
+
+
+def test_one_match_between_lanes_is_no_sign_of_a_shared_droplet(tmp_path, recwarn):
+    """Where hardly any is expected by chance, one alone is many times more."""
+    planted, _ = _screen(tmp_path / "s.h5ad", lanes=2, groups=[(0, 0, (1.0, 0.9))])
+    obs = cx.load_obs(tmp_path / "s.h5ad")
+    obs["lane"] = np.where(planted == 0, obs["lane"].astype(str), np.where(np.cumsum(planted) == 1, "L0", "L1"))
+    cx.write_obs(tmp_path / "s.h5ad", obs)
+    got = cx.pp.scrub_multiplets(tmp_path / "s.h5ad", inplace=False, **KW)
+    assert got.attrs["batches"]["guide_factor"][0] > 10 and not any("whole capture lane" in str(w.message) for w in recwarn)
+
+
+def test_the_status_says_why_a_barcode_has_no_score(tmp_path):
+    """Those of a shallow lane are not compared, nor are a guide's many alike cells, for two reasons."""
+    _screen(tmp_path / "s.h5ad", depth=(12_000, 1_000, 3_000), groups=(), per_group=[300] + [5] * 29, spread=0.05)
+    with pytest.warns(UserWarning, match="more may be multiplets but cannot be told"):
+        got = cx.pp.scrub_multiplets(tmp_path / "s.h5ad", inplace=False, **KW)
+    obs, status = cx.load_obs(tmp_path / "s.h5ad"), got["multiplet_status"]
+    n = pd.crosstab(obs["lane"], status)
+    assert n["deepest"].tolist() == [30, 30, 30] and status.notna().all()  # one of each guide and lane
+    assert n.loc["L1", "too_shallow"] > 400 and n.loc["L0", "compared"] > 400 and n.loc[["L0", "L2"], "too_shallow"].max() <= 1
+    assert (status[(obs["lane"] == "L2") & (obs["guide"] == "g0")] == "too_many_by_chance").sum() > 200
+    table, columns = pd.DataFrame(got.attrs["batches"]).set_index("batch"), ["compared", "too_shallow", "too_many_by_chance"]
+    np.testing.assert_array_equal(table.loc[n.index, columns], n[columns])
 
 
 def test_the_guide_factor_of_none_and_of_all():
     chance = np.full(100, 0.01)
-    assert multiplets._guide_factor(chance, np.zeros(100, dtype=bool)) == 1
-    assert 400 < multiplets._guide_factor(chance, np.ones(100, dtype=bool)) < 700  # finite
+    assert multiplets._guide_factor(chance, np.zeros(100, dtype=bool)) == (1, 0)
+    factor, n = multiplets._guide_factor(chance, np.ones(100, dtype=bool))
+    assert 400 < factor < 700 and n == 100  # finite
+
+
+def test_the_guide_factor_comes_with_the_matches_it_is_measured_by():
+    """One match that is hardly expected, and 13 of 50 barcodes as likely to match: the factor is that of the one."""
+    chance, matches = np.r_[np.full(100, 1e-4), np.full(50, 0.3)], np.r_[np.arange(100) < 1, np.arange(50) < 13]
+    factor, n = multiplets._guide_factor(chance, matches)
+    assert factor > 90 and n == 1
 
 
 @pytest.mark.parametrize("n_shared, n_cells", [(0, 0), (1, 2), (2, 20)])
@@ -424,8 +526,10 @@ def test_only_cells_of_a_guide_and_of_the_mask_are_tested(tmp_path):
     cx.write_obs(tmp_path / "s.h5ad", obs)
     got = cx.pp.scrub_multiplets(tmp_path / "s.h5ad", inplace=False, **KW)
     np.testing.assert_array_equal(got["multiplet_group"] > 0, planted > 2)
+    np.testing.assert_array_equal(got["multiplet_status"].isna(), planted == 1)
     masked = cx.pp.scrub_multiplets(tmp_path / "s.h5ad", cell_mask=planted < 3, inplace=False, **KW)
     assert not masked["multiplet_group"].any()
+    np.testing.assert_array_equal(masked["multiplet_status"].isna(), (planted == 1) | (planted > 2))
 
 
 def test_nothing_is_marked_without_two_guides_to_compare(tmp_path):

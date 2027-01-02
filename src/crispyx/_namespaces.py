@@ -64,6 +64,7 @@ _RESOLVERS: dict[str, Callable[..., dict[str, float]]] = {
     "infercnv": _cnv._estimate_shape_for_infercnv,
     "copykat": _cnv._estimate_shape_for_copykat,
     "nmf_programs": _programs._estimate_shape_for_nmf_programs,
+    "scrub_multiplets": _multiplets._estimate_shape_for_scrub_multiplets,
 }
 
 # Locations that live in the system temp directory rather than next to the

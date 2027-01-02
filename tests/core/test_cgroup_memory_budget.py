@@ -532,3 +532,35 @@ def test_a_budget_books_what_a_call_holds_and_shares_out_what_is_left(monkeypatc
     assert capsys.readouterr().out == (
         "[cx] f: memory budget 1.0 KB: a, 300 B held; b, 350 B; c, 650 B held; d, 100 B; a, 300 B freed\n"
     )
+
+
+@pytest.mark.parametrize("fits, linked", [(True, False), (False, False), (False, True)])
+def test_scrub_multiplets_evicts_the_counts_it_reads_and_its_scratch_file(cgroup, tmp_path, monkeypatch, evictions, fits, linked):
+    """On a server with a memory limit for each user, its reads of a file of 200 GB filled the limit with page cache. Of a standardized
+    file, whose matrix is a link, the pages are those of its source."""
+    import anndata as ad
+    import pandas as pd
+
+    import crispyx as cx
+    from crispyx.io.convert import _write_linked_h5ad
+    from crispyx.preprocessing import multiplets
+
+    rng, n = np.random.default_rng(0), 240
+    obs = pd.DataFrame({"guide": np.resize(["a", "b", "c"], n), "lane": np.repeat(["L1", "L2"], n // 2)},
+                       index=[f"c{i}" for i in range(n)])
+    path = tmp_path / "counts.h5ad"
+    adata = ad.AnnData(rng.poisson(40.0, (n, 50)).astype(np.float32), obs=obs)
+    adata.write_h5ad(path)
+    size = path.stat().st_size
+    if linked:
+        path = tmp_path / "linked.h5ad"
+        _write_linked_h5ad(tmp_path / "counts.h5ad", path, obs=adata.obs, var=adata.var, uns={})
+    monkeypatch.setitem(_memory._EvictEvery.__init__.__kwdefaults__, "nbytes", 1)  # at every read and write
+    monkeypatch.setattr(multiplets, "_READ_CELLS", 60)
+    cgroup.proc_says("0::/")
+    cgroup.write(cgroup.v2, memory_max=str(100 * GIB), memory_current=str(100 * GIB - (size if fits else size - 1)))
+    # room for the counts of 120 cells, the first lane's: a scratch file for both
+    monkeypatch.setattr(multiplets, "_resolve_memory_limit_bytes", lambda limit, name: 1.5 * 12_000 * 120.5)
+    cx.pp.scrub_multiplets(path, batch_key="lane", guide_column="guide", inplace=False, verbose=False)
+    assert evictions.count(size) == (0 if fits else 5)  # a read for the genes, and four for the counts
+    assert [s for s in evictions if s != size] == [12_000, 24_000, 36_000, 48_000, 48_000, 48_000]  # the scratch file: four writes, and two lanes read

@@ -197,12 +197,16 @@ own with ``cx.write_filtered_subset``.
 - **How sure a mark is.** ``obs["multiplet_score"]`` is ``-log10`` of the
   probability that a different cell is as close by chance, so 3 is one in a
   thousand. It is 0 for a barcode that matches none, and missing for one that was
-  not compared or is the deepest of its guide and lane. All barcodes above one
-  score are marked. As chance is kept to a share of the marked ones, that score
-  is lower, and more of the less certain matches are marked, in a file with more
-  multiplets; the marks in one lane thus depend on the others. And in a small
-  file with a handful of multiplets, one match between lanes, which is by chance,
-  can be enough for none to be marked.
+  not compared. All barcodes above one score are marked. As chance is kept to a
+  share of the marked ones, that score is lower, and more of the less certain
+  matches are marked, in a file with more multiplets; the marks in one lane
+  thus depend on the others. And in a small file with a handful of multiplets,
+  one match between lanes, which is by chance, can be enough for none to be
+  marked.
+- **Why a barcode has no score.** ``obs["multiplet_status"]`` is ``compared``,
+  ``deepest`` (of its guide and lane, so it has none to match), ``too_shallow`` or
+  ``too_many_by_chance``, and missing for a cell that was not tested. Counted for
+  each guide, it says for how many of its cells a multiplet could be told.
 - **What is done with a group.** The deepest barcode is kept and the others are
   marked. Their counts are not added up: a molecule may be counted under two
   barcodes, which only the reads show, and a droplet of two cells of one guide
@@ -216,6 +220,18 @@ cannot be told from these. Label unassigned cells as missing, not as a guide of
 their own. Leave columns that carry the guide itself, such as transgenes, out of
 the counts, since they set pairs of two guides apart (captured guides are left
 out by ``var["feature_types"]``).
+
+``batch_key`` has to name whole capture lanes. If it splits one, or a library is in
+the file under two names, the barcodes of a droplet are in two batches, where
+their matches count as chance and hide the multiplets. A warning says so when cells
+of one guide match between batches more than 10 times as often as those of two
+guides; in 40 screens with the right lanes it was 3.3 times at most. It is one
+number for the file, and each batch is compared with one other, so a single such lane
+among many gives no warning.
+
+The file is read once. The counts of the 3,000 genes take 12 kB a cell, so 54 GB for
+4.5 million cells; what does not fit in two thirds of the memory limit goes to a
+scratch file (:ref:`disk-space`).
 
 ``uns["scrub_multiplets"]`` holds a table of the lanes: the barcodes compared,
 those that were not, as they are ``too_shallow`` or have

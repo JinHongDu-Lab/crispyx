@@ -12,6 +12,7 @@ process's resident size before the measured call and its peak after.
 from __future__ import annotations
 
 import gc
+import inspect
 import json
 import re
 import resource
@@ -53,12 +54,17 @@ def main() -> None:
     limit_gb = (_memory._baseline_bytes() + args["budget_bytes"]) / 1e9
     kwargs = dict(args["kwargs"], memory_limit_gb=limit_gb, verbose=False)
     output = Path(args["output"])
-    function(args["warmup"], output_path=output.with_name("warmup_" + output.name), **kwargs)
+
+    def call(data: str, out: Path) -> None:
+        writes = "output_path" in inspect.signature(function).parameters
+        function(data, **({"output_path": out} if writes else {}), **kwargs)
+
+    call(args["warmup"], output.with_name("warmup_" + output.name))
     gc.collect()
     _memory.release_freed_memory()
     _reset_peak_rss()
     before = psutil.Process().memory_info().rss
-    function(args["data"], output_path=output, **kwargs)
+    call(args["data"], output)
     print(json.dumps({
         "budget": _memory._resolve_memory_limit_bytes(limit_gb),
         "before": before,

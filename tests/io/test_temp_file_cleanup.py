@@ -188,6 +188,20 @@ def test_scratch_goes_to_the_temporary_directory_when_it_is_on_disk_with_room(tm
     assert not path.exists()
 
 
+@pytest.mark.parametrize("directory", [False, True])
+def test_scratch_without_a_place_to_write_says_what_to_do(tmp_path, monkeypatch, directory):
+    """A temporary directory in memory and an input in a folder of another's: a bare PermissionError named only the scratch file."""
+    monkeypatch.setattr(files, "_is_ram_backed", lambda where: True)
+
+    def refused(*args, dir, **kwargs):
+        raise PermissionError(13, "Permission denied", str(dir))
+
+    monkeypatch.setattr(tempfile, "mkdtemp" if directory else "mkstemp", refused)
+    with pytest.raises(PermissionError, match=r"demo needs a scratch file of 2\.0 GB.* cannot be written \(Permission denied\): set TMPDIR"):
+        with scratch("demo", tmp_path, nbytes=2e9, directory=directory):
+            pass
+
+
 def test_scratch_is_removed_on_an_error_and_named_for_the_sweep(tmp_path):
     """A matrix's name ("fn (layers/counts)") is made safe for a file name,
     and the name keeps the PID and host the sweep reads."""

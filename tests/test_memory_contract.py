@@ -36,7 +36,8 @@ BUDGET = 200e6
 
 def _screen(path: Path, *, n_control: int, n_perturbations: int, cells: int, n_genes: int, log: bool, seed: int):
     """Counts (or their log-normalised values), CSR float32, cells sorted by
-    perturbation; obs: perturbation and a two-level lane."""
+    perturbation; obs: perturbation, a two-level lane, a guide of 10 and a run
+    of 40 that take turns in the file, and 32 plates one after the other."""
     rng = np.random.default_rng(seed)
     labels = np.array(["control"] * n_control + [f"P{i}" for i in range(n_perturbations) for _ in range(cells)])
     matrix = sp.random(labels.size, n_genes, density=0.1, format="csr", dtype=np.float32, random_state=rng)
@@ -45,7 +46,10 @@ def _screen(path: Path, *, n_control: int, n_perturbations: int, cells: int, n_g
         totals = np.asarray(matrix.sum(axis=1)).ravel()
         matrix = sp.diags((1e4 / np.maximum(totals, 1)).astype(np.float32)) @ matrix
         matrix.data = np.log1p(matrix.data)
-    obs = pd.DataFrame({"perturbation": labels, "lane": np.resize(["L1", "L2"], labels.size)},
+    obs = pd.DataFrame({"perturbation": labels, "lane": np.resize(["L1", "L2"], labels.size),
+                        "guide": np.resize([f"g{i}" for i in range(10)], labels.size),
+                        "run": np.resize([f"R{i}" for i in range(40)], labels.size),
+                        "plate": [f"T{i * 32 // labels.size}" for i in range(labels.size)]},
                        index=[f"c{i}" for i in range(labels.size)])
     ad.AnnData(matrix.tocsr(), obs=obs, var=pd.DataFrame(index=[f"g{i}" for i in range(n_genes)])).write(path)
     return path
@@ -75,6 +79,9 @@ CASES = {
                                 dict(COMMON, covariates=["lane"], n_jobs=1, perturbations=["P0"])),
     "pb.aggregate": ("counts", "pb.aggregate", dict(groupby="perturbation", method="sum")),
     "convert_to_csc": ("counts", "pp.convert_to_csc", {}),
+    # the counts go through a scratch file, sorted by batch: as in the file already, or not
+    "scrub_multiplets, sorted": ("counts", "pp.scrub_multiplets", dict(batch_key="plate", guide_column="guide", inplace=False)),
+    "scrub_multiplets, mixed": ("counts", "pp.scrub_multiplets", dict(batch_key="run", guide_column="perturbation", inplace=False)),
 }
 
 
