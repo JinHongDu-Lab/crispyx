@@ -175,22 +175,36 @@ with guide calls:
    keep = ~obs["predicted_multiplet"].to_numpy()       # the deepest barcode of each group stays
    # keep = (obs["multiplet_group"] == 0).to_numpy()   # or: leave whole groups out
 
+Two words used below:
+
+- **Capture lane.** One droplet run: one channel of a 10x chip, which Cell Ranger
+  calls a GEM well. Only its barcodes can come from one droplet, so ``batch_key``
+  names the ``obs`` column that tells the capture lanes apart. It is not a
+  *sequencing* lane: a library is often sequenced on several, and its droplets would
+  be split between them. Nor is it a day, a plate or a replicate, unless each was one
+  droplet run. A column of capture lane and donor together does as well.
+- **Marked.** ``obs["predicted_multiplet"]`` is ``True``: the barcode is probably a
+  further copy of a droplet or cell that another barcode already stands for. Of
+  three barcodes of one droplet with 9,000, 6,000 and 4,000 counts, the first is kept
+  and the other two are marked. Nothing is removed from the file, and no count is
+  changed.
+
 Pass ``keep`` as ``cell_mask`` to ``cx.tl.nb_offset_test`` or
 ``cx.pb.aggregate``. For the other tests, write the kept cells to a file of their
 own with ``cx.write_filtered_subset``.
 
 - **What is compared.** Each barcode with the deeper ones of its guide and
-  lane, as only these can come from one droplet. Two match when their counts
-  differ by no more than two samples of one pool of RNA. That is stricter than
-  similar expression: cells of one perturbation, or sister cells that have
+  capture lane, as only these can come from one droplet. Two match when their
+  counts differ by no more than two samples of one pool of RNA. That is stricter
+  than similar expression: cells of one perturbation, or sister cells that have
   grown apart, differ by more than sampling.
 - **Which matches count.** Cells that differ little, or were sequenced
   shallowly, can match by chance. The file itself shows how often. Two guides of
-  one lane share no droplet, so pairs of them show it at each depth. Nor do two
-  lanes, so a guide's cells in another lane show how much more often cells that
-  share its effect match. And chance matches are mostly just close enough, while
-  two samples of one pool are closer. The barcodes least likely to match by
-  chance are marked, as many as keep those by chance to about a tenth. Not
+  one capture lane share no droplet, so pairs of them show it at each depth. Nor
+  do two capture lanes, so a guide's cells in another one show how much more often
+  cells that share its effect match. And chance matches are mostly just close
+  enough, while two samples of one pool are closer. The barcodes least likely to
+  match by chance are marked, as many as keep those by chance to about a tenth. Not
   compared are barcodes of fewer than 1,500 counts in the 3,000 most expressed
   genes, and those with so many deeper cells of their guide that more than one
   would match by chance.
@@ -199,14 +213,15 @@ own with ``cx.write_filtered_subset``.
   thousand. It is 0 for a barcode that matches none, and missing for one that was
   not compared. All barcodes above one score are marked. As chance is kept to a
   share of the marked ones, that score is lower, and more of the less certain
-  matches are marked, in a file with more multiplets; the marks in one lane
-  thus depend on the others. And in a small file with a handful of multiplets,
-  one match between lanes, which is by chance, can be enough for none to be
-  marked.
+  matches are marked, in a file with more multiplets; which barcodes of one
+  capture lane are marked thus depends on the others. And in a small file with a
+  handful of multiplets, one match between capture lanes, which is by chance, can
+  be enough for none to be marked.
 - **Why a barcode has no score.** ``obs["multiplet_status"]`` is ``compared``,
-  ``deepest`` (of its guide and lane, so it has none to match), ``too_shallow`` or
-  ``too_many_by_chance``, and missing for a cell that was not tested. Counted for
-  each guide, it says for how many of its cells a multiplet could be told.
+  ``deepest`` (of its guide and capture lane, so it has none to match),
+  ``too_shallow`` or ``too_many_by_chance``, and missing for a cell that was not
+  tested. Counted for each guide, it says for how many of its cells a multiplet
+  could be told.
 - **What is done with a group.** The deepest barcode is kept and the others are
   marked. Their counts are not added up: a molecule may be counted under two
   barcodes, which only the reads show, and a droplet of two cells of one guide
@@ -214,34 +229,35 @@ own with ``cx.write_filtered_subset``.
   a high doublet score or far more counts together than one cell has, leave the
   whole group out.
 
-Name each control guide: among the thousands of cells of a lane that share one
-label such as ``non-targeting``, some match by chance, and the real multiplets
+Name each control guide: among the thousands of cells of a capture lane that share
+one label such as ``non-targeting``, some match by chance, and the real multiplets
 cannot be told from these. Label unassigned cells as missing, not as a guide of
 their own. Leave columns that carry the guide itself, such as transgenes, out of
 the counts, since they set pairs of two guides apart (captured guides are left
 out by ``var["feature_types"]``).
 
-``batch_key`` has to name whole capture lanes. If it splits one, or a library is in
-the file under two names, the barcodes of a droplet are in two batches, where they
-are not compared, and can hide other multiplets as their matches count as chance. A
-warning names the two batches where cells of one guide match more than 10 times as
-often as those of two guides, for at least five guides, and more closely than most
-do by chance. Lanes whose cells of one guide are nearly all alike can give it too. In
-32 real screens with the right lanes none gave it: a whole file had 4.0 times at
-most, and two lanes 11 times, with matches no closer than by chance. Each batch is
-compared with only one or two others, so without a warning the lanes can still be
-wrong.
+Each value of ``batch_key`` has to be one whole capture lane, or one donor's cells of
+it. If a capture lane is split under two values in another way, or a library is in the
+file under two, barcodes of one droplet under different values are not compared, and
+can hide other multiplets as their matches count as chance. A warning names the two
+values between which cells of one guide match more than 10 times as often as those of
+two guides, for at least five guides, and more closely than most do by chance. Capture
+lanes whose cells of one guide are nearly all alike can give it too. In 32 real
+screens with the right capture lanes none gave it: a whole file had 4.0 times at most,
+and two capture lanes 11 times, with matches no closer than by chance. Each is
+compared only with its one or two neighbours in the file, so without a warning
+``batch_key`` can still be wrong.
 
 The file is read once. The counts of the 3,000 genes take 12 kB a cell, so 54 GB for
 4.5 million cells; what does not fit in two thirds of the memory limit goes to a
 scratch file (:ref:`disk-space`).
 
-``uns["scrub_multiplets"]`` holds a table of the lanes: the barcodes compared,
+``uns["scrub_multiplets"]`` holds a table of the capture lanes: the barcodes compared,
 those that were not, as they are ``too_shallow`` or have
 ``too_many_by_chance``, those that match, how many would by chance, and those
 marked. Few marks mean few multiplets only where most barcodes were compared; a
 warning says how many cannot be told and why, or that too few guides have cells in
-two lanes to compare. In eight screens:
+two capture lanes to compare. In eight screens:
 
 .. list-table::
    :header-rows: 1
@@ -300,8 +316,8 @@ matches and nothing is marked.
 
 Two checks have a known answer:
 
-- **No multiplets.** One random cell of each guide and lane, and up to eight
-  lanes taken for one, so that no two cells of a guide share a droplet. In 20
+- **No multiplets.** One random cell of each guide and capture lane, and up to eight
+  capture lanes taken for one, so that no two cells of a guide share a droplet. In 20
   screens, drawn twice each, 7,763 barcodes matched, 8,791 were expected to, and
   one was marked.
 - **Multiplets made on purpose.** One cell in 100 split at random into two
@@ -310,7 +326,7 @@ Two checks have a known answer:
   cannot be told from those by chance. Split from cells that had no multiplets
   among them, up to 7 % of the marked barcodes were wrong.
 
-Sums over the cells of a perturbation and a lane (:func:`crispyx.pb.aggregate`)
+Sums over the cells of a perturbation and a capture lane (:func:`crispyx.pb.aggregate`)
 count such a cell once whatever its number of barcodes, so a test on them is
 not misled; it is the tests on cells that are.
 

@@ -413,8 +413,10 @@ def scrub_multiplets(
     The reverse of a doublet (:func:`crispyx.pp.scrublet`), which is two cells
     under one barcode: here one droplet or cell was counted under several
     barcodes, as when it held several beads. Every test takes them for
-    independent cells, so its p-values come out too small. Nothing is removed:
-    pass ``cell_mask=~obs["predicted_multiplet"].to_numpy()`` to
+    independent cells, so its p-values come out too small. All barcodes of
+    such a group but the deepest are marked, ``True`` in
+    ``obs["predicted_multiplet"]``. Nothing is removed: pass
+    ``cell_mask=~obs["predicted_multiplet"].to_numpy()`` to
     :func:`crispyx.tl.nb_offset_test` or :func:`crispyx.pb.aggregate`, or to
     :func:`crispyx.write_filtered_subset` for a file that any test takes.
 
@@ -455,10 +457,12 @@ def scrub_multiplets(
         Path to an h5ad file of raw UMI counts, or a crispyx AnnData / backed
         anndata.AnnData.
     batch_key
-        ``obs`` column of the droplet runs (capture lanes), whose barcodes
-        alone can share a droplet. Lane and donor in one column does too. Two
-        batches with droplets in common hide the multiplets; a warning says
-        when it looks so, which it does not always.
+        ``obs`` column of the capture lanes, a batch here: one droplet run each
+        (a channel of a 10x chip, or GEM well), whose barcodes alone can share a
+        droplet. Not the sequencing lanes, which split a library's droplets, nor
+        a day or plate of several runs. Capture lane and donor in one column does
+        too. Two batches with droplets in common hide the multiplets; a warning
+        says when it looks so, which it does not always.
     guide_column
         ``obs`` column naming each cell's guide, or its guides in one label
         where cells carry several. Cells without one (missing) are not tested.
@@ -611,8 +615,9 @@ def scrub_multiplets(
         most = f" (the most of {len(shared):,} such pairs)" if len(shared) > 1 else ""
         _messages.warn(name, f"cells of one guide match between batches{which} {times:,.0f} times as often as cells of two guides{most}, "
                              "and more closely than most do by chance, as when batches hold the same droplets, whose barcodes are then not "
-                             f"compared and can hide other multiplets: check that each {batch_key!r} is a whole capture lane, and that no "
-                             "library is in the file twice. Cells of one guide that are nearly all alike match as often")
+                             f"compared and can hide other multiplets: check that each {batch_key!r} is a whole capture lane (one droplet "
+                             "run, not a sequencing lane), and that no library is in the file twice. Cells of one guide that are nearly "
+                             "all alike match as often")
     untold = n_shallow + n_by_chance + n_unmarked
     if untold > 0.01 * (deeper > 0).sum():
         _messages.warn(name, f"{found}. {untold:,} more may be multiplets but cannot be told from different cells: {n_shallow:,} have "
