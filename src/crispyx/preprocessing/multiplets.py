@@ -49,9 +49,10 @@ _MIN_COUNTS = 1_500
 _MOST_BY_CHANCE = 1.0
 # Barcodes of a batch compared with the cells their guide has in another.
 _ACROSS = 5_000
-# Cells of one guide that match between batches more times as often as those of two guides suggest that batches share droplets: in
-# 40 real screens it was 3.3 at most. Seen in no fewer matches, as where hardly one is expected by chance one alone is many times more.
-_LARGE_FACTOR, _FEW_MATCHES = 10, 5
+# Two batches seem to share droplets where cells of one guide match between them more times as often as those of two guides, and do so
+# for no fewer guides, as one cell like another by chance matches all barcodes of its droplet, and half of the matches lie within so
+# many standard deviations: where few match by chance these are mostly just close enough, the median at 2.
+_LARGE_FACTOR, _FEW_GUIDES, _CLOSE_Z = 10, 5, 1.75
 # The fewest barcodes outside a batch's largest guide that they are drawn from, where the batch has them.
 _NULL_CELLS = 200
 _STATUS = ["compared", "deepest", "too_shallow", "too_many_by_chance"]
@@ -286,32 +287,44 @@ def _by_shared_guides(batch: np.ndarray, guide: np.ndarray, n_batches: int) -> n
     return np.array(order)
 
 
-def _matches_across(batch: _Batch, others: _Batch, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+def _matches_across(batch: _Batch, others: _Batch, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Of some of a batch's barcodes, as many as are compared with the deeper
     ones their guide has in another batch, how many matches each would have by
-    chance were they of two guides, and how far the closest is. None are of
-    one droplet."""
+    chance were they of two guides, how far the closest is, and their guides.
+    None are of one droplet."""
     some = batch.take(np.sort(rng.choice(batch.row.size, min(batch.row.size, _ACROSS), replace=False)))
     chance, z, _, deeper, _ = _compare(some, others, rng)
     compared = (deeper > 0) & np.isfinite(chance)
-    return chance[compared], z[compared]
+    return chance[compared], z[compared], some.guide[compared]
 
 
-def _guide_factor(chance: np.ndarray, matches: np.ndarray) -> tuple[float, int]:
+def _guide_factor(chance: np.ndarray, z: np.ndarray) -> tuple[float, np.ndarray]:
     """How many times the ``chance`` of barcodes that share no droplet with
-    the ones they are compared with has to be for as many to match as do,
-    which a barcode does by chance with the probability ``1 - exp(-chance)``;
-    never below 1. Guides differ in how alike their cells are, and a barcode
-    likely to match anyway tells little of it: those of the least chance are
-    used, at least half of them. Also returns how many of these match."""
+    the ones they are compared with has to be for as many to match as do, by
+    how far the closest is, ``z``, which a barcode does by chance with the
+    probability ``1 - exp(-chance)``; never below 1. Guides differ in how
+    alike their cells are, and a barcode likely to match anyway tells little
+    of it: those of the least chance are used, at least half of them. Also
+    returns which of these match."""
     few = chance <= max(_FDR, np.median(chance))
-    chance, n_matches = chance[few], int(matches[few].sum())
-    n = min(n_matches, chance.size - 0.5)  # no factor is large enough for all to match
+    near, chance = few & (z < _SAME_Z), chance[few]
+    n = min(near.sum(), chance.size - 0.5)  # no factor is large enough for all to match
 
     def too_many(factor: float) -> float:
         return -np.expm1(-factor * chance).sum() - n
 
-    return 1.0 if too_many(1.0) >= 0 else brentq(too_many, 1.0, np.log(4 * chance.size) / chance.min()), n_matches
+    return 1.0 if too_many(1.0) >= 0 else brentq(too_many, 1.0, np.log(4 * chance.size) / chance.min()), near
+
+
+def _times_as_if_shared(chance: np.ndarray, z: np.ndarray, guide: np.ndarray) -> float:
+    """How many times as often barcodes match those of their guide in another
+    batch (:func:`_matches_across`) as those of two guides, where that looks as
+    if the two held the same droplets, and 0 where it does not."""
+    if not chance.size:
+        return 0.0
+    times, near = _guide_factor(chance, z)
+    seems = times > _LARGE_FACTOR and np.unique(guide[near]).size >= _FEW_GUIDES and np.median(z[near]) < _CLOSE_Z
+    return times if seems else 0.0
 
 
 def _by_chance_as_close(chance: np.ndarray, z: np.ndarray, apart: np.ndarray) -> np.ndarray:
@@ -547,15 +560,17 @@ def scrub_multiplets(
                 near.append(apart[apart < _SAME_Z])
                 table.append({"batch": b, "two_guide_pairs": apart.size, "two_guide_rate": near[-1].size / apart.size if apart.size else np.nan})
                 if last:  # both ways: a deeper batch's barcodes have few deeper ones in a shallower one
-                    across += [_matches_across(this, last, rng), _matches_across(last, this, rng)]
+                    ways = _matches_across(this, last, rng), _matches_across(last, this, rng)
+                    across.append([np.concatenate(each) for each in zip(*ways)])
                 last = this
             counts = counts_of = this = last = None
 
     # Cells of one guide share its effect, and match by chance more often than those of two: between batches, so many times.
     chance[deeper == 0] = np.inf  # a guide's deepest has none to match
-    chance_across, z_across = (np.concatenate(each) for each in zip(*across)) if across else (np.zeros(0), np.zeros(0))
+    all_across = [np.concatenate(each) for each in zip(*across)] if across else [np.zeros(0)] * 3
+    chance_across, z_across, _ = all_across
     measured = chance_across.size > 0.2 * min(np.isfinite(chance).sum(), 10_000)  # a few, compared both ways, do not show it
-    factor, n_across = _guide_factor(chance_across, z_across < _SAME_Z) if measured else (1.0, 0)
+    factor = _guide_factor(chance_across, z_across)[0] if measured else 1.0
     chance *= factor
     chance[chance > _MOST_BY_CHANCE] = np.inf
     compared = np.isfinite(chance)
@@ -588,11 +603,16 @@ def scrub_multiplets(
     n_shallow, n_by_chance, n_unmarked = table["too_shallow"].sum(), table["too_many_by_chance"].sum(), matching.sum() - marked.size
     found = (f"{matching.sum():,} of {compared.sum():,} barcodes match a deeper one of their guide and batch, "
              f"{table['by_chance'].sum():,.0f} would by chance, and {marked.size:,} are marked")
-    if factor > _LARGE_FACTOR and n_across >= _FEW_MATCHES:
-        _messages.warn(name, f"cells of one guide in two batches match {factor:,.0f} times as often as cells of two guides, as when two "
-                             "batches hold the same droplets, whose matches then count as chance and hide the multiplets: check that "
-                             f"each {batch_key!r} is a whole capture lane, and that no library is in the file twice. Cells of one guide "
-                             "that are nearly all alike match as often")
+    # Each two batches compared, as one pair among many does not show in all together; and all, as each pair may have few matches.
+    pairs = zip(map(_times_as_if_shared, *zip(*across)) if across else [], table["batch"], table["batch"][1:])
+    shared = sorted((pair for pair in pairs if pair[0]), reverse=True)
+    times, which = (shared[0][0], f" {shared[0][1]!r} and {shared[0][2]!r}") if shared else (_times_as_if_shared(*all_across), "")
+    if times:
+        most = f" (the most of {len(shared):,} such pairs)" if len(shared) > 1 else ""
+        _messages.warn(name, f"cells of one guide match between batches{which} {times:,.0f} times as often as cells of two guides{most}, "
+                             "and more closely than most do by chance, as when batches hold the same droplets, whose barcodes are then not "
+                             f"compared and can hide other multiplets: check that each {batch_key!r} is a whole capture lane, and that no "
+                             "library is in the file twice. Cells of one guide that are nearly all alike match as often")
     untold = n_shallow + n_by_chance + n_unmarked
     if untold > 0.01 * (deeper > 0).sum():
         _messages.warn(name, f"{found}. {untold:,} more may be multiplets but cannot be told from different cells: {n_shallow:,} have "

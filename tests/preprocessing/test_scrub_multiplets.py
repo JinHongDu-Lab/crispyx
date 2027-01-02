@@ -378,7 +378,7 @@ def test_the_guide_factor_is_measured_where_most_barcodes_match(chance, factor):
     rng = np.random.default_rng(3)
     chance = np.r_[chance * rng.uniform(0.5, 1.5, 20_000), np.ones(5_000)]
     matches = rng.random(chance.size) < np.r_[-np.expm1(-factor * chance[:20_000]), np.zeros(5_000)]
-    assert multiplets._guide_factor(chance, matches)[0] == pytest.approx(factor, rel=0.1)
+    assert multiplets._guide_factor(chance, np.where(matches, 2.0, 9.0))[0] == pytest.approx(factor, rel=0.1)
 
 
 @pytest.mark.parametrize("split, lanes, cells", [(True, 1, {}), (False, 2, dict(depth=3_000, spread=0.05, per_group=10))])
@@ -392,6 +392,65 @@ def test_a_lane_split_in_two_is_warned_about(tmp_path, recwarn, split, lanes, ce
     got = cx.pp.scrub_multiplets(tmp_path / "s.h5ad", inplace=False, **KW | {"batch_key": "half"})
     assert any("check that each 'half' is a whole capture lane" in str(w.message) for w in recwarn) == split
     assert (got.attrs["batches"]["guide_factor"][0] > 10) == split and (got["predicted_multiplet"].sum() < 20) == split
+
+
+def test_two_lanes_that_share_droplets_are_named_among_many(tmp_path):
+    """Six droplets in both of two lanes of eight: taken together the lanes match 4 times as often, and none is marked."""
+    planted, _ = _screen(tmp_path / "s.h5ad", n_guides=6, lanes=8, per_group=10, groups=[(g, 0, (1.0, 0.8)) for g in range(6)])
+    adata = ad.read_h5ad(tmp_path / "s.h5ad")
+    lane = adata.obs["lane"].astype(str).to_numpy(dtype=object)
+    for k in range(1, 7):
+        lane[np.flatnonzero(planted == k)[1]] = "L1"
+    adata.obs["lane"] = lane.astype(str)
+    adata[np.argsort(lane, kind="stable")].copy().write(tmp_path / "sorted.h5ad")
+    with pytest.warns(UserWarning, match=r"match between batches 'L0' and 'L1' \d+ times as often as cells of two guides, and more closely"):
+        got = cx.pp.scrub_multiplets(tmp_path / "sorted.h5ad", inplace=False, **KW)
+    assert got.attrs["batches"]["guide_factor"][0] < 10 and not got["predicted_multiplet"].any()
+
+
+def test_cells_compared_between_lanes_come_with_their_guides(tmp_path, monkeypatch):
+    """Lane L1 has three of the thirty guides, and only cells of these have any to compare with in the other lane."""
+    _screen(tmp_path / "s.h5ad", lanes=2, groups=())
+    adata = ad.read_h5ad(tmp_path / "s.h5ad")
+    shared = adata.obs["guide"].astype(str).isin(sorted(adata.obs["guide"].astype(str).unique())[-3:]).to_numpy()
+    adata = adata[shared | (adata.obs["lane"] == "L0").to_numpy()].copy()
+    adata.write(tmp_path / "few.h5ad")
+    calls, across = [], multiplets._matches_across
+    monkeypatch.setattr(multiplets, "_matches_across", lambda *a: calls.append(across(*a)) or calls[-1])
+    cx.pp.scrub_multiplets(tmp_path / "few.h5ad", inplace=False, **KW)
+    one, other = (np.unique(guide) for _, _, guide in calls)
+    assert one.size == 3 and one.tolist() == other.tolist()
+
+
+@pytest.mark.parametrize("n, z, n_guides, seen", [
+    (19, 0.5, 19, True), (19, 1.7, 5, True), (14, 0.5, 14, False), (19, 1.8, 19, False), (19, 0.5, 4, False), (19, 0.5, 1, False),
+])
+def test_batches_seem_to_share_droplets_by_close_matches_of_several_guides(n, z, n_guides, seen):
+    """In a real screen 19 of 4,117 cells matched between two lanes, 11 times as many as of two guides, mostly just close enough, as by
+    chance. And a cell like another by chance matches all barcodes of its droplet, which are of one guide."""
+    chance, z = np.full(4_117, 1.5 / 4_117), np.r_[np.full(n, z), np.full(4_117 - n, 9.0)]
+    times = multiplets._times_as_if_shared(chance, z, np.arange(4_117) % n_guides)
+    assert times == pytest.approx(19 / 1.5, rel=0.01) if seen else times == 0
+
+
+def test_batches_with_nothing_to_compare_do_not_seem_to_share_droplets(recwarn):
+    assert multiplets._times_as_if_shared(*[np.zeros(0)] * 3) == 0 and not recwarn
+
+
+@pytest.mark.parametrize("flagged, said", [
+    ([0, 20, 0], "between batches 'L1' and 'L2' 20 times as often as cells of two guides, and"),
+    ([30, 20, 40], r"between batches 'L2' and 'L3' 40 times as often as cells of two guides \(the most of 3 such pairs\), and"),
+    ([0, 0, 0], "between batches 50 times as often as cells of two guides, and"),
+])
+def test_the_warning_names_the_pair_that_matches_most_often(tmp_path, monkeypatch, flagged, said):
+    """And none where only all pairs together show it, though they may do so more than any."""
+    _screen(tmp_path / "s.h5ad", lanes=4)
+    adata = ad.read_h5ad(tmp_path / "s.h5ad")
+    adata[np.argsort(adata.obs["lane"].to_numpy(), kind="stable")].copy().write(tmp_path / "sorted.h5ad")
+    found = iter([*flagged, 50])
+    monkeypatch.setattr(multiplets, "_times_as_if_shared", lambda *a: next(found))
+    with pytest.warns(UserWarning, match=said):
+        cx.pp.scrub_multiplets(tmp_path / "sorted.h5ad", inplace=False, **KW)
 
 
 def test_one_match_between_lanes_is_no_sign_of_a_shared_droplet(tmp_path, recwarn):
@@ -420,16 +479,18 @@ def test_the_status_says_why_a_barcode_has_no_score(tmp_path):
 
 def test_the_guide_factor_of_none_and_of_all():
     chance = np.full(100, 0.01)
-    assert multiplets._guide_factor(chance, np.zeros(100, dtype=bool)) == (1, 0)
-    factor, n = multiplets._guide_factor(chance, np.ones(100, dtype=bool))
-    assert 400 < factor < 700 and n == 100  # finite
+    factor, near = multiplets._guide_factor(chance, np.full(100, 9.0))
+    assert factor == 1 and not near.any()
+    factor, near = multiplets._guide_factor(chance, np.ones(100))
+    assert 400 < factor < 700 and near.all()  # finite
 
 
 def test_the_guide_factor_comes_with_the_matches_it_is_measured_by():
     """One match that is hardly expected, and 13 of 50 barcodes as likely to match: the factor is that of the one."""
-    chance, matches = np.r_[np.full(100, 1e-4), np.full(50, 0.3)], np.r_[np.arange(100) < 1, np.arange(50) < 13]
-    factor, n = multiplets._guide_factor(chance, matches)
-    assert factor > 90 and n == 1
+    chance = np.r_[np.full(100, 1e-4), np.full(50, 0.3)]
+    z = np.r_[0.5, np.full(99, 9.0), np.full(13, 2.0), np.full(37, 9.0)]
+    factor, near = multiplets._guide_factor(chance, z)
+    assert factor > 90 and np.flatnonzero(near).tolist() == [0]
 
 
 @pytest.mark.parametrize("n_shared, n_cells", [(0, 0), (1, 2), (2, 20)])

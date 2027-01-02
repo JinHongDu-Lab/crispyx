@@ -222,12 +222,15 @@ the counts, since they set pairs of two guides apart (captured guides are left
 out by ``var["feature_types"]``).
 
 ``batch_key`` has to name whole capture lanes. If it splits one, or a library is in
-the file under two names, the barcodes of a droplet are in two batches, where
-their matches count as chance and hide the multiplets. A warning says so when cells
-of one guide match between batches more than 10 times as often as those of two
-guides; in 40 screens with the right lanes it was 3.3 times at most. It is one
-number for the file, and each batch is compared with one other, so a single such lane
-among many gives no warning.
+the file under two names, the barcodes of a droplet are in two batches, where they
+are not compared, and can hide other multiplets as their matches count as chance. A
+warning names the two batches where cells of one guide match more than 10 times as
+often as those of two guides, for at least five guides, and more closely than most
+do by chance. Lanes whose cells of one guide are nearly all alike can give it too. In
+32 real screens with the right lanes none gave it: a whole file had 4.0 times at
+most, and two lanes 11 times, with matches no closer than by chance. Each batch is
+compared with only one or two others, so without a warning the lanes can still be
+wrong.
 
 The file is read once. The counts of the 3,000 genes take 12 kB a cell, so 54 GB for
 4.5 million cells; what does not fit in two thirds of the memory limit goes to a
