@@ -11,6 +11,7 @@ import numba as nb
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
+from scipy.optimize import brentq
 from sklearn.isotonic import IsotonicRegression
 
 from .._core import messages as _messages
@@ -40,6 +41,9 @@ _FDR = 0.1
 _NULL_PAIRS = 50_000, 1_000_000
 # Barcodes of fewer counts are not compared: different cells then match by chance, those of one guide the most.
 _MIN_COUNTS = 1_500
+# Nor are those with so many deeper cells of their guide that more than this would match by chance: hardly any match is then close
+# enough to tell, and a guide's many cells would all be compared with each other.
+_MOST_BY_CHANCE = 1.0
 # Barcodes of a batch compared with the cells their guide has in another.
 _ACROSS = 5_000
 # The fewest barcodes outside a batch's largest guide that they are drawn from, where the batch has them.
@@ -113,11 +117,11 @@ def _closest_deeper(counts: np.ndarray, row: np.ndarray, depth: np.ndarray, firs
     it is.
 
     ``inf`` matches, and none is looked for, for a barcode below
-    ``_MIN_COUNTS`` and where they could be over ``_FDR``: at the rate, and
-    with one match more among the two-guide pairs as shallow as each of its
-    own, as that none was seen does not show that there are none. ``known``
-    holds the sorted depths of those pairs; shallower ones match the more, so
-    they bound the rate."""
+    ``_MIN_COUNTS``, one of over ``_MOST_BY_CHANCE``, and where the rate is
+    not known: where one match more among the two-guide pairs as shallow as
+    each of its own would add over ``_FDR``, as that none was seen does not
+    show that there are none. ``known`` holds the sorted depths of those
+    pairs; shallower ones match the more, so they bound the rate."""
     chance, z, closest = np.zeros(row.size), np.full(row.size, np.inf), np.zeros(row.size, dtype=np.int64)
     for j in nb.prange(row.size):
         unseen = np.inf if depth[j] < _MIN_COUNTS and last[j] > first[j] else 0.0
@@ -126,7 +130,7 @@ def _closest_deeper(counts: np.ndarray, row: np.ndarray, depth: np.ndarray, firs
             as_shallow = np.searchsorted(known, shared, side="right")
             chance[j] += np.interp(shared, at_depth, rate)
             unseen += 1.0 / as_shallow if as_shallow else np.inf
-        if chance[j] + unseen > _FDR:
+        if chance[j] > _MOST_BY_CHANCE or unseen > _FDR:
             chance[j] = np.inf
             continue
         for i in range(first[j], last[j]):
@@ -215,28 +219,66 @@ def _compare(batch: _Batch, others: _Batch, rng: np.random.Generator) -> tuple[n
     return chance, z, closest, last - first, apart
 
 
-def _matches_across(batch: _Batch, others: _Batch, rng: np.random.Generator) -> np.ndarray:
+def _by_shared_guides(batch: np.ndarray, guide: np.ndarray, n_batches: int) -> np.ndarray:
+    """An order of the batches in which each comes after one that shares its
+    guides, as where the lanes of two guide libraries take turns in the file:
+    the first left of those that have at least half as many guides in common
+    with the one before as any. That is the order in the file where all have
+    the same guides."""
+    has = sp.csr_matrix((np.ones(batch.size, dtype=np.int64), (batch, guide)), shape=(n_batches, guide.max(initial=0) + 1))
+    has.data[:] = 1
+    common, left, order = (has @ has.T).tocsr(), np.ones(n_batches, dtype=bool), [0]
+    for _ in range(1, n_batches):
+        left[order[-1]] = False
+        shared = common[order[-1]].toarray().ravel() * left
+        order.append(int(np.argmax(left & (2 * shared >= shared.max()))))
+    return np.array(order)
+
+
+def _matches_across(batch: _Batch, others: _Batch, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
     """Of some of a batch's barcodes, as many as are compared with the deeper
-    ones their guide has in another batch, the matches, and how many there
-    would be by chance were they of two guides. None are of one droplet."""
+    ones their guide has in another batch, how many matches each would have by
+    chance were they of two guides, and how far the closest is. None are of
+    one droplet."""
     some = batch.take(np.sort(rng.choice(batch.row.size, min(batch.row.size, _ACROSS), replace=False)))
     chance, z, _, deeper, _ = _compare(some, others, rng)
-    compared = np.isfinite(chance) & (deeper > 0)
-    return np.array([compared.sum(), (z < _SAME_Z).sum(), chance[compared].sum()])
+    compared = (deeper > 0) & np.isfinite(chance)
+    return chance[compared], z[compared]
 
 
-def _marked(chance: np.ndarray, z: np.ndarray, apart: np.ndarray) -> np.ndarray:
-    """The barcodes whose closest is so close that few are by chance: as many
-    as keep those within ``_FDR`` of them.
+def _guide_factor(chance: np.ndarray, matches: np.ndarray) -> float:
+    """How many times the ``chance`` of barcodes that share no droplet with
+    the ones they are compared with has to be for as many to match as do,
+    which a barcode does by chance with the probability ``1 - exp(-chance)``;
+    never below 1. Guides differ in how alike their cells are, and a barcode
+    likely to match anyway tells little of it: those of the least chance are
+    used, at least half of them."""
+    few = chance <= max(_FDR, np.median(chance))
+    chance, matches = chance[few], matches[few]
+    n = min(matches.sum(), matches.size - 0.5)  # no factor is large enough for all to match
 
-    Each has ``chance`` matches by chance, and as many as close as its own,
-    ``z``, by the share of the matches of two guides that are, of which
-    ``apart`` holds the distances. At a limit on that number a barcode is
-    marked by chance as often as the limit says, or as it matches at all."""
+    def too_many(factor: float) -> float:
+        return -np.expm1(-factor * chance).sum() - n
+
+    return 1.0 if too_many(1.0) >= 0 else brentq(too_many, 1.0, np.log(4 * chance.size) / chance.min())
+
+
+def _by_chance_as_close(chance: np.ndarray, z: np.ndarray, apart: np.ndarray) -> np.ndarray:
+    """Of each barcode's ``chance`` matches by chance, how many would be as
+    close as its own, ``z``: the share of the matches among barcodes that share
+    no droplet that are, of which ``apart`` holds the distances. ``inf`` for
+    one without a match."""
     near = np.sort(apart[apart < _SAME_Z])
-    matching = z < _SAME_Z
-    as_close = np.where(matching, chance * (np.searchsorted(near, z, side="right") + 1) / (near.size + 1), np.inf)
-    limit, at_all = np.sort(as_close[matching]), np.sort(chance[np.isfinite(chance)])
+    share = (np.searchsorted(near, z, side="right") + 1) / (near.size + 1)
+    return np.where(z < _SAME_Z, chance, np.inf) * share
+
+
+def _marked(as_close: np.ndarray, chance: np.ndarray) -> np.ndarray:
+    """The barcodes that would least often match ``as_close`` by chance, as
+    many as keep those that do within ``_FDR`` of them. At a limit on
+    ``as_close`` a barcode is marked by chance as often as the limit says, or
+    as it matches at all."""
+    limit, at_all = np.sort(as_close[np.isfinite(as_close)]), np.sort(chance[np.isfinite(chance)])
     n_below = np.searchsorted(at_all, limit)
     by_chance = np.r_[0.0, np.cumsum(at_all)][n_below] + limit * (at_all.size - n_below)
     within = by_chance <= _FDR * np.searchsorted(limit, limit, side="right")
@@ -274,17 +316,21 @@ def scrub_multiplets(
     - Two guides share no droplet, so pairs of them show how often different
       cells match at each depth, in each batch. Summed over the barcodes one
       is compared with, that is how many matches it would have by chance.
-    - Two batches share none either, so the cells a guide has in the batch
-      before show how many times more often those of one guide match, as they
-      share its effect (batches are brought to the same average first).
-    - The matches of two guides show how close those by chance are. Two samples
-      of one pool are closer.
+    - Two batches share none either, so the cells a guide has in another batch
+      show how many times more often those of one guide match, as they share its
+      effect (batches are brought to the same average first).
+    - The matches in both show how close those by chance are. Two samples of
+      one pool are closer.
 
     Of the barcodes that match, those are marked that would least often match
     as closely by chance, as many as keep the ones by chance within 10 % of
     them. Where different cells match as often as barcodes of one guide and
-    batch do, none is marked. Barcodes of fewer than 1,500 counts in the 3,000
-    most expressed genes are not compared.
+    batch do, none is marked. Not compared are barcodes of fewer than 1,500
+    counts in the 3,000 most expressed genes, and those with so many deeper
+    cells of their guide that more than one would match by chance.
+
+    As the limit is a share of the marked ones, more multiplets in some batches
+    let more of the less certain matches of the others be marked.
 
     Of each group the deepest barcode is kept, as Cell Ranger keeps it for
     ATAC. Their counts are not added up: a molecule can be counted under two
@@ -318,7 +364,7 @@ def scrub_multiplets(
         read. The more batches fit, the faster the file is read; two batches
         are held whatever the limit. ``None`` detects the memory available.
     inplace
-        Write the two columns to the file's ``obs``, and the table of batches
+        Write the columns to the file's ``obs``, and the table of batches
         to ``uns["scrub_multiplets"]``, and return ``None``; ``False`` returns
         the columns, with the table as a dictionary of lists in ``attrs``.
     verbose
@@ -328,17 +374,23 @@ def scrub_multiplets(
     -------
     pd.DataFrame or None
         Indexed like ``obs``: ``multiplet_group``, a number shared by the
-        barcodes of a group and 0 for all others, and ``predicted_multiplet``,
-        true for a group's barcodes but the deepest. The table has a row per
-        batch: ``compared``, the barcodes with a deeper one of their guide;
-        ``not_compared``, those of them too shallow, or with too many deeper
-        ones, for a match to tell; ``matching``, the compared ones that match;
+        barcodes of a group and 0 for all others; ``multiplet_score``, by which
+        barcodes are marked, ``-log10`` of the probability that a different cell
+        is as close by chance (3 is one in a thousand): 0 for a barcode that
+        matches none, missing for one that was not compared or is the deepest
+        of its guide and batch; and ``predicted_multiplet``, true for a group's
+        barcodes but the deepest. The table has a row per batch: ``compared``,
+        the barcodes with a deeper one of their guide that were compared with
+        them; ``too_shallow`` and ``too_many_by_chance``, those that were not,
+        of too few counts, or with so many deeper ones that more than one could
+        match by chance (or where too few pairs of two guides are as shallow to
+        show how often); ``matching``, the compared ones that match;
         ``by_chance``, how many would if all were different cells; ``marked``;
         ``two_guide_pairs`` with ``two_guide_rate``, the share of them that
         match; and ``guide_factor``, one for the file, how many times more often
         different cells of one guide match, which ``by_chance`` includes
         (``nan``, and taken as 1, where too few guides have cells in two
-        batches).
+        batches: the scores are then too high).
     """
     name = "pp.scrub_multiplets"
     path = resolve_path_to_update(data, "obs") if inplace else resolve_data_path(data)
@@ -355,6 +407,9 @@ def scrub_multiplets(
     guide = pd.factorize(label_strings(obs[guide_column])[rows])[0]
     group = pd.factorize(batch * (guide.max(initial=0) + 1) + guide)[0]
     alone = np.bincount(group)[group] == 1
+    if rows.size:  # by the cells that are compared, which have another of their guide in the batch
+        by_guides = _by_shared_guides(batch[~alone], guide[~alone], len(batches))
+        batch, batches = np.argsort(by_guides)[batch], np.asarray(batches, dtype=object)[by_guides]
 
     # The barcodes of each batch that share their guide, and others until _NULL_CELLS are not of its largest guide.
     order = np.lexsort((alone, batch))
@@ -373,8 +428,8 @@ def scrub_multiplets(
 
     rng = np.random.default_rng(0)
     chance, z = np.full(len(obs), np.nan), np.full(len(obs), np.inf)
-    closest, deeper = np.arange(len(obs)), np.zeros(len(obs), dtype=np.int64)
-    table, across, last, near = [], np.zeros(3), None, []
+    closest, deeper, shallow = np.arange(len(obs)), np.zeros(len(obs), dtype=np.int64), np.zeros(len(obs), dtype=bool)
+    table, across, last, near = [], [], None, []
     budget = _resolve_memory_limit_bytes(memory_limit_gb, name)
     bands = _contiguous_bands(np.diff(edges), per_item_bytes=4 * _N_GENES, budget_bytes=budget / 3) if read.size else []
     key = "X" if layer is None else f"layers/{layer}"
@@ -401,22 +456,29 @@ def scrub_multiplets(
                 profile = _sum_rows(band, at) + 1.0  # no gene at 0
                 this = _Batch(band, at, depth[at], total[at], guide[held[at]], profile / profile.sum())
                 chance[cells], z[cells], match, deeper[cells], apart = _compare(this, this, rng)
-                closest[cells] = cells[match]
+                closest[cells], shallow[cells] = cells[match], this.depth < _MIN_COUNTS
                 near.append(apart[apart < _SAME_Z])
                 table.append({"batch": b, "two_guide_pairs": apart.size, "two_guide_rate": near[-1].size / apart.size if apart.size else np.nan})
-                across += _matches_across(this, last, rng) if last else 0
+                if last:  # both ways: a deeper batch's barcodes have few deeper ones in a shallower one
+                    across += [_matches_across(this, last, rng), _matches_across(last, this, rng)]
                 last = this
             last, this = last and last.alone(), None
             del band
 
     # Cells of one guide share its effect, and match by chance more often than those of two: between batches, so many times.
-    n_across, match_across, chance_across = across
-    measured = n_across > 0.1 * min(np.isfinite(chance[deeper > 0]).sum(), 10_000)  # a few barcodes do not show it
-    factor = max((match_across + 1) / (chance_across + 1), 1.0) if measured else 1.0
+    chance[deeper == 0] = np.inf  # a guide's deepest has none to match
+    chance_across, z_across = (np.concatenate(each) for each in zip(*across)) if across else (np.zeros(0), np.zeros(0))
+    measured = chance_across.size > 0.2 * min(np.isfinite(chance).sum(), 10_000)  # a few, compared both ways, do not show it
+    factor = _guide_factor(chance_across, z_across < _SAME_Z) if measured else 1.0
     chance *= factor
-    compared = (deeper > 0) & (chance <= _FDR)
+    chance[chance > _MOST_BY_CHANCE] = np.inf
+    compared = np.isfinite(chance)
     matching = compared & (z < _SAME_Z)
-    minor = _marked(np.where(compared, chance, np.inf), np.where(compared, z, np.inf), np.concatenate(near) if near else z[:0])
+    # With those between batches of which more than one match is by chance, which are closer: without them the scores are too high.
+    as_close = _by_chance_as_close(chance, z, np.concatenate([*near, z_across]))
+    minor = _marked(as_close, chance)
+    score = np.where(compared, 0.0, np.nan)
+    score[matching] = -np.log10(-np.expm1(-as_close[matching]))
     marked, label = np.flatnonzero(minor), np.arange(len(obs))
     for i in marked[np.argsort(deeper[marked], kind="stable")]:  # the deeper ones first, whose group is then known
         label[i] = label[closest[i]]
@@ -428,25 +490,27 @@ def scrub_multiplets(
         return np.bincount(batch, weights=values[rows], minlength=len(batches))[table["batch"]]
 
     table = pd.DataFrame(table, columns=["batch", "two_guide_pairs", "two_guide_rate"])
-    counts = {"compared": compared, "not_compared": (deeper > 0) & ~compared, "matching": matching, "marked": minor}
+    left = (deeper > 0) & ~compared
+    counts = {"compared": compared, "too_shallow": left & shallow, "too_many_by_chance": left & ~shallow, "matching": matching, "marked": minor}
     for column, which in counts.items():
         table[column] = per_batch(which).astype(np.int64)
-    table["by_chance"] = per_batch(np.where(compared, chance, 0.0))
+    table["by_chance"] = per_batch(np.where(compared, -np.expm1(-chance), 0.0))
     table["guide_factor"] = factor if measured else np.nan
     table = table.assign(batch=np.asarray(batches, dtype=object)[table["batch"]].astype(str))
-    n_compared, untold = compared.sum(), (deeper > 0).sum() - compared.sum() + matching.sum() - marked.size
-    found = (f"{matching.sum():,} of {n_compared:,} barcodes match a deeper one of their guide and batch, {table['by_chance'].sum():,.0f} "
-             f"would by chance, and {marked.size:,} are marked")
+    n_shallow, n_by_chance, n_unmarked = (left & shallow).sum(), (left & ~shallow).sum(), matching.sum() - marked.size
+    found = (f"{matching.sum():,} of {compared.sum():,} barcodes match a deeper one of their guide and batch, "
+             f"{table['by_chance'].sum():,.0f} would by chance, and {marked.size:,} are marked")
+    untold = n_shallow + n_by_chance + n_unmarked
     if untold > 0.01 * (deeper > 0).sum():
-        _messages.warn(name, f"{found}. {untold:,} more may be multiplets but cannot be told from different "
-                             f"cells: they have fewer than {_MIN_COUNTS:,} counts in the {_N_GENES:,} most expressed genes, so many "
-                             "deeper cells of their guide that one could match by chance, or too few pairs of two guides of the batch "
-                             "as shallow as they are to show how often one would")
+        _messages.warn(name, f"{found}. {untold:,} more may be multiplets but cannot be told from different cells: {n_shallow:,} have "
+                             f"fewer than {_MIN_COUNTS:,} counts in the {_N_GENES:,} most expressed genes; {n_by_chance:,} have so many "
+                             "deeper cells of their guide that more than one could match by chance, or too few pairs of two guides of "
+                             f"the batch are as shallow to show how often; and {n_unmarked:,} match no closer than different cells do")
     if marked.size and not measured:
         _messages.warn(name, "too few guides have cells in two batches, which would show how much more often cells of one guide match "
                              "by chance than those of two, so more of the marked barcodes may be different cells")
     _messages.print_done(verbose, name, found)
-    result = pd.DataFrame({"multiplet_group": group, "predicted_multiplet": minor}, index=obs.index)
+    result = pd.DataFrame({"multiplet_group": group, "multiplet_score": score, "predicted_multiplet": minor}, index=obs.index)
     if not inplace:
         result.attrs["batches"] = table.to_dict("list")
         return result
