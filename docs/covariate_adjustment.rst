@@ -65,6 +65,12 @@ At a glance
      - Wald test, cells as units
      - slowest
      - —
+   * - ``nb_offset_test`` on single cells
+     - one categorical column (``strata``), or any covariates
+     - log2 fold change
+     - Wald test, cells or clusters of cells as units
+     - moderate
+     - —
    * - ``cx.pb.effects`` per batch
      - one categorical column
      - difference on the input's scale
@@ -196,6 +202,31 @@ the test accounts for variation between guides and donors.
   :ref:`cell-or-pseudobulk`).
 - **Tutorial:** Part 2 of :doc:`notebooks/residual_effects_genomewide_zhu`.
 
+``nb_offset_test``: the baseline from the controls
+--------------------------------------------------
+
+``cx.tl.nb_offset_test`` fits the same negative binomial model with each
+stratum's baseline taken from its control cells, in one pass, instead of
+refitting the controls for every target. Combine several columns into one for
+``strata``, or pass ``covariates`` for any other design.
+
+.. code-block:: python
+
+   result = cx.tl.nb_offset_test(path, perturbation_column="target",
+                                 control_label="non-targeting",
+                                 strata="donor_lane",   # one column
+                                 cluster="guide")       # if cells of a guide are correlated
+
+- **Strengths:** the controls are read once (twice with ``cluster="guide"``), so
+  the cost grows mainly with the perturbed cells. It works where targets have
+  too few cells per donor or lane for pseudo-bulk. ``cluster`` accounts for
+  cells of one guide, donor or clone that move together.
+- **Weaknesses:** the baseline is only as good as the controls: cells of a
+  stratum without any are left out, and one with few is poorly estimated.
+  Without ``cluster``, cells are treated as independent.
+- **More:** :ref:`nb-glm-or-offset`, and :ref:`nb-offset` for the details and a
+  check of the calibration on your controls.
+
 Per-batch pseudo-bulk effects
 -----------------------------
 
@@ -223,6 +254,9 @@ Which to use
   targets made of non-targeting guides, as the CD4+ T-cell tutorial does.
 - **Targeted screen**, where most targets are active: ``residual_effects`` with
   ``null="model"``, or the NB-GLM on pseudo-bulk when there are replicate units.
+- **Many lanes or donors, with too few cells per target in each for
+  pseudo-bulk:** ``nb_offset_test`` with ``strata``, and with ``cluster`` if the
+  check on the controls shows that cells of a guide are correlated.
 - **One batch column and a test free of distributional assumptions:** stratified
   effects with the batch-corrected Wilcoxon test.
 - **Effects within each donor, line or batch:** ``residual_effects`` with

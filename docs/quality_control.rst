@@ -9,8 +9,11 @@ Quality control
 
 Call :func:`crispyx.pp.qc_summary` to filter cells, perturbations,
 and genes. The function writes a filtered AnnData file to disk and returns a
-new :class:`cx.AnnData` view pointing at the result so the next step can reuse
-the same handle without reopening the path. When ``control_label`` is omitted,
+new :class:`crispyx.AnnData` view pointing at the result so the next step can reuse
+the same handle without reopening the path.
+:func:`crispyx.quality_control_summary` takes the same arguments and returns
+the masks and the per-cell and per-gene counts as well, which the QC plots
+take. When ``control_label`` is omitted,
 perturbations containing strings such as ``ctrl`` or ``nontarget`` are chosen
 automatically and logged for reproducibility. Likewise, omitting
 ``gene_name_column`` falls back to ``adata.var_names`` with a helpful message.
@@ -19,21 +22,24 @@ available for customised pipelines.
 
 Plot the QC summary:
 
+.. test: run
+
 .. code-block:: python
 
-   qc = cx.pp.qc_summary(
-       adata_ro,
+   qc = cx.quality_control_summary(
+       "data/Adamson_subset.h5ad",
        perturbation_column="perturbation",
-       min_genes=100,
-       min_cells_per_perturbation=15,
-       min_cells_per_gene=10,
+       min_genes=1000,
+       min_cells_per_perturbation=50,
+       min_cells_per_gene=100,
+       output_path="results/counts.h5ad",
    )
    cx.pl.qc_perturbation_counts(
-       data=adata_ro,
+       data="data/Adamson_subset.h5ad",
        perturbation_column="perturbation",
        cell_mask=qc.cell_mask,
    )
-   cx.pl.qc_summary(qc, min_genes=100, min_cells_per_gene=10)
+   cx.pl.qc_summary(qc, min_genes=1000, min_cells_per_gene=100)
 
 Per-cell metrics, outliers and doublets
 ---------------------------------------
@@ -150,6 +156,198 @@ by ``var["feature_types"]``; the calls are indexed by the same cells:
 The rule runs on the sparse counts. A CSR file is streamed a block of cells
 at a time; of a CSC file only the guide columns are read.
 
+.. _barcode-multiplets:
+
+Barcodes that hold the same RNA
+-------------------------------
+
+A doublet is two cells under one barcode. The reverse is a *barcode
+multiplet*: one droplet or cell counted under several barcodes, as when a
+droplet held two beads. Each barcode then looks like a cell of its own, and as
+every test takes cells for independent, their guide's p-values come out too
+small. :func:`crispyx.pp.scrub_multiplets` finds them in a file of raw counts
+with guide calls:
+
+.. code-block:: python
+
+   cx.pp.scrub_multiplets("data/counts.h5ad", batch_key="lane", guide_column="guide")
+   obs = cx.load_obs("data/counts.h5ad")
+   keep = ~obs["predicted_multiplet"].to_numpy()       # the deepest barcode of each group stays
+   # keep = (obs["multiplet_group"] == 0).to_numpy()   # or: leave whole groups out
+
+Two words used below:
+
+- **Capture lane.** One droplet run: one channel of a 10x chip, which Cell Ranger
+  calls a GEM well. Only its barcodes can come from one droplet, so ``batch_key``
+  names the ``obs`` column that tells the capture lanes apart. It is not a
+  *sequencing* lane: a library is often sequenced on several, and its droplets would
+  be split between them. Nor is it a day, a plate or a replicate, unless each was one
+  droplet run. A column of capture lane and donor together does as well.
+- **Marked.** ``obs["predicted_multiplet"]`` is ``True``: the barcode is probably a
+  further copy of a droplet or cell that another barcode already stands for. Of
+  three barcodes of one droplet with 9,000, 6,000 and 4,000 counts, the first is kept
+  and the other two are marked. Nothing is removed from the file, and no count is
+  changed.
+
+Pass ``keep`` as ``cell_mask`` to ``cx.tl.nb_offset_test`` or
+``cx.pb.aggregate``. For the other tests, write the kept cells to a file of their
+own with ``cx.write_filtered_subset``.
+
+**When to use it.** In a droplet-based CRISPR screen with guide calls, on all its
+cells, perturbed and control, before any test on single cells:
+
+- Where a few dozen perturbed cells are tested against thousands of controls, nearly
+  all of the uncertainty comes from the perturbed ones. Copies among them make the
+  p-values too small; copies among the pooled controls hardly matter.
+- Where control guides are compared with each other, as in
+  ``cx.tl.nb_offset_test(cluster=...)`` (:ref:`cluster-variance`), each is a small
+  group too. Copies make their means vary more, so the test can miss effects.
+
+Few screens need it, but only a check shows which: of the barcodes compared in 40 real
+screens, about a tenth or more were marked in three, and less than 2 % in the others.
+
+It is not for scRNA-seq without guides: any two cells of a capture lane could then be
+one droplet, too many pairs for the real ones to stand out from those that match by
+chance. Nor is it for plates with one cell to a well, which have no droplets. For two
+cells under one barcode, in any droplet-based data, use :func:`crispyx.pp.scrublet`.
+
+- **What is compared.** Each barcode with the deeper ones of its guide and
+  capture lane, as only these can come from one droplet. Two match when their
+  counts differ by no more than two samples of one pool of RNA. That is stricter
+  than similar expression: cells of one perturbation, or sister cells that have
+  grown apart, differ by more than sampling.
+- **Which matches count.** Cells that differ little, or were sequenced
+  shallowly, can match by chance. The file itself shows how often. Two guides of
+  one capture lane share no droplet, so pairs of them show it at each depth. Nor
+  do two capture lanes, so a guide's cells in another one show how much more often
+  cells that share its effect match. And chance matches are mostly just close
+  enough, while two samples of one pool are closer. The barcodes least likely to
+  match by chance are marked, as many as keep those by chance to about a tenth. Not
+  compared are barcodes of fewer than 1,500 counts in the 3,000 most expressed
+  genes, and those with so many deeper cells of their guide that more than one
+  would match by chance.
+- **How sure a mark is.** ``obs["multiplet_score"]`` is ``-log10`` of the
+  probability that a different cell is as close by chance, so 3 is one in a
+  thousand. It is 0 for a barcode that matches none, and missing for one that was
+  not compared. All barcodes above one score are marked. As chance is kept to a
+  share of the marked ones, that score is lower, and more of the less certain
+  matches are marked, in a file with more multiplets; which barcodes of one
+  capture lane are marked thus depends on the others. And in a small file with a
+  handful of multiplets, one match between capture lanes, which is by chance, can
+  be enough for none to be marked.
+- **Why a barcode has no score.** ``obs["multiplet_status"]`` is ``compared``,
+  ``deepest`` (of its guide and capture lane, so it has none to match),
+  ``too_shallow`` or ``too_many_by_chance``, and missing for a cell that was not
+  tested. Counted for each guide, it says for how many of its cells a multiplet
+  could be told.
+- **What is done with a group.** The deepest barcode is kept and the others are
+  marked. Their counts are not added up: a molecule may be counted under two
+  barcodes, which only the reads show, and a droplet of two cells of one guide
+  would become a cell of twice the depth. Where a group is itself suspect, with
+  a high doublet score or far more counts together than one cell has, leave the
+  whole group out.
+
+Name each control guide: among the thousands of cells of a capture lane that share
+one label such as ``non-targeting``, some match by chance, and the real multiplets
+cannot be told from these. Label unassigned cells as missing, not as a guide of
+their own. Leave columns that carry the guide itself, such as transgenes, out of
+the counts, since they set pairs of two guides apart (captured guides are left
+out by ``var["feature_types"]``).
+
+Each value of ``batch_key`` has to be one whole capture lane, or one donor's cells of
+it. If a capture lane is split under two values in another way, or a library is in the
+file under two, barcodes of one droplet under different values are not compared, and
+can hide other multiplets as their matches count as chance. A warning names the two
+values between which cells of one guide match more than 10 times as often as those of
+two guides, for at least five guides, and more closely than most do by chance. Capture
+lanes whose cells of one guide are nearly all alike can give it too. In 32 real
+screens with the right capture lanes none gave it: a whole file had 4.0 times at most,
+and two capture lanes 11 times, with matches no closer than by chance. Each is
+compared only with its one or two neighbours in the file, so without a warning
+``batch_key`` can still be wrong.
+
+The file is read once. The counts of the 3,000 genes take 12 kB a cell, so 54 GB for
+4.5 million cells; what does not fit in two thirds of the memory limit goes to a
+scratch file (:ref:`disk-space`).
+
+``uns["scrub_multiplets"]`` holds a table of the capture lanes: the barcodes compared,
+those that were not, as they are ``too_shallow`` or have
+``too_many_by_chance``, those that match, how many would by chance, and those
+marked. Few marks mean few multiplets only where most barcodes were compared; a
+warning says how many cannot be told and why, or that too few guides have cells in
+two capture lanes to compare. In eight screens:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 36 16 16 16 16
+
+   * - Screen
+     - Compared
+     - Match
+     - By chance
+     - Marked
+   * - Genome-wide, cell line A (controls)
+     - 105,183
+     - 22,727
+     - 189
+     - 22,727
+   * - Genome-wide, cell line B (controls)
+     - 90,286
+     - 976
+     - 42
+     - 976
+   * - Genome-wide, stem cells, first
+     - 4,810
+     - 478
+     - 3
+     - 478
+   * - Genome-wide, stem cells, second
+     - 6,326
+     - 600
+     - 40
+     - 600
+   * - Targeted, cell line
+     - 49,421
+     - 1,439
+     - 451
+     - 837
+   * - Essential genes, cell line C
+     - 217,551
+     - 1,886
+     - 1,233
+     - 191
+   * - Essential genes, cell line D
+     - 147,010
+     - 2,520
+     - 1,461
+     - 477
+   * - Targeted, stem cells
+     - 1,044,321
+     - 48,463
+     - 56,369
+     - 0
+
+In the first, leaving the marked barcodes out lowers the variance between the
+control guides (``tau^2`` of ``nb_offset_test(cluster=...)``) by 41 %, and by
+nothing when as many random cells are left out. In the last, chance explains the
+matches and nothing is marked.
+
+Two checks have a known answer:
+
+- **No multiplets.** One random cell of each guide and capture lane, and up to eight
+  capture lanes taken for one, so that no two cells of a guide share a droplet. In 20
+  screens, drawn twice each, 7,763 barcodes matched, 8,791 were expected to, and
+  one was marked.
+- **Multiplets made on purpose.** One cell in 100 split at random into two
+  barcodes. Of these, 70 to 94 % were found in eight screens, but 1 to 42 % in
+  three whose cells are shallow. There, multiplets stay unmarked: their matches
+  cannot be told from those by chance. Split from cells that had no multiplets
+  among them, up to 7 % of the marked barcodes were wrong.
+
+Sums over the cells of a perturbation and a capture lane (:func:`crispyx.pb.aggregate`)
+count such a cell once whatever its number of barcodes, so a test on them is
+not misled; it is the tests on cells that are.
+
 Check the file before analysis
 ------------------------------
 
@@ -192,7 +390,9 @@ behave alike before testing. Two questions come up:
   deviations; :func:`crispyx.pl.control_guide_correlation` draws the matrix,
   clustered. Guides that differ only by noise correlate near 0. A block of
   correlated guides shares variation -- a batch, an off-target effect -- that
-  a test reads as signal when those guides are the controls.
+  a test reads as signal when those guides are the controls. An isolated pair
+  far above all others is likely an effect of the two guides: leave them out.
+  Many correlated guides are not a reason to exclude any: see below.
 - **May cells without a detected guide join the controls?** Screens with a
   low assignment rate often pool "unassigned" cells into the controls
   (Feng *et al.* 2026, *Cell Genomics*, use all of them).
@@ -213,6 +413,41 @@ behave alike before testing. Two questions come up:
 
    table = cx.pp.compare_controls(path, guide_column="guide", controls=controls,
                                   reference="unassigned", work_dir="control_check")
+
+**When many guides correlate.** Guides that lie unevenly over lanes or donors
+correlate through these: pass the column as ``strata``, and the deviations are
+taken from the controls of each guide's own strata. In a screen of 942 control
+guides and 90 strata this left none of 49 guides with a partner above 0.5.
+What remains can still be chance. Where one cell state moves many genes
+together, guides of a few hundred cells hold it in unequal parts and correlate
+either way. Shuffled guide labels show how much. Shuffle them in a file of the
+control cells, as a column added to the counts file would make crispyx take
+every result computed from it for out of date:
+
+.. code-block:: python
+
+   cx.write_filtered_subset(path, cell_mask=cx.load_obs(path)["guide"].isin(controls).to_numpy(),
+                            gene_mask=np.ones(len(cx.load_var(path)), dtype=bool),
+                            output_path="controls.h5ad")
+   obs = cx.load_obs("controls.h5ad")
+   shuffled = obs["guide"].astype(str).groupby(obs["lane"].astype(str)).transform(
+       np.random.default_rng(0).permutation)
+   cx.write_obs_columns("controls.h5ad", {"guide_shuffled": shuffled})
+   chance = cx.pp.control_guide_correlation("controls.h5ad", guide_column="guide_shuffled",
+                                            controls=controls, strata="lane")
+
+In a mouse-brain screen they gave the same picture as the guides themselves
+(172 and 159 of 396 guides with a partner above 0.5).
+
+More than the shuffle gives is not yet an effect of the guides: shuffling also
+parts barcodes that hold the same RNA, if a droplet or a cell was counted under
+several. In a genome-wide screen whose guides correlated far beyond chance,
+most of the strongest pairs came from these. Mark them first
+(:ref:`barcode-multiplets`).
+
+For single guides, which have no partner to correlate with, see
+``uns["cluster_variance_controls"]`` of
+:func:`~crispyx.nb_offset_test` with ``cluster`` (:doc:`nb_glm`).
 
 Both work on single cells or on pseudo-bulk counts; on pseudo-bulk (units per
 guide and batch from ``cx.pb.aggregate``, ``size_factor_method="deseq2"``, the
@@ -436,7 +671,9 @@ Plot the embedding:
 PCA streams the cells twice (fit, then project) with one of two methods:
 
 * **Covariance** (``method='covariance'``): exact PCA from the gene × gene
-  covariance, accumulated in place with BLAS. It holds one ``8 × genes²``-byte
+  covariance, accumulated in place with BLAS, whose leading components are
+  found by Lanczos iteration (ARPACK) without a full eigendecomposition: on
+  19,568 genes 1.6 s rather than 95 s. It holds one ``8 × genes²``-byte
   matrix (32 MB for 2,000 HVGs, 2 GB for 16,000 genes, 8.7 GB for 33,000), so
   it suits HVGs. Forced when its peak (chiefly the matrix) exceeds the memory
   budget, it raises ``MemoryError`` before the passes.
@@ -517,7 +754,7 @@ Placing new cells on an existing embedding
 When new cells should not move the axes (a query mapped onto an atlas or a
 published embedding, generated cells beside measured ones, a new screen beside
 an earlier one), place them on the reference's embedding instead of
-recomputing it on the union. Call :func:`crispyx.dimred.ingest` on a
+recomputing it on the union. Call :func:`crispyx.tl.ingest` on a
 reference with PCA, neighbors and UMAP, and a query normalised the same way:
 
 .. code-block:: python

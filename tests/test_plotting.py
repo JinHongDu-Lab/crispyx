@@ -1,19 +1,19 @@
 from __future__ import annotations
 
+import anndata as ad
+import h5py
+import matplotlib
 import numpy as np
 import pandas as pd
 import pytest
 import scanpy as sc
 import scipy.sparse as sp
-import anndata as ad
-import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 import crispyx as cx  # noqa: E402
-
-from crispyx import t_test
+from crispyx.de.t_test import t_test
 from crispyx.plotting import (
     materialize_rank_genes_groups,
     plot_ma,
@@ -23,7 +23,7 @@ from crispyx.plotting import (
     plot_volcano,
     rank_genes_groups_df,
 )
-from crispyx.qc import quality_control_summary
+from crispyx.preprocessing.qc import quality_control_summary
 
 
 @pytest.fixture(scope="module")
@@ -54,8 +54,7 @@ def test_materialize_rank_genes_groups(small_dataset, tmp_path):
         control_label="control",
         cell_chunk_size=10,
         n_jobs=1,
-        output_dir=tmp_path,
-        data_name="toy",
+        output_path=tmp_path / "toy.h5ad",
     )
     adata_plot = materialize_rank_genes_groups(result.result_path, n_genes=10)
     rgg = adata_plot.uns["rank_genes_groups"]
@@ -72,8 +71,7 @@ def test_de_plotting_functions(small_dataset, tmp_path):
         control_label="control",
         cell_chunk_size=10,
         n_jobs=1,
-        output_dir=tmp_path,
-        data_name="toy",
+        output_path=tmp_path / "toy.h5ad",
     )
     df = rank_genes_groups_df(result.result_path, group="pert1", n_genes=50)
     assert len(df) == 25 and set(df["group"]) == {"pert1"}
@@ -103,6 +101,45 @@ def test_de_plotting_functions(small_dataset, tmp_path):
     assert ax.collections[0].get_offsets().shape == (25, 2)
 
 
+def test_ma_plot_against_the_rest_compares_with_every_other_labelled_cell(tmp_path):
+    """A result tested against the rest records "rest" as its reference: the
+    MA plot's reference is then every labelled cell outside the group, as
+    the test's was, not a group named "rest"."""
+    rng = np.random.default_rng(1)
+    labels = pd.Categorical(np.repeat(["control", "pert1", "pert2"], 10), categories=["control", "pert1", "pert2"])
+    labels[[0, 1]] = np.nan  # two cells in no group, and so in no rest
+    X = np.log1p(rng.poisson(2.0, size=(30, 12))).astype(np.float32)  # t_test refuses counts
+    path = tmp_path / "rest.h5ad"
+    ad.AnnData(sp.csr_matrix(X), obs=pd.DataFrame({"perturbation": labels}, index=[f"c{i}" for i in range(30)]),
+               var=pd.DataFrame(index=[f"gene_{j}" for j in range(12)])).write(path)
+    result = t_test(path, perturbation_column="perturbation", control_label="rest", n_jobs=1,
+                    output_path=tmp_path / "markers.h5ad")
+    ax = plot_ma(data=path, de_result=result.result_path, group="pert1", show=False)
+    assert ax.get_title() == "MA plot: pert1 vs rest"
+    group = np.arange(30) // 10 == 1
+    rest = ~group & (np.arange(30) >= 2)
+    expected = np.log1p((X[group].mean(axis=0) + X[rest].mean(axis=0)) / 2)  # mean_mode="raw"
+    plotted = np.concatenate([points.get_offsets()[:, 0] for points in ax.collections])
+    np.testing.assert_allclose(np.sort(plotted), np.sort(expected), rtol=1e-6)
+
+
+def test_rank_genes_groups_df_gives_float32_statistics_as_float64(small_dataset, tmp_path):
+    """A result stores its z-scores as float32; the table gives them as float64,
+    so a rounded table holds (and prints) the rounded values."""
+    result = t_test(
+        small_dataset,
+        perturbation_column="perturbation",
+        control_label="control",
+        n_jobs=1,
+        output_path=tmp_path / "toy.h5ad",
+    )
+    with h5py.File(result.result_path, "r") as handle:
+        assert handle["layers/z_score"].dtype == np.float32
+    df = rank_genes_groups_df(result.result_path, group="pert1")
+    assert (df.drop(columns=["names", "group"]).dtypes == np.float64).all()
+    assert df["scores"].round(3).tolist() == np.round(df["scores"].to_numpy(np.float64), 3).tolist()
+
+
 def test_qc_plotting_functions(small_dataset, tmp_path):
     pytest.importorskip("matplotlib")
     qc = quality_control_summary(
@@ -112,8 +149,7 @@ def test_qc_plotting_functions(small_dataset, tmp_path):
         min_genes=1,
         min_cells_per_perturbation=2,
         min_cells_per_gene=1,
-        output_dir=tmp_path,
-        data_name="toy",
+        output_path=tmp_path / "toy.h5ad",
     )
     ax = plot_qc_perturbation_counts(
         data=small_dataset,
@@ -131,7 +167,7 @@ def test_qc_plotting_functions(small_dataset, tmp_path):
 # Feature 5: plot_overlap_heatmap
 # ============================================================================
 
-from crispyx.data import compute_overlap
+from crispyx.de.overlap import compute_overlap
 from crispyx.plotting import plot_overlap_heatmap
 
 
@@ -289,3 +325,205 @@ def test_dendrogram_from_the_files_pca_above_50_genes(tmp_path, monkeypatch):
     _plot_adata(path, ["g1"], ["cluster"], gene_symbols=None, use_raw=None, layer=None, dendrogram=["cluster"],
                 name="pl.test")
     assert "/obsm/X_pca" not in read
+
+
+@pytest.fixture
+def embedded(tmp_path):
+    """A file with a PCA and UMAP embedding, a gene per colour scale and
+    stored colours; its gene names are the integers Scanpy's lookup could
+    mistake for positions."""
+    rng = np.random.default_rng(0)
+    adata = ad.AnnData(
+        rng.poisson(2.0, (40, 6)).astype(np.float32),
+        obs=pd.DataFrame({"group": pd.Categorical(["a", "b"] * 20)}, index=[f"c{i}" for i in range(40)]),
+        var=pd.DataFrame(index=[str(i) for i in range(6)]),
+    )
+    adata.obsm["X_pca"] = rng.normal(size=(40, 3))
+    adata.obsm["X_umap"] = rng.normal(size=(40, 2))
+    adata.varm["PCs"] = rng.normal(size=(6, 3))
+    adata.uns["pca"] = {"variance": np.array([3.0, 2.0, 1.0]), "variance_ratio": np.array([0.5, 0.3, 0.2])}
+    adata.uns["group_colors"] = np.array(["#112233", "#445566"], dtype=object)
+    path = tmp_path / "embedded.h5ad"
+    adata.write_h5ad(path)
+    return path
+
+
+@pytest.mark.parametrize("name", ["pca", "umap"])
+@pytest.mark.parametrize("color", ["3", "group"])
+def test_embedding_plots_colour_as_scanpy_does(embedded, name, color):
+    """A gene's values and the file's stored colours, not zeros and defaults."""
+    def colours(ax):
+        ax.figure.canvas.draw()  # a gene's values become colours when drawn
+        points = ax.collections[0].get_facecolors()
+        plt.close("all")
+        return points
+
+    drawn = colours(getattr(cx.pl, name)(embedded, color=color, show=False))
+    expected = colours(getattr(sc.pl, name)(ad.read_h5ad(embedded), color=color, show=False))
+    assert len(np.unique(drawn, axis=0)) > 1
+    np.testing.assert_allclose(drawn, expected)
+
+
+@pytest.mark.parametrize("call", [
+    lambda path: cx.pl.pca(path, color="absent", show=False),
+    lambda path: cx.pl.umap(path, color="absent", show=False),
+    lambda path: cx.pl.pca_variance_ratio(path, show=False),
+    lambda path: cx.pl.pca_loadings(path, show=False),
+])
+def test_embedding_plots_close_the_file(embedded, call):
+    """Whether the plot was drawn or refused, the file can be written next."""
+    try:
+        call(embedded)
+    except (KeyError, ValueError):
+        pass
+    plt.close("all")
+    with h5py.File(embedded, "r+"):
+        pass
+
+
+def test_plots_take_the_result_a_test_reopened(small_dataset, tmp_path):
+    """``RankGenesGroupsResult``, as its path does."""
+    from crispyx.de.result import RankGenesGroupsResult
+
+    written = t_test(small_dataset, perturbation_column="perturbation", control_label="control",
+                     output_path=tmp_path / "t.h5ad")
+    result = RankGenesGroupsResult(written.result_path)
+    pd.testing.assert_frame_equal(rank_genes_groups_df(result, group="pert1"),
+                                  rank_genes_groups_df(written.result_path, group="pert1"))
+
+
+def test_volcano_and_ma_draw_only_the_group_of_a_table_of_several(small_dataset, tmp_path):
+    result = t_test(small_dataset, perturbation_column="perturbation", control_label="control",
+                    output_path=tmp_path / "t.h5ad")
+    table = rank_genes_groups_df(result.result_path, group=["pert1", "pert2"])
+
+    def n_drawn(ax):
+        n = sum(len(c.get_offsets()) for c in ax.collections)
+        plt.close("all")
+        return n
+
+    assert n_drawn(plot_volcano(de_df=table, group="pert2", show=False)) == 25
+    ma = {"de_result": result.result_path, "de_df": table, "show": False}
+    assert n_drawn(plot_ma(data=small_dataset, group="pert2", **ma)) == 25
+    with pytest.raises(KeyError, match="pert3"):
+        plot_volcano(de_df=table, group="pert3", show=False)
+
+
+def test_ma_plot_of_a_test_that_named_genes_by_a_column(small_dataset, tmp_path):
+    adata = ad.read_h5ad(small_dataset)
+    adata.var["symbol"] = [f"SYM{i}" for i in range(adata.n_vars)]
+    path = tmp_path / "symbols.h5ad"
+    adata.write_h5ad(path)
+    result = t_test(path, perturbation_column="perturbation", control_label="control", gene_name_column="symbol",
+                    output_path=tmp_path / "t.h5ad")
+    with pytest.raises(ValueError, match="gene_name_column"):
+        plot_ma(data=path, de_result=result.result_path, group="pert1", show=False)
+    ax = plot_ma(data=path, de_result=result.result_path, group="pert1", gene_name_column="symbol", show=False)
+    assert sum(len(c.get_offsets()) for c in ax.collections) == 25
+    plt.close("all")
+
+
+@pytest.mark.parametrize("name", ["pca", "umap"])
+def test_embedding_plots_draw_what_a_backed_object_holds(embedded, name):
+    """Its new columns and embeddings, and a view's cells alone, by gene too."""
+    held, backed = ad.read_h5ad(embedded), ad.read_h5ad(embedded, backed="r")
+    for adata in (held, backed):
+        adata.obs["cluster"] = pd.Categorical(["u", "v", "w", "w"] * 10)
+        adata.obsm[f"X_{name}"] = np.asarray(adata.obsm[f"X_{name}"]) + 5
+    rows = np.arange(40) % 4 != 0
+    for color in ("cluster", "3", pd.Index(["group", "2"])):
+        for ours, theirs in ((backed, held.copy()), (backed[rows], held[rows].copy()), (held, held.copy())):
+            drawn = getattr(cx.pl, name)(ours, color=color, show=False)
+            expected = getattr(sc.pl, name)(theirs, color=color, show=False)
+            for ax, reference in zip(np.ravel(drawn), np.ravel(expected), strict=True):
+                np.testing.assert_allclose(ax.collections[0].get_offsets(), reference.collections[0].get_offsets())
+            plt.close("all")
+    assert list(held.uns) == list(ad.read_h5ad(embedded).uns)  # the caller's object is left as it was
+    backed.file.close()
+
+
+def test_umap_takes_gene_symbols_as_scanpy_does(embedded, tmp_path):
+    """A symbol, a ``var_name`` or an ``obs`` column, though ``raw`` has no such column."""
+    adata = ad.read_h5ad(embedded)
+    adata.raw = adata.copy()
+    adata.var["symbol"] = [f"S{i}" for i in range(6)]
+    path = tmp_path / "symbols.h5ad"
+    adata.write_h5ad(path)
+    for color in ("S3", "3", "group"):
+        cx.pl.umap(path, color=color, gene_symbols="symbol", show=False)
+        plt.close("all")
+    with pytest.raises(KeyError, match="S99"):
+        cx.pl.umap(path, color="S99", gene_symbols="symbol", show=False)
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_umap_takes_the_first_gene_of_a_repeated_symbol(embedded, tmp_path, raw):
+    """Though ``color`` names another gene of that symbol before it, or ``raw`` holds it first."""
+    adata = ad.read_h5ad(embedded)
+    if raw:
+        adata.raw = adata[:, ::-1].copy()
+    adata.var["symbol"] = ["S0", "TWICE", "S2", "TWICE", "S4", "S5"]
+    path = tmp_path / "symbols.h5ad"
+    adata.write_h5ad(path)
+    kwargs = {"color": ["3", "TWICE"], "gene_symbols": "symbol", "sort_order": False, "show": False}
+    expected = [ax.collections[0].get_array() for ax in sc.pl.umap(adata.copy(), **kwargs)]
+    for data in (path, adata):
+        for ax, reference in zip(cx.pl.umap(data, **kwargs), expected, strict=True):
+            np.testing.assert_allclose(ax.collections[0].get_array(), reference)
+        plt.close("all")
+
+
+def test_ma_plot_leaves_out_a_repeated_symbol(small_dataset, tmp_path):
+    adata = ad.read_h5ad(small_dataset)
+    adata.var["symbol"] = ["TWICE", "TWICE", *(f"SYM{i}" for i in range(2, adata.n_vars))]
+    path = tmp_path / "symbols.h5ad"
+    adata.write_h5ad(path)
+    result = t_test(path, perturbation_column="perturbation", control_label="control", gene_name_column="symbol",
+                    output_path=tmp_path / "t.h5ad")
+    with pytest.warns(UserWarning, match="1 gene names are repeated"):
+        ax = plot_ma(data=path, de_result=result.result_path, group="pert1", gene_name_column="symbol", show=False)
+    assert sum(len(c.get_offsets()) for c in ax.collections) == 23
+    plt.close("all")
+    adata.var["symbol"] = "SAME"
+    adata.write_h5ad(path)
+    with pytest.warns(UserWarning, match="are repeated"), pytest.raises(ValueError, match="None of the DE genes"):
+        plot_ma(data=path, de_result=result.result_path, group="pert1", gene_name_column="symbol", show=False)
+
+
+def test_two_genes_of_one_name_are_two_bars():
+    table = pd.DataFrame({"names": ["A", "SAME", "SAME"], "scores": [3.0, 2.0, 1.0], "group": "p"})
+    ax = plot_top_genes_bar(de_df=table, group="p", show=False)
+    assert sorted((bar.get_y() + bar.get_height() / 2, bar.get_width()) for bar in ax.patches) == [(0, 1), (1, 2), (2, 3)]
+    assert [label.get_text() for label in ax.get_yticklabels()] == ["SAME", "SAME", "A"]
+    plt.close("all")
+
+
+def test_volcano_of_a_table_filtered_to_nothing_is_empty(small_dataset, tmp_path):
+    result = t_test(small_dataset, perturbation_column="perturbation", control_label="control",
+                    output_path=tmp_path / "t.h5ad")
+    table = rank_genes_groups_df(result.result_path, group="pert1")
+    ax = plot_volcano(de_df=table[table["pvals_adj"] < 0], group="pert1", show=False)
+    assert sum(len(c.get_offsets()) for c in ax.collections) == 0
+    plt.close("all")
+
+
+@pytest.mark.parametrize("held", ["backed", "in memory"])
+def test_embedding_plots_colour_by_a_gene_beside_repeated_names(embedded, monkeypatch, held):
+    """And a backed object's gene is read in chunks, not with all of X."""
+    adata = ad.read_h5ad(embedded)
+    adata.X = sp.csr_matrix(adata.X)
+    adata.var_names = ["twice", "twice", "2", "3", "4", "5"]
+    adata.write_h5ad(embedded)
+    if held == "backed":
+        adata = ad.read_h5ad(embedded, backed="r")
+        real = type(adata.X).__getitem__
+
+        def rows_only(self, index):
+            assert not isinstance(index, tuple), "anndata reads all of a CSR matrix to select columns"
+            return real(self, index)
+
+        monkeypatch.setattr(type(adata.X), "__getitem__", rows_only)
+    points = cx.pl.umap(adata, color="3", sort_order=False, show=False).collections[0]
+    monkeypatch.undo()
+    np.testing.assert_array_equal(np.asarray(points.get_array()), ad.read_h5ad(embedded).X.toarray()[:, 3])
+    plt.close("all")

@@ -3,10 +3,8 @@ public function, so a new one cannot be added without showing it there."""
 
 from __future__ import annotations
 
-import inspect
 import json
 import re
-import types
 from pathlib import Path
 
 import crispyx as cx
@@ -20,35 +18,21 @@ EXCLUDED = {
 }
 
 
-#: Top-level functions a namespace method calls on the way, without being
-#: the function it wraps.
-HELPERS = {"resolve_data_path"}
-
-
-def _names_in(code: types.CodeType) -> set[str]:
-    """The global names a function's code refers to, nested functions included."""
-    nested = [const for const in code.co_consts if isinstance(const, types.CodeType)]
-    return set(code.co_names).union(*map(_names_in, nested))
-
 
 def _public_names() -> list[str]:
-    """Every namespace method, and every top-level name that is not a
-    function a namespace method wraps (those are shown under their namespace
-    name). A function counts as wrapped when a method's code calls it and it
-    is not one of :data:`HELPERS`; classes and type aliases never do."""
-    methods = [
-        (namespace, method)
+    """Every namespace entry, and every top-level name that is not one (a
+    function in a namespace is shown under its namespace name)."""
+    entries = {
+        f"cx.{namespace}.{name}": getattr(getattr(cx, namespace), name)
         for namespace in NAMESPACES
-        for method in dir(getattr(cx, namespace))
-        if not method.startswith("_")
+        for name in dir(getattr(cx, namespace))
+        if not name.startswith("_")
+    }
+    in_a_namespace = {id(function) for function in entries.values()}
+    return [*entries] + [
+        f"cx.{name}" for name in cx.__all__
+        if name not in (*NAMESPACES, "__version__") and id(getattr(cx, name)) not in in_a_namespace
     ]
-    called = set().union(*(
-        _names_in(getattr(type(getattr(cx, namespace)), method).__code__) for namespace, method in methods
-    ))
-    wrapped = {name for name in called - HELPERS if inspect.isfunction(getattr(cx, name, None))}
-    names = [f"cx.{namespace}.{method}" for namespace, method in methods]
-    names += [f"cx.{name}" for name in cx.__all__ if name not in (*NAMESPACES, "__version__", *wrapped)]
-    return names
 
 
 def _tutorial_text() -> str:

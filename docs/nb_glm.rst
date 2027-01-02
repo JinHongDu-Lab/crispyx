@@ -3,7 +3,7 @@
 NB-GLM: DESeq2 per comparison
 =============================
 
-``method="nb_glm"`` (or :func:`crispyx.tl.nb_glm_test`) fits DESeq2's negative
+``method="nb_glm"`` (or :func:`crispyx.nb_glm_test`) fits DESeq2's negative
 binomial GLM. Give it raw counts: it raises on normalised or log-transformed
 values.
 
@@ -14,6 +14,49 @@ values.
        perturbation_column="perturbation",
        method="nb_glm",
    )
+
+.. _nb-glm-or-offset:
+
+``nb_glm_test`` or ``nb_offset_test``?
+--------------------------------------
+
+Both test a perturbation on raw counts with the same negative binomial model,
+and their results have the same layout. They differ in how they use the
+controls:
+
+* :func:`~crispyx.nb_glm_test` fits each perturbation together with the
+  controls, as DESeq2 does. With ``covariates``, every fit runs over all the
+  control cells again.
+* :func:`~crispyx.tl.nb_offset_test` goes through the controls once, for each
+  gene's expected count in every stratum (a lane, a donor). It then holds that
+  baseline fixed and fits one number per gene, the fold change, to the
+  perturbation's cells alone. A known quantity that enters a GLM like this is
+  called an *offset*, hence the name.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 58 42
+
+   * - Situation
+     - Use
+   * - No lanes, donors or other covariates to adjust for
+     - ``nb_glm_test``: closest to DESeq2, and the controls are summarised
+       once here too
+   * - Covariates, with a modest number of controls or perturbations
+     - ``nb_glm_test(covariates=...)``
+   * - Many controls and perturbations, over many lanes or donors
+     - ``nb_offset_test(strata=...)``
+   * - Cells that share a guide, donor or clone are correlated, which
+       inflates the z-scores of large perturbations
+     - ``nb_offset_test(cluster=...)``
+   * - Lanes or donors with very few controls
+     - ``nb_glm_test(covariates=...)``: the perturbed cells help to estimate
+       their effects
+
+``nb_glm_test`` has no ``cluster``: on single cells it takes the cells as
+independent, so its z-scores are inflated too where cells of one guide are
+correlated (:ref:`cluster-variance`). Pseudo-bulk is the other way to account
+for that (:ref:`cell-or-pseudobulk`).
 
 Dispersions
 -----------
@@ -63,8 +106,8 @@ model (see :doc:`notebooks/residual_effects_genomewide_zhu`).
 
 .. _nb-offset:
 
-Many small perturbations against a stratified control set
-----------------------------------------------------------
+``nb_offset_test``: many small perturbations against a stratified control set
+-----------------------------------------------------------------------------
 
 A genome-wide screen pooled over many 10x lanes and donors can leave each
 perturbation with 20-40 cells spread about one per stratum, so that no
@@ -123,22 +166,70 @@ cell fallback (50 perturbations, 21,674 controls in 28 strata), genes with a
 control mean of at least 0.5 counts per cell gave ``beta`` correlation
 0.9992, median \|Δbeta\| 0.0034 and a median standard error ratio of 0.995
 (5th-95th percentile 0.94-1.09); over all tested genes the median ratio is
-0.997 (0.87-1.07). A stratum's control mean has a prior worth one count at
-the pooled control mean, ``m (sum y + 1) / (m sum s + 1)``: a rare gene that
+0.997 (0.87-1.07). A stratum's control mean weighs its cells as the
+perturbations' fits weigh theirs (deep cells less, the more so the larger the
+dispersion): with a plain ``sum y / sum s``, a gene whose counts are not
+proportional to depth would show the same small fold change in any group of
+cells, controls included, and its z-score would grow with the group. The mean
+has a prior worth one count at the pooled control mean: a rare gene that
 happens to have no count among a stratum's controls stays near the pooled
 mean, so a single count among the perturbed cells does not send ``beta``
 toward its upper bound (the joint fit's stratum coefficient diverges there),
 while a gene that the controls' depth shows is absent from a stratum keeps a
-small baseline there. Cells of a stratum without any control
-carry no baseline and are left out, with a warning.
+small baseline there. With ``covariates``, each level of a categorical
+covariate has the same prior in the controls' fit. Cells of a stratum or
+level without any control carry no baseline and are left out, with a
+warning. One whose controls are too few to tell most genes' level there (a
+standard error above 0.4 in the log mean) is warned about when it holds 5% of
+the perturbed cells or more: if it differs strongly from the others, part of
+that difference passes for an effect. Leave its cells out, or use
+``nb_glm_test`` with ``covariates``, whose joint fit takes the perturbed
+cells into the batch effects.
+
+The baseline is itself estimated, and its error moves every perturbation's
+``beta`` alike. Its variance is about ``1/I_ctrl`` against the fit's
+``1/I``, so leaving it out, as crispyx 0.2 did, understates the standard
+error by a factor of about ``sqrt(1 + N_pert/N_ctrl)``:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Perturbed cells per control cell
+     - 0.01
+     - 0.1
+     - 0.5
+     - 1
+     - 3
+   * - Factor
+     - 1.005
+     - 1.05
+     - 1.22
+     - 1.41
+     - 2
+
+On a screen of 437 controls over four strata the z-scores of the largest
+perturbations had a variance near 1.5. The standard error is
+therefore ``sqrt(1/I + V_base)``, ``V_base`` the delta-method variance of
+the baseline as the perturbation's cells weigh it: with ``strata``, each
+stratum's control total enters through its own mean and, through the pooled
+mean in the prior, every other stratum's, the derivatives taken at the
+fitted totals, and the prior's one count as uncertain as an observed one;
+with ``covariates``, ``xbar' (X0' W0 X0)^-1 xbar``, ``xbar``
+the perturbation's information-weighted mean design row. Neither needs a
+further pass over the controls. With 50-200 controls against 20-200 cells
+per perturbation, the standard error is within a few percent of
+``nb_glm_test``'s and the null z-scores have variance near 1, where without
+``V_base`` they reached 5.
+
+.. _cluster-variance:
 
 Cells that share a guide, donor or clone
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The Wald standard error treats a perturbation's cells as independent. Cells
+The model's standard error treats a perturbation's cells as independent. Cells
 that share a guide also share its knockdown, so each guide's fold change
 departs from the perturbation's by its own amount: a variance ``tau^2`` that
-more cells do not average out, while the Wald variance ``1/I`` shrinks with
+more cells do not average out, while the fit's variance ``1/I`` shrinks with
 them. The larger the perturbation, the more its z-scores are inflated, which
 one genomic-control factor for the whole screen cannot correct. ``cluster``
 adds that variance:
@@ -153,32 +244,111 @@ adds that variance:
        cluster="guide",             # or "donor", "clone": one string column
    )
 
-The standard error becomes ``sqrt(1/I + tau^2 sum_c (I_c/I)^2)``, ``I_c``
+The standard error becomes ``sqrt(1/I + V_base + tau^2 sum_c (I_c/I)^2)``, ``I_c``
 cluster ``c``'s share of the information: a perturbation with one guide gets
-the whole ``tau^2``, one with four equal guides a quarter. ``tau^2`` is
-estimated per gene by the method of moments from each cluster's score at the
-fitted ``beta``, pooled over every perturbation with cells in two or more
-clusters, so it is stable where a sandwich estimate from one perturbation's
-2-4 guides is not (and defined for a perturbation with one guide). A gene
-with fewer than 10 such perturbations gets the estimate pooled over all
-genes. ``beta`` is unchanged; the result also holds ``standard_error_model``
-(Wald), ``clusters_effective`` and ``var["cluster_variance"]``.
+the whole ``tau^2``, one with four equal guides a quarter. ``beta`` is
+unchanged; the result also holds ``standard_error_model`` (``sqrt(1/I +
+V_base)``), ``clusters_effective`` and ``var["cluster_variance"]``.
+
+``tau^2`` is estimated per gene by the method of moments, from one of two
+sources, named in ``uns["cluster_variance_from"]``:
+
+* **The control guides**, when the controls' clusters hold few other cells. They
+  have no effect, so what they differ by is what a perturbation without an
+  effect shows too, and a screen with one guide per target can use
+  ``cluster``. They must be worth 10 guides of equal size, spread over the
+  strata: a guide alone in its lane cannot be told from the lane. Each gene's
+  estimate is shrunk toward the genes' mean by how noisy it is, which with 20
+  or 30 control guides is most of the way; a gene far above the others keeps
+  its own. Leave the cluster of a control without a known guide missing.
+  A control guide that does change the cells is no control, and one or two can
+  make ``tau^2`` too large for every perturbation.
+  ``uns["cluster_variance_controls"]`` lists the control guides, those that
+  raise it most first, with about the pooled ``tau^2`` without each (NaN where
+  a stratum has too few control guides, worth fewer than five of equal size, to
+  tell one from the others). Look at a
+  guide far above the rest (:ref:`check-controls`) and, if it is no control,
+  leave its cells out with ``cell_mask``. In a screen of 370 control guides,
+  two that shifted the same genes held two thirds of ``tau^2``: the null
+  z-scores had 0.95 of their proper spread with them, and 1.00 without. The
+  estimate itself is not trimmed, as guides of true controls differ unequally
+  too: with each guide's part capped, false positives rose in the tails of a
+  screen whose control guides vary much.
+* **The perturbations** with cells in two or more clusters otherwise, as for
+  donors, which the controls share, or with ``covariates``; with guides, a
+  warning says so. A perturbation
+  with a clear effect on the gene (three standard errors, ``tau^2`` included)
+  is left out: clusters carry unequal parts of an effect, a spread that
+  perturbations without one do not have. A gene with fewer than 10
+  perturbations left gets the estimate pooled over all genes.
+
+Either way the baseline's own error is taken out of the clusters' scores
+first, so that it is not counted as ``tau^2``. The standard error of a strong
+effect does not include how unequally its guides carry it.
+
+Name the largest unit whose cells are related, as clusters are taken to be
+independent. That is the guide when it shifts genes alike in every donor.
+Where cells of one guide are related only because they descend from a few
+founders, which another donor does not share, the unit is the guide in one
+donor (one column of ``guide + "|" + donor``). With that column a shift the
+guide has in every donor counts as several independent ones, and the standard
+errors are too small: use it only if the check below, run with both columns,
+stays about 1 with it.
 
 On 48 simulated null perturbations of 20-600 cells with 1, 2 or 4 guides,
-each guide shifting every gene by ``N(0, 0.05)``, the Wald z-scores of the
+each guide shifting every gene by ``N(0, 0.05)``, the model's z-scores of the
 600-cell perturbations had a variance above 5; with ``cluster="guide"`` the
 variance was 0.8-1.25 at every size, and the median estimated ``tau^2`` 0.035-0.065
-(``tests/test_nb_offset_cluster.py``). The pooled ``tau^2`` fits the genes a
-perturbation leaves alone, which decide the false-discovery rate; unequal
-knockdown also spreads a strong effect in proportion to its size, which it
-understates.
+(``tests/de/test_nb_offset_cluster.py``).
+
+Checking the calibration on your controls
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Control guides have no effect, so testing some of them against the others
+shows whether the z-scores are calibrated. Label a fifth of them as made-up
+perturbations with as many guides each as the real ones, and fit them with the
+whole screen, whose perturbations ``tau^2`` can come from. Work on a copy, as
+a column added to the counts file would make crispyx take every result
+computed from it for out of date:
+
+.. code-block:: python
+
+   shutil.copy("data/counts.h5ad", "null_check.h5ad")
+   obs = cx.load_obs("null_check.h5ad")
+   label, guide = obs["perturbation"].astype(object), obs["guide"].astype(object)
+   guides = guide[label == "control"].dropna().unique()
+   held_out = np.random.default_rng(0).permutation(guides)[: len(guides) // 5]
+   fake = {g: f"null_{i // 3}" for i, g in enumerate(held_out)}      # three guides each
+   null = guide.where(label == "control").map(fake)                  # other cells may share a guide's name
+   cx.write_obs_columns("null_check.h5ad", {"null_check": null.fillna(label)})
+
+   for cluster in (None, "guide"):
+       result = cx.nb_offset_test("null_check.h5ad", perturbation_column="null_check", control_label="control",
+                                  strata="stratum", cluster=cluster, output_path=f"null_{cluster}.h5ad").result
+       nulls = np.isin(result.obs_names, list(fake.values()))
+       expressed = result.var["pts_rest"].to_numpy() > 0.1
+       z = result.layers["z_score"][:][np.ix_(nulls, expressed)]
+       print(cluster, np.sqrt(np.nanmedian(z ** 2) / 0.455))         # 1 when calibrated
+
+0.455 is the median of ``z ** 2`` without inflation. A value above 1 that
+comes down to about 1 with ``cluster="guide"`` is variation between guides:
+use ``cluster`` for the screen. One that stays above 1 has another cause, such
+as a batch missing from ``strata``. One a few percent below 1 with ``cluster``
+only can mean that some control guides are not controls (see above). One far
+below 1 can occur when ``tau^2`` comes from the perturbations, whose guides may
+differ over many genes (targeting different promoters, say) where the
+controls' do not: leave ``cluster`` out. On simulated screens of 60 perturbations
+with three guides each, the value is 1.44 without ``cluster`` and 0.90 with it
+where every guide shifts every gene by ``N(0, 0.15)``, and 0.96 with and
+without where guides differ only in that one of the three has a fifth of the
+others' effect.
 
 A subset of cells or genes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 ``cell_mask`` and ``gene_mask`` (a boolean array, or obs or var names) run
 the test on part of the file without writing the subset: the result is the
-one the file :func:`~crispyx.data.write_filtered_subset` would write gives,
+one the file :func:`~crispyx.write_filtered_subset` would write gives,
 size factors and dispersions included (``"libsize"`` totals over the kept
 genes, a panel-restricted normalisation; pass ``size_factors`` for factors
 from all genes). The fits read the kept cells only, and the size-factor pass
@@ -197,9 +367,8 @@ Other options
   default).
 * ``memory_limit_gb``: the memory the analysis may use, capped by what the
   job's cgroup still grants. On a Slurm job, set it to your ``--mem`` value.
-  It sets the worker count for ``nb_glm_test`` and ``shrink_lfc``
-  (``method="full"``), the gene chunk width for ``wilcoxon_test``, and the
-  cell chunk size for ``t_test``. Each perturbation's (or gene chunk's)
+  It sets the worker count for ``nb_glm_test``, the gene chunk width for
+  ``wilcoxon_test``, and the cell chunk size for ``t_test``. Each perturbation's (or gene chunk's)
   results are written to the output file as they are computed, but
   ``t_test`` keeps its perturbations x genes sums in memory while it reads
   (:ref:`memory-model`).
@@ -404,8 +573,10 @@ used the fitted mean itself, which gives a floored gene a larger standard
 error. On simulated counts with a floor of 0.5, a quarter of the genes were
 floored; between the two conventions their standard errors differed by 0.8%
 at the median and at most 22% (z by up to 2.2), the calls at p < 0.05 were the
-same, and the other genes agreed as above. At 1e-6 nothing is floored and the
-conventions coincide.
+same, and the other genes agreed as above. At 1e-6 the floor holds only
+shallow cells, for genes all but absent from their group: on 17 screens, at
+most 0.06% of the tested entries, whose p-values differed by at most 1e-4
+between the conventions, with the same calls at p < 0.05.
 
 Gene-wise dispersions can still differ on sparse genes, most often in
 pseudo-bulk: where the likelihood has a second mode at the lower bound
@@ -453,7 +624,7 @@ You can also use ``cx.tl.shrink_lfc()`` for API consistency with other tools:
    )
 
 The default ``method="stats"`` takes each entry's posterior mode from its
-MLE and standard error in closed form (:func:`crispyx.glm.cauchy_map`: the
+MLE and standard error in closed form (``crispyx.de.glm.cauchy_map``: the
 real roots of a cubic, the one with the lowest objective), so a result of a
 hundred million entries shrinks in under a minute and every entry is at the
 exact optimum.
@@ -461,7 +632,39 @@ exact optimum.
 For effects that did not come from one ``nb_glm_test`` file (several results
 combined, a subset, another estimator's output with a standard error),
 :func:`crispyx.tl.shrink_lfc_arrays` applies the same shrinkage to arrays
-and returns the prior scale it used. Two arguments handle a case the prior
+and returns the prior scale it used.
+
+The prior scale is estimated from how much the fold changes vary beyond their
+standard errors. Where few genes respond, that is a small difference between
+two nearly equal numbers, and it moves strongly with the standard errors.
+Simulated fold changes with a 1% larger standard error show it:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Entries with an effect
+     - Prior scale
+     - With 1% larger standard errors
+     - Correlation of the shrunk fold changes
+   * - 10%
+     - 0.158
+     - 0.157
+     - 0.9998
+   * - 1%
+     - 0.048
+     - 0.046
+     - 0.986
+   * - None
+     - 0.001 (the bound)
+     - 0.001
+     - 1
+
+A few entries then change by a lot, rather than all by a little. When two
+versions of the same data are compared (two crispyx versions, two filters), pass
+both the same ``prior_scale``. At the lower bound, 0.001, nearly every entry is
+shrunk to the centre, and both functions warn.
+
+Two arguments of ``shrink_lfc_arrays`` handle a case the prior
 gets wrong: under a genome-wide prior scale (0.02 on a screen of thousands
 of perturbations), apeGLM acts like a threshold, taking \|z\| of 3-5 to about
 zero, and that also zeroes each perturbation's own knockdown, where a shift
@@ -473,9 +676,10 @@ the prior estimate; ``floor`` raises a fold change at the fitted-mean floor
 
 .. code-block:: python
 
-   ln_lfc = result.result["layers/logfoldchange_raw_ln"]   # or X with lfc_base="ln"
-   ln_se = result.result["layers/standard_error_ln"]
-   own_target = np.zeros(ln_lfc.shape, dtype=bool)         # each row's target gene column
+   scale = np.log(2)                                        # 1.0 for a result with lfc_base="ln"
+   ln_lfc = result.result.X[:] * scale                      # the MLE fold changes, unshrunk
+   ln_se = result.result.layers["standard_error"][:] * scale
+   own_target = np.zeros(ln_lfc.shape, dtype=bool)          # each row's target gene column
    shrunk = cx.tl.shrink_lfc_arrays(ln_lfc, ln_se, exclude=own_target)
    shrunk.lfc, shrunk.se, shrunk.prior_scale
 
@@ -511,7 +715,7 @@ without a threshold on the standard error.
    shrunk = cx.tl.shrink_lfc_arrays(ln_lfc, ln_se, exclude=own_target,
                                     centre="pooled", n_cells=cells)
    shrunk.centre                                            # per gene
-   estimable = np.isfinite(ln_lfc) & (result.result.layers["pts"] > 0)
+   estimable = np.isfinite(ln_lfc) & (result.result.layers["pts"][:] > 0)
 
 :func:`crispyx.tl.shrink_lfc` takes the same ``exclude``, ``floor``,
 ``centre`` and ``n_cells`` on a result file (with the default
